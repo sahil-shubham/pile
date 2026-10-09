@@ -125,7 +125,13 @@ fn main() {
     let saved = std::fs::read_to_string(pile.day_page(day_of(&now()))).unwrap();
     let body = Page::parse(&saved).body().to_owned();
     assert!(body.starts_with("Top of the page note, added later. Morning pages"));
-    assert!(body.contains("- keep the edit log boring\n> A pasted quote"));
+    assert!(
+        body.contains(
+            "- cut the browser extension\n- keep the edit log boring today\n\n> A pasted quote"
+        ),
+        "{}",
+        &body[body.len().saturating_sub(400)..]
+    );
     assert!(
         body.ends_with("That one is right. Done for now."),
         "{}",
@@ -180,9 +186,10 @@ fn session() -> Vec<Event> {
     events.extend(chars("the launch plan and what to cut."));
     events.extend(keys("enter"));
     events.extend(chars("- cut the browser extension"));
+    // The next bullet arrives by itself; two Enters end the list.
     events.extend(keys("enter"));
-    events.extend(chars("- keep the edit log boring boring"));
-    events.extend(keys("alt-backspace backspace enter"));
+    events.extend(chars("keep the edit log boring boring"));
+    events.extend(keys("alt-backspace backspace enter enter"));
     // A pasted quote and a reply.
     events.extend(keys("cmd-v"));
     events.extend(chars("That one is right."));

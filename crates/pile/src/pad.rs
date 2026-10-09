@@ -5,10 +5,14 @@
 //! close and quit. The log is fully synced at least every 2 s while typing. A quiet indicator says
 //! when the page was last saved; problems are shown until they're resolved.
 
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::base::input::{Editor, EditorState, InputEvent, InputHighlighter, Paste, Redo, Undo};
+use gpui_kit::base::input::{
+    Editor, EditorState, Enter, IndentInline, InputEvent, InputHighlighter, OutdentInline, Paste,
+    Redo, Undo,
+};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, Entity, IntoElement, MouseButton, Render, SharedString, Subscription, Window,
@@ -20,9 +24,9 @@ use pile_core::pile::day_of;
 use pile_core::time::now;
 use pile_core::{Doc, Opened, PileDir, Src};
 
-use crate::Today;
-use crate::markdown::MarkdownHighlighter;
+use crate::markdown::{ListItem, MarkdownHighlighter, OnEnter, on_enter, toggle_task, toggle_wrap};
 use crate::style::{self, Style};
+use crate::{Bold, IndentItem, Italic, NewLine, OutdentItem, Today, ToggleTask};
 
 const TICK: Duration = Duration::from_millis(100);
 const SAVE_AFTER: Duration = Duration::from_millis(300);
@@ -346,6 +350,112 @@ impl Pad {
         self.next_src = src;
     }
 
+    // ---- writing aids: each is one ordinary, undoable edit, logged as `aid` ---------------
+
+    /// The editor's text, the byte range of the caret's line, and the caret.
+    fn caret_line(&self, cx: &App) -> (String, Range<usize>, usize) {
+        let editor = self.editor.read(cx);
+        let text = editor.value().to_string();
+        let caret = editor.cursor();
+        let start = text[..caret].rfind('\n').map_or(0, |n| n + 1);
+        let end = text[caret..].find('\n').map_or(text.len(), |n| caret + n);
+        (text, start..end, caret)
+    }
+
+    /// Replaces `range` with `with`, then selects `select` (all byte offsets after the edit).
+    fn edit(
+        &mut self,
+        range: Range<usize>,
+        with: &str,
+        select: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.tag(Src::Aid, cx);
+        self.editor.update(cx, |editor, cx| {
+            editor.set_selected_range(range, cx);
+            editor.replace(with.to_owned(), window, cx);
+            editor.set_selected_range(select, cx);
+        });
+    }
+
+    fn new_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (text, line, caret) = self.caret_line(cx);
+        let selection_empty = self.editor.read(cx).selected_range().is_empty();
+        let rule = if selection_empty {
+            on_enter(&text[line.clone()], caret - line.start)
+        } else {
+            OnEnter::Newline
+        };
+        match rule {
+            OnEnter::Newline => window.dispatch_action(
+                Box::new(Enter {
+                    secondary: false,
+                    shift: false,
+                }),
+                cx,
+            ),
+            OnEnter::Continue(prefix) => {
+                let at = caret + 1 + prefix.len();
+                self.edit(caret..caret, &format!("\n{prefix}"), at..at, window, cx);
+            }
+            OnEnter::End(range) => {
+                let range = line.start + range.start..line.start + range.end;
+                let at = range.start + 1;
+                self.edit(range, "\n", at..at, window, cx);
+            }
+        }
+    }
+
+    fn indent_item(&mut self, outdent: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (text, line, caret) = self.caret_line(cx);
+        let Some(item) = ListItem::parse(&text[line.clone()]) else {
+            let fallback: Box<dyn gpui_kit::Action> = if outdent {
+                Box::new(OutdentInline)
+            } else {
+                Box::new(IndentInline)
+            };
+            window.dispatch_action(fallback, cx);
+            return;
+        };
+        if outdent {
+            let remove = item.indent.min(2);
+            if remove > 0 {
+                let at = caret.saturating_sub(remove).max(line.start);
+                self.edit(line.start..line.start + remove, "", at..at, window, cx);
+            }
+        } else {
+            self.edit(
+                line.start..line.start,
+                "  ",
+                caret + 2..caret + 2,
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn toggle_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (text, line, caret) = self.caret_line(cx);
+        let (range, with) = toggle_task(&text[line.clone()]);
+        let range = line.start + range.start..line.start + range.end;
+        let at = if caret >= range.end {
+            caret + with.len() - range.len()
+        } else {
+            caret
+        };
+        self.edit(range, &with, at..at, window, cx);
+    }
+
+    fn wrap(&mut self, marker: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let (text, selected) = {
+            let editor = self.editor.read(cx);
+            (editor.value().to_string(), editor.selected_range())
+        };
+        let (range, with, select) = toggle_wrap(&text, selected, marker);
+        self.edit(range, &with, select, window, cx);
+    }
+
     fn fail(&mut self, what: &str, error: std::io::Error, cx: &mut Context<Self>) {
         self.save_state = SaveState::Failed(format!("{what}: {error}").into());
         cx.notify();
@@ -425,6 +535,16 @@ impl Render for Pad {
             .capture_action(cx.listener(|this, _: &Redo, _, cx| this.tag(Src::Redo, cx)))
             .capture_action(cx.listener(|this, _: &Paste, _, cx| this.tag(Src::Paste, cx)))
             .on_action(cx.listener(|this, _: &Today, window, cx| this.go_today(window, cx)))
+            .on_action(cx.listener(|this, _: &NewLine, window, cx| this.new_line(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &IndentItem, window, cx| this.indent_item(false, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &OutdentItem, window, cx| this.indent_item(true, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ToggleTask, window, cx| this.toggle_task(window, cx)))
+            .on_action(cx.listener(|this, _: &Bold, window, cx| this.wrap("**", window, cx)))
+            .on_action(cx.listener(|this, _: &Italic, window, cx| this.wrap("_", window, cx)))
             .child(self.titlebar(&style))
             .children(notice)
             .child(

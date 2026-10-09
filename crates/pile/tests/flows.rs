@@ -175,19 +175,24 @@ fn a_morning_of_writing_ends_up_on_disk_and_in_history(cx: &mut TestAppContext) 
     );
 
     app.type_text("Slept badly. Coffee first, then the hard thing.\n\n");
-    app.type_text("Today:\n- finish the edit log\n- call the bank\n");
+    // The list continues itself; a second Enter on the empty item ends it.
+    app.type_text("Today:\n- finish the edit log\ncall the bank\n");
+    app.keys("enter");
     // A typo, fixed with backspace, then a whole word removed with option-backspace.
     app.type_text("Notes on teh");
     app.keys("backspace backspace backspace");
     app.type_text("the plan: keep it boring boring");
     app.keys("alt-backspace");
     app.keys("backspace");
-    assert!(app.body().ends_with("Notes on the plan: keep it boring"));
+    assert!(
+        app.body()
+            .ends_with("- call the bank\n\nNotes on the plan: keep it boring")
+    );
 
-    // Go back up to the end of the list and add an item.
-    app.keys("up end");
+    // Go back up to the end of the list and add an item: the bullet comes by itself.
+    app.keys("up up end");
     app.keys("enter");
-    app.type_text("- read the gpui-base docs");
+    app.type_text("read the gpui-base docs");
     // Change of mind, then back again.
     app.keys("cmd-z");
     app.keys("cmd-shift-z");
@@ -349,4 +354,80 @@ fn clearing_the_page_leaves_an_empty_page_not_a_missing_one(cx: &mut TestAppCont
         .unwrap()
         .unwrap();
     assert!(Page::parse(&then).body().contains("regret"));
+}
+
+#[gpui_kit::test]
+fn lists_continue_and_end_themselves(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let mut app = launch(cx, &disk.pile);
+    app.type_text("Today:\n- coffee\ncall the bank\n");
+    app.keys("enter");
+    app.type_text("Back to prose.\n1. first\nsecond\n");
+    app.keys("enter");
+    app.type_text("- [x] milk\nbread");
+    app.pause();
+
+    assert_eq!(
+        app.body(),
+        "Today:\n- coffee\n- call the bank\n\nBack to prose.\n1. first\n2. second\n\n- [x] milk\n- [ ] bread",
+        "items continue (numbers count up, new tasks start open) and an empty item ends the list"
+    );
+    disk.assert_consistent(&app.body());
+    assert!(disk.sources().contains(&Src::Aid));
+}
+
+#[gpui_kit::test]
+fn tab_nests_an_item_and_shift_tab_brings_it_back(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let mut app = launch(cx, &disk.pile);
+    app.type_text("- plan\n");
+    app.keys("tab");
+    app.type_text("detail\n");
+    app.keys("shift-tab");
+    app.type_text("next");
+    app.pause();
+    assert_eq!(app.body(), "- plan\n  - detail\n- next");
+    disk.assert_consistent(&app.body());
+}
+
+#[gpui_kit::test]
+fn cmd_enter_ticks_tasks_and_turns_lines_into_tasks(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let mut app = launch(cx, &disk.pile);
+    app.type_text("call the bank");
+    app.keys("cmd-enter");
+    assert_eq!(app.body(), "- [ ] call the bank");
+    assert_eq!(
+        app.caret(),
+        app.body().len(),
+        "the caret stays with the text"
+    );
+    app.keys("cmd-enter");
+    assert_eq!(app.body(), "- [x] call the bank");
+    app.keys("cmd-enter");
+    assert_eq!(app.body(), "- [ ] call the bank");
+    app.pause();
+    disk.assert_consistent(&app.body());
+}
+
+#[gpui_kit::test]
+fn bold_and_italic_wrap_and_unwrap_the_selection(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let mut app = launch(cx, &disk.pile);
+    app.type_text("then the hard");
+    app.keys("shift-alt-left");
+    app.keys("cmd-b");
+    assert_eq!(app.body(), "then the **hard**");
+    // The word stays selected, so a second ⌘B unwraps it and ⌘I can follow.
+    app.keys("cmd-b");
+    assert_eq!(app.body(), "then the hard");
+    app.keys("cmd-i");
+    assert_eq!(app.body(), "then the _hard_");
+    app.keys("cmd-z");
+    assert_eq!(app.body(), "then the hard", "each aid is one undo step");
+    app.keys("cmd-shift-z end");
+    app.type_text(" thing.");
+    assert_eq!(app.body(), "then the _hard_ thing.");
+    app.pause();
+    disk.assert_consistent(&app.body());
 }

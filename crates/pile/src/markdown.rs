@@ -330,6 +330,167 @@ impl InputHighlighter for MarkdownHighlighter {
     }
 }
 
+// ---- writing aids ---------------------------------------------------------------------------
+//
+// Pure rules over one line of text; the window applies them as ordinary, undoable edits.
+
+/// A list item's leading structure: indent, bullet or number, optional task box, one space.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListItem {
+    pub indent: usize,
+    /// `-`, `*`, `+`, or a number with `.` / `)`.
+    pub bullet: String,
+    /// `Some(done)` for a task item.
+    pub task: Option<bool>,
+    /// Byte length of everything before the item's text.
+    pub prefix_len: usize,
+}
+
+impl ListItem {
+    pub fn parse(line: &str) -> Option<ListItem> {
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let rest = &line[indent..];
+        let bullet_len = if rest.starts_with(['-', '*', '+']) {
+            1
+        } else {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            let delim = rest.as_bytes().get(digits);
+            if (1..=9).contains(&digits) && matches!(delim, Some(b'.') | Some(b')')) {
+                digits + 1
+            } else {
+                return None;
+            }
+        };
+        let after = &rest[bullet_len..];
+        if !(after.is_empty() || after.starts_with(' ')) {
+            return None;
+        }
+        let mut prefix_len = indent + bullet_len + usize::from(!after.is_empty());
+        let tail = &line[prefix_len..];
+        let task = match tail.get(..3) {
+            Some("[ ]") => Some(false),
+            Some("[x]") | Some("[X]") => Some(true),
+            _ => None,
+        };
+        if task.is_some() && (tail.len() == 3 || tail[3..].starts_with(' ')) {
+            prefix_len += 3 + usize::from(tail.len() > 3);
+        }
+        let task = task.filter(|_| prefix_len > indent + bullet_len + 1);
+        Some(ListItem {
+            indent,
+            bullet: rest[..bullet_len].to_owned(),
+            task,
+            prefix_len,
+        })
+    }
+
+    /// The prefix the next item starts with: same indent and bullet, the next number, an open task.
+    pub fn next_prefix(&self) -> String {
+        let bullet = match self.bullet.strip_suffix(['.', ')']) {
+            Some(n) => {
+                let delim = &self.bullet[n.len()..];
+                format!("{}{delim}", n.parse::<u32>().unwrap_or(0) + 1)
+            }
+            None => self.bullet.clone(),
+        };
+        let task = if self.task.is_some() { "[ ] " } else { "" };
+        format!("{}{bullet} {task}", " ".repeat(self.indent))
+    }
+}
+
+/// What Enter should do at `caret` (a byte offset within `line`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OnEnter {
+    /// An ordinary newline.
+    Newline,
+    /// A newline followed by this prefix (the next list item or quote line).
+    Continue(String),
+    /// The item is empty: replace its prefix (this range of the line) with a newline, ending the
+    /// list with a blank line so what's typed next is a new paragraph, not part of the last item.
+    End(Range<usize>),
+}
+
+pub fn on_enter(line: &str, caret: usize) -> OnEnter {
+    if let Some(item) = ListItem::parse(line) {
+        if caret < item.prefix_len {
+            return OnEnter::Newline;
+        }
+        if line[item.prefix_len..].trim().is_empty() {
+            return OnEnter::End(0..line.len());
+        }
+        return OnEnter::Continue(item.next_prefix());
+    }
+    let quote_len = line.len() - line.trim_start_matches(['>', ' ']).len();
+    if quote_len > 0 && line.trim_start().starts_with('>') && caret >= quote_len {
+        if line[quote_len..].trim().is_empty() {
+            return OnEnter::End(0..line.len());
+        }
+        return OnEnter::Continue(line[..quote_len].to_owned());
+    }
+    OnEnter::Newline
+}
+
+/// Toggles a task on this line: `[ ]` ↔ `[x]`; a list item without a box gets one; a plain line
+/// becomes `- [ ] line`. Returns the byte range of the line to replace and its replacement.
+pub fn toggle_task(line: &str) -> (Range<usize>, String) {
+    match ListItem::parse(line) {
+        Some(item) => match item.task {
+            Some(done) => {
+                let box_at = item.indent + item.bullet.len() + 1;
+                (
+                    box_at..box_at + 3,
+                    if done { "[ ]" } else { "[x]" }.to_owned(),
+                )
+            }
+            None => {
+                let at = item.prefix_len;
+                (at..at, "[ ] ".to_owned())
+            }
+        },
+        None => {
+            let indent = line.len() - line.trim_start().len();
+            (indent..indent, "- [ ] ".to_owned())
+        }
+    }
+}
+
+/// Wraps `selected` (a byte range of `text`) in `marker`, or unwraps it if it's already wrapped.
+/// Returns the range of `text` to replace, its replacement, and the new selection.
+pub fn toggle_wrap(
+    text: &str,
+    selected: Range<usize>,
+    marker: &str,
+) -> (Range<usize>, String, Range<usize>) {
+    let m = marker.len();
+    let inner = &text[selected.clone()];
+    // Selection includes the markers: `**word**`.
+    if inner.len() >= 2 * m && inner.starts_with(marker) && inner.ends_with(marker) {
+        let unwrapped = inner[m..inner.len() - m].to_owned();
+        let len = unwrapped.len();
+        return (
+            selected.clone(),
+            unwrapped,
+            selected.start..selected.start + len,
+        );
+    }
+    // Markers sit just outside the selection: **[word]**.
+    let before = selected
+        .start
+        .checked_sub(m)
+        .filter(|s| text.is_char_boundary(*s));
+    if let Some(start) = before
+        && text[start..selected.start] == *marker
+        && text.get(selected.end..selected.end + m) == Some(marker)
+    {
+        let unwrapped = inner.to_owned();
+        let len = unwrapped.len();
+        return (start..selected.end + m, unwrapped, start..start + len);
+    }
+    let wrapped = format!("{marker}{inner}{marker}");
+    let start = selected.start + m;
+    (selected.clone(), wrapped, start..start + inner.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,5 +579,93 @@ mod tests {
         ] {
             let _ = marks(odd);
         }
+    }
+
+    #[test]
+    fn enter_continues_lists_numbers_tasks_and_quotes() {
+        let at_end = |line: &str| on_enter(line, line.len());
+        assert_eq!(at_end("- one"), OnEnter::Continue("- ".into()));
+        assert_eq!(at_end("  * nested"), OnEnter::Continue("  * ".into()));
+        assert_eq!(at_end("9. nine"), OnEnter::Continue("10. ".into()));
+        assert_eq!(at_end("3) three"), OnEnter::Continue("4) ".into()));
+        assert_eq!(
+            at_end("- [x] done"),
+            OnEnter::Continue("- [ ] ".into()),
+            "the next task starts open"
+        );
+        assert_eq!(at_end("> quoted"), OnEnter::Continue("> ".into()));
+        assert_eq!(at_end("plain"), OnEnter::Newline);
+        assert_eq!(
+            at_end("-dash"),
+            OnEnter::Newline,
+            "not a list without the space"
+        );
+        assert_eq!(
+            at_end("2024. A year"),
+            OnEnter::Continue("2025. ".into()),
+            "CommonMark agrees, up to 9 digits"
+        );
+    }
+
+    #[test]
+    fn enter_on_an_empty_item_ends_the_list() {
+        for line in ["- ", "-", "  - ", "1. ", "- [ ] ", "> "] {
+            assert_eq!(
+                on_enter(line, line.len()),
+                OnEnter::End(0..line.len()),
+                "{line:?}"
+            );
+        }
+        assert_eq!(
+            on_enter("- item", 1),
+            OnEnter::Newline,
+            "inside the marker: an ordinary newline"
+        );
+    }
+
+    #[test]
+    fn toggling_tasks() {
+        let apply = |line: &str| {
+            let (range, text) = toggle_task(line);
+            let mut out = line.to_owned();
+            out.replace_range(range, &text);
+            out
+        };
+        assert_eq!(apply("- [ ] call the bank"), "- [x] call the bank");
+        assert_eq!(apply("  - [x] call the bank"), "  - [ ] call the bank");
+        assert_eq!(apply("12. [ ] twelve"), "12. [x] twelve");
+        assert_eq!(apply("- milk"), "- [ ] milk");
+        assert_eq!(apply("call the bank"), "- [ ] call the bank");
+        assert_eq!(apply("  indented thought"), "  - [ ] indented thought");
+    }
+
+    #[test]
+    fn wrapping_and_unwrapping_a_selection() {
+        let run = |text: &str, sel: Range<usize>| {
+            let (range, with, selection) = toggle_wrap(text, sel, "**");
+            let mut out = text.to_owned();
+            out.replace_range(range, &with);
+            (out.clone(), out[selection].to_owned())
+        };
+        assert_eq!(
+            run("a word here", 2..6),
+            ("a **word** here".into(), "word".into())
+        );
+        assert_eq!(
+            run("a **word** here", 4..8),
+            ("a word here".into(), "word".into()),
+            "markers outside"
+        );
+        assert_eq!(
+            run("a **word** here", 2..10),
+            ("a word here".into(), "word".into()),
+            "markers inside"
+        );
+        assert_eq!(
+            run("ab", 1..1),
+            ("a****b".into(), "".into()),
+            "empty selection: a pair to type into"
+        );
+        assert_eq!(run("日本語", 3..6), ("日**本**語".into(), "本".into()));
     }
 }

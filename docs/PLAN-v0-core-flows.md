@@ -147,12 +147,16 @@ Every character you typed stays on screen; markdown is styled so the structure r
 
 ### 4.2 Writing aids (ours, since the editor has no on-Enter rules)
 
-- **Enter** in a list or task item continues it (`-`, `*`, `1.` → `2.`, `- [ ]`). Enter on an empty item removes
-  the marker and ends the list. Same for `>`.
-- **Tab / ⇧Tab** on a list item indents/outdents it (two spaces, or whatever indent the file already uses).
-- **⌘↩** toggles the task on the current line(s).
-- **⌘B / ⌘I / ⇧⌘X** wrap the selection in `**` / `_` / `~~`, or unwrap if it's already wrapped; with no
-  selection they insert a pair around the caret.
+- **Enter** in a list or task item continues it (`-`, `*`, `1.` → `2.`, `- [x]` → `- [ ]`). Enter on an empty item
+  removes the marker and leaves a blank line, so what you type next is a new paragraph, not part of the last item.
+  Same for `>`. *(Built.)*
+- **Tab / ⇧Tab** on a list item nests/un-nests it by two spaces; elsewhere they keep the editor's behaviour.
+  *(Built.)*
+- **⌘↩** ticks/unticks the task on the current line; on a list item it adds a box, on a plain line it makes
+  `- [ ] line`. *(Built.)*
+- **⌘B / ⌘I** wrap the selection in `**` / `_`, or unwrap if it's already wrapped (markers inside or just outside
+  the selection); the word stays selected so a second press undoes it. With no selection they insert a pair around
+  the caret. Each aid is one undo step and is logged as `src: aid`. *(Built; ⇧⌘X strike still to do.)*
 - **⌘K** makes the selection a link, using a URL on the clipboard if there is one. Pasting a URL over a selection
   does the same.
 - **F8 focus mode**: everything but the current paragraph fades (`fade_out`). **F9 typewriter mode**: the caret
