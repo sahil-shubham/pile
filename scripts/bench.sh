@@ -2,8 +2,9 @@
 # Runs pile's benchmarks against bench/budgets.json (tripwires; the baseline lives in docs/SPIKES.md).
 #
 #   scripts/bench.sh               binary size, edit-log bench, headless frame bench
-#   scripts/bench.sh --launch [N]  also N real launches (default 20, +2 warm-ups discarded): each opens a
-#                                  focused window, types into it, idles, and quits. Takes the foreground.
+#   scripts/bench.sh --launch [N]  also N real launches of pile.app (default 20, +2 warm-ups discarded),
+#                                  opened through Launch Services like a click: each opens a focused
+#                                  window, types into it, idles, and quits. Takes the foreground.
 #
 # Don't run it alongside a build or another bench: everything here is timing.
 set -euo pipefail
@@ -34,9 +35,10 @@ if [[ "${1:-}" == "--launch" ]]; then
   warmups=2
   scratch=$(mktemp -d)
   trap 'rm -rf "$scratch"' EXIT
-  for _ in $(seq $((runs + warmups))); do
-    PILE_BENCH=1 PILE_DIR="$scratch" target/release/pile
-  done | python3 scripts/bench_summary.py "$warmups" || failed=1
+  # The bundle as installed, but with GPUI's histograms compiled in.
+  PILE_FEATURES=profiler scripts/bundle.sh >/dev/null
+  python3 scripts/bench_launch.py target/release/bundle/pile.app $((runs + warmups)) "$scratch" |
+    python3 scripts/bench_summary.py "$warmups" || failed=1
 fi
 
 exit "$failed"

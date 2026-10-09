@@ -116,6 +116,10 @@ pub enum PerfRecord {
     Launch {
         t: String,
         version: String,
+        /// When the kernel started the process, in ms since the Unix epoch, to line up with
+        /// whatever asked for the launch (a click, `open`).
+        #[serde(default)]
+        exec_at_ms: Option<f64>,
         /// Kernel exec to `main` (loader, static init).
         exec_to_main_ms: Option<f64>,
         /// `main` to the first frame with the page.
@@ -187,6 +191,7 @@ impl PerfLog {
         let record = PerfRecord::Launch {
             t: stamp(&now()),
             version: version.to_owned(),
+            exec_at_ms: exec.and_then(|e| between(SystemTime::UNIX_EPOCH, e)),
             exec_to_main_ms: exec.and_then(|e| between(e, self.main_at)),
             main_to_frame_ms: between(self.main_at, frame_at).unwrap_or(0.0),
             exec_to_frame_ms: exec.and_then(|e| between(e, frame_at)),

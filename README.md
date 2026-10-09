@@ -15,10 +15,11 @@ Needs Rust 1.98+ and Xcode 27 with the Metal toolchain (`xcodebuild -downloadCom
 build uses Xcode even if `xcode-select` points at the Command Line Tools (`.cargo/config.toml`).
 
 ```sh
-cargo run -p pile --release                   # writes to ~/Pile
+scripts/bundle.sh --install                   # build, sign and install /Applications/pile.app
+cargo run -p pile --release                   # or run it from here; writes to ~/Pile
 PILE_DIR=/tmp/pile-try cargo run -p pile      # a scratch pile
 cargo test --workspace                        # unit tests + whole user flows through the real window
-scripts/bench.sh --launch                     # perf against bench/budgets.json (opens windows)
+scripts/bench.sh --launch                     # perf against bench/budgets.json (opens pile.app 22 times)
 ```
 
 The first ⌘L asks for a model: OpenRouter (requests only go to providers that keep nothing), a model on this Mac

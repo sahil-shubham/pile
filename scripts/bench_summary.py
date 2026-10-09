@@ -34,7 +34,11 @@ def gate(name, value, unit, key):
     print(json.dumps({"bench": name, "value": round(value, 2), "unit": unit, "budget": budget, "over": over}))
 
 typing = [r["exec_to_typeable_ms"] for r in launches if r.get("exec_to_typeable_ms")]
-if typing:
+opened = [r["open_to_exec_ms"] + r["exec_to_typeable_ms"] for r in launches
+          if r.get("open_to_exec_ms") is not None and r.get("exec_to_typeable_ms")]
+if opened:
+    gate("open_to_typing_p50", statistics.median(opened), "ms", "launch_p50_ms")
+elif typing:
     gate("launch_to_typing_p50", statistics.median(typing), "ms", "launch_p50_ms")
 if keystrokes:
     gate("keystroke_to_painted_p99", q(keystrokes, 0.99), "ms", "keystroke_frame_p99_ms")
@@ -45,10 +49,13 @@ if idle:
 print(f"\n{len(launches)} launches (after discarding {warmups} warm-ups)", file=sys.stderr)
 phases = {}
 for r in launches:
+    if r.get("open_to_exec_ms") is not None:
+        phases.setdefault("open → exec (Launch Services)", []).append(r["open_to_exec_ms"])
     seq = [("exec", 0.0)] + r["marks"]
     for (a, ta), (b, tb) in zip(seq, seq[1:]):
         phases.setdefault(f"{a} → {b}", []).append(tb - ta)
 phases["TOTAL exec → typing"] = typing
+phases["TOTAL open → typing"] = opened
 for name, v in phases.items():
     if v:
         print(f"  {name:38} p50 {q(v, .5):6.1f}  p90 {q(v, .9):6.1f}  min {min(v):6.1f}  max {max(v):6.1f}", file=sys.stderr)
@@ -57,6 +64,9 @@ if keystrokes:
           f"  p99 {q(keystrokes, .99):.1f}  max {keystrokes[-1]:.1f} ms", file=sys.stderr)
 for g in gpui[-1:]:
     i = g["input_to_present_ms"]
+    if not i["n"]:
+        print("GPUI input → present: empty (it counts system key events; the bench's keys are synthetic)", file=sys.stderr)
+        continue
     print(f"GPUI input → present (last run, CPU side), n={i['n']}: p50 {i['p50']}  p95 {i['p95']}  p99 {i['p99']}  max {i['max']} ms",
           file=sys.stderr)
 if idle:
