@@ -2560,7 +2560,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
 
         let mut bounds = bounds;
         let wrap_width = if multi_line && state.soft_wrap {
-            Some(bounds.size.width - line_number_width - RIGHT_MARGIN)
+            Some(bounds.size.width - line_number_width - RIGHT_MARGIN - state.wrap_headroom)
         } else {
             None
         };
