@@ -1,0 +1,150 @@
+# pile v0: Ask, the third flow (read-only agent)
+
+Status: **Plan (2026-10-08), for discussion.** Child of `PLAN-roadmap.md` rev 4. This is the smallest agent that
+makes pile agent-first. It reuses decisions from the parked plans (`archive/PLAN-agent-and-threads.md` §4,
+`archive/PLAN-providers-and-privacy.md`) and cuts them to what this flow needs.
+
+## The flow
+
+Select text, press **⌘L**, type a question, **⌘↩**. The answer streams into a thread beside the page. Ask
+follow-ups. Copy what you want. The agent can **read** your pile, its `SOUL.md` and its skills, and use the MCP
+tools you've added. It **cannot change your files**: no file writes, no shell, no reminders.
+
+Not changing your files is what keeps this small:
+- No review UI, because it never produces changes.
+- The single-writer rule holds without any machinery.
+- The only permission prompt is for MCP tools that may act on their own service (`PLAN-v0-agent-platform.md` §4).
+
+Skills, MCP, the sandbox and how this fits with bringing other agents later are in **`PLAN-v0-agent-platform.md`**.
+Delta-style changes (the agent edits its own copy, you review and bring them in) is the first step after v0.
+
+## 1. Interaction
+
+| Moment | Behaviour |
+|---|---|
+| ⌘L with a selection | The thread panel opens on the right. A new thread starts with the selection as a quote at the top of your message. The composer is focused. Under 50 ms |
+| ⌘L with no selection | The same, with the whole current page attached instead of a quote |
+| ⌥⌘L | Add the selection to the **current** thread as another quote, without starting a new one |
+| Typing in the composer | Plain text, auto-growing. Enter is a newline; **⌘↩ sends** (Delta's convention, and the editor's Enter stays Enter) |
+| While answering | Markdown streams in (gpui-base `TextView`). Typing in your page stays at full speed (acceptance 2 still holds) |
+| **⌘.** | Stops the answer and keeps what arrived |
+| **Esc** | Focus returns to the page; the panel stays |
+| **⌘J** | Shows or hides the panel; when shown, moves focus between page and panel |
+| Click a quote in the thread | Scrolls the page to that passage (re-found by its text) and selects it |
+| Copying | Select and ⌘C, or ⌘⇧C to copy the last answer as markdown. Putting it into your page is your paste, your edit |
+
+**Panel layout**:
+- ~400 px on the right. The page column shifts left to make room; in a narrow window the panel overlays instead.
+- Header: the thread title (the first 60 characters of your first question; no extra model call) and the model
+  chip.
+- Turns separated by quiet rules, no chat bubbles. Calm like the page.
+
+**Finding old threads**: open the panel with ⌘J and no new selection to see the panel's home, a list of threads
+about the current page, newest first. Typing filters across all threads; Enter opens one.
+
+## 2. What the agent sees and can do
+
+**Every request carries**:
+1. A short pile system prompt.
+2. `~/Pile/agent/SOUL.md` (the agent's character, as you wrote it).
+3. The skill index: the `name` and `description` from each `~/Pile/agent/skills/*/SKILL.md`.
+4. The page's date or path, and the quote or page.
+5. The thread so far.
+
+**Built-in tools (all read-only)**, plus the MCP tools of servers you've enabled (`PLAN-v0-agent-platform.md` §4):
+
+| Tool | Does | Scope |
+|---|---|---|
+| `read_file(path, start_line?, end_line?)` | Text from the open buffer if the file is open, else from disk; ≤ 2,000 lines per call | `~/Pile/**` plus the file the thread was started from |
+| `list(path)` | Names, sizes, kinds | Same |
+| `search(query, path?)` | Text search (`grep-searcher` + `ignore`); ≤ 200 hits | `~/Pile/**` |
+| `read_skill(name)` | A skill's `SKILL.md` body and its file list. Its references (markdown, JSON, scripts) are then read with `read_file` | The skill folders in `PLAN-v0-agent-platform.md` §3 |
+
+- Scripts in skills are **read, never run**.
+- A deny list beats scope: `.env*`, `*.pem`, `*.key`, `id_*`, and `.pile/` except the thread being read.
+- The built-in tool host is a **read-only trait**: there is no write method to call. That's enforced by the type
+  system, and a test pins it. MCP servers that run on your Mac run inside a sandbox that can't write your files
+  (`PLAN-v0-agent-platform.md` §5).
+
+**Edit-log link**: each quote records the page's edit-log sequence number at the moment you asked. Later, "show the
+page as it was when I asked" is a replay away (`PLAN-v0-edit-log.md`).
+
+## 3. Engine
+
+Pile's own small loop, one implementation of the ACP-shaped `ThreadBackend` (`PLAN-v0-agent-platform.md` §1;
+comparison in `research/agent-engine.md`):
+- A serializable state machine that does no I/O: `CallModel` → stream → `CallTool` (read-only) → … → `Done`.
+- Tool-call fragments are accumulated by index. This covers OpenRouter, Ollama's whole calls and LM Studio's
+  fragments.
+- `max_steps` 15.
+- HTTP + SSE run on a small dedicated runtime; deltas reach GPUI over a bounded channel. Spike S3 picks the
+  client.
+- About 1,500 lines with the client. No zeroclaw, rig or Codex dependency.
+
+## 4. Models: OpenRouter or any OpenAI-compatible endpoint
+
+**Onboarding.** It happens the first time you press ⌘L, inside the panel, never at launch.
+- **Connect OpenRouter**: browser login (OAuth PKCE, callback on a localhost port), or paste a key.
+- **Local or custom endpoint**: base URL, optional key, model. If Ollama (`:11434`) or LM Studio (`:1234`) is
+  running, pile offers it pre-filled.
+
+The key goes into the macOS keychain; endpoint and model go into `settings.json`.
+
+**Privacy, stated per endpoint on the model chip**:
+
+| Endpoint | Promise |
+|---|---|
+| OpenRouter (`ZDR`) | Every request carries `provider: {zdr: true, data_collection: "deny", require_parameters: true}` and never uses OpenRouter's server tools |
+| Local (loopback) | Never leaves this Mac |
+| Custom remote | Goes to that host under its terms. `http://` is refused unless the host is loopback |
+
+**Model picker** (click the chip):
+- OpenRouter: models with a zero-retention endpoint that supports tools (from `GET /api/v1/endpoints/zdr`, cached
+  daily).
+- Custom: the endpoint's `/models`, with a one-time probe that tool calls actually work.
+- One model at a time. No second "utility" model in v0.
+
+**Errors**, inline in the thread with one action each:
+- No zero-retention provider for this model right now: offer the picker. pile never falls back to a non-ZDR route.
+- Key rejected: reconnect.
+- Out of credits: link to OpenRouter credits.
+- Endpoint unreachable: retry.
+- Mid-answer failure: keep the partial answer, offer retry.
+
+## 5. Threads on disk
+
+- `~/Pile/.pile/threads/<ulid>.jsonl`, append-only. One file per thread holds:
+  - user messages with their quotes (page id, quote text, edit-log sequence number);
+  - assistant text;
+  - tool calls and results;
+  - the exact request body sent (key elided);
+  - token usage.
+- App-private, like the edit log. "Copy thread as markdown" exports one.
+- A crash mid-answer leaves the partial answer marked interrupted.
+
+## 6. Acceptance (added to core-flows §9)
+
+1. ⌘L → composer focused with the quote: < 50 ms.
+2. While an answer streams, typing in the page still meets the keystroke budget, and idle CPU returns to ~0 % when
+   the stream ends.
+3. ⌘. stops the stream within 100 ms.
+4. **Privacy test** (permanent): full turns with tool calls are recorded against a fake server for each endpoint
+   kind. OpenRouter requests carry exactly the provider block; custom/local requests never do; no request
+   carries identifiers.
+5. **Read-only test** (permanent): no built-in tool, under any arguments, changes a byte on disk. Running the agent
+   across a scripted set of prompts, with a sandboxed MCP server enabled, leaves `~/Pile` identical apart from
+   `.pile/threads/` and that server's own `.pile/mcp/<server>/`.
+6. Works fully offline against Ollama.
+7. The week test includes asking: the Ask flow is on the same friction list as writing.
+
+## 7. Not in v0
+
+Delta-style changes, threads beyond the current page's list and the filter, sub-threads and forks, comments
+anchored in the page, margin markers for asked passages, skills you invoke with `/`, running skill scripts,
+external ACP agents, built-in web access, reminders, a second model, compaction (threads stay short; the context
+meter warns near the limit).
+
+## Open questions
+
+1. **Send key**: ⌘↩ (proposed, Delta) or Enter with ⇧↩ for newline (most chat apps)?
+2. **No-selection ⌘L**: attach the whole page (proposed) or just the paragraph under the caret?

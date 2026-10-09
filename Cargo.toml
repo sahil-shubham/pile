@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = ["crates/pile-core", "crates/pile"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.98"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+pile-core = { path = "crates/pile-core" }
+# Exact pin: gpui-kit minors break APIs and each release moves the gpui-pre snapshot.
+# default-features = false keeps gpui-component, its theme and assets out (base only).
+gpui-kit = { version = "=0.7.1", default-features = false }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+# Debug GPUI and text shaping are unusably slow; optimise them even in dev.
+[profile.dev.package."gpui-pre"]
+opt-level = 3
+[profile.dev.package."gpui-base"]
+opt-level = 3
+[profile.dev.package."taffy"]
+opt-level = 3
+[profile.dev.package."ropey"]
+opt-level = 3

@@ -1,0 +1,97 @@
+//! Atomic, durable file writes: temp file in the same folder, full sync, rename, sync the folder.
+//! A crash leaves the old file or the new one, never half of one.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+
+use jiff::Timestamp;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Saved {
+    pub ino: u64,
+    pub mtime: Timestamp,
+}
+
+/// Flushes file data to stable storage. On macOS `fsync` doesn't force the drive cache;
+/// `F_FULLFSYNC` does.
+pub fn full_sync(file: &File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: fcntl on a valid, owned descriptor.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } != -1 {
+            return Ok(());
+        }
+        // Some filesystems (network, FUSE) refuse F_FULLFSYNC; fall back to fsync.
+    }
+    file.sync_all()
+}
+
+pub fn stat(path: &Path) -> io::Result<Saved> {
+    let meta = fs::metadata(path)?;
+    Ok(Saved {
+        ino: meta.ino(),
+        mtime: Timestamp::new(meta.mtime(), meta.mtime_nsec() as i32)
+            .unwrap_or(Timestamp::UNIX_EPOCH),
+    })
+}
+
+/// Writes `bytes` to `path` atomically. Keeps the existing file's permissions. Creates the parent
+/// folder if needed.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<Saved> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
+    fs::create_dir_all(dir)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+    let tmp = dir.join(format!(".{}.pile-tmp", name.to_string_lossy()));
+    let mode = fs::metadata(path)
+        .map(|m| m.permissions().mode())
+        .unwrap_or(0o644);
+
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(mode)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        full_sync(&file)?;
+        drop(file);
+        fs::rename(&tmp, path)?;
+        File::open(dir)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result?;
+    stat(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_creates_and_keeps_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/page.md");
+        write_atomic(&path, b"one").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"one");
+
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        write_atomic(&path, b"two").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"two");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!dir.path().join("nested/.page.md.pile-tmp").exists());
+    }
+}

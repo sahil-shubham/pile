@@ -1,0 +1,34 @@
+# pile docs
+
+Start at **`PLAN-roadmap.md`** (what pile is and why the scope is cut), then **`PLAN-v0-core-flows.md`** (the two
+flows, down to keys and acceptance criteria).
+
+| Doc | What |
+|---|---|
+| `PLAN-roadmap.md` | Product, v0 scope (Write, Open any file, Ask), the agent in v0, decisions, what's parked, order after v0 |
+| `PLAN-v0-core-flows.md` | Write + Open any file: pile folder, page metadata, window model, editor, saving, ⌘P, open routes, keys, acceptance, build order |
+| `PLAN-v0-edit-log.md` | The write-ahead edit log: line format, records, durability, recovery, any-point reads, tests |
+| `PLAN-v0-ask.md` | Ask (read-only agent): interaction, tools, engine, endpoints + privacy, threads, acceptance |
+| `PLAN-v0-agent-platform.md` | Compatibility (skills, MCP, ACP slot), day-1 Seatbelt sandbox, concurrent threads and Delta-style workspaces |
+| `archive/` | Rev 1–3 plans (agent, providers, skills/reminders, shell/bar, roadmap rev 3), parked material for later steps |
+
+Research (dated snapshots with sources; plans cite them by section):
+
+| File | What |
+|---|---|
+| `research/delta-local.md` | Delta reverse-engineered on this Mac: per-thread clones, data layout, no sandbox, ACP/MCP in the binary |
+| `research/agent-extensibility.md` | rmcp, MCP config formats across 9 clients, Agent Skills spec + dirs, ACP registry and Zed's dual architecture |
+| `research/sandboxing.md` | Seatbelt status, Codex/Anthropic/Gemini profiles, Rust crates, bhatti/krucible numbers, clonefile, proxies |
+| `research/notes-corpus.md` | Your real notes (Obsidian Second-Brain, Typora-era) counted; Typora's model |
+| `research/liminal.md` | The Tauri/days attempt: what it built, what it planned, what carries over |
+| `research/editor-crates.md` | Rust editor building blocks by layer; engines usable in GPUI; effort for live preview |
+| `research/zorite-editor.md` | zorite-editor deep dive (Typora-style engine, for step 4) |
+| `research/gpui-base.md` | gpui-base inventory: what it gives, what pile builds |
+| `research/gpui-kit.md` | GPUI + gpui-kit stack facts, platform gaps, footprint |
+| `research/awesome-gpui.md` | Every awesome-gpui entry; editors, launchers, agent UIs, testing |
+| `research/delta.md` | Zed's Delta, every docs page (model for step 1) |
+| `research/agent-engine.md` | zeroclaw, rig, Codex, goose, Zed crates; Ollama / LM Studio |
+| `research/fx-paperoll-acp.md` | fx, paperoll, Agent Client Protocol |
+| `research/old-pile-and-openrouter.md` | pile.quest post-mortem; OpenRouter privacy and OAuth |
+| `research/mexit-sputlit.md` | Sputlit bar and Mexit editor, from the code |
+| `research/quick-capture.md` | macOS capture mechanisms (feature removed; kept as facts) |

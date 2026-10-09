@@ -1,0 +1,16 @@
+[package]
+name = "pile"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+pile-core.workspace = true
+gpui-kit.workspace = true
+jiff = "0.2.38"
+
+[dev-dependencies]
+gpui-kit = { version = "=0.7.1", default-features = false, features = ["test-support"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+tempfile = { version = "3.27.0", default-features = false }
