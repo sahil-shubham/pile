@@ -1,6 +1,7 @@
 # pile v0: the agent platform: compatible, extensible, sandboxed
 
-Status: **Plan (2026-10-08), for discussion.** Child of `PLAN-roadmap.md`. It answers three concerns:
+Status: **Plan (2026-10-08), not started** (M4 in `PLAN-v0-core-flows.md` §10, after Ask). Child of
+`PLAN-roadmap.md`. It answers three concerns:
 1. Does an own agent loop lock people out of the tools, skills and MCP servers they already use?
 2. Sandboxing from day 1.
 3. Many threads at once, each with its own workspace, the way Delta does it.
@@ -231,8 +232,8 @@ Spike S4 measures the binary-size and startup cost of `rmcp` and runs the real s
 3. Importing from Claude Desktop's and Cursor's configs reproduces their servers; no secret lands in `mcp.json`.
 4. A tool without `readOnlyHint` never runs without a yes; the card shows the server and arguments.
 5. A skill folder copied unchanged from `~/.claude/skills` loads. A project-folder skill doesn't load until trusted.
-6. Two threads answering at once: both stream, typing stays within budget, and cancelling one doesn't touch the
-   other.
+6. Two threads answering at once: both stream, typing still meets the keystroke bar (core-flows §9, acceptance
+   2), and cancelling one doesn't touch the other.
 7. The privacy test still holds with MCP in the loop: model requests carry the ZDR block; no key appears in any
    child's environment.
 

@@ -1,8 +1,8 @@
 # pile v0: the edit log, a write-ahead history you can rewind to any moment
 
-Status: **Plan (2026-10-08), for discussion.** Child of `PLAN-v0-core-flows.md` (§2.3, §5). The format is
-specified first; it's the part that has to be right from the first keystroke, because history can't be
-backfilled.
+Status: **Built for day pages (2026-10-09)**, in `crates/pile-core/src/log.rs`, with `pile history`. Child of
+`PLAN-v0-core-flows.md` (§2.3, §5). The format was specified first because history can't be backfilled. Items
+marked *(Planned)* aren't in the code yet.
 
 ## What it's for
 
@@ -30,20 +30,21 @@ kept forever rather than folded back in, and in being text.
 
 ```
 ~/Pile/.pile/
-  docs.jsonl                         registry: doc id ↔ path, (dev, inode); append-only, latest line wins
-  log/<doc-id>/2026-10-08.log        one segment per document per local day (today's, being appended)
-  log/<doc-id>/2026-10-07.log.zst    closed segments, zstd-compressed at day rollover
-  objects/9f/9f2c41…                 snapshots, content-addressed by BLAKE3 (deduplicated)
+  log/<doc-id>/2026-10-08.log        one segment per document per local day
+  objects/9f/2c41…                   snapshots, content-addressed by BLAKE3 (deduplicated)
+  docs.jsonl                         (planned) registry: doc id ↔ path, (dev, inode); append-only, latest line wins
+  log/<doc-id>/2026-10-07.log.zst    (planned) closed segments, zstd-compressed at day rollover
 ```
 
 - **Every segment starts with a `snap`.** Any segment replays on its own, and deleting old segments never
   breaks newer ones.
 - **Doc identity**:
   - pile's own pages use the `id` in their frontmatter.
-  - Any other file gets an id on first open, recorded in `docs.jsonl` with its canonical path and inode, so
-    renames inside the watched tree are followed (`move` record).
-  - If pile loses track (the file was moved elsewhere while pile was closed), it starts a new id. The old history
-    stays under the old id and stays findable by path.
+  - Any other file gets, for now, a stable id derived from its path (`doc_id` in `crates/pile-core/src/doc.rs`).
+    *(Planned)*: an id recorded in `docs.jsonl` with its canonical path and inode, so renames inside the watched
+    tree are followed (`move` record).
+  - *(Planned)* If pile loses track (the file was moved elsewhere while pile was closed), it starts a new id. The
+    old history stays under the old id and stays findable by path.
 - Files outside `~/Pile` keep their history in `~/Pile/.pile/` too. pile never writes anything next to a file
   that isn't its own.
 
@@ -58,17 +59,17 @@ line. To read a segment: `cut -c10- 2026-10-08.log | jq` (closed ones: `zstd -dc
 
 ## Records
 
-Every record has `k` (kind) and `s` (sequence number, per document). Every record except `move` also has `t`:
-wall-clock time, RFC 3339 with milliseconds and UTC offset. **`s` is the truth for ordering**; `t` is for
-humans and "at 14:00" queries, since clocks can jump.
+Every record has `k` (kind), `s` (sequence number, per document) and `t`: wall-clock time, RFC 3339 with
+milliseconds and UTC offset. **`s` is the truth for ordering**; `t` is for humans and "at 14:00" queries, since
+clocks can jump.
 
 | `k` | Meaning | Fields |
 |---|---|---|
-| `snap` | State `s` in full | `obj` (BLAKE3 of content, stored in `objects/`), `len`, `why`: `first` · `segment` · `every` · `ext` |
-| `edit` | State `s−1` → `s` | `t0` (first keystroke of the batch), `src`, `ops`, `h` (BLAKE3 of the resulting state, 64-bit prefix) |
+| `snap` | State `s` in full | `obj` (BLAKE3 of content, stored in `objects/`), `len`, `why`: `first` · `segment` · `every` · `ext` · `damaged` |
+| `edit` | State `s−1` → `s` | `t0` (first change of the batch), `src`, `ops`, `h` (BLAKE3 of the resulting state, 64-bit prefix) |
 | `save` | The file on disk now equals state `s` | `h`, `path`, `ino`, `mtime`, `by`: `pile` or `ext` |
 | `open` / `close` | A window started/stopped showing the document at state `s` | `h` |
-| `move` | Path changed at state `s` | `from`, `to` |
+| `move` | *(Planned)* Path changed at state `s`; no `t` | `from`, `to` |
 
 **`ops`** is a list of `[from, to, "text"]`: replace UTF-8 byte range `from..to` with `text`. Ops apply in order,
 each against the result of the one before. Typing is `[n, n, "a"]`, deletion is `[n, m, ""]`, and replacement is
@@ -78,7 +79,7 @@ both at once.
 - `key`: typing.
 - `paste`.
 - `undo` / `redo`.
-- `aid`: list continuation, wrapping with ⌘B, etc.
+- `aid`: a writing aid (list continuation, Tab nesting).
 - `meta`: pile updating `updated` in frontmatter.
 - `ext`: a change made outside pile, folded in as a diff.
 - Later, `agent`: an accepted agent change.
@@ -95,30 +96,33 @@ e2a9f330 {"k":"edit","s":2,"t":"2026-10-08T09:14:03.512+05:30","t0":"2026-10-08T
 
 ## Batching and durability
 
-- The editor hands every transaction to a per-document writer on a background thread; typing never waits on disk.
-- **Batch**: transactions within one 100 ms tick become one `edit` record. A new record starts when `src` changes.
-  100 ms is below what anyone would notice when rewinding, and it cuts records ~5× compared with logging every
-  keystroke.
+- **One writer thread per open page** (`crates/pile-core/src/writer.rs`) owns the log and the file. The UI sends
+  it commands (update, save, sync, close) and it carries them out in order; typing never waits on disk.
+- **Batch**: the UI collects editor changes for up to 100 ms and sends the page's text as one update; the writer
+  diffs it against the last state and appends one `edit` record. A new batch starts when `src` changes, so a batch
+  never mixes sources. 100 ms is below what anyone would notice when rewinding, and it cuts records compared with
+  logging every keystroke.
 - **Durability**:
-  - **Each tick**: `write()` the batch. Data handed to the OS survives the app crashing or being `kill -9`ed.
+  - **Each batch**: `write()` the record. Data handed to the OS survives the app crashing or being `kill -9`ed.
     *Loss on app crash: ≤ 100 ms of typing.*
-  - **Every 2 s while typing, and on save, blur, window close and quit**: `F_FULLFSYNC`. On macOS a plain `fsync`
-    doesn't force the drive cache; this does. *Loss on power cut: ≤ 2 s.*
-- **Write-ahead ordering for every file save**:
-  1. The edit records reach the log.
+  - **`F_FULLFSYNC`** of the log: after every save, every 2 s while typing (the UI sends a sync command), on open
+    and on close. On macOS a plain `fsync` doesn't force the drive cache; this does. *Loss on power cut: ≤ 2 s.*
+- **Write-ahead ordering for every file save** (all on the writer thread):
+  1. The edit records reach the log (plus a `meta` edit when `updated` changes).
   2. The file is written atomically (temp, `F_FULLFSYNC`, rename, fsync dir).
-  3. The `save` record is appended.
+  3. The `save` record is appended and the log synced.
 
   A crash between any two steps is covered by the recovery rules below.
-- File saves stay on the 300 ms debounce (core-flows §5), so other tools see current text. The log is what makes
-  the loss window 100 ms instead of 300.
+- File saves happen 300 ms after typing pauses, and on blur, day change, close and quit (core-flows §5), so other
+  tools see current text. The log is what makes the loss window 100 ms instead of 300.
 
 ## Recovery: opening a document
 
 1. Read the file and hash it: **F**.
 2. Read the newest segment for the document's id and check every line. A torn **last** line (no newline or bad
    checksum) is cut off. That's an interrupted append and expected. Damage **mid-file** stops reading there. The
-   segment is renamed `*.damaged`, never deleted, and pile starts a fresh segment with a `snap` of the file.
+   segment is renamed `*.damaged`, never deleted, and pile continues from the last verified state in a fresh
+   segment (`snap why:"damaged"`).
 3. Replay to the last valid state **L**, and note the last `save` state **S**.
 
 | Situation | Meaning | pile does |
@@ -129,38 +133,40 @@ e2a9f330 {"k":"edit","s":2,"t":"2026-10-08T09:14:03.512+05:30","t0":"2026-10-08T
 | F ≠ S, L ahead of S | Changed outside **and** unsaved typing | Opens F. Your unsaved typing is kept as the state at `s` = L. Banner: "Text from 14:32 wasn't saved before this file changed elsewhere · Compare" |
 | No history for this file | First time pile sees it | `snap why:"first"` |
 
-While a document is open, an external change goes through the same `ext` path (core-flows §5's banner decides
-whether your buffer or theirs wins, and both sides are in the log either way).
+While a document is open, an external change will go through the same `ext` path *(Planned:* watching while open,
+core-flows §5; the banner decides whether your buffer or theirs wins, and both sides are in the log either way).
 
 ## Any point: reading the log
 
 - **State at time T or sequence N**:
   1. Pick the segment covering it.
   2. Start from the last `snap` at or before the target.
-  3. Replay `edit`s up to the target, verifying each `h`.
+  3. Replay `edit`s up to the target. Edits are applied in place and hashes checked where a run of edits ends
+     (before any other record, at the target, at the end of the segment); if such a check fails, the segment is
+     replayed again checking every edit, to stop exactly before the bad one.
 - Checkpoints keep replay short. There's a `snap` at each segment start, after every `ext`, and every 2,000 edit
-  records or 256 KB of ops. That bounds replay to a few milliseconds per document.
+  records or 256 KB of ops. Reopening a page with 5,000 logged edits takes 4 ms (`SPIKES.md`).
 - **"What changed between 09:00 and 12:00"** is a diff of two states. **"What did I write today"** is the edits
   across all of today's segments, merged by `t`.
-- **v0 reader, CLI only**: `pile history <path> [--at 2026-10-08T14:00 | --seq N] [--timeline] [--diff A..B]`.
-  It prints the text as it was, a timeline (time, source, +bytes / −bytes), or a diff. The test suite uses it,
-  and it proves the format before any UI does. A rewind scrubber in the window is a later step.
+- **v0 reader, CLI only** *(Built)*: `pile history <path> [--timeline | --seq N | --at TIME]`. It prints a timeline
+  (the default) or the text as it was. `--diff A..B` is *planned*. The test suite uses the same reads, and it
+  proves the format before any UI does. A rewind scrubber in the window is a later step.
 
 ## Size
 
 - Heavy writing produces about 3 records a second at ~100 bytes each plus the text: roughly 1 MB of log for a
   3-hour session.
-- Closed segments are zstd-compressed at day rollover. JSON lines compress about 10×, so that's around 100 KB
-  per heavy day.
+- *(Planned)* Closed segments are zstd-compressed at day rollover. JSON lines compress about 10×, so that's around
+  100 KB per heavy day.
 - Snapshots are deduplicated by hash.
-- v0 keeps everything. A size readout comes in `pile history --stats`. Pruning waits until there's data saying
-  it's needed.
+- v0 keeps everything. A size readout comes in `pile history --stats` *(planned)*. Pruning waits until there's
+  data saying it's needed.
 
 ## Privacy
 
 - The log keeps text you deleted. That's the point of "any point", and it has to be stated in plain words.
-- `pile history purge <path> [--before <time>]` is the only operation that rewrites the log. It drops segments and
-  unreferenced snapshots.
+- *(Planned)* `pile history purge <path> [--before <time>]` is the only operation that rewrites the log. It drops
+  segments and unreferenced snapshots.
 - The log never leaves the machine, and nothing reads it in v0. When the agent arrives (roadmap step 2), it reads
   the log only through an explicit tool you can see.
 
@@ -176,17 +182,22 @@ whether your buffer or theirs wins, and both sides are in the log either way).
 
 ## Tests (permanent; these are the format's guarantees)
 
-1. **Hash chain**: random edit sequences (property test). Replaying `snap` + `edit`s reproduces every recorded `h`.
-2. **Torn tail**: truncating a segment at every byte offset of its last line recovers to the previous record.
-   Mid-file damage is isolated and never deleted.
-3. **Crash matrix**: kill between log write and file write, between rename and the `save` record, and mid-rename.
-   Recovery yields the right buffer and file every time.
-4. **External changes**: while closed, while open and clean, while open with unsaved typing. Matches the recovery
-   table.
-5. **Any point equals saved files**: for every `save` record, the state at its `s` equals the bytes that were
-   written.
-6. **Segment independence**: delete all but the newest segment; it still replays.
-7. **Latency**: logging adds no measurable time to keystroke → frame (core-flows acceptance 2).
+In `crates/pile-core/src/log.rs` unless noted:
+
+| Guarantee | Test |
+|---|---|
+| **Hash chain**: replaying `snap` + `edit`s reproduces every recorded `h` | `hash_chain_replays_every_recorded_state`, `diff_then_apply_reproduces_the_target` (2,000 random edits) |
+| **Bad hash stops replay** exactly before the bad edit | `an_edit_that_does_not_reproduce_its_hash_stops_replay_just_before_it` |
+| **Torn tail**: truncating at every byte offset of the last line recovers to the previous record | `torn_tail_at_every_offset_recovers_the_previous_record` |
+| **Mid-file damage** is set aside, never deleted, and the fresh segment replays | `mid_file_damage_is_set_aside_and_never_deleted` |
+| **Crash matrix**: between log and file write; between rename and `save` record | `crash_between_log_and_file_write_recovers_the_typing`, `crash_between_rename_and_save_record_is_clean`, `day_page_that_was_never_written_is_clean_or_unsaved`. *Planned:* mid-rename |
+| **External changes** while closed, and with unsaved typing | `external_change_while_closed_is_folded_in`, `external_change_with_unsaved_typing_keeps_both`. *Planned:* while open |
+| **Any point equals saved files** | `every_save_record_matches_the_bytes_written`, `state_at_time_picks_the_last_edit_before_it` |
+| **Segment independence** and daily roll | `segments_roll_daily_and_replay_independently` |
+| **Snaps bound replay** | `periodic_snaps_bound_replay` |
+| **Writer order and failures** | `writer.rs`: `commands_run_in_order_and_saves_report_how_many_updates_they_hold`, `closing_saves_what_was_only_in_the_log`, `a_failed_save_is_reported_and_the_next_one_retries` |
+| **Whole flows** agree on screen, file and log | `crates/pile/tests/flows.rs` (a morning of writing, quit and return, crash mid-sentence, edits made elsewhere, paste, clearing the page, lists, Tab) |
+| **Latency**: logging adds no measurable time to keystroke → frame | Measured, not a test: edit-log record p99 61 µs on the writer thread (`SPIKES.md`) |
 
 ## Open questions
 

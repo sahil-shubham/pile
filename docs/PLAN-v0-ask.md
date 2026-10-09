@@ -1,14 +1,17 @@
 # pile v0: Ask, the third flow (read-only agent)
 
-Status: **Plan (2026-10-08), for discussion.** Child of `PLAN-roadmap.md` rev 4. This is the smallest agent that
-makes pile agent-first. It reuses decisions from the parked plans (`archive/PLAN-agent-and-threads.md` §4,
-`archive/PLAN-providers-and-privacy.md`) and cuts them to what this flow needs.
+Status: **Plan (2026-10-08), rev 2026-10-09; next to build** (`PLAN-v0-core-flows.md` §10, M3). Work has started
+in `crates/pile-agent`, not yet committed; nothing here is built yet. Child of `PLAN-roadmap.md` rev 4. This is the
+smallest agent that makes pile agent-first. It reuses decisions from the parked plans
+(`archive/PLAN-agent-and-threads.md` §4, `archive/PLAN-providers-and-privacy.md`) and cuts them to what this flow
+needs.
 
 ## The flow
 
 Select text, press **⌘L**, type a question, **⌘↩**. The answer streams into a thread beside the page. Ask
 follow-ups. Copy what you want. The agent can **read** your pile, its `SOUL.md` and its skills, and use the MCP
-tools you've added. It **cannot change your files**: no file writes, no shell, no reminders.
+tools you've added. It **cannot change your files**: no file writes, no shell, no reminders. The one exception is
+appending to its own feedback file (§2).
 
 Not changing your files is what keeps this small:
 - No review UI, because it never produces changes.
@@ -141,15 +144,16 @@ The key goes into the macOS keychain; endpoint and model go into `settings.json`
 ## 6. Acceptance (added to core-flows §9)
 
 1. ⌘L → composer focused with the quote: < 50 ms.
-2. While an answer streams, typing in the page still meets the keystroke budget, and idle CPU returns to ~0 % when
-   the stream ends.
+2. While an answer streams, typing in the page still meets the keystroke bar (core-flows §9, acceptance 2), and
+   idle CPU returns to ~0 % when the stream ends.
 3. ⌘. stops the stream within 100 ms.
 4. **Privacy test** (permanent): full turns with tool calls are recorded against a fake server for each endpoint
    kind. OpenRouter requests carry exactly the provider block; custom/local requests never do; no request
    carries identifiers.
-5. **Read-only test** (permanent): no built-in tool, under any arguments, changes a byte on disk. Running the agent
-   across a scripted set of prompts, with a sandboxed MCP server enabled, leaves `~/Pile` identical apart from
-   `.pile/threads/` and that server's own `.pile/mcp/<server>/`.
+5. **Read-only test** (permanent): no built-in tool except `note_feedback`, under any arguments, changes a byte on
+   disk, and `note_feedback` only appends to `agent/feedback.md`. Running the agent across a scripted set of
+   prompts, with a sandboxed MCP server enabled, leaves `~/Pile` identical apart from `.pile/threads/`, that
+   server's own `.pile/mcp/<server>/`, and appended entries in `agent/feedback.md`.
 6. Works fully offline against Ollama.
 7. The week test includes asking: the Ask flow is on the same friction list as writing.
 

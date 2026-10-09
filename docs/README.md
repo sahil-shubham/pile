@@ -1,16 +1,17 @@
 # pile docs
 
-Start at **`PLAN-roadmap.md`** (what pile is and why the scope is cut), then **`PLAN-v0-core-flows.md`** (the two
-flows, down to keys and acceptance criteria).
+Start at **`PLAN-roadmap.md`** (what pile is, why the scope is cut, and what's built), then
+**`PLAN-v0-core-flows.md`** (the two flows, down to keys and acceptance criteria, each marked built or planned).
 
 | Doc | What |
 |---|---|
-| `PLAN-roadmap.md` | Product, v0 scope (Write, Open any file, Ask), the agent in v0, decisions, what's parked, order after v0 |
+| `PLAN-roadmap.md` | Product, status (built / next), v0 scope (Write, Open any file, Ask), the agent in v0, decisions, what's parked, order after v0 |
 | `PLAN-v0-core-flows.md` | Write + Open any file: pile folder, page metadata, window model, editor, saving, ⌘P, open routes, keys, acceptance, build order |
-| `PLAN-v0-edit-log.md` | The write-ahead edit log: line format, records, durability, recovery, any-point reads, tests |
+| `PLAN-v0-edit-log.md` | The write-ahead edit log as built: line format, records, writer-thread durability, recovery, any-point reads, tests |
 | `PLAN-v0-ask.md` | Ask (read-only agent): interaction, tools, engine, endpoints + privacy, threads, acceptance |
 | `PLAN-v0-agent-platform.md` | Compatibility (skills, MCP, ACP slot), day-1 Seatbelt sandbox, concurrent threads and Delta-style workspaces |
-| `SPIKES.md` | Spike answers and the perf baseline (launch to typing, idle cost, keystroke frames, edit log); re-measure with `scripts/bench.sh` |
+| `SPIKES.md` | Spike answers and the perf baseline (launch to typing, idle cost, keystroke frames, edit log); re-measure with `scripts/bench.sh`. `bench/budgets.json` holds tripwires, not targets |
+| `../vendor/README.md` | Vendored gpui-kit and gpui-base: which patches (precompiled Metal shaders, steady caret) and why |
 | `archive/` | Rev 1–3 plans (agent, providers, skills/reminders, shell/bar, roadmap rev 3), parked material for later steps |
 
 Research (dated snapshots with sources; plans cite them by section):
@@ -33,3 +34,4 @@ Research (dated snapshots with sources; plans cite them by section):
 | `research/old-pile-and-openrouter.md` | pile.quest post-mortem; OpenRouter privacy and OAuth |
 | `research/mexit-sputlit.md` | Sputlit bar and Mexit editor, from the code |
 | `research/quick-capture.md` | macOS capture mechanisms (feature removed; kept as facts) |
+| `research/benchmarking.md` | How other projects measure launch and input latency, and what pile copies |

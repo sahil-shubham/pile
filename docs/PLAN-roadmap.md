@@ -2,7 +2,19 @@
 
 Status: **rev 4 (2026-10-08): scope cut to the core.** Revisions 1–3 grew wide, so they're parked in
 `docs/archive/` as material for later steps, not commitments. Quick capture and the browser extension are
-**removed**, not parked. Rev 4.1 adds **Ask (read-only agent)** as v0's third flow.
+**removed**, not parked. Rev 4.1 adds **Ask (read-only agent)** as v0's third flow. Rev 4.2 (2026-10-09) records
+what's built and the decisions made while building it.
+
+## Status (2026-10-09)
+
+| | What | Where |
+|---|---|---|
+| **Built** | Write, for day pages: today's page (`days/YYYY-MM-DD.md`, `id`/`created`/`updated` frontmatter, day starts at local midnight); the write-ahead edit log and `pile history`; atomic, lossless saves on a per-page writer thread; pile's own title bar with a quiet "Saved HH:MM"; the style system and a steady caret; styled-source markdown; list/quote/task continuation and Tab nesting | `crates/pile-core`, `crates/pile`; `PLAN-v0-core-flows.md` §4–5, `PLAN-v0-edit-log.md` |
+| **Built** | Perf from day one: launch marks, `.pile/perf.jsonl` + `pile perf`, `PILE_BENCH` launches, `scripts/bench.sh`, GPUI's histograms behind `--features profiler`; baseline in `SPIKES.md` | `crates/pile/src/perf.rs`, `scripts/`, `bench/` |
+| **Built** | Vendored, patched gpui-kit and gpui-base (precompiled shaders, steady caret) | `vendor/README.md` |
+| **In progress** | The rest of Write: launch-time work (`SPIKES.md`, "What can be done"), the 20-run launch baseline, IME/emoji check; not yet: frontmatter quiet line, ⌘/ raw view, focus/typewriter modes, find, text size, bundled fonts, `syntect`, external-change watching while open | `PLAN-v0-core-flows.md` §4, §9 |
+| **Next** | Ask (`PLAN-v0-ask.md`), before Open any file; work has started in `crates/pile-agent`, not yet committed | `PLAN-v0-core-flows.md` §10 |
+| **Not started** | Open any file (⌘P, sidebar, windows per folder, open routes, back/forward); skills, MCP, sandbox | `PLAN-v0-core-flows.md` §3, §6–7; `PLAN-v0-agent-platform.md` |
 
 ## The product in two sentences
 
@@ -33,11 +45,14 @@ pile agent-first.
 2. **Open any file**: a one-off markdown file from Finder or the terminal, your agent's `SOUL.md`, a skill and its
    references (markdown, JSON, scripts). Same window model, same editor, same saving.
 3. **Ask**: select text, ⌘L, ask. The answer streams into a thread beside the page. The agent can **read** your
-   pile, its `SOUL.md` and its skills, and **cannot change anything**.
+   pile, its `SOUL.md` and its skills, and **cannot change anything** except appending feedback you give it about
+   pile to `~/Pile/agent/feedback.md` (`PLAN-v0-ask.md` §2).
 
 Specs:
-- **`PLAN-v0-core-flows.md`**: Write and Open any file, with every key, state and acceptance criterion.
-- **`PLAN-v0-edit-log.md`**: the edit log's format.
+- **`PLAN-v0-core-flows.md`**: Write and Open any file, with every key, state and acceptance criterion, marked
+  built or planned.
+- **`PLAN-v0-edit-log.md`**: the edit log's format, as built.
+- **`SPIKES.md`**: spike answers and the measured perf baseline.
 - **`PLAN-v0-ask.md`**: the Ask flow, engine, endpoints, threads.
 - **`PLAN-v0-agent-platform.md`**: compatibility (skills, MCP, a slot for external agents), the day-1 sandbox,
   concurrent threads and workspaces.
@@ -58,15 +73,21 @@ Specs:
 
 | Decision | Choice | Why |
 |---|---|---|
-| Stack | Rust + GPUI via `gpui-kit = { version = "=0.7.1", default-features = false }` (gpui-base) | Native, small, fast; we own the look (`research/gpui-base.md`) |
+| Stack | Rust + GPUI via `gpui-kit = { version = "=0.7.1", default-features = false }` (gpui-base), patched in `vendor/` | Native, small, fast; we own the look (`research/gpui-base.md`) |
 | Editor | **One editor for every file**: gpui-base `Editor` | Production-proven (Longbridge Pro), rope-backed, IME, multi-cursor, undo, search; handles prose and code alike (`research/editor-crates.md`) |
 | Rendering | **Styled source** (iA Writer model): every character stays visible, markdown is styled, markers dimmed | You chose it; it needs no concealment layer; Typora's images/math come later |
 | Markdown styling | `pulldown-cmark` offset iterator (17.8M downloads/month) | Popular, CommonMark-correct, byte ranges per construct |
-| Code highlighting | `syntect` (3.9M downloads/month; bat, delta, Zola) | One crate for fences and code files, no per-language grammar crates |
+| Code highlighting | `syntect` (3.9M downloads/month; bat, delta, Zola). *Planned*: fences are styled as one block today | One crate for fences and code files, no per-language grammar crates |
 | Day pages | **Today's pile**: one continuous, endless page per day (`~/Pile/days/YYYY-MM-DD.md`), day starts at local midnight, no ⌘N; Dendron-style `id`/`created`/`updated` frontmatter | Time metadata without timestamps in your text (core-flows §2) |
 | Edit log | Write-ahead, append-only JSON lines with checksums, op-based with snapshots: rebuild any document at any moment, recover a crash to within 100 ms | History can't be backfilled (`PLAN-v0-edit-log.md`) |
-| Window model | **Typora**: a window shows one document and has a hidden sidebar (files + outline); files outside `~/Pile` open in a window rooted at their folder | You pointed at Typora (`research/notes-corpus.md` §B 3.8) |
-| Saving | Autosave everything; atomic; lossless | There is no save |
+| Window model | **Typora**: a window shows one document and has a hidden sidebar (files + outline); files outside `~/Pile` open in a window rooted at their folder. *Planned* (Open any file); today there is one window on today's page | You pointed at Typora (`research/notes-corpus.md` §B 3.8) |
+| Saving | Autosave everything; atomic; lossless. **A writer thread per open page** owns the file and the log and runs update/save/sync/close in order; the UI decides *when* (100 ms batches, save 300 ms after typing pauses, log sync every 2 s, on blur) and reads results on its tick. Only quit and day change wait for it | There is no save, and typing never waits on the disk (`PLAN-v0-core-flows.md` §5) |
+| Vendored GPUI | `gpui-kit` and `gpui-base` 0.7.1 copied into `vendor/` with small patches: precompiled Metal shaders; a caret that can stop blinking and change width (`vendor/README.md`) | Runtime shader compilation cost first-launch time and memory; the stock caret blinked, repainting while idle (`SPIKES.md`) |
+| Build toolchain | Full Xcode with the Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`) | Needed to precompile the shaders |
+| Caret | Steady (no blink), thin 2 px; a wide 9 px caret is reserved for a possible vim-lite mode marker | Nothing moves while you're not typing; no idle repaints |
+| Formatting shortcuts | **None.** You type the syntax; Enter/Tab writing aids stay (⌘B/⌘I/⌘↩ were built and removed) | The styling shows the result; fewer keys to learn |
+| Testing | `pile-core` unit tests for the log, saving and pages; `crates/pile/tests/flows.rs` runs whole user flows through the real window and key bindings and checks screen, file and log agree. Tests are checked to fail when the behaviour they cover is broken | What has to work is the flow (type, pause, quit, crash, come back), not one keystroke in isolation |
+| Perf | Launch marks and minute samples in `.pile/perf.jsonl` (`pile perf`); `PILE_BENCH` focused launches with a keystroke probe, steady keystrokes and an idle sample (30 s watchdog); GPUI's histograms with `--features profiler`. `bench/budgets.json` are tripwires (rough ceilings), not targets; the measured baseline is `SPIKES.md` | Measure from day one, on the real input path (`research/benchmarking.md`) |
 | Navigation | ⌘P quick open over `~/Pile`; day keys; back/forward | The one navigation affordance |
 | Agent engine | Pile's own sans-IO loop + SSE client (~1,500 lines) as one implementation of an ACP-shaped `ThreadBackend` | Only an own loop can guarantee ZDR and "can't change your files"; external agents plug into the same trait later (`PLAN-v0-agent-platform.md` §1) |
 | Endpoints | OpenRouter (`zdr: true`, `data_collection: "deny"`) or any OpenAI-compatible base URL; key in keychain | Your choice of provider, local option |

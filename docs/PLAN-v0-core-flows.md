@@ -1,8 +1,9 @@
 # pile v0: the two core flows, specified to the detail
 
-Status: **Plan, rev 2 (2026-10-08), for discussion.** Child of `PLAN-roadmap.md` rev 4. Rev 2 settles the day
-boundary (midnight, local), drops ⌘N (today's pile is the one place you write), keeps body-sized headings, and
-moves the edit log into its own spec, `PLAN-v0-edit-log.md`. §11 lists what's still open.
+Status: **Plan, rev 3 (2026-10-09).** Child of `PLAN-roadmap.md` rev 4. Rev 2 settled the day boundary (midnight,
+local), dropped ⌘N (today's pile is the one place you write), kept body-sized headings, and moved the edit log into
+its own spec, `PLAN-v0-edit-log.md`. Rev 3 marks what's built: items say *(Built)* or *(Planned)*; a section
+without a mark is planned. §11 lists what's still open.
 
 The bar: someone who has used Typora, iA Writer and Obsidian should open pile, write for a week, and find nothing
 they'd change. Every flow, key and edge case has to meet it.
@@ -16,15 +17,16 @@ they'd change. Every flow, key and edge case has to meet it.
   days/2026-10-08.md            today's page (one file per day, created on the first keystroke)
   agent/SOUL.md                 the agent's character: a file you edit (live in a later step)
   agent/skills/<name>/SKILL.md  a skill, plus anything it needs: references/*.md, *.json, scripts/*
-  .pile/                        app-private: window state, cursor positions, the edit log (PLAN-v0-edit-log.md)
+  .pile/                        app-private: the edit log (PLAN-v0-edit-log.md), perf.jsonl; later window state and cursor positions
 ```
 
-- That's the whole layout. pile creates `days/` and `agent/`, and you can add anything else anywhere; ⌘P and the
-  sidebar show it all.
+- That's the whole layout. pile creates `days/`, `agent/skills/` and `.pile/` *(Built)*, and you can add anything
+  else anywhere; ⌘P and the sidebar (planned) show it all.
 - No titles, no folders to choose, no "new note": **today's pile is the one place you write.** It works like an
   endless canvas:
-  - The page never ends. There's always half a window of empty space below the last line.
-  - Clicking anywhere in that space puts the caret at the end.
+  - The page never ends. There's always empty space below the last line *(Built: the editor scrolls past the
+    end)*.
+  - Clicking anywhere in that space puts the caret at the end *(planned)*.
   - Whatever you're thinking goes on the pile; sorting it out is the agent's job later (roadmap step 2).
 
 ## 2. Pages and time metadata
@@ -63,7 +65,7 @@ updated: 2026-10-08T14:32:51+05:30
 | `updated` changes only when the **body** changes, in the same atomic write | Opening, scrolling or a save without changes never touches the file (Dendron bumped on save, which made noisy diffs) |
 | No `title` / `desc` | Naming is the chore we're removing; the first line is the title wherever one is needed |
 | **Files pile didn't create are never given frontmatter** | A one-off `README.md`, a skill's JSON or a script stays byte-for-byte yours. Their created/updated come from the filesystem (birth time / mtime) |
-| Shown as one quiet line, not as YAML | The frontmatter block is folded and dimmed in the styled view ("Thu 8 Oct · edited 14:32"). ⌘/ shows it raw. Needs spike S1: programmatic fold in base `Editor` |
+| Shown as one quiet line, not as YAML | *(Planned.)* The frontmatter block is folded and dimmed in the styled view ("Thu 8 Oct · edited 14:32"). ⌘/ shows it raw. Needs a programmatic fold in base `Editor`. *Today the editor shows only the body; pile writes the frontmatter around it* |
 | Hand edits respected | Change `created` yourself and pile keeps it. Invalid frontmatter is left alone and reported in the quiet line |
 
 ### 2.3 Time *within* a day: the edit log
@@ -77,30 +79,33 @@ The format, durability, recovery rules and reader are specified in **`PLAN-v0-ed
 ## 3. Window model (Typora)
 
 Typora: one document per view, a sidebar you toggle for files and the outline, quick open, and files outside the
-current folder opening in their own window (`research/notes-corpus.md` §B 3.8). pile, the same:
+current folder opening in their own window (`research/notes-corpus.md` §B 3.8). pile, the same.
+
+**Built today:** one window showing today's page, its own title bar, ⌘T and ⌘Q. Everything else in this section is
+*(Planned)*, part of Open any file.
 
 - **The main window is your pile.** It shows one document. The sidebar is hidden by default; ⌘⇧L toggles it.
 - **Sidebar**: two views, switched with ⌃⌘1 / ⌃⌘2 (Typora's keys):
   - **Files**: the folder tree, with `days/` newest first.
   - **Outline**: the headings of the current document; Enter jumps.
   - The sidebar is fully keyboard-driven: ↑↓ move, Enter opens, Esc returns focus to the page.
-- **On launch** the main window shows **today's pile** with the caret at the end, sitting in the upper third of
-  the window: you're always adding to the pile. On a new day, that's an empty page.
+- **On launch** the main window shows **today's pile** with the caret at the end: you're always adding to the pile.
+  On a new day, that's an empty page. *(Built; keeping the caret in the upper third is planned.)*
 - **Inside the main window**:
   - ⌘P, the sidebar or a Finder open of a file under `~/Pile` shows that file in place.
   - ⌘[ / ⌘] go back and forward through what you've viewed, like a browser; each document keeps its caret and
     scroll.
-  - ⌘T returns to today. ⌥⌘[ / ⌥⌘] step to the previous/next day that has a page.
+  - ⌘T returns to today *(Built)*. ⌥⌘[ / ⌥⌘] step to the previous/next day that has a page.
 - **Files outside `~/Pile`** (Finder, `pile path`, drag onto the Dock icon) open in **a new window rooted at the
   file's folder**: its sidebar shows that folder, and ⌘P searches it. A file that's already open gets its window
   focused instead of a duplicate.
 - Every window remembers its frame, sidebar state and last document. Closing the main window doesn't quit; ⌘Q
   does.
-- **No system title bar.** pile draws its own:
+- **No system title bar.** pile draws its own *(Built)*:
   - 40 px tall and the page's colour, with the window buttons inset at (16, 14).
   - The day ("Friday, 9 October", or the file name) in the centre, in the small muted size.
-  - The save state on the right.
-  - Dragging it moves the window; double-clicking zooms, per the system setting.
+  - The save state on the right (§5).
+  - Dragging it moves the window; double-clicking zooms, as the system title bar would.
 
   The window keeps a system title (the same text) for Mission Control and the Window menu. There's no toolbar
   or status bar; chrome appears only when asked for.
@@ -113,33 +118,39 @@ drawing text. v0 has exactly one, used for day pages, `SOUL.md`, skill files, JS
 
 ### 4.1 Styled source (the iA Writer model)
 
-Every character you typed stays on screen; markdown is styled so the structure reads at a glance:
+Every character you typed stays on screen; markdown is styled so the structure reads at a glance. *(Built, except
+where marked: `pulldown-cmark` roles map to styles in `crates/pile/src/markdown.rs`; markers are faint; nothing is
+hidden.)*
 
 | Markdown | Looks like |
 |---|---|
 | `# Heading` | `#` dimmed; heading text bold + accent colour. Same size as body text (base `Editor` has one line height; that's also iA Writer's look) |
 | `**bold**`, `_italic_`, `~~strike~~` | Rendered bold / italic / struck; the markers dimmed |
 | `` `code` `` | Tinted background; markers dimmed |
-| `[text](url)` | Text in link colour; `(url)` dimmed; ⌘-click opens |
+| `[text](url)` | Text in link colour; `(url)` dimmed; ⌘-click opens *(planned)* |
 | `- item`, `1. item`, `- [ ] task` | Markers dimmed; done tasks dimmed and struck |
 | `> quote` | `>` dimmed; text in a quieter colour |
-| Fenced code | Fence lines dimmed; body highlighted by language (`syntect`) |
-| Frontmatter | Folded to the quiet line (§2.2) |
+| Fenced code | Fence lines dimmed; body styled as code. Highlighting by language (`syntect`) is *planned* |
+| Frontmatter | Not in the editor today (pile writes it around the body); folded to the quiet line is *planned* (§2.2) |
 
 - The styling is a `HighlightStyle` layer (colour, weight, style, background, underline, strikethrough,
-  `fade_out`, verified in gpui-pre 0.3.8 docs). It's computed from `pulldown-cmark`'s offset iterator after each
-  edit, on a background task, applied when ready. A page is KB-sized, and S1 measures the reparse.
+  `fade_out`). It's recomputed from `pulldown-cmark`'s offset iterator on every change: a full reparse, ~0.1 ms on a
+  25 KB page (`SPIKES.md` S1).
 - HighlightStyle has no font family or size, so inline code can't switch to a monospace font. The tinted
   background carries it.
-- **⌘/** turns the styling off (raw source); again turns it on. **Non-markdown files** get `syntect` highlighting,
-  the mono font and line numbers.
-- **Fonts**: iA Writer Quattro for markdown, iA Writer Mono for code (SIL OFL, from IBM Plex, bundled). ⌘= / ⌘-
-  size. Column max ~68ch, centred; line height ~1.6; generous top margin; soft wrap on for markdown.
+- *(Planned)* **⌘/** turns the styling off (raw source); again turns it on. **Non-markdown files** get `syntect`
+  highlighting, the mono font and line numbers.
+- **Fonts** *(planned)*: iA Writer Quattro for markdown, iA Writer Mono for code (SIL OFL, from IBM Plex,
+  bundled); ⌘= / ⌘- size. *Built:* a centred 680 px column, line height 1.65, a top margin under the title bar,
+  soft wrap.
 - Light and dark follow the system; one carefully tuned theme each. No theme picker in v0.
-- **The style system** (`crates/pile/src/style.rs`) is the only place colours, type and spacing are defined:
+- **The style system** (`crates/pile/src/style.rs`) is the only place colours, type and spacing are defined
+  *(Built)*:
   - colour roles: `paper`, `ink`, `muted`, `faint`, `accent`, `selection`, `danger`;
   - type: body and mono families, body size, line height, small size;
-  - space: column, top margin, side margin, chrome inset.
+  - space: column, top margin, side margin, chrome inset, title bar height, window-button position;
+  - caret: steady (no blink), thin 2 px while writing; a wide 9 px caret is reserved for a possible vim-lite mode,
+    as its marker. The steady caret needs the vendored gpui-base patch (`vendor/README.md`).
 
   Light and dark are two sets of the same tokens. They are projected into gpui-base's theme and the editor's
   colours, and switch when the system appearance changes. Views read `Style::get(cx)` and never hard-code a value.
@@ -155,15 +166,24 @@ Every character you typed stays on screen; markdown is styled so the structure r
 - **No formatting shortcuts.** You type the syntax (`**`, `_`, `~~`, `- [ ]`, `[text](url)`) and the styling shows
   the result. Enter and Tab above stay because they follow from what you typed, not a command. (⌘B/⌘I/⌘↩ were
   built and removed, 2026-10-09.)
-- **F8 focus mode**: everything but the current paragraph fades (`fade_out`). **F9 typewriter mode**: the caret
-  line stays vertically centred.
-- **⌘F** find, **⌥⌘F** replace (the editor has search; the find bar is ours, small, at the top of the column).
-- IME, emoji, dictation and undo/redo come from the editor; S1 verifies Japanese input and emoji.
+- *(Planned)* **F8 focus mode**: everything but the current paragraph fades (`fade_out`). **F9 typewriter mode**:
+  the caret line stays vertically centred.
+- *(Planned)* **⌘F** find, **⌥⌘F** replace (the editor has search; the find bar is ours, small, at the top of the
+  column).
+- IME, emoji, dictation and undo/redo come from the editor. Undo is logged as `src: undo` *(Built)*; Japanese
+  input and emoji through a real input method are still to be checked (`SPIKES.md` S1).
 
 ## 5. Saving: there is no save
 
-- Autosave **every** file, 300 ms after typing pauses, and on blur, window close and quit. **There is no save
+*(Built for day pages, except external-change watching while open.)*
+
+- Autosave 300 ms after typing pauses, and on blur, day change, window close and quit. **There is no save
   command**: saving is pile's job, not the user's.
+- **A writer thread per open page** (`crates/pile-core/src/writer.rs`) owns the file and the edit log and carries
+  out update, save, sync and close in the order they were sent. The UI decides *when*: it batches editor changes
+  for up to 100 ms and sends them, asks for a save after the pause, asks for a log sync every 2 s while typing, and
+  reads the writer's results (saved, failed) on its tick. **The UI thread never waits on the disk**, except to let
+  the writer finish when quitting or when the day changes.
 - **Write-ahead**: every change reaches the edit log within 100 ms, *before* the file is written. A crash between
   file saves loses nothing the log has (`PLAN-v0-edit-log.md`, durability and recovery). The next launch replays
   the rest.
@@ -171,15 +191,18 @@ Every character you typed stays on screen; markdown is styled so the structure r
   crash or power loss leaves the old file or the new one, never half of one.
 - **Lossless**: bytes you didn't touch are never rewritten. Line endings, trailing newline, encoding and file
   permissions are kept. Saving a file you opened and didn't change writes nothing.
-- **External changes** (git pull, another editor, Dropbox) are watched with `notify` and checked by
-  (inode, size, mtime, content hash):
+- *(Planned)* **External changes while open** (git pull, another editor, Dropbox) are watched with `notify` and
+  checked by (inode, size, mtime, content hash):
   - Unchanged buffer: reload silently, caret stays on its line.
   - Unsaved typing in pile: a one-line banner, *Keep mine · Take theirs · Compare*.
-- **A quiet indicator, loud problems**:
-  - Bottom-right, small and muted: "Saved 14:32".
+
+  *Built:* changes made while pile was closed are folded in on open; if you also had unsaved writing, yours is
+  kept in the log and a notice under the title bar says how to get it (`pile history … --seq N`).
+- **A quiet indicator, loud problems** *(Built)*:
+  - In pile's title bar, on the right, small and muted: "Saved 14:32".
   - While typing it fades to the faint colour.
-  - Read-only file, permission denied, disk full or a deleted folder: the indicator turns `danger` and states the
-    problem until it's resolved.
+  - When a save fails (read-only file, permission denied, disk full, a deleted folder) it turns `danger` and
+    states the problem; the next change retries.
   - Nothing pops up and nothing asks.
 - Day pages: the file and its frontmatter are created on the first keystroke of the day, so an empty day leaves
   no file.
@@ -211,71 +234,87 @@ Every character you typed stays on screen; markdown is styled so the structure r
 
 ## 8. Keys (all of v0)
 
-| Key | Action |
-|---|---|
-| ⌘T | Today |
-| ⌥⌘[ / ⌥⌘] | Previous / next day with a page |
-| ⌘[ / ⌘] | Back / forward |
-| ⌘P | Quick open |
-| ⌘O | Open dialog |
-| ⌘⇧L | Toggle sidebar |
-| ⌃⌘1 / ⌃⌘2 | Sidebar: Files / Outline |
-| ⌘/ | Styled ↔ raw |
-| F8 / F9 | Focus / typewriter |
-| Tab / ⇧Tab | Nest / un-nest list item |
-| ⌘F / ⌥⌘F | Find / replace |
-| ⌘= / ⌘- / ⌘0 | Text size / reset |
-| ⌘W / ⌘Q | Close window / quit |
-| ⌘L / ⌥⌘L | Ask about selection or page (new thread) / add selection to current thread (`PLAN-v0-ask.md`) |
-| ⌘J | Show/hide thread panel; move focus page ↔ panel |
-| ⌘↩ / ⌘. / Esc | Send / stop / back to page (in the composer) |
-| ⌘⇧C | Copy last answer as markdown |
+| Key | Action | Status |
+|---|---|---|
+| ⌘T | Today | Built |
+| Enter | Newline; continues or ends a list, task or quote (§4.2) | Built |
+| Tab / ⇧Tab | Nest / un-nest list item (editor's indent elsewhere) | Built |
+| ⌘Q | Quit | Built |
+| ⌥⌘[ / ⌥⌘] | Previous / next day with a page | Planned |
+| ⌘[ / ⌘] | Back / forward | Planned |
+| ⌘P | Quick open | Planned |
+| ⌘O | Open dialog | Planned |
+| ⌘⇧L | Toggle sidebar | Planned |
+| ⌃⌘1 / ⌃⌘2 | Sidebar: Files / Outline | Planned |
+| ⌘/ | Styled ↔ raw | Planned |
+| F8 / F9 | Focus / typewriter | Planned |
+| ⌘F / ⌥⌘F | Find / replace | Planned |
+| ⌘= / ⌘- / ⌘0 | Text size / reset | Planned |
+| ⌘W | Close window | Planned |
+| ⌘L / ⌥⌘L | Ask about selection or page (new thread) / add selection to current thread (`PLAN-v0-ask.md`) | Planned |
+| ⌘J | Show/hide thread panel; move focus page ↔ panel | Planned |
+| ⌘↩ / ⌘. / Esc | Send / stop / back to page (in the Ask composer only) | Planned |
+| ⌘⇧C | Copy last answer as markdown | Planned |
 
-Defaults live in a keymap file inside the app. Rebinding is not in v0.
+There is no save key and there are no formatting keys (§4.2, §5). Undo, redo, copy, paste and selection keys are
+the editor's. Defaults live in the app's key bindings (`crates/pile/src/lib.rs`). Rebinding is not in v0.
 
 ## 9. Acceptance: when v0 is done
 
-All measured on the release build on your Mac, not argued:
+All measured on the release build on your Mac, not argued. Where each stands is from `SPIKES.md` (2026-10-09);
+nothing here is a measurement of its own.
 
-1. **Launch to caret** in today's page: ≤ 150 ms warm, ≤ 400 ms cold.
-2. **Keystroke to pixels**: < 16 ms p99 while typing in a 25 KB page with styling on.
-3. **Idle**: 0 % CPU with a window open and nothing happening; footprint measured and pinned in
-   `bench/budgets.json`.
+1. **Launch to caret** in today's page: ≤ 150 ms warm, ≤ 400 ms cold. *Not met:* launch to typing is ~180–200 ms
+   p50 (3 focused runs); the 20-run baseline and the launch fixes in `SPIKES.md` are pending.
+2. **Keystroke to pixels**: < 16 ms p99 while typing in a 25 KB page with styling on. *Not yet shown:* the
+   focused window measures p99 ~17 ms to painted at 60 Hz; headless CPU work on a 25 KB page is p99 2.2 ms.
+3. **Idle**: 0 % CPU with a window open and nothing happening; footprint measured and recorded in `SPIKES.md`.
+   *Close:* 0.3 % CPU with the steady caret, ~36 MB footprint.
 
-   **Measured from day one, two ways**:
-   - `scripts/bench.sh` runs the benches against the budgets and fails when one is exceeded:
+   **Measured from day one, two ways** *(Built)*:
+   - `scripts/bench.sh [--launch [N]]` runs the benches and fails when one crosses a tripwire in
+     `bench/budgets.json` (rough ceilings, not targets; the baseline is `SPIKES.md`):
      - binary size;
      - edit-log record p99, save p50, reopen with 5k edits;
      - headless first render and keystroke-to-frame on a 25 KB page;
-     - with `--launch`, real launch-to-first-frame, idle CPU and footprint.
-   - The app records its own launch time and samples footprint and CPU every minute into `.pile/perf.jsonl`;
+     - with `--launch`, `PILE_BENCH` launches: focused launch to typing, steady keystrokes, idle CPU and
+       footprint, with a 30 s watchdog.
+   - The app records launch marks and samples footprint and CPU every minute into `.pile/perf.jsonl`;
      `pile perf` summarises it. Local only.
+   - `--features profiler` adds GPUI's own input-latency and frame histograms.
 4. **Never lose writing**: `kill -9` at random moments while typing (scripted, 1,000 runs) never leaves a corrupt
-   or empty file. On relaunch, the recovered text is missing at most the last 100 ms of typing.
+   or empty file. On relaunch, the recovered text is missing at most the last 100 ms of typing. *Pending:* the
+   crash cases are covered by `pile-core` tests and a flow test (a crash mid-sentence); the scripted 1,000-run
+   test isn't written.
 5. **Lossless**:
    - Opening and closing every file in your Obsidian vault and Typora notes without typing writes nothing.
    - A one-character edit changes only that byte range (plus `updated` for pile's own pages).
-6. **IME and emoji**: Japanese input, emoji picker and dictation behave as in TextEdit.
-7. **Open-with**: Finder, Dock drag and `pile path` all land in the running app within 100 ms.
+
+   *Pending* (needs Open any file).
+6. **IME and emoji**: Japanese input, emoji picker and dictation behave as in TextEdit. *Pending* (`SPIKES.md`
+   S1).
+7. **Open-with**: Finder, Dock drag and `pile path` all land in the running app within 100 ms. *Pending.*
 8. **The week test**: you write in pile daily for a week, and ask it things, and the friction list is empty or
-   every item on it is fixed.
-9. **Ask**: the acceptance list in `PLAN-v0-ask.md` §6.
-10. **Skills, MCP, sandbox**: the acceptance list in `PLAN-v0-agent-platform.md` §9.
+   every item on it is fixed. *Pending.*
+9. **Ask**: the acceptance list in `PLAN-v0-ask.md` §6. *Pending.*
+10. **Skills, MCP, sandbox**: the acceptance list in `PLAN-v0-agent-platform.md` §9. *Pending.*
 
 ## 10. Build order
 
-| Step | Contents | Done when |
-|---|---|---|
-| **M0 skeleton + spikes** | Workspace (`pile-core` and `pile-agent` without GPUI, `pile-app`), signed dev `.app`, `bench/` + `scripts/bench.sh` + in-app perf log | S1–S4 answered in `docs/SPIKES.md` |
-| — S1 editor for prose | Base `Editor`: soft wrap with a proportional font, the styling layer at keystroke speed, programmatic fold of frontmatter, `fade_out` for focus mode, IME, 25 KB page | All pass, or the gap and its fix are named |
-| — S2 open routes | Finder/Dock/`pile path` into a running instance; document types in Info.plist | All three routes work |
-| — S3 http | SSE streaming + cancel from a small owned runtime (reqwest) vs `gpui-pre-reqwest-client`; binary size delta | Stream to the UI, cancel within one chunk |
-| — S4 sandbox + MCP | `sandbox-exec -p … -D …` on this Mac: deny-default, write root, `(remote ip "localhost:PORT")`, tagged denials seen via `log stream`; `rmcp` client binary-size/startup cost | Every rule behaves as `PLAN-v0-agent-platform.md` §5 assumes |
-| **M1 Write** | §1, §2, §4, §5 for day pages; main window; today/day keys; the edit log and `pile history` reader (`PLAN-v0-edit-log.md`), built and tested before the editor writes its first byte | Acceptance 1–6 on day pages; edit-log tests 1–7 |
-| **M2 Open any file** | §3 windows, §6 ⌘P, §7 routes, sidebar, back/forward | Acceptance 5 and 7 on your real folders |
-| **M3 Ask** | `PLAN-v0-ask.md`: read-only loop behind `ThreadBackend`, built-in tools, endpoints + onboarding, thread panel, thread files | Ask acceptance 1–6 |
-| **M4 Skills, MCP, sandbox** | `PLAN-v0-agent-platform.md` §3–5: skill loader, `rmcp` host + import, Seatbelt profiles + proxy + denial cards, MCP approval card | Platform acceptance 1–7 |
-| **M5 polish** | Use it daily; fix everything on the friction list; tune type, colour and spacing | Acceptance 8 |
+| Step | Contents | Done when | Where it stands |
+|---|---|---|---|
+| **M0 skeleton + spikes** | Workspace (`pile-core` without GPUI, `pile` app; `pile-agent` for Ask), `bench/` + `scripts/bench.sh` + in-app perf log | S1–S4 answered in `docs/SPIKES.md` | Skeleton and perf built; S1 mostly answered; S2–S4 not started |
+| — S1 editor for prose | Base `Editor`: soft wrap with a proportional font, the styling layer at keystroke speed, programmatic fold of frontmatter, `fade_out` for focus mode, IME, 25 KB page | All pass, or the gap and its fix are named | Wrap, styling speed, undo, steady caret answered; IME/emoji, `fade_out`, fold open |
+| — S2 open routes | Finder/Dock/`pile path` into a running instance; document types in Info.plist | All three routes work | Not started |
+| — S3 http | SSE streaming + cancel from a small owned runtime (reqwest) vs `gpui-pre-reqwest-client`; binary size delta | Stream to the UI, cancel within one chunk | Not started |
+| — S4 sandbox + MCP | `sandbox-exec -p … -D …` on this Mac: deny-default, write root, `(remote ip "localhost:PORT")`, tagged denials seen via `log stream`; `rmcp` client binary-size/startup cost | Every rule behaves as `PLAN-v0-agent-platform.md` §5 assumes | Not started |
+| **M1 Write** | §1, §2, §4, §5 for day pages; main window; today/day keys; the edit log and `pile history` reader (`PLAN-v0-edit-log.md`), built and tested before the editor writes its first byte | Acceptance 1–6 on day pages; edit-log tests | Mostly built: day pages, log, writer thread, title bar, styling, writing aids. Open: §4 planned items, day keys, acceptance 1, 2, 4, 6 |
+| **M2 Open any file** | §3 windows, §6 ⌘P, §7 routes, sidebar, back/forward | Acceptance 5 and 7 on your real folders | Not started |
+| **M3 Ask** | `PLAN-v0-ask.md`: read-only loop behind `ThreadBackend`, built-in tools, endpoints + onboarding, thread panel, thread files | Ask acceptance 1–6 | Next; work started in `crates/pile-agent` (not yet committed) |
+| **M4 Skills, MCP, sandbox** | `PLAN-v0-agent-platform.md` §3–5: skill loader, `rmcp` host + import, Seatbelt profiles + proxy + denial cards, MCP approval card | Platform acceptance 1–7 | Not started |
+| **M5 polish** | Use it daily; fix everything on the friction list; tune type, colour and spacing | Acceptance 8 | Not started |
+
+Ask comes before Open any file, by your call.
 
 ## 11. To settle together
 
