@@ -24,10 +24,6 @@ actions!(
         IndentItem,
         /// Shift-Tab on a list item: un-nest it.
         OutdentItem,
-        /// ⌘↩: tick or untick the task on this line, or make it one.
-        ToggleTask,
-        Bold,
-        Italic,
     ]
 );
 
@@ -45,9 +41,6 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("enter", NewLine, Some(EDITOR)),
         KeyBinding::new("tab", IndentItem, Some(EDITOR)),
         KeyBinding::new("shift-tab", OutdentItem, Some(EDITOR)),
-        KeyBinding::new("cmd-enter", ToggleTask, Some(EDITOR)),
-        KeyBinding::new("cmd-b", Bold, Some(EDITOR)),
-        KeyBinding::new("cmd-i", Italic, Some(EDITOR)),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.set_menus([Menu::new("pile").items([MenuItem::action("Quit pile", Quit)])]);

@@ -430,67 +430,6 @@ pub fn on_enter(line: &str, caret: usize) -> OnEnter {
     OnEnter::Newline
 }
 
-/// Toggles a task on this line: `[ ]` ↔ `[x]`; a list item without a box gets one; a plain line
-/// becomes `- [ ] line`. Returns the byte range of the line to replace and its replacement.
-pub fn toggle_task(line: &str) -> (Range<usize>, String) {
-    match ListItem::parse(line) {
-        Some(item) => match item.task {
-            Some(done) => {
-                let box_at = item.indent + item.bullet.len() + 1;
-                (
-                    box_at..box_at + 3,
-                    if done { "[ ]" } else { "[x]" }.to_owned(),
-                )
-            }
-            None => {
-                let at = item.prefix_len;
-                (at..at, "[ ] ".to_owned())
-            }
-        },
-        None => {
-            let indent = line.len() - line.trim_start().len();
-            (indent..indent, "- [ ] ".to_owned())
-        }
-    }
-}
-
-/// Wraps `selected` (a byte range of `text`) in `marker`, or unwraps it if it's already wrapped.
-/// Returns the range of `text` to replace, its replacement, and the new selection.
-pub fn toggle_wrap(
-    text: &str,
-    selected: Range<usize>,
-    marker: &str,
-) -> (Range<usize>, String, Range<usize>) {
-    let m = marker.len();
-    let inner = &text[selected.clone()];
-    // Selection includes the markers: `**word**`.
-    if inner.len() >= 2 * m && inner.starts_with(marker) && inner.ends_with(marker) {
-        let unwrapped = inner[m..inner.len() - m].to_owned();
-        let len = unwrapped.len();
-        return (
-            selected.clone(),
-            unwrapped,
-            selected.start..selected.start + len,
-        );
-    }
-    // Markers sit just outside the selection: **[word]**.
-    let before = selected
-        .start
-        .checked_sub(m)
-        .filter(|s| text.is_char_boundary(*s));
-    if let Some(start) = before
-        && text[start..selected.start] == *marker
-        && text.get(selected.end..selected.end + m) == Some(marker)
-    {
-        let unwrapped = inner.to_owned();
-        let len = unwrapped.len();
-        return (start..selected.end + m, unwrapped, start..start + len);
-    }
-    let wrapped = format!("{marker}{inner}{marker}");
-    let start = selected.start + m;
-    (selected.clone(), wrapped, start..start + inner.len())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -621,51 +560,5 @@ mod tests {
             OnEnter::Newline,
             "inside the marker: an ordinary newline"
         );
-    }
-
-    #[test]
-    fn toggling_tasks() {
-        let apply = |line: &str| {
-            let (range, text) = toggle_task(line);
-            let mut out = line.to_owned();
-            out.replace_range(range, &text);
-            out
-        };
-        assert_eq!(apply("- [ ] call the bank"), "- [x] call the bank");
-        assert_eq!(apply("  - [x] call the bank"), "  - [ ] call the bank");
-        assert_eq!(apply("12. [ ] twelve"), "12. [x] twelve");
-        assert_eq!(apply("- milk"), "- [ ] milk");
-        assert_eq!(apply("call the bank"), "- [ ] call the bank");
-        assert_eq!(apply("  indented thought"), "  - [ ] indented thought");
-    }
-
-    #[test]
-    fn wrapping_and_unwrapping_a_selection() {
-        let run = |text: &str, sel: Range<usize>| {
-            let (range, with, selection) = toggle_wrap(text, sel, "**");
-            let mut out = text.to_owned();
-            out.replace_range(range, &with);
-            (out.clone(), out[selection].to_owned())
-        };
-        assert_eq!(
-            run("a word here", 2..6),
-            ("a **word** here".into(), "word".into())
-        );
-        assert_eq!(
-            run("a **word** here", 4..8),
-            ("a word here".into(), "word".into()),
-            "markers outside"
-        );
-        assert_eq!(
-            run("a **word** here", 2..10),
-            ("a word here".into(), "word".into()),
-            "markers inside"
-        );
-        assert_eq!(
-            run("ab", 1..1),
-            ("a****b".into(), "".into()),
-            "empty selection: a pair to type into"
-        );
-        assert_eq!(run("日本語", 3..6), ("日**本**語".into(), "本".into()));
     }
 }

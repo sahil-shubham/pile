@@ -24,9 +24,9 @@ use pile_core::pile::day_of;
 use pile_core::time::now;
 use pile_core::{Doc, Opened, PileDir, Src};
 
-use crate::markdown::{ListItem, MarkdownHighlighter, OnEnter, on_enter, toggle_task, toggle_wrap};
+use crate::markdown::{ListItem, MarkdownHighlighter, OnEnter, on_enter};
 use crate::style::{self, Style};
-use crate::{Bold, IndentItem, Italic, NewLine, OutdentItem, Today, ToggleTask};
+use crate::{IndentItem, NewLine, OutdentItem, Today};
 
 const TICK: Duration = Duration::from_millis(100);
 const SAVE_AFTER: Duration = Duration::from_millis(300);
@@ -435,27 +435,6 @@ impl Pad {
         }
     }
 
-    fn toggle_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (text, line, caret) = self.caret_line(cx);
-        let (range, with) = toggle_task(&text[line.clone()]);
-        let range = line.start + range.start..line.start + range.end;
-        let at = if caret >= range.end {
-            caret + with.len() - range.len()
-        } else {
-            caret
-        };
-        self.edit(range, &with, at..at, window, cx);
-    }
-
-    fn wrap(&mut self, marker: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let (text, selected) = {
-            let editor = self.editor.read(cx);
-            (editor.value().to_string(), editor.selected_range())
-        };
-        let (range, with, select) = toggle_wrap(&text, selected, marker);
-        self.edit(range, &with, select, window, cx);
-    }
-
     fn fail(&mut self, what: &str, error: std::io::Error, cx: &mut Context<Self>) {
         self.save_state = SaveState::Failed(format!("{what}: {error}").into());
         cx.notify();
@@ -542,9 +521,6 @@ impl Render for Pad {
             .on_action(
                 cx.listener(|this, _: &OutdentItem, window, cx| this.indent_item(true, window, cx)),
             )
-            .on_action(cx.listener(|this, _: &ToggleTask, window, cx| this.toggle_task(window, cx)))
-            .on_action(cx.listener(|this, _: &Bold, window, cx| this.wrap("**", window, cx)))
-            .on_action(cx.listener(|this, _: &Italic, window, cx| this.wrap("_", window, cx)))
             .child(self.titlebar(&style))
             .children(notice)
             .child(

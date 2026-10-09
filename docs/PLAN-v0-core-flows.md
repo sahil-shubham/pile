@@ -152,13 +152,9 @@ Every character you typed stays on screen; markdown is styled so the structure r
   Same for `>`. *(Built.)*
 - **Tab / ⇧Tab** on a list item nests/un-nests it by two spaces; elsewhere they keep the editor's behaviour.
   *(Built.)*
-- **⌘↩** ticks/unticks the task on the current line; on a list item it adds a box, on a plain line it makes
-  `- [ ] line`. *(Built.)*
-- **⌘B / ⌘I** wrap the selection in `**` / `_`, or unwrap if it's already wrapped (markers inside or just outside
-  the selection); the word stays selected so a second press undoes it. With no selection they insert a pair around
-  the caret. Each aid is one undo step and is logged as `src: aid`. *(Built; ⇧⌘X strike still to do.)*
-- **⌘K** makes the selection a link, using a URL on the clipboard if there is one. Pasting a URL over a selection
-  does the same.
+- **No formatting shortcuts.** You type the syntax (`**`, `_`, `~~`, `- [ ]`, `[text](url)`) and the styling shows
+  the result. Enter and Tab above stay because they follow from what you typed, not a command. (⌘B/⌘I/⌘↩ were
+  built and removed, 2026-10-09.)
 - **F8 focus mode**: everything but the current paragraph fades (`fade_out`). **F9 typewriter mode**: the caret
   line stays vertically centred.
 - **⌘F** find, **⌥⌘F** replace (the editor has search; the find bar is ours, small, at the top of the column).
@@ -226,9 +222,7 @@ Every character you typed stays on screen; markdown is styled so the structure r
 | ⌃⌘1 / ⌃⌘2 | Sidebar: Files / Outline |
 | ⌘/ | Styled ↔ raw |
 | F8 / F9 | Focus / typewriter |
-| ⌘B / ⌘I / ⇧⌘X / ⌘K | Bold / italic / strike / link |
-| ⌘↩ | Toggle task |
-| Tab / ⇧Tab | Indent / outdent list item |
+| Tab / ⇧Tab | Nest / un-nest list item |
 | ⌘F / ⌥⌘F | Find / replace |
 | ⌘= / ⌘- / ⌘0 | Text size / reset |
 | ⌘W / ⌘Q | Close window / quit |
@@ -237,8 +231,7 @@ Every character you typed stays on screen; markdown is styled so the structure r
 | ⌘↩ / ⌘. / Esc | Send / stop / back to page (in the composer) |
 | ⌘⇧C | Copy last answer as markdown |
 
-Defaults live in a keymap file inside the app. Rebinding is not in v0. ⌘K is the link key here (Typora's); a
-command bar, if it ever comes, gets a different key.
+Defaults live in a keymap file inside the app. Rebinding is not in v0.
 
 ## 9. Acceptance: when v0 is done
 
