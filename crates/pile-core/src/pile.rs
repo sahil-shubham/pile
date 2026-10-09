@@ -96,12 +96,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pile = PileDir::new(dir.path());
         pile.ensure().unwrap();
-        for name in ["2026-10-09.md", "2026-09-30.md", "notes.md", "2026-13-01.md", "2026-10-08.txt"] {
+        for name in [
+            "2026-10-09.md",
+            "2026-09-30.md",
+            "notes.md",
+            "2026-13-01.md",
+            "2026-10-08.txt",
+        ] {
             std::fs::write(pile.days().join(name), "").unwrap();
         }
         let d = |s: &str| s.parse::<Date>().unwrap();
         assert_eq!(pile.day_pages(), [d("2026-09-30"), d("2026-10-09")]);
-        assert_eq!(pile.day_of(&pile.days().join("2026-10-09.md")), Some(d("2026-10-09")));
+        assert_eq!(
+            pile.day_of(&pile.days().join("2026-10-09.md")),
+            Some(d("2026-10-09"))
+        );
         assert_eq!(pile.day_of(&dir.path().join("2026-10-09.md")), None);
     }
 }

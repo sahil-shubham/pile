@@ -1,0 +1,277 @@
+//! Which window a file or folder opens in (Typora's model, `PLAN-v0-core-flows.md` §3):
+//!
+//! - The **main window** is your pile (`~/Pile`). Anything under it opens there, in place.
+//! - Anything else opens in the window whose folder holds it (the deepest one), or in a new window
+//!   rooted at its folder. A folder opens as a window rooted at it, with the sidebar showing it.
+//! - Something already on screen just gets its window brought forward.
+//!
+//! Every window remembers its frame, sidebar and last document per folder in
+//! `.pile/windows.json`, used the next time a window opens on that folder.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    AnyWindowHandle, App, Bounds, Entity, Global, PathPromptOptions, WeakEntity, Window,
+    WindowBounds, point, px, size,
+};
+use pile_core::PileDir;
+use pile_core::pile::day_of;
+use pile_core::time::now;
+use serde::{Deserialize, Serialize};
+
+use crate::pad::{Pad, Shown};
+use crate::sidebar::View;
+
+/// The pile this app instance writes to, and its open windows.
+struct Windows {
+    pile: PileDir,
+    open: Vec<(AnyWindowHandle, WeakEntity<Pad>)>,
+}
+impl Global for Windows {}
+
+pub fn pile(cx: &App) -> PileDir {
+    cx.global::<Windows>().pile.clone()
+}
+
+/// A window and the pile view in it.
+#[derive(Clone)]
+pub struct PadWindow {
+    pub window: AnyWindowHandle,
+    pub pad: Entity<Pad>,
+}
+
+impl PadWindow {
+    /// Runs `f` on the pad with its window.
+    pub fn update<R>(
+        &self,
+        cx: &mut App,
+        f: impl FnOnce(&mut Pad, &mut Window, &mut gpui_kit::Context<Pad>) -> R,
+    ) -> Option<R> {
+        let pad = self.pad.clone();
+        self.window
+            .update(cx, |_, window, cx| {
+                pad.update(cx, |pad, cx| f(pad, window, cx))
+            })
+            .ok()
+    }
+}
+
+/// Opens the main window on today's page. The app calls this once at launch.
+pub fn open_main(pile: PileDir, cx: &mut App) -> PadWindow {
+    // Paths are compared as the file system resolves them (the pile may be behind a symlink).
+    let pile = pile.root().canonicalize().map_or(pile, PileDir::new);
+    let root = pile.root().to_path_buf();
+    cx.set_global(Windows {
+        pile,
+        open: Vec::new(),
+    });
+    open_window(root, Some(Shown::Day(day_of(&now()))), cx)
+}
+
+/// The window rooted at the pile, if it's open.
+pub fn main_window(cx: &App) -> Option<PadWindow> {
+    let root = pile(cx).root().to_path_buf();
+    pads(cx).into_iter().find(|w| w.pad.read(cx).root() == root)
+}
+
+/// Every open window.
+pub fn pads(cx: &App) -> Vec<PadWindow> {
+    let live = cx.windows();
+    cx.global::<Windows>()
+        .open
+        .iter()
+        .filter(|(window, _)| live.contains(window))
+        .filter_map(|(window, pad)| {
+            Some(PadWindow {
+                window: *window,
+                pad: pad.upgrade()?,
+            })
+        })
+        .collect()
+}
+
+/// ⌘T from anywhere, and the Dock icon when no window is open: the main window, on today.
+pub fn show_today(cx: &mut App) {
+    match main_window(cx) {
+        Some(main) => {
+            main.update(cx, |pad, window, cx| {
+                window.activate_window();
+                pad.go_today(window, cx);
+            });
+        }
+        None => {
+            let pile = pile(cx);
+            open_main(pile, cx);
+        }
+    }
+}
+
+/// Opens `path` (a file or a folder) by the rules above, with the caret on `line` (1-based) if
+/// given.
+pub fn open(path: &Path, line: Option<usize>, cx: &mut App) {
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let pile_root = pile(cx).root().to_path_buf();
+    if path.is_dir() {
+        if let Some(w) = pads(cx).into_iter().find(|w| w.pad.read(cx).root() == path) {
+            w.update(cx, |_, window, _| window.activate_window());
+        } else if path == pile_root {
+            show_today(cx);
+        } else {
+            open_window(path, None, cx);
+        }
+        return;
+    }
+    let windows = pads(cx);
+    // Already on screen: bring it forward.
+    if let Some(w) = windows
+        .iter()
+        .find(|w| w.pad.read(cx).path().as_deref() == Some(path.as_path()))
+    {
+        w.update(cx, |pad, window, cx| {
+            window.activate_window();
+            if let Some(line) = line {
+                pad.go_to_line(line, window, cx);
+            }
+        });
+        return;
+    }
+    // The window whose folder is the closest ancestor.
+    let home = windows
+        .iter()
+        .filter(|w| path.starts_with(w.pad.read(cx).root()))
+        .max_by_key(|w| w.pad.read(cx).root().components().count())
+        .cloned();
+    let home = match home {
+        Some(w) => Some(w),
+        None if path.starts_with(&pile_root) => {
+            show_today(cx);
+            main_window(cx)
+        }
+        None => None,
+    };
+    match home {
+        Some(w) => {
+            w.update(cx, |pad, window, cx| {
+                window.activate_window();
+                pad.show(Shown::File(path.clone()), window, cx);
+                if let Some(line) = line {
+                    pad.go_to_line(line, window, cx);
+                }
+            });
+        }
+        None => {
+            let root = path
+                .parent()
+                .map_or_else(|| path.clone(), Path::to_path_buf);
+            let w = open_window(root, Some(Shown::File(path)), cx);
+            if let Some(line) = line {
+                w.update(cx, |pad, window, cx| pad.go_to_line(line, window, cx));
+            }
+        }
+    }
+}
+
+/// ⌘O: the system's open panel (GPUI doesn't let it start in a given folder; macOS shows the last
+/// one used).
+pub fn prompt_open(cx: &mut App) {
+    let paths = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: true,
+        multiple: false,
+        prompt: Some("Open".into()),
+    });
+    cx.spawn(async move |cx| {
+        if let Ok(Ok(Some(paths))) = paths.await
+            && let Some(path) = paths.into_iter().next()
+        {
+            cx.update(|cx| open(&path, None, cx));
+        }
+    })
+    .detach();
+}
+
+/// A new window on `root` showing `shown` (or, for a folder window with nothing chosen, the last
+/// document it showed), with its remembered frame and sidebar.
+pub fn open_window(root: PathBuf, shown: Option<Shown>, cx: &mut App) -> PadWindow {
+    let pile = pile(cx);
+    let remembered = Remembered::load(&pile)
+        .windows
+        .remove(&root)
+        .unwrap_or_default();
+    let mut options = crate::window_options(true, cx);
+    if let Some([x, y, w, h]) = remembered.bounds {
+        options.window_bounds = Some(WindowBounds::Windowed(Bounds {
+            origin: point(px(x), px(y)),
+            size: size(px(w), px(h)),
+        }));
+    }
+    let shown = shown.or_else(|| {
+        remembered
+            .last
+            .clone()
+            .filter(|p| p.is_file())
+            .map(Shown::File)
+    });
+    let is_main = root == pile.root();
+    let sidebar = match remembered.sidebar.as_deref() {
+        Some("outline") => Some(View::Outline),
+        Some(_) => Some(View::Files),
+        None => (!is_main && shown.is_none()).then_some(View::Files),
+    };
+    let (window, pad) = gpui_kit::open_window(options, cx, |window, cx| {
+        pile_core::perf::mark("window");
+        cx.new(|cx| {
+            let mut pad = Pad::new(pile, root, shown, window, cx);
+            if let Some(view) = sidebar {
+                let focus = pad.shown().is_none();
+                pad.open_sidebar(view, focus, window, cx);
+            }
+            pad
+        })
+    })
+    .expect("open a window");
+    let windows = &mut cx.global_mut::<Windows>().open;
+    windows.retain(|(_, pad)| pad.upgrade().is_some());
+    windows.push((window, pad.downgrade()));
+    PadWindow { window, pad }
+}
+
+/// What a window remembers about its folder.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct WindowState {
+    /// x, y, width, height of a windowed (not full-screen) frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<[f32; 4]>,
+    /// The sidebar's view (`files` or `outline`), if it was open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<PathBuf>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Remembered {
+    #[serde(default)]
+    windows: BTreeMap<PathBuf, WindowState>,
+}
+
+impl Remembered {
+    fn load(pile: &PileDir) -> Self {
+        std::fs::read(pile.private().join("windows.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+}
+
+/// Records what a window on `root` should come back as.
+pub fn remember(pile: &PileDir, root: &Path, state: WindowState) {
+    let mut all = Remembered::load(pile);
+    all.windows.insert(root.to_path_buf(), state);
+    if let Ok(mut json) = serde_json::to_vec_pretty(&all) {
+        json.push(b'\n');
+        let _ = pile_core::save::write_atomic(&pile.private().join("windows.json"), &json);
+    }
+}

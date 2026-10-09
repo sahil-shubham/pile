@@ -87,6 +87,8 @@ pub struct Space {
     pub window_buttons: Point<Pixels>,
     /// Width of the Ask panel beside the page.
     pub panel: Pixels,
+    /// Width of the sidebar.
+    pub sidebar: Pixels,
 }
 
 /// The caret: steady (no blinking), thin while writing. `wide` is the fat caret, for a mode where
@@ -153,6 +155,7 @@ impl Style {
                 titlebar: px(40.),
                 window_buttons: point(px(16.), px(14.)),
                 panel: px(400.),
+                sidebar: px(240.),
             },
             caret: Caret {
                 blink: false,

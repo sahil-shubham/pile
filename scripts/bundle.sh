@@ -54,4 +54,5 @@ if [[ "${1:-}" == "--install" ]]; then
   # Tell Launch Services about the new copy (icon, name) right away.
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/pile.app
   echo "installed /Applications/pile.app"
+  echo "for \`pile path[:line]\` in a terminal: ln -sf /Applications/pile.app/Contents/MacOS/pile ~/.local/bin/pile"
 fi

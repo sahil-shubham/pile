@@ -346,7 +346,11 @@ mod tests {
         let edited = skill.replace("# Weekly", "# Weekly review");
         doc.update(&edited, Src::Key, &now, &now).unwrap();
         doc.save(&at("2026-10-08T10:00[Asia/Kolkata]")).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited, "nothing stamped or added");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            edited,
+            "nothing stamped or added"
+        );
 
         // A missing file is created plain on the first keystroke, and reopens the same way.
         let new = dir.path().join("notes/idea.md");

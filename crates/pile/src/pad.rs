@@ -1,14 +1,19 @@
-//! The main window: today's pile in one editor, saved through the edit log.
+//! A window: one document in one editor, saved through the edit log. The main window is rooted at
+//! the pile and opens on today's page; other windows are rooted at a folder (`crate::windows`).
+//! Each window keeps its own back/forward history and remembers the caret in every document it
+//! showed.
 //!
 //! There is no save command. Every editor change is batched for up to 100 ms and handed to the
 //! page's writer thread, which appends it to the log (write-ahead); the file follows 300 ms after
 //! typing pauses, and on blur, day change, window close and quit. The log is fully synced at least
-//! every 2 s while typing. The UI thread never waits on the disk, except to finish writing when
-//! quitting or when the day changes. A quiet indicator says when the page was last saved; problems
-//! are shown until they're resolved.
+//! every 2 s while typing. The UI thread never waits on the disk, except to finish writing a
+//! document it's leaving (switching documents, the day changing, quitting). A quiet indicator says
+//! when the page was last saved; problems are shown until they're resolved.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -18,8 +23,8 @@ use gpui_kit::base::input::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, ClipboardItem, Context, Entity, IntoElement, MouseButton, Render, SharedString,
-    Subscription, Window, canvas, div, relative,
+    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, IntoElement, MouseButton, Render,
+    SharedString, Subscription, Window, WindowBounds, canvas, div, relative,
 };
 use jiff::Zoned;
 use jiff::civil::Date;
@@ -31,15 +36,37 @@ use std::sync::mpsc;
 
 use crate::ask::{About, Ask};
 use crate::markdown::{ListItem, MarkdownHighlighter, OnEnter, on_enter};
+use crate::quick_open::{QuickOpen, QuickOpenEvent};
+use crate::sidebar::{Sidebar, SidebarEvent, View};
 use crate::style::{self, Style};
+use crate::windows::{self, WindowState};
 use crate::{
-    AddToThread, AskAbout, BackToPage, CopyAnswer, IndentItem, NewLine, OutdentItem, SendQuestion,
-    StopAnswer, Today, TogglePanel,
+    AddToThread, AskAbout, BackToPage, CloseWindow, CopyAnswer, GoBack, GoForward, IndentItem,
+    NewLine, NextDay, OpenFile, OutdentItem, PreviousDay, QuickOpenFile, SendQuestion, ShowFiles,
+    ShowOutline, StopAnswer, Today, TogglePanel, ToggleSidebar,
 };
 
 const TICK: Duration = Duration::from_millis(100);
 const SAVE_AFTER: Duration = Duration::from_millis(300);
 const SYNC_EVERY: Duration = Duration::from_secs(2);
+/// Files larger than this open read-only, without styling.
+const LARGE: u64 = 10 * 1024 * 1024;
+
+/// What a window shows.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Shown {
+    /// A day page of the pile.
+    Day(Date),
+    /// Any file, by absolute path.
+    File(PathBuf),
+}
+
+/// Shown instead of the editor for a file pile can't edit as text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Card {
+    pub path: PathBuf,
+    pub size: u64,
+}
 
 struct Batch {
     t0: Zoned,
@@ -63,7 +90,24 @@ pub enum SaveState {
 /// does the I/O, so typing never waits on the disk.
 pub struct Pad {
     pile: PileDir,
-    date: Date,
+    /// The window's folder: the pile for the main window.
+    root: PathBuf,
+    /// `None`: a folder window before a file is chosen.
+    shown: Option<Shown>,
+    /// Showing today's page, so a new day moves to the new page.
+    follows_today: bool,
+    back: Vec<Shown>,
+    forward: Vec<Shown>,
+    /// The selection in each document this window has shown.
+    carets: HashMap<Shown, Range<usize>>,
+    card: Option<Card>,
+    sidebar: Option<Entity<Sidebar>>,
+    sidebar_open: bool,
+    quick_open: Option<Entity<QuickOpen>>,
+    bounds: Option<[f32; 4]>,
+    /// Holds keyboard focus when there's no document to type in.
+    focus: FocusHandle,
+    _overlays: Vec<Subscription>,
     /// `None` when the page couldn't be opened; the editor is then read-only.
     writer: Option<Writer>,
     editor: Entity<EditorState>,
@@ -90,7 +134,19 @@ pub struct Pad {
 }
 
 impl Pad {
-    pub fn new(pile: PileDir, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// The main window's view: the pile, on today's page.
+    pub fn today(pile: PileDir, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let root = pile.root().to_path_buf();
+        Self::new(pile, root, Some(Shown::Day(day_of(&now()))), window, cx)
+    }
+
+    pub fn new(
+        pile: PileDir,
+        root: PathBuf,
+        shown: Option<Shown>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let editor = cx.new(|cx| {
             let mut editor = EditorState::new(window, cx)
                 .language(MarkdownHighlighter::LANGUAGE)
@@ -120,11 +176,21 @@ impl Pad {
             ),
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
-                    if day_of(&now()) != this.date {
+                    if this.follows_today && this.shown != Some(Shown::Day(day_of(&now()))) {
                         this.go_today(window, cx);
                     }
                 } else {
                     this.flush_and_save(cx);
+                }
+            }),
+            cx.observe_window_bounds(window, |this, window, _| {
+                if let WindowBounds::Windowed(b) = window.window_bounds() {
+                    this.bounds = Some([
+                        f32::from(b.origin.x),
+                        f32::from(b.origin.y),
+                        f32::from(b.size.width),
+                        f32::from(b.size.height),
+                    ]);
                 }
             }),
             cx.observe_window_appearance(window, |_, window, cx| {
@@ -140,13 +206,17 @@ impl Pad {
                 cx.notify();
             }),
             cx.on_app_quit(|this, cx| {
+                this.remember(cx);
                 this.close_doc(cx);
                 async {}
             }),
         ];
         let pad = cx.entity();
         window.on_window_should_close(cx, move |_, cx| {
-            pad.update(cx, |pad, cx| pad.flush_and_save(cx));
+            pad.update(cx, |pad, cx| {
+                pad.remember(cx);
+                pad.flush_and_save(cx);
+            });
             true
         });
 
@@ -154,7 +224,19 @@ impl Pad {
         let ask = cx.new(|cx| Ask::new(pile.clone(), window, cx));
         let mut this = Self {
             pile,
-            date: day_of(&now()),
+            root,
+            shown: None,
+            follows_today: false,
+            back: Vec::new(),
+            forward: Vec::new(),
+            carets: HashMap::new(),
+            card: None,
+            sidebar: None,
+            sidebar_open: false,
+            quick_open: None,
+            bounds: None,
+            focus: cx.focus_handle(),
+            _overlays: Vec::new(),
             writer: None,
             editor,
             notice: None,
@@ -174,9 +256,55 @@ impl Pad {
             panel_open: false,
             _subscriptions: subscriptions,
         };
-        this.load_day(day_of(&now()), window, cx);
+        this.load(shown, window, cx);
         pile_core::perf::mark("page");
         this
+    }
+
+    /// The window's folder.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn shown(&self) -> Option<&Shown> {
+        self.shown.as_ref()
+    }
+
+    /// The file on screen (a day page's path even before its first keystroke creates it).
+    pub fn path(&self) -> Option<PathBuf> {
+        match self.shown.as_ref()? {
+            Shown::Day(date) => Some(self.pile.day_page(*date)),
+            Shown::File(path) => Some(path.clone()),
+        }
+    }
+
+    /// The card shown instead of the editor, for a file that isn't text.
+    pub fn card(&self) -> Option<&Card> {
+        self.card.as_ref()
+    }
+
+    pub fn is_main(&self) -> bool {
+        self.root == self.pile.root()
+    }
+
+    /// What a window on this folder should come back as.
+    fn remember(&self, cx: &App) {
+        let sidebar =
+            self.sidebar_open
+                .then(|| match self.sidebar.as_ref().map(|s| s.read(cx).view()) {
+                    Some(View::Outline) => "outline".to_owned(),
+                    _ => "files".to_owned(),
+                });
+        let last = match &self.shown {
+            Some(Shown::File(path)) => Some(path.clone()),
+            _ => None,
+        };
+        let state = WindowState {
+            bounds: self.bounds,
+            sidebar,
+            last,
+        };
+        windows::remember(&self.pile, &self.root, state);
     }
 
     /// The text in the editor.
@@ -212,36 +340,140 @@ impl Pad {
         self.take_disk_events(cx);
     }
 
-    fn load_day(&mut self, date: Date, window: &mut Window, cx: &mut Context<Self>) {
-        let at = now();
-        let (doc, notice) = match Doc::open_day(&self.pile, date, &at) {
-            Ok((doc, opened)) => {
-                let notice = match opened {
-                    Opened::Normal => None,
-                    Opened::Recovered => {
-                        Some("Recovered writing that hadn't been saved yet.".into())
-                    }
-                    Opened::Conflict { unsaved_seq } => Some(
-                        format!(
-                            "This page changed outside pile while you had unsaved writing. \
-                             Your version is kept: pile history {} --seq {unsaved_seq}",
-                            doc.path().display()
-                        )
-                        .into(),
-                    ),
-                };
-                (Some(doc), notice)
+    /// Shows `shown` in this window: what's on screen goes on the back list.
+    pub fn show(&mut self, shown: Shown, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shown.as_ref() == Some(&shown) {
+            self.editor.update(cx, |e, cx| e.focus(window, cx));
+            return;
+        }
+        if let Some(current) = self.shown.clone() {
+            self.back.push(current);
+        }
+        self.forward.clear();
+        self.load(Some(shown), window, cx);
+    }
+
+    /// ⌘[: what was shown before.
+    pub fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(previous) = self.back.pop() {
+            if let Some(current) = self.shown.clone() {
+                self.forward.push(current);
             }
-            Err(error) => (
-                None,
-                Some(format!("Couldn't open today's page: {error}").into()),
-            ),
+            self.load(Some(previous), window, cx);
+        }
+    }
+
+    /// ⌘]: undoes ⌘[.
+    pub fn go_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(next) = self.forward.pop() {
+            if let Some(current) = self.shown.clone() {
+                self.back.push(current);
+            }
+            self.load(Some(next), window, cx);
+        }
+    }
+
+    /// ⌥⌘[ / ⌥⌘]: the previous or next day that has a page (in the main window).
+    fn step_day(&mut self, later: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_main() {
+            return;
+        }
+        let from = match &self.shown {
+            Some(Shown::Day(date)) => *date,
+            _ => day_of(&now()),
         };
-        let body = doc
-            .as_ref()
-            .map(|d| d.body().to_owned())
-            .unwrap_or_default();
-        let readonly = doc.is_none();
+        let days = self.pile.day_pages();
+        let to = if later {
+            days.into_iter().find(|d| *d > from)
+        } else {
+            days.into_iter().rev().find(|d| *d < from)
+        };
+        if let Some(date) = to {
+            self.show(Shown::Day(date), window, cx);
+        }
+    }
+
+    /// Puts the caret at the start of `line` (1-based) and scrolls it into view.
+    pub fn go_to_line(&mut self, line: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.body(cx);
+        let at = text
+            .split_inclusive('\n')
+            .take(line.saturating_sub(1))
+            .map(str::len)
+            .sum::<usize>();
+        self.editor.update(cx, |e, cx| {
+            e.set_selected_range(at..at, cx);
+            e.focus(window, cx);
+        });
+    }
+
+    fn load(&mut self, shown: Option<Shown>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(current) = self.shown.clone() {
+            let selection = self.editor.read(cx).selected_range();
+            self.carets.insert(current, selection);
+        }
+        self.close_doc(cx);
+        let at = now();
+        self.card = None;
+        let mut readonly = false;
+        let mut styled = true;
+        let (doc, notice) = match &shown {
+            None => (None, None),
+            Some(Shown::Day(date)) => match Doc::open_day(&self.pile, *date, &at) {
+                Ok((doc, opened)) => (Some(doc), opened_notice(opened, &self.pile.day_page(*date))),
+                Err(error) => (
+                    None,
+                    Some(format!("Couldn't open this page: {error}").into()),
+                ),
+            },
+            Some(Shown::File(path)) => {
+                styled = is_markdown(path);
+                let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                if size > LARGE {
+                    readonly = true;
+                    styled = false;
+                    let notice = format!(
+                        "{} file: opened read-only, without styling",
+                        human_size(size)
+                    );
+                    (None, Some(notice.into()))
+                } else {
+                    match Doc::open(path.clone(), self.pile.private(), &at) {
+                        Ok((doc, opened)) => (Some(doc), opened_notice(opened, path)),
+                        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                            self.card = Some(Card {
+                                path: path.clone(),
+                                size,
+                            });
+                            (None, None)
+                        }
+                        Err(error) => (
+                            None,
+                            Some(format!("Couldn't open this file: {error}").into()),
+                        ),
+                    }
+                }
+            }
+        };
+        let body = match (&doc, &shown) {
+            (Some(doc), _) => doc.body().to_owned(),
+            (None, Some(Shown::File(path))) if readonly && self.card.is_none() => {
+                match std::fs::read(path).map(String::from_utf8) {
+                    Ok(Ok(text)) => text,
+                    _ => {
+                        let size = std::fs::metadata(path).map_or(0, |m| m.len());
+                        self.card = Some(Card {
+                            path: path.clone(),
+                            size,
+                        });
+                        self.notice = None;
+                        String::new()
+                    }
+                }
+            }
+            _ => String::new(),
+        };
+        let readonly = readonly || doc.is_none();
         self.save_state = match &doc {
             Some(doc) if doc.has_file() => SaveState::Saved(at),
             _ => SaveState::Empty,
@@ -259,16 +491,40 @@ impl Pad {
             }
             None => (None, None),
         };
-        self.date = date;
+        self.follows_today = shown == Some(Shown::Day(day_of(&now())));
+        let caret = shown
+            .as_ref()
+            .and_then(|s| self.carets.get(s).cloned())
+            .unwrap_or(match &shown {
+                Some(Shown::File(_)) => 0..0,
+                _ => body.len()..body.len(),
+            });
+        self.shown = shown;
         self.notice = notice;
+        let language = if styled {
+            MarkdownHighlighter::LANGUAGE
+        } else {
+            "text"
+        };
         self.editor.update(cx, |editor, cx| {
+            editor.set_highlighter(language, cx);
             editor.set_value(body.clone(), window, cx);
             editor.set_readonly(readonly, cx);
-            editor.set_selected_range(body.len()..body.len(), cx);
-            editor.focus(window, cx);
+            editor.set_selected_range(caret, cx);
         });
-        window.set_window_title(&day_title(date));
+        self.back_to_page(window, cx);
+        window.set_window_title(&self.title());
+        self.update_sidebar(cx);
         cx.notify();
+    }
+
+    /// The title bar's text: the day, the file's name, or the folder's.
+    pub fn title(&self) -> String {
+        match &self.shown {
+            Some(Shown::Day(date)) => day_title(*date),
+            Some(Shown::File(path)) => file_name(path),
+            None => file_name(&self.root),
+        }
     }
 
     /// Takes in what the writer reported. Results are polled on the UI's own tick rather than
@@ -298,9 +554,14 @@ impl Pad {
         }
     }
 
-    fn go_today(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let today = day_of(&now());
-        if today == self.date {
+    /// ⌘T: today's page, at its end. Other windows hand this to the main window.
+    pub fn go_today(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.is_main() {
+            cx.defer(windows::show_today);
+            return;
+        }
+        let today = Shown::Day(day_of(&now()));
+        if self.shown.as_ref() == Some(&today) {
             let end = self.editor.read(cx).value().len();
             self.editor.update(cx, |editor, cx| {
                 editor.set_selected_range(end..end, cx);
@@ -308,8 +569,139 @@ impl Pad {
             });
             return;
         }
-        self.close_doc(cx);
-        self.load_day(today, window, cx);
+        self.carets.remove(&today);
+        self.show(today, window, cx);
+    }
+
+    // ---- sidebar and quick open -------------------------------------------------------
+
+    /// Shows the sidebar on `view`, focusing it if asked.
+    pub fn open_sidebar(
+        &mut self,
+        view: View,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sidebar = match &self.sidebar {
+            Some(sidebar) => sidebar.clone(),
+            None => {
+                let (pile, root) = (self.pile.clone(), self.root.clone());
+                let sidebar = cx.new(|cx| Sidebar::new(root, pile, window, cx));
+                let sub = cx.subscribe_in(
+                    &sidebar,
+                    window,
+                    |this, _, event: &SidebarEvent, window, cx| match event {
+                        SidebarEvent::Open(path) => this.open_here(path.clone(), window, cx),
+                        SidebarEvent::Jump(offset) => {
+                            let at = *offset;
+                            this.editor.update(cx, |e, cx| {
+                                e.set_selected_range(at..at, cx);
+                                e.focus(window, cx);
+                            });
+                        }
+                        SidebarEvent::Dismiss => this.back_to_page(window, cx),
+                    },
+                );
+                self._overlays.push(sub);
+                self.sidebar = Some(sidebar.clone());
+                sidebar
+            }
+        };
+        self.sidebar_open = true;
+        sidebar.update(cx, |s, cx| s.set_view(view, cx));
+        self.update_sidebar(cx);
+        if focus {
+            sidebar.read(cx).focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// The sidebar, while it's shown.
+    pub fn sidebar(&self) -> Option<&Entity<Sidebar>> {
+        self.sidebar.as_ref().filter(|_| self.sidebar_open)
+    }
+
+    /// ⌘⇧L: shows the sidebar with focus in it, or hides it.
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_open {
+            self.sidebar_open = false;
+            self.back_to_page(window, cx);
+        } else {
+            let view = self
+                .sidebar
+                .as_ref()
+                .map_or(View::Files, |s| s.read(cx).view());
+            self.open_sidebar(view, true, window, cx);
+        }
+    }
+
+    fn update_sidebar(&self, cx: &mut Context<Self>) {
+        if let Some(sidebar) = self.sidebar.clone().filter(|_| self.sidebar_open) {
+            let (path, text) = (self.path(), self.body(cx));
+            sidebar.update(cx, |s, cx| s.set_current(path, &text, cx));
+        }
+    }
+
+    /// ⌘P.
+    fn quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.path();
+        let mut recent: Vec<PathBuf> = Vec::new();
+        for shown in self.back.iter().rev().chain(self.forward.iter()) {
+            let path = match shown {
+                Shown::Day(date) => self.pile.day_page(*date),
+                Shown::File(path) => path.clone(),
+            };
+            if Some(&path) != current.as_ref() && !recent.contains(&path) {
+                recent.push(path);
+            }
+        }
+        let (root, pile) = (self.root.clone(), self.pile.clone());
+        let panel = cx.new(|cx| QuickOpen::new(root, pile, recent, window, cx));
+        let sub = cx.subscribe_in(
+            &panel,
+            window,
+            |this, _, event: &QuickOpenEvent, window, cx| {
+                this.quick_open = None;
+                match event {
+                    QuickOpenEvent::Open {
+                        path,
+                        new_window: false,
+                    } => this.open_here(path.clone(), window, cx),
+                    QuickOpenEvent::Open {
+                        path,
+                        new_window: true,
+                    } => {
+                        let (root, path) = (this.root.clone(), path.clone());
+                        this.back_to_page(window, cx);
+                        cx.defer(move |cx| {
+                            windows::open_window(root, Some(Shown::File(path)), cx);
+                        });
+                    }
+                    QuickOpenEvent::Dismiss => this.back_to_page(window, cx),
+                }
+                cx.notify();
+            },
+        );
+        self._overlays.push(sub);
+        panel.read(cx).focus_handle(cx).focus(window, cx);
+        self.quick_open = Some(panel);
+        cx.notify();
+    }
+
+    /// The quick open panel, while it's shown.
+    pub fn quick_open_panel(&self) -> Option<&Entity<QuickOpen>> {
+        self.quick_open.as_ref()
+    }
+
+    /// Opens a file chosen inside this window (quick open, sidebar); in the main window, a day
+    /// page opens as that day.
+    fn open_here(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = match self.pile.day_of(&path) {
+            Some(date) if self.is_main() => Shown::Day(date),
+            _ => Shown::File(path),
+        };
+        self.show(shown, window, cx);
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
@@ -378,6 +770,7 @@ impl Pad {
         );
         self.sent += 1;
         self.unsynced = true;
+        self.update_sidebar(cx);
     }
 
     fn request_save(&mut self, cx: &mut Context<Self>) {
@@ -532,7 +925,7 @@ impl Pad {
                     window.start_window_move();
                 }
             })
-            .child(div().id("title").child(day_title(self.date)))
+            .child(div().id("title").child(self.title()))
             .child(
                 div()
                     .absolute()
@@ -551,12 +944,12 @@ impl Pad {
 
     /// What a question asked now would be about: this page, the selection, the text on screen.
     fn about(&self, cx: &App) -> About {
-        let path = self.pile.day_page(self.date);
-        let page = path
-            .strip_prefix(self.pile.root())
-            .unwrap_or(&path)
-            .display()
-            .to_string();
+        let page = self.path().map_or(String::new(), |path| {
+            path.strip_prefix(self.pile.root())
+                .unwrap_or(&path)
+                .display()
+                .to_string()
+        });
         let editor = self.editor.read(cx);
         let quote = editor.selected_text().to_string();
         About {
@@ -592,8 +985,16 @@ impl Pad {
         cx.notify();
     }
 
+    /// Focus back on the document; without one (a folder window, a card), on the sidebar or the
+    /// window itself, so the window's keys keep working.
     fn back_to_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.update(cx, |e, cx| e.focus(window, cx));
+        if self.shown.is_some() && self.card.is_none() {
+            self.editor.update(cx, |e, cx| e.focus(window, cx));
+        } else if let Some(sidebar) = self.sidebar() {
+            sidebar.read(cx).focus_handle(cx).focus(window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -645,6 +1046,77 @@ fn day_title(date: Date) -> String {
     date.strftime("%A, %-d %B").to_string()
 }
 
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+fn is_markdown(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "md" | "markdown" | "mdown" | "mkd" | "mdx"
+        )
+    })
+}
+
+fn opened_notice(opened: Opened, path: &Path) -> Option<SharedString> {
+    match opened {
+        Opened::Normal => None,
+        Opened::Recovered => Some("Recovered writing that hadn't been saved yet.".into()),
+        Opened::Conflict { unsaved_seq } => Some(
+            format!(
+                "This page changed outside pile while you had unsaved writing. \
+                 Your version is kept: pile history {} --seq {unsaved_seq}",
+                path.display()
+            )
+            .into(),
+        ),
+    }
+}
+
+fn human_size(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1_048_576 => format!("{:.1} MB", b as f64 / 1_048_576.0),
+        b if b >= 1024 => format!("{:.0} KB", b as f64 / 1024.0),
+        b => format!("{b} bytes"),
+    }
+}
+
+/// A file that isn't text: its name, size, and a way to open it elsewhere.
+fn render_card(card: &Card, style: &Style, cx: &mut Context<Pad>) -> impl IntoElement {
+    let p = style.palette;
+    let path = card.path.clone();
+    div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_2()
+        .pt(style.space.top * 4.)
+        .child(file_name(&card.path))
+        .child(
+            div()
+                .text_size(style.type_.small_size)
+                .text_color(p.muted)
+                .child(format!(
+                    "{} · not text pile can edit",
+                    human_size(card.size)
+                )),
+        )
+        .child(
+            div()
+                .id("open-elsewhere")
+                .text_size(style.type_.small_size)
+                .text_color(p.accent)
+                .cursor_pointer()
+                .child("Open in default app")
+                .on_click(cx.listener(move |_, _, _, cx| cx.open_with_system(&path))),
+        )
+}
+
 impl Render for Pad {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let style = Style::get(cx).clone();
@@ -660,6 +1132,7 @@ impl Render for Pad {
         });
         div()
             .id("pad")
+            .track_focus(&self.focus)
             .relative()
             .size_full()
             .flex()
@@ -698,6 +1171,26 @@ impl Render for Pad {
             .on_action(cx.listener(|this, _: &StopAnswer, _, cx| {
                 this.ask.update(cx, |ask, cx| ask.stop(cx))
             }))
+            .on_action(
+                cx.listener(|this, _: &QuickOpenFile, window, cx| this.quick_open(window, cx)),
+            )
+            .on_action(cx.listener(|_, _: &OpenFile, _, cx| cx.defer(windows::prompt_open)))
+            .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()))
+            .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
+            .on_action(cx.listener(|this, _: &GoForward, window, cx| this.go_forward(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &PreviousDay, window, cx| this.step_day(false, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &NextDay, window, cx| this.step_day(true, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ShowFiles, window, cx| {
+                this.open_sidebar(View::Files, true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowOutline, window, cx| {
+                this.open_sidebar(View::Outline, true, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &CopyAnswer, _, cx| {
                 if let Some(answer) = this.ask.read(cx).last_answer() {
                     cx.write_to_clipboard(ClipboardItem::new_string(answer.to_owned()));
@@ -710,32 +1203,57 @@ impl Render for Pad {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .child(
-                        div()
-                            .id("page")
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .flex()
-                            .justify_center()
-                            .px(style.space.side)
-                            .pt(style.space.top)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.editor.update(cx, |e, cx| e.focus(window, cx))
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .w(style.space.column)
-                                    .max_w_full()
-                                    .h_full()
-                                    .child(Editor::new(&self.editor)),
-                            ),
-                    )
+                    .children(self.sidebar().cloned())
+                    .children(self.card.as_ref().map(|card| render_card(card, &style, cx)))
+                    .when(self.card.is_none() && self.shown.is_none(), |row| {
+                        row.child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .justify_center()
+                                .pt(style.space.top)
+                                .text_color(p.muted)
+                                .child("⌘P to open a file here"),
+                        )
+                    })
+                    .when(self.card.is_none() && self.shown.is_some(), |row| {
+                        row.child(
+                            div()
+                                .id("page")
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .flex()
+                                .justify_center()
+                                .px(style.space.side)
+                                .pt(style.space.top)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.editor.update(cx, |e, cx| e.focus(window, cx))
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .w(style.space.column)
+                                        .max_w_full()
+                                        .h_full()
+                                        .child(Editor::new(&self.editor)),
+                                ),
+                        )
+                    })
                     .when(self.panel_open, |row| row.child(self.ask.clone())),
             )
+            .children(self.quick_open.clone().map(|panel| {
+                div()
+                    .absolute()
+                    .top(style.space.titlebar)
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(panel)
+            }))
             .children(self.paint_probe.borrow().is_armed().then(|| {
                 // Painted after the page, so its paint time is when the frame with the change
                 // was drawn and handed to the GPU.

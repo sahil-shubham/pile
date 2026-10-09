@@ -1,14 +1,16 @@
-//! The pile app: one window showing today's pile.
+//! The pile app: today's pile in the main window, any other file or folder in a window of its own.
 
 pub mod ask;
 pub mod history;
 pub mod markdown;
 pub mod pad;
-pub mod quick_open;
-pub mod sidebar;
 pub mod perf;
+pub mod quick_open;
+pub mod routes;
 pub mod settings;
+pub mod sidebar;
 pub mod style;
+pub mod windows;
 
 use gpui_kit::{
     App, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions, actions, px,
@@ -42,6 +44,23 @@ actions!(
         BackToPage,
         /// ⌘⇧C: copy the last answer as markdown.
         CopyAnswer,
+        /// ⌘P: quick open in this window's folder.
+        QuickOpenFile,
+        /// ⌘O: the system's open panel.
+        OpenFile,
+        /// ⌘W.
+        CloseWindow,
+        /// ⌘[ / ⌘]: back and forward through what this window showed.
+        GoBack,
+        GoForward,
+        /// ⌥⌘[ / ⌥⌘]: the previous or next day that has a page.
+        PreviousDay,
+        NextDay,
+        /// ⌘⇧L: show or hide the sidebar.
+        ToggleSidebar,
+        /// ⌃⌘1 / ⌃⌘2: the sidebar's files or outline.
+        ShowFiles,
+        ShowOutline,
     ]
 );
 
@@ -70,6 +89,20 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-.", StopAnswer, None),
         KeyBinding::new("cmd-.", StopAnswer, Some(EDITOR)),
         KeyBinding::new("cmd-enter", SendQuestion, Some(ASK_INPUT)),
+        KeyBinding::new("cmd-o", OpenFile, None),
+        KeyBinding::new("cmd-w", CloseWindow, None),
+        KeyBinding::new("cmd-shift-l", ToggleSidebar, None),
+        KeyBinding::new("ctrl-cmd-1", ShowFiles, None),
+        KeyBinding::new("ctrl-cmd-2", ShowOutline, None),
+        KeyBinding::new("alt-cmd-[", PreviousDay, None),
+        KeyBinding::new("alt-cmd-]", NextDay, None),
+        // Also in the editor, so these win over anything gpui-base binds to the same keys there.
+        KeyBinding::new("cmd-p", QuickOpenFile, None),
+        KeyBinding::new("cmd-p", QuickOpenFile, Some(EDITOR)),
+        KeyBinding::new("cmd-[", GoBack, None),
+        KeyBinding::new("cmd-[", GoBack, Some(EDITOR)),
+        KeyBinding::new("cmd-]", GoForward, None),
+        KeyBinding::new("cmd-]", GoForward, Some(EDITOR)),
         KeyBinding::new("escape", BackToPage, Some(ASK_INPUT)),
     ]);
     quick_open::init(cx);

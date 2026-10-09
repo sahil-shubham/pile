@@ -81,8 +81,8 @@ The format, durability, recovery rules and reader are specified in **`PLAN-v0-ed
 Typora: one document per view, a sidebar you toggle for files and the outline, quick open, and files outside the
 current folder opening in their own window (`research/notes-corpus.md` §B 3.8). pile, the same.
 
-**Built today:** one window showing today's page, its own title bar, ⌘T and ⌘Q. Everything else in this section is
-*(Planned)*, part of Open any file.
+*(Built, 2026-10-09, except where marked.)* Window routing is `crates/pile/src/windows.rs`; a window's view is
+`pad.rs`; flows are tested in `crates/pile/tests/open.rs`.
 
 - **The main window is your pile.** It shows one document. The sidebar is hidden by default; ⌘⇧L toggles it.
 - **Sidebar**: two views, switched with ⌃⌘1 / ⌃⌘2 (Typora's keys):
@@ -93,14 +93,18 @@ current folder opening in their own window (`research/notes-corpus.md` §B 3.8).
   On a new day, that's an empty page. *(Built; keeping the caret in the upper third is planned.)*
 - **Inside the main window**:
   - ⌘P, the sidebar or a Finder open of a file under `~/Pile` shows that file in place.
-  - ⌘[ / ⌘] go back and forward through what you've viewed, like a browser; each document keeps its caret and
-    scroll.
-  - ⌘T returns to today *(Built)*. ⌥⌘[ / ⌥⌘] step to the previous/next day that has a page.
-- **Files outside `~/Pile`** (Finder, `pile path`, drag onto the Dock icon) open in **a new window rooted at the
-  file's folder**: its sidebar shows that folder, and ⌘P searches it. A file that's already open gets its window
-  focused instead of a duplicate.
-- Every window remembers its frame, sidebar state and last document. Closing the main window doesn't quit; ⌘Q
-  does.
+  - ⌘[ / ⌘] go back and forward through what you've viewed, like a browser; each document keeps its caret (the
+    view scrolls to it).
+  - ⌘T returns to today (from any window). ⌥⌘[ / ⌥⌘] step to the previous/next day that has a page.
+- **Files outside `~/Pile`** (Finder, `pile path`, drag onto the Dock icon) open in the window whose folder holds
+  them (the closest one), or in **a new window rooted at the file's folder**; ⌘P and the sidebar search that
+  folder. A file that's already open gets its window focused instead of a duplicate.
+- **Folders** open as a window rooted at the folder, with the sidebar showing it and "⌘P to open a file here".
+- **What a document is:** a page pile created (a ULID `id` and `created` in its frontmatter: day pages) shows its
+  body, and pile stamps `updated`. Every other file, including Dendron notes and skills with their own
+  frontmatter, is edited whole and pile adds nothing to it. Markdown files are styled; other text is plain.
+- Every window remembers its frame, sidebar state and last document, per folder (`.pile/windows.json`). Closing
+  the main window doesn't quit; ⌘Q does, and the Dock icon brings it back on today.
 - **No system title bar.** pile draws its own *(Built)*:
   - 40 px tall and the page's colour, with the window buttons inset at (16, 14).
   - The day ("Friday, 9 October", or the file name) in the centre, in the small muted size.
@@ -213,6 +217,9 @@ hidden.)*
 
 ## 6. ⌘P: quick open
 
+*(Built: `crates/pile/src/quick_open.rs`. Matching is `nucleo-matcher` on the path and, for day pages, the label;
+"recent" is this window's back/forward list.)*
+
 - A small panel over the document: one input, a list below. Fuzzy match (`nucleo-matcher`) on path and first line;
   recent files rank higher.
 - It lists every file under the window's root (`~/Pile` for the main window). Day pages read as
@@ -222,12 +229,17 @@ hidden.)*
 
 ## 7. Opening any file: the routes
 
+*(Built except where marked. `pile path` hands off through Launch Services with a `pile://open?path=…&line=…` URL
+instead of the socket first planned: the system already delivers to the running app or starts it, and there's
+nothing to listen on. Pile is an "Alternate" handler for markdown, text and folders, so it shows in Open With
+without taking over; make it the default from Finder's Get Info.)*
+
 | Route | Result |
 |---|---|
 | Finder double-click (pile set as default for `.md`, `.markdown`, `.txt`) or "Open With → pile" | §3 rules (inside `~/Pile` → main window; outside → its own window) |
 | Drag a file onto the Dock icon or a window | Same |
 | `pile path[:line]` in a terminal | Same; caret at `line`. If pile is running, the path is handed over a local socket (`~/Pile/.pile/pile.sock`, 0600) and the command exits immediately |
-| ⌘O | System open dialog, starting in the window's root |
+| ⌘O | System open dialog (GPUI can't start it in a given folder, so macOS shows the last one used) |
 | ⌘P / sidebar | Within the window's root |
 | Binary or non-UTF-8 file | A quiet card with the file's name, size and "Open in default app". Never garbled text |
 | Large file (> 10 MB) | Opens read-only with highlighting off, and says so |
@@ -240,21 +252,21 @@ hidden.)*
 | Enter | Newline; continues or ends a list, task or quote (§4.2) | Built |
 | Tab / ⇧Tab | Nest / un-nest list item (editor's indent elsewhere) | Built |
 | ⌘Q | Quit | Built |
-| ⌥⌘[ / ⌥⌘] | Previous / next day with a page | Planned |
-| ⌘[ / ⌘] | Back / forward | Planned |
-| ⌘P | Quick open | Planned |
-| ⌘O | Open dialog | Planned |
-| ⌘⇧L | Toggle sidebar | Planned |
-| ⌃⌘1 / ⌃⌘2 | Sidebar: Files / Outline | Planned |
+| ⌥⌘[ / ⌥⌘] | Previous / next day with a page | Built |
+| ⌘[ / ⌘] | Back / forward | Built |
+| ⌘P | Quick open | Built |
+| ⌘O | Open dialog | Built |
+| ⌘⇧L | Toggle sidebar | Built |
+| ⌃⌘1 / ⌃⌘2 | Sidebar: Files / Outline | Built |
 | ⌘/ | Styled ↔ raw | Planned |
 | F8 / F9 | Focus / typewriter | Planned |
 | ⌘F / ⌥⌘F | Find / replace | Planned |
 | ⌘= / ⌘- / ⌘0 | Text size / reset | Planned |
-| ⌘W | Close window | Planned |
-| ⌘L / ⌥⌘L | Ask about selection or page (new thread) / add selection to current thread (`PLAN-v0-ask.md`) | Planned |
-| ⌘J | Show/hide thread panel; move focus page ↔ panel | Planned |
-| ⌘↩ / ⌘. / Esc | Send / stop / back to page (in the Ask composer only) | Planned |
-| ⌘⇧C | Copy last answer as markdown | Planned |
+| ⌘W | Close window | Built |
+| ⌘L / ⌥⌘L | Ask about selection or page (new thread) / add selection to current thread (`PLAN-v0-ask.md`) | Built |
+| ⌘J | Show/hide thread panel; move focus page ↔ panel | Built |
+| ⌘↩ / ⌘. / Esc | Send / stop / back to page (in the Ask composer only) | Built |
+| ⌘⇧C | Copy last answer as markdown | Built |
 
 There is no save key and there are no formatting keys (§4.2, §5). Undo, redo, copy, paste and selection keys are
 the editor's. Defaults live in the app's key bindings (`crates/pile/src/lib.rs`). Rebinding is not in v0.
@@ -264,12 +276,13 @@ the editor's. Defaults live in the app's key bindings (`crates/pile/src/lib.rs`)
 All measured on the release build on your Mac, not argued. Where each stands is from `SPIKES.md` (2026-10-09);
 nothing here is a measurement of its own.
 
-1. **Launch to caret** in today's page: ≤ 150 ms warm, ≤ 400 ms cold. *Not met:* launch to typing is ~180–200 ms
-   p50 (3 focused runs); the 20-run baseline and the launch fixes in `SPIKES.md` are pending.
-2. **Keystroke to pixels**: < 16 ms p99 while typing in a 25 KB page with styling on. *Not yet shown:* the
-   focused window measures p99 ~17 ms to painted at 60 Hz; headless CPU work on a 25 KB page is p99 2.2 ms.
+1. **Launch to caret** in today's page: ≤ 150 ms warm, ≤ 400 ms cold. *Not met:* opening `pile.app` to typing is
+   224 ms p50 (181 ms from exec), 20 launches; where it goes and what's next is in `SPIKES.md`.
+2. **Keystroke to pixels**: < 16 ms p99 while typing in a 25 KB page with styling on. *Not met as written:* p99
+   17.9 ms to painted at 60 Hz, where a frame waits up to 16.7 ms for the display's tick; headless CPU work on a
+   25 KB page is p99 4.5 ms.
 3. **Idle**: 0 % CPU with a window open and nothing happening; footprint measured and recorded in `SPIKES.md`.
-   *Close:* 0.3 % CPU with the steady caret, ~36 MB footprint.
+   *Close:* 0.5 % CPU (p50 of 20), 41.6 MB footprint.
 
    **Measured from day one, two ways** *(Built)*:
    - `scripts/bench.sh [--launch [N]]` runs the benches and fails when one crosses a tripwire in
@@ -293,7 +306,8 @@ nothing here is a measurement of its own.
    *Pending* (needs Open any file).
 6. **IME and emoji**: Japanese input, emoji picker and dictation behave as in TextEdit. *Pending* (`SPIKES.md`
    S1).
-7. **Open-with**: Finder, Dock drag and `pile path` all land in the running app within 100 ms. *Pending.*
+7. **Open-with**: Finder, Dock drag and `pile path` all land in the running app within 100 ms. *Routes work*
+   (Finder's open and `pile path:line` tried against the installed app, one instance); the 100 ms isn't measured.
 8. **The week test**: you write in pile daily for a week, and ask it things, and the friction list is empty or
    every item on it is fixed. *Pending.*
 9. **Ask**: the acceptance list in `PLAN-v0-ask.md` §6. *Pending.*
@@ -305,11 +319,11 @@ nothing here is a measurement of its own.
 |---|---|---|---|
 | **M0 skeleton + spikes** | Workspace (`pile-core` without GPUI, `pile` app; `pile-agent` for Ask), `bench/` + `scripts/bench.sh` + in-app perf log | S1–S4 answered in `docs/SPIKES.md` | Skeleton and perf built; S1 mostly answered; S2–S4 not started |
 | — S1 editor for prose | Base `Editor`: soft wrap with a proportional font, the styling layer at keystroke speed, programmatic fold of frontmatter, `fade_out` for focus mode, IME, 25 KB page | All pass, or the gap and its fix are named | Wrap, styling speed, undo, steady caret answered; IME/emoji, `fade_out`, fold open |
-| — S2 open routes | Finder/Dock/`pile path` into a running instance; document types in Info.plist | All three routes work | Not started |
+| — S2 open routes | Finder/Dock/`pile path` into a running instance; document types in Info.plist | All three routes work | Answered: Launch Services delivers `file://` and `pile://` URLs to the running app or starts it |
 | — S3 http | SSE streaming + cancel from a small owned runtime (reqwest) vs `gpui-pre-reqwest-client`; binary size delta | Stream to the UI, cancel within one chunk | Answered without a runtime: blocking `ureq` with macOS TLS on the conversation's own thread; cancel is checked per streamed line and the panel stops at once (`PLAN-v0-ask.md` §3) |
 | — S4 sandbox + MCP | `sandbox-exec -p … -D …` on this Mac: deny-default, write root, `(remote ip "localhost:PORT")`, tagged denials seen via `log stream`; `rmcp` client binary-size/startup cost | Every rule behaves as `PLAN-v0-agent-platform.md` §5 assumes | Not started |
 | **M1 Write** | §1, §2, §4, §5 for day pages; main window; today/day keys; the edit log and `pile history` reader (`PLAN-v0-edit-log.md`), built and tested before the editor writes its first byte | Acceptance 1–6 on day pages; edit-log tests | Mostly built: day pages, log, writer thread, title bar, styling, writing aids. Open: §4 planned items, day keys, acceptance 1, 2, 4, 6 |
-| **M2 Open any file** | §3 windows, §6 ⌘P, §7 routes, sidebar, back/forward | Acceptance 5 and 7 on your real folders | Not started |
+| **M2 Open any file** | §3 windows, §6 ⌘P, §7 routes, sidebar, back/forward | Acceptance 5 and 7 on your real folders | Built (2026-10-09); waiting on use with your folders |
 | **M3 Ask** | `PLAN-v0-ask.md`: read-only loop behind `ThreadBackend`, built-in tools, endpoints + onboarding, thread panel, thread files | Ask acceptance 1–6 | First slice built (`PLAN-v0-ask.md` §8); acceptance 1, 2 and 6 not yet measured |
 | **M4 Skills, MCP, sandbox** | `PLAN-v0-agent-platform.md` §3–5: skill loader, `rmcp` host + import, Seatbelt profiles + proxy + denial cards, MCP approval card | Platform acceptance 1–7 | Not started |
 | **M5 polish** | Use it daily; fix everything on the friction list; tune type, colour and spacing | Acceptance 8 | Not started |

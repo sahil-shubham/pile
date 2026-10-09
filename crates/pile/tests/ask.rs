@@ -22,13 +22,8 @@ struct App<'a> {
 fn launch<'a>(cx: &'a mut TestAppContext, pile: &PileDir) -> App<'a> {
     cx.update(pile::init);
     let pile = pile.clone();
-    let (window, pad) = cx.update(|cx| {
-        let options = pile::window_options(true, cx);
-        gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| Pad::new(pile, window, cx))
-        })
-        .expect("open window")
-    });
+    let main = cx.update(|cx| pile::windows::open_main(pile, cx));
+    let (window, pad) = (main.window, main.pad);
     cx.run_until_parked();
     App { cx, window, pad }
 }

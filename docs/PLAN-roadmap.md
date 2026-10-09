@@ -14,7 +14,8 @@ what's built and the decisions made while building it.
 | **Built** | Vendored, patched gpui-kit and gpui-base (precompiled shaders, steady caret) | `vendor/README.md` |
 | **In progress** | The rest of Write: launch-time work (`SPIKES.md`, "What can be done"), the 20-run launch baseline, IME/emoji check; not yet: frontmatter quiet line, ⌘/ raw view, focus/typewriter modes, find, text size, bundled fonts, `syntect`, external-change watching while open | `PLAN-v0-core-flows.md` §4, §9 |
 | **Built (first slice)** | Ask: ⌘L/⌥⌘L/⌘J/⌘↩/⌘./Esc/⌘⇧C, the thread panel with streamed markdown, read-only tools plus `note_feedback`, OpenRouter (ZDR-pinned) or any OpenAI-compatible endpoint, key in the keychain, threads in `.pile/threads/`. Not yet: OAuth login, model picker, thread list, MCP; full list in `PLAN-v0-ask.md` §8 | `crates/pile-agent`, `crates/pile/src/ask.rs` |
-| **Not started** | Open any file (⌘P, sidebar, windows per folder, open routes, back/forward); skills, MCP, sandbox | `PLAN-v0-core-flows.md` §3, §6–7; `PLAN-v0-agent-platform.md` |
+| **Built** | Open any file: Finder / Dock / `pile path[:line]` / ⌘O, a window per folder, ⌘P, the sidebar (files, outline), back/forward, day stepping, cards for files that aren't text; `pile.app` bundle (`scripts/bundle.sh`) | `crates/pile/src/windows.rs`, `routes.rs`, `quick_open.rs`, `sidebar.rs`; `PLAN-v0-core-flows.md` §3, §6–7 |
+| **Not started** | Skills, MCP, sandbox | `PLAN-v0-agent-platform.md` |
 
 ## The product in two sentences
 
@@ -80,7 +81,7 @@ Specs:
 | Code highlighting | `syntect` (3.9M downloads/month; bat, delta, Zola). *Planned*: fences are styled as one block today | One crate for fences and code files, no per-language grammar crates |
 | Day pages | **Today's pile**: one continuous, endless page per day (`~/Pile/days/YYYY-MM-DD.md`), day starts at local midnight, no ⌘N; Dendron-style `id`/`created`/`updated` frontmatter | Time metadata without timestamps in your text (core-flows §2) |
 | Edit log | Write-ahead, append-only JSON lines with checksums, op-based with snapshots: rebuild any document at any moment, recover a crash to within 100 ms | History can't be backfilled (`PLAN-v0-edit-log.md`) |
-| Window model | **Typora**: a window shows one document and has a hidden sidebar (files + outline); files outside `~/Pile` open in a window rooted at their folder. *Planned* (Open any file); today there is one window on today's page | You pointed at Typora (`research/notes-corpus.md` §B 3.8) |
+| Window model | **Typora**: a window shows one document and has a hidden sidebar (files + outline); files outside `~/Pile` open in a window rooted at their folder. *Built* | You pointed at Typora (`research/notes-corpus.md` §B 3.8) |
 | Saving | Autosave everything; atomic; lossless. **A writer thread per open page** owns the file and the log and runs update/save/sync/close in order; the UI decides *when* (100 ms batches, save 300 ms after typing pauses, log sync every 2 s, on blur) and reads results on its tick. Only quit and day change wait for it | There is no save, and typing never waits on the disk (`PLAN-v0-core-flows.md` §5) |
 | Vendored GPUI | `gpui-kit` and `gpui-base` 0.7.1 copied into `vendor/` with small patches: precompiled Metal shaders; a caret that can stop blinking and change width (`vendor/README.md`) | Runtime shader compilation cost first-launch time and memory; the stock caret blinked, repainting while idle (`SPIKES.md`) |
 | Build toolchain | Full Xcode with the Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`) | Needed to precompile the shaders |

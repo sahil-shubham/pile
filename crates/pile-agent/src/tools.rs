@@ -140,7 +140,8 @@ impl Tools {
         result.unwrap_or_else(|e| format!("error: {e}"))
     }
 
-    /// A path inside the pile that may be read.
+    /// A path that may be read: inside the pile (and not denied), or the file the thread was
+    /// started from wherever it is.
     fn resolve(&self, path: &str) -> Result<PathBuf, String> {
         let joined = if Path::new(path).is_absolute() {
             PathBuf::from(path)
@@ -150,6 +151,9 @@ impl Tools {
         let real = joined
             .canonicalize()
             .map_err(|_| format!("{path} doesn't exist"))?;
+        if self.open.iter().any(|(p, _)| *p == real) {
+            return Ok(real);
+        }
         let inside = real
             .strip_prefix(&self.root)
             .map_err(|_| format!("{path} is outside the pile"))?;
@@ -520,6 +524,25 @@ mod tests {
             tools
                 .call("search", r#"{"query":"not saved"}"#)
                 .starts_with("days/2026-10-09.md:1:")
+        );
+    }
+
+    #[test]
+    fn a_thread_about_a_file_outside_the_pile_can_read_that_file_only() {
+        let dir = pile();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let readme = elsewhere.path().join("README.md");
+        fs::write(&readme, "on disk").unwrap();
+        fs::write(elsewhere.path().join("secret.md"), "no").unwrap();
+        let tools = Tools::new(dir.path()).with_open(&readme, "on screen".into());
+        let path = readme.canonicalize().unwrap();
+        let args = |p: &Path| json!({"path": p}).to_string();
+        assert_eq!(tools.call("read_file", &args(&path)), "1\ton screen\n");
+        let sibling = path.with_file_name("secret.md");
+        assert!(
+            tools
+                .call("read_file", &args(&sibling))
+                .ends_with("outside the pile")
         );
     }
 

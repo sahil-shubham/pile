@@ -4,7 +4,8 @@
 //! cargo run -p pile --example snapshot -- out.png [text to type]
 //!
 //! Uses a throwaway pile folder unless PILE_DIR is set. `PILE_SNAPSHOT_ASK="question"` also asks
-//! that question (⌘L, type, ⌘↩) of a fake model and shows the thread panel.
+//! that question (⌘L, type, ⌘↩) of a fake model and shows the thread panel. `PILE_SNAPSHOT_KEYS="cmd-p
+//! g u i"` presses keys (space-separated, gpui syntax) before the screenshot.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -74,7 +75,7 @@ fn main() {
             }));
             options.show = false;
             gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| Pad::new(pile.clone(), window, cx))
+                cx.new(|cx| Pad::today(pile.clone(), window, cx))
             })
         })
         .unwrap();
@@ -109,6 +110,20 @@ fn main() {
         let ask = cx.update(|cx| pad.read(cx).ask().clone());
         cx.update(|cx| ask.read(cx).settle());
         for _ in 0..4 {
+            cx.advance_clock(std::time::Duration::from_millis(50));
+            cx.run_until_parked();
+        }
+    }
+    for key in std::env::var("PILE_SNAPSHOT_KEYS")
+        .unwrap_or_default()
+        .split_whitespace()
+    {
+        let keystroke = gpui_kit::Keystroke::parse(key).expect("a keystroke like cmd-p or a");
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_keystroke(keystroke, cx);
+        })
+        .unwrap();
+        for _ in 0..3 {
             cx.advance_clock(std::time::Duration::from_millis(50));
             cx.run_until_parked();
         }

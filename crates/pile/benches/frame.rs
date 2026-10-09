@@ -77,7 +77,7 @@ fn main() {
             }));
             options.show = false;
             gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| Pad::new(pile.clone(), window, cx))
+                cx.new(|cx| Pad::today(pile.clone(), window, cx))
             })
         })
         .unwrap();

@@ -1,7 +1,7 @@
 use std::time::SystemTime;
 
-use gpui_kit::AppContext as _;
-use pile::pad::Pad;
+use futures::StreamExt;
+use pile::{routes, windows};
 use pile_core::PileDir;
 use pile_core::perf::mark;
 
@@ -21,6 +21,17 @@ fn main() {
             std::process::exit(code);
         }
         _ => {}
+    }
+    // `pile path[:line]`: hand it to the running pile (or start it) and exit.
+    let request = args
+        .first()
+        .filter(|a| !a.starts_with('-'))
+        .map(|arg| routes::parse_arg(arg, &std::env::current_dir().unwrap_or_default()));
+    if let Some(request) = &request
+        && !pile::perf::bench_mode()
+        && routes::hand_off(request)
+    {
+        return;
     }
 
     if pile::perf::bench_mode() && std::env::var_os("PILE_DIR").is_none() {
@@ -51,6 +62,17 @@ fn main() {
     mark("main");
     let app = gpui_kit::application();
     mark("platform");
+    // Finder, the Dock and `pile path` deliver files as URLs, possibly before the app has finished
+    // launching; they wait in this channel.
+    let (urls, mut incoming) = futures::channel::mpsc::unbounded::<Vec<String>>();
+    app.on_open_urls(move |list| {
+        let _ = urls.unbounded_send(list);
+    });
+    app.on_reopen(|cx| {
+        if windows::pads(cx).is_empty() {
+            windows::show_today(cx);
+        }
+    });
     app.run(move |cx| {
         mark("launched");
         pile::init(cx);
@@ -58,20 +80,27 @@ fn main() {
         // Ask to come forward now, so becoming key overlaps building the window.
         cx.activate(true);
         // Measured launches (PILE_BENCH) behave exactly like real ones: focused, in front.
-        let options = pile::window_options(true, cx);
         let private = pile_dir.private();
-        let (window, pad) = gpui_kit::open_window(options, cx, |window, cx| {
-            mark("window");
-            cx.new(|cx| Pad::new(pile_dir, window, cx))
-        })
-        .expect("failed to open the pile window");
+        let main = windows::open_main(pile_dir, cx);
         mark("first_draw");
-        window
-            .update(cx, |_, window, _| {
-                pile::perf::start(&private, main_at, window, pad);
-                // Nothing needs the menu bar before the page is on screen.
-                window.on_next_frame(|_, cx| pile::set_menus(cx));
-            })
-            .expect("window is open");
+        let pad = main.pad.clone();
+        main.update(cx, |_, window, _| {
+            pile::perf::start(&private, main_at, window, pad);
+            // Nothing needs the menu bar before the page is on screen.
+            window.on_next_frame(|_, cx| pile::set_menus(cx));
+        });
+        if let Some(request) = request {
+            windows::open(&request.path, request.line, cx);
+        }
+        cx.spawn(async move |cx| {
+            while let Some(list) = incoming.next().await {
+                cx.update(|cx| {
+                    for request in list.iter().filter_map(|url| routes::parse_url(url)) {
+                        windows::open(&request.path, request.line, cx);
+                    }
+                });
+            }
+        })
+        .detach();
     });
 }

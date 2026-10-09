@@ -1,6 +1,531 @@
-//! The sidebar: files and outline. (Being written.)
+//! The sidebar: the window's folder as a tree (Files) and the current document's headings
+//! (Outline). Driven from the keyboard: ↑↓ move, → opens a folder, ← closes it or goes to the
+//! parent, ↩ opens or jumps, Esc hands focus back. Folders are listed when first opened and again
+//! whenever the current document changes, so new pages show up.
 
-use gpui_kit::App;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    App, Context, EventEmitter, FocusHandle, Focusable, FontWeight, IntoElement, KeyBinding,
+    MouseButton, Render, ScrollHandle, SharedString, Window, actions, div, px,
+};
+use pile_core::PileDir;
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+use crate::style::Style;
+
+/// The sidebar's key context.
+pub const CONTEXT: &str = "Sidebar";
+
+actions!(
+    sidebar,
+    [
+        /// ↑: the row above.
+        SelectPrev,
+        /// ↓: the row below.
+        SelectNext,
+        /// →: open the folder, or step into it if it's open.
+        Expand,
+        /// ←: close the folder, or step out to the parent.
+        Collapse,
+        /// ↩: open the file, open or close the folder, or jump to the heading.
+        Confirm,
+        /// Esc: back to the page.
+        Dismiss,
+    ]
+);
 
 /// Registers the sidebar's key bindings. Called from `crate::init`, after pile's own bindings.
-pub fn init(_cx: &mut App) {}
+pub fn init(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("up", SelectPrev, Some(CONTEXT)),
+        KeyBinding::new("down", SelectNext, Some(CONTEXT)),
+        KeyBinding::new("right", Expand, Some(CONTEXT)),
+        KeyBinding::new("left", Collapse, Some(CONTEXT)),
+        KeyBinding::new("enter", Confirm, Some(CONTEXT)),
+        KeyBinding::new("escape", Dismiss, Some(CONTEXT)),
+    ]);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    Files,
+    Outline,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SidebarEvent {
+    /// Open this file (absolute path).
+    Open(PathBuf),
+    /// Move to this byte offset in the text given to `set_current`.
+    Jump(usize),
+    /// Escape: give focus back to the page.
+    Dismiss,
+}
+
+/// One entry of a listed folder.
+#[derive(Clone, Debug)]
+struct Item {
+    /// Absolute.
+    path: PathBuf,
+    name: SharedString,
+    is_dir: bool,
+}
+
+/// A visible row of the Files tree.
+#[derive(Clone, Debug)]
+struct FileRow {
+    item: Item,
+    depth: usize,
+}
+
+#[derive(Clone, Debug)]
+struct Heading {
+    level: usize,
+    text: SharedString,
+    /// Byte offset of the heading's first line.
+    offset: usize,
+}
+
+pub struct Sidebar {
+    root: PathBuf,
+    pile: PileDir,
+    view: View,
+    /// Folder listings, by absolute folder path; filled when a folder is first opened.
+    listed: HashMap<PathBuf, Vec<Item>>,
+    expanded: HashSet<PathBuf>,
+    /// The tree as shown: `root`'s entries and every open folder's, depth first.
+    files: Vec<FileRow>,
+    file_sel: usize,
+    current: Option<PathBuf>,
+    headings: Vec<Heading>,
+    outline_sel: usize,
+    focus: FocusHandle,
+    files_scroll: ScrollHandle,
+    outline_scroll: ScrollHandle,
+}
+
+impl Sidebar {
+    /// `root`: the window's folder (absolute). `pile`: to recognise the pile's `days/` folder.
+    pub fn new(root: PathBuf, pile: PileDir, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut this = Self {
+            root,
+            pile,
+            view: View::Files,
+            listed: HashMap::new(),
+            expanded: HashSet::new(),
+            files: Vec::new(),
+            file_sel: 0,
+            current: None,
+            headings: Vec::new(),
+            outline_sel: 0,
+            focus: cx.focus_handle(),
+            files_scroll: ScrollHandle::new(),
+            outline_scroll: ScrollHandle::new(),
+        };
+        let root = this.root.clone();
+        this.list(&root);
+        this.rebuild();
+        this
+    }
+
+    pub fn view(&self) -> View {
+        self.view
+    }
+
+    pub fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
+        self.view = view;
+        self.reveal_selected();
+        cx.notify();
+    }
+
+    /// The document now shown in the window (absolute path, or None) and its editor text
+    /// (markdown) for the outline. Highlights it in Files and expands its ancestor folders so
+    /// it's visible.
+    pub fn set_current(&mut self, path: Option<PathBuf>, text: &str, cx: &mut Context<Self>) {
+        // Listings may be stale (a new day page, a file saved elsewhere): list again what's shown.
+        let shown: Vec<PathBuf> = std::iter::once(self.root.clone())
+            .chain(self.expanded.iter().cloned())
+            .collect();
+        for dir in shown {
+            self.list(&dir);
+        }
+        if let Some(path) = &path
+            && let Ok(rel) = path.strip_prefix(&self.root)
+        {
+            let mut dir = self.root.clone();
+            if let Some(parent) = rel.parent() {
+                for part in parent.components() {
+                    dir.push(part);
+                    self.list(&dir);
+                    self.expanded.insert(dir.clone());
+                }
+            }
+        }
+        self.current = path;
+        self.rebuild();
+        if let Some(ix) = self.current.as_ref().and_then(|p| self.row_of(p)) {
+            self.file_sel = ix;
+        }
+        self.headings = headings(text);
+        self.outline_sel = self.outline_sel.min(self.headings.len().saturating_sub(1));
+        self.reveal_selected();
+        cx.notify();
+    }
+
+    /// Visible rows of the active view as shown, for tests: Files rows are
+    /// `"  ".repeat(depth) + name` with a trailing `/` for folders; Outline rows are
+    /// `"  ".repeat(level - 1) + heading text`.
+    pub fn rows(&self) -> Vec<String> {
+        match self.view {
+            View::Files => self
+                .files
+                .iter()
+                .map(|r| {
+                    let slash = if r.item.is_dir { "/" } else { "" };
+                    format!("{}{}{slash}", "  ".repeat(r.depth), r.item.name)
+                })
+                .collect(),
+            View::Outline => self
+                .headings
+                .iter()
+                .map(|h| format!("{}{}", "  ".repeat(h.level - 1), h.text))
+                .collect(),
+        }
+    }
+
+    /// Index of the highlighted row in the active view.
+    pub fn selected(&self) -> usize {
+        match self.view {
+            View::Files => self.file_sel,
+            View::Outline => self.outline_sel,
+        }
+    }
+
+    fn row_count(&self) -> usize {
+        match self.view {
+            View::Files => self.files.len(),
+            View::Outline => self.headings.len(),
+        }
+    }
+
+    fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let ix = ix.min(self.row_count().saturating_sub(1));
+        match self.view {
+            View::Files => self.file_sel = ix,
+            View::Outline => self.outline_sel = ix,
+        }
+        self.reveal_selected();
+        cx.notify();
+    }
+
+    fn reveal_selected(&self) {
+        match self.view {
+            View::Files => self.files_scroll.scroll_to_item(self.file_sel),
+            View::Outline => self.outline_scroll.scroll_to_item(self.outline_sel),
+        }
+    }
+
+    /// Lists `dir` from disk. In the pile's `days/` folder files go newest first.
+    fn list(&mut self, dir: &Path) {
+        let mut items: Vec<Item> = pile_core::files::children(dir)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| Item {
+                name: e.path.to_string_lossy().into_owned().into(),
+                path: dir.join(&e.path),
+                is_dir: e.is_dir,
+            })
+            .collect();
+        if dir == self.pile.days() {
+            let first_file = items.iter().position(|i| !i.is_dir).unwrap_or(items.len());
+            items[first_file..].reverse();
+        }
+        self.listed.insert(dir.to_path_buf(), items);
+    }
+
+    /// Recomputes the visible tree, keeping the selection on the same entry (or the nearest
+    /// shown folder above it, if its folder was closed).
+    fn rebuild(&mut self) {
+        let selected = self.files.get(self.file_sel).map(|r| r.item.path.clone());
+        let mut rows = Vec::new();
+        self.push_rows(&self.root, 0, &mut rows);
+        self.files = rows;
+        self.file_sel = selected
+            .and_then(|p| p.ancestors().find_map(|a| self.row_of(a)))
+            .unwrap_or(0)
+            .min(self.files.len().saturating_sub(1));
+    }
+
+    fn push_rows(&self, dir: &Path, depth: usize, rows: &mut Vec<FileRow>) {
+        for item in self.listed.get(dir).into_iter().flatten() {
+            rows.push(FileRow {
+                item: item.clone(),
+                depth,
+            });
+            if item.is_dir && self.expanded.contains(&item.path) {
+                self.push_rows(&item.path, depth + 1, rows);
+            }
+        }
+    }
+
+    fn row_of(&self, path: &Path) -> Option<usize> {
+        self.files.iter().position(|r| r.item.path == path)
+    }
+
+    fn set_expanded(&mut self, dir: PathBuf, open: bool, cx: &mut Context<Self>) {
+        if open {
+            self.list(&dir);
+            self.expanded.insert(dir);
+        } else {
+            self.expanded.remove(&dir);
+        }
+        self.rebuild();
+        self.reveal_selected();
+        cx.notify();
+    }
+
+    fn select_prev(&mut self, _: &SelectPrev, _: &mut Window, cx: &mut Context<Self>) {
+        self.select(self.selected().saturating_sub(1), cx);
+    }
+
+    fn select_next(&mut self, _: &SelectNext, _: &mut Window, cx: &mut Context<Self>) {
+        self.select(self.selected() + 1, cx);
+    }
+
+    fn expand(&mut self, _: &Expand, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self
+            .files
+            .get(self.file_sel)
+            .filter(|_| self.view == View::Files)
+        else {
+            return;
+        };
+        if !row.item.is_dir {
+            return;
+        }
+        if self.expanded.contains(&row.item.path) {
+            let has_child = self
+                .files
+                .get(self.file_sel + 1)
+                .is_some_and(|next| next.depth > row.depth);
+            if has_child {
+                self.select(self.file_sel + 1, cx);
+            }
+        } else {
+            self.set_expanded(row.item.path.clone(), true, cx);
+        }
+    }
+
+    fn collapse(&mut self, _: &Collapse, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self
+            .files
+            .get(self.file_sel)
+            .filter(|_| self.view == View::Files)
+        else {
+            return;
+        };
+        if row.item.is_dir && self.expanded.contains(&row.item.path) {
+            self.set_expanded(row.item.path.clone(), false, cx);
+        } else if row.depth > 0 {
+            let depth = row.depth;
+            if let Some(parent) = self.files[..self.file_sel]
+                .iter()
+                .rposition(|r| r.depth < depth)
+            {
+                self.select(parent, cx);
+            }
+        }
+    }
+
+    fn confirm(&mut self, _: &Confirm, _: &mut Window, cx: &mut Context<Self>) {
+        match self.view {
+            View::Files => {
+                let Some(row) = self.files.get(self.file_sel) else {
+                    return;
+                };
+                let path = row.item.path.clone();
+                if row.item.is_dir {
+                    let open = !self.expanded.contains(&path);
+                    self.set_expanded(path, open, cx);
+                } else {
+                    cx.emit(SidebarEvent::Open(path));
+                }
+            }
+            View::Outline => {
+                if let Some(h) = self.headings.get(self.outline_sel) {
+                    cx.emit(SidebarEvent::Jump(h.offset));
+                }
+            }
+        }
+    }
+
+    fn dismiss(&mut self, _: &Dismiss, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(SidebarEvent::Dismiss);
+    }
+
+    fn render_tab(
+        &self,
+        view: View,
+        label: &'static str,
+        style: &Style,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = style.palette;
+        div()
+            .id(label)
+            .cursor_pointer()
+            .text_color(if self.view == view { p.ink } else { p.muted })
+            .on_click(cx.listener(move |this, _, _, cx| this.set_view(view, cx)))
+            .child(label)
+    }
+}
+
+/// The headings of `text`, ATX and setext, in order.
+fn headings(text: &str) -> Vec<Heading> {
+    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let mut out = Vec::new();
+    let mut open: Option<(usize, usize, String)> = None;
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Heading { level, .. }) => {
+                open = Some((level as usize, range.start, String::new()));
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                if let Some((level, offset, text)) = open.take() {
+                    out.push(Heading {
+                        level,
+                        text: text.trim().to_owned().into(),
+                        offset,
+                    });
+                }
+            }
+            Event::Text(t) | Event::Code(t) => {
+                if let Some((_, _, text)) = open.as_mut() {
+                    text.push_str(&t);
+                }
+            }
+            Event::SoftBreak | Event::HardBreak => {
+                if let Some((_, _, text)) = open.as_mut() {
+                    text.push(' ');
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+impl EventEmitter<SidebarEvent> for Sidebar {}
+
+impl Focusable for Sidebar {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for Sidebar {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let style = Style::get(cx).clone();
+        let p = style.palette;
+        let indent = px(12.);
+        let tint = if self.focus.contains_focused(window, cx) {
+            p.selection
+        } else {
+            p.selection.opacity(0.45)
+        };
+        let row = |ix: usize, depth: usize, selected: bool| {
+            div()
+                .id(("row", ix))
+                .w_full()
+                .pl(style.space.chrome + indent * depth as f32)
+                .pr(style.space.chrome)
+                .py(px(2.))
+                .truncate()
+                .cursor_pointer()
+                .when(selected, |d| d.bg(tint))
+        };
+        let list = match self.view {
+            View::Files => div().id("files").track_scroll(&self.files_scroll).children(
+                self.files.iter().enumerate().map(|(ix, r)| {
+                    let current = self.current.as_ref() == Some(&r.item.path);
+                    row(ix, r.depth, ix == self.file_sel)
+                        .text_color(if current { p.ink } else { p.muted })
+                        .when(current, |d| d.font_weight(FontWeight::MEDIUM))
+                        .child(if r.item.is_dir {
+                            SharedString::from(format!("{}/", r.item.name))
+                        } else {
+                            r.item.name.clone()
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select(ix, cx);
+                            this.confirm(&Confirm, window, cx);
+                        }))
+                }),
+            ),
+            View::Outline if self.headings.is_empty() => div()
+                .id("outline")
+                .track_scroll(&self.outline_scroll)
+                .child(
+                    div()
+                        .px(style.space.chrome)
+                        .py(px(2.))
+                        .text_color(p.muted)
+                        .child("No headings"),
+                ),
+            View::Outline => div()
+                .id("outline")
+                .track_scroll(&self.outline_scroll)
+                .children(self.headings.iter().enumerate().map(|(ix, h)| {
+                    row(ix, h.level - 1, ix == self.outline_sel)
+                        .text_color(if h.level == 1 { p.ink } else { p.muted })
+                        .child(h.text.clone())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select(ix, cx);
+                            this.confirm(&Confirm, window, cx);
+                        }))
+                })),
+        };
+        div()
+            .id("sidebar")
+            .key_context(CONTEXT)
+            .track_focus(&self.focus)
+            .w(style.space.sidebar)
+            .h_full()
+            .flex()
+            .flex_col()
+            .border_r_1()
+            .border_color(p.faint.opacity(0.5))
+            .bg(p.paper)
+            .text_size(style.type_.small_size)
+            .on_action(cx.listener(Self::select_prev))
+            .on_action(cx.listener(Self::select_next))
+            .on_action(cx.listener(Self::expand))
+            .on_action(cx.listener(Self::collapse))
+            .on_action(cx.listener(Self::confirm))
+            .on_action(cx.listener(Self::dismiss))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.focus.focus(window, cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .gap_1()
+                    .px(style.space.chrome)
+                    .py(px(6.))
+                    .child(self.render_tab(View::Files, "Files", &style, cx))
+                    .child(div().text_color(p.faint).child("·"))
+                    .child(self.render_tab(View::Outline, "Outline", &style, cx)),
+            )
+            .child(
+                list.flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .pb(style.space.chrome),
+            )
+    }
+}

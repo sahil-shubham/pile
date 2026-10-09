@@ -26,6 +26,11 @@ The first ⌘L asks for a model: OpenRouter (requests only go to providers that 
 (Ollama `http://localhost:11434/v1`, LM Studio `http://localhost:1234/v1`) or any OpenAI-compatible endpoint. The
 key goes to the keychain. ⌘↩ sends, ⌘. stops, Esc goes back to the page, ⌘J shows or hides the thread.
 
+Any markdown or text file opens in pile: Finder's Open With, a drop on the Dock icon, ⌘O, or `pile path[:line]` in a
+terminal (link it once: `ln -sf /Applications/pile.app/Contents/MacOS/pile ~/.local/bin/pile`). Files in `~/Pile`
+open in place in the main window; anything else gets a window for its folder. ⌘P finds a file, ⌘⇧L shows the
+folder and the outline, ⌘[ / ⌘] go back and forward, ⌥⌘[ / ⌥⌘] step through days.
+
 `pile history <file> [--at 14:00 | --seq N]` rebuilds a page as it was; `pile perf` summarises launch and running
 cost from the local perf log.
 

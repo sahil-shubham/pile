@@ -63,7 +63,9 @@ pub fn walk(root: &Path, limit: usize) -> Vec<Entry> {
             if !shown(&name.to_string_lossy()) {
                 continue;
             }
-            let Ok(kind) = entry.file_type() else { continue };
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
             let path = rel.join(&name);
             if kind.is_dir() {
                 stack.push(path);
@@ -95,19 +97,44 @@ mod tests {
     fn hidden_and_build_folders_are_left_out_and_folders_come_first() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        for d in ["days", ".pile", ".git", "node_modules", "notes/sub", "Archive"] {
+        for d in [
+            "days",
+            ".pile",
+            ".git",
+            "node_modules",
+            "notes/sub",
+            "Archive",
+        ] {
             fs::create_dir_all(root.join(d)).unwrap();
         }
-        for f in ["b.md", "A.md", ".DS_Store", "days/2026-10-09.md", ".pile/perf.jsonl", "node_modules/x.js", "notes/sub/deep.md"] {
+        for f in [
+            "b.md",
+            "A.md",
+            ".DS_Store",
+            "days/2026-10-09.md",
+            ".pile/perf.jsonl",
+            "node_modules/x.js",
+            "notes/sub/deep.md",
+        ] {
             fs::write(root.join(f), "x").unwrap();
         }
         std::os::unix::fs::symlink(root, root.join("notes/loop")).unwrap();
 
-        let names: Vec<String> = children(root).unwrap().iter().map(|e| e.path.display().to_string()).collect();
+        let names: Vec<String> = children(root)
+            .unwrap()
+            .iter()
+            .map(|e| e.path.display().to_string())
+            .collect();
         assert_eq!(names, ["Archive", "days", "notes", "A.md", "b.md"]);
 
-        let files: Vec<String> = walk(root, 100).iter().map(|e| e.path.display().to_string()).collect();
-        assert_eq!(files, ["A.md", "b.md", "days/2026-10-09.md", "notes/sub/deep.md"]);
+        let files: Vec<String> = walk(root, 100)
+            .iter()
+            .map(|e| e.path.display().to_string())
+            .collect();
+        assert_eq!(
+            files,
+            ["A.md", "b.md", "days/2026-10-09.md", "notes/sub/deep.md"]
+        );
         assert_eq!(walk(root, 2).len(), 2);
     }
 }
