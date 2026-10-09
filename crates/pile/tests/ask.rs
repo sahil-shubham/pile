@@ -111,6 +111,7 @@ impl Disk {
                 base_url: model.url.clone(),
                 model: "fake".into(),
             }),
+            ..Default::default()
         };
         settings.save(&disk.pile).unwrap();
         disk
@@ -293,46 +294,40 @@ fn stopping_an_answer_stops_it_at_once(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn the_first_ask_connects_a_model(cx: &mut TestAppContext) {
-    let model = FakeModel::start(vec![Reply::Text(vec!["Hello."])]);
+fn the_first_ask_connects_openrouter(cx: &mut TestAppContext) {
     let disk = Disk::empty();
     let mut app = launch(cx, &disk.pile);
     app.keys("cmd-l");
     let ask = app.ask();
     assert!(app.cx.update(|cx| ask.read(cx).is_setting_up()));
-
-    // An endpoint off this machine needs https.
-    app.keys("cmd-a");
-    app.type_text("http://llm.example.com/v1");
-    app.keys("tab");
-    app.type_text("fake");
-    app.keys("enter");
-    assert_eq!(
+    let error = |app: &mut App| {
         app.cx
-            .update(|cx| ask.read(cx).setup_error().map(str::to_owned)),
-        Some("Llm.example.com isn't this machine, so it needs https://".into())
-    );
+            .update(|cx| ask.read(cx).setup_error().map(str::to_owned))
+    };
 
-    app.keys("shift-tab cmd-a");
-    app.type_text(&model.url);
+    // The key comes first; without one there's nothing to connect.
+    app.keys("enter");
+    assert_eq!(error(&mut app), Some("Paste your OpenRouter key".into()));
+
+    // Enter in the setup connects; it never reaches the page.
+    app.type_text("sk-or-test");
+    app.keys("tab cmd-a backspace");
+    app.keys("enter");
+    assert_eq!(error(&mut app), Some("Choose a model".into()));
+    app.type_text("openai/gpt-5-mini");
     app.keys("enter");
     assert!(!app.cx.update(|cx| ask.read(cx).is_setting_up()));
     assert_eq!(
         Settings::load(&disk.pile).agent,
         Some(AgentSettings {
-            base_url: model.url.clone(),
-            model: "fake".into()
+            base_url: pile_agent::endpoint::OPENROUTER.into(),
+            model: "openai/gpt-5-mini".into()
         })
     );
-    assert!(app.panel_focused());
-
-    app.type_text("hi");
-    app.keys("cmd-enter");
-    app.settle_answer();
-    assert_eq!(app.turns()[0].answer, "Hello.");
+    assert!(app.panel_focused(), "ready for a question");
     assert_eq!(
         app.body(),
         "",
-        "nothing typed in the panel reached the page"
+        "nothing typed in the setup reached the page"
     );
 }

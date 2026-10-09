@@ -105,9 +105,11 @@ comparison in `research/agent-engine.md`):
 ## 4. Models: OpenRouter or any OpenAI-compatible endpoint
 
 **Onboarding.** It happens the first time you press ⌘L, inside the panel, never at launch.
-- **Connect OpenRouter**: browser login (OAuth PKCE, callback on a localhost port), or paste a key.
-- **Local or custom endpoint**: base URL, optional key, model. If Ollama (`:11434`) or LM Studio (`:1234`) is
-  running, pile offers it pre-filled.
+- **Connect OpenRouter**: paste a key *(built)*, or browser login (OAuth PKCE, callback on a localhost port)
+  *(planned)*. The model field starts at `anthropic/claude-sonnet-4.5`.
+- *(Decided 2026-10-09: the setup offers OpenRouter only for now.)* Local and custom endpoints still work by
+  setting `agent.base_url` in `.pile/settings.json`; offering them in the setup (and detecting Ollama / LM Studio)
+  comes back later.
 
 The key goes into the macOS keychain; endpoint and model go into `settings.json`.
 
@@ -177,7 +179,8 @@ meter warns near the limit).
 | Tools: `read_file` (open buffer first), `list`, `search`, `read_skill`, `note_feedback`; scope + deny list | Built. `search` is a plain walk (no `grep-searcher`/`ignore` yet) | `pile_agent::tools` |
 | System prompt: pile, `agent/SOUL.md`, the skill index | Built | `pile_agent::session::system_prompt` |
 | Privacy invariant (one request builder; ZDR block on OpenRouter only; `http://` only to loopback) | Built, unit-tested | `pile_agent::endpoint` |
-| Setup on first ⌘L: endpoint, model, key → `.pile/settings.json` + keychain | Built (paste a key) | `ask.rs`, `settings.rs` |
+| Setup on first ⌘L: OpenRouter key → keychain, model → `.pile/settings.json` | Built (paste a key) | `ask.rs`, `settings.rs` |
+| A narrow window: the panel takes the whole window instead of squeezing the page | Built | `pad.rs` (`Layout`) |
 | Errors: no ZDR provider, key rejected, out of credits, rate limit, unreachable | Built (message only; no action buttons yet) | `pile_agent::session` |
 | Threads: `.pile/threads/<ulid>.jsonl` (user, request body, assistant, tool, usage, error, stopped) | Built | `pile_agent::store` |
 | Tests | `crates/pile/tests/ask.rs` (4 flows through the real window against a fake model server), `crates/pile-agent/tests/session.rs` (4), unit tests incl. the read-only test | |

@@ -30,12 +30,15 @@ pub enum Role {
     Quote = 1 << 9,
     /// A checked task's text.
     Done = 1 << 10,
+    /// A YAML frontmatter block at the top of a file (`---` … `---`): data, not prose.
+    Meta = 1 << 11,
 }
 
 impl Role {
     /// Every role, in the order styles are layered: later colours win, so markers come last and
     /// stay quiet even inside a heading or a link.
-    pub const ALL: [Role; 11] = [
+    pub const ALL: [Role; 12] = [
+        Role::Meta,
         Role::Heading,
         Role::Strong,
         Role::Emphasis,
@@ -63,6 +66,7 @@ impl Role {
             Role::Url => "md.url",
             Role::Quote => "md.quote",
             Role::Done => "md.done",
+            Role::Meta => "md.meta",
         }
     }
 }
@@ -164,7 +168,9 @@ pub fn marks(text: &str) -> Vec<Roles> {
         text,
         roles: vec![0; text.len()],
     };
-    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let options = Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
     let mut in_done_item: Vec<bool> = Vec::new();
     for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
         match event {
@@ -255,6 +261,24 @@ pub fn marks(text: &str) -> Vec<Roles> {
             }
             Event::Text(_) if in_done_item.last() == Some(&true) => m.add(range, Role::Done),
             Event::Rule => m.add(range, Role::Marker),
+            Event::Start(Tag::MetadataBlock(_)) => {
+                // The whole block, `---` lines included, is data; the `---` lines are markers.
+                let block = range.start
+                    ..text[range.end..]
+                        .find('\n')
+                        .map_or(text.len(), |n| range.end + n);
+                let start = text[..block.start].trim_end_matches(['\n', '\r']);
+                let open = if start.ends_with("---") {
+                    start.len() - 3
+                } else {
+                    block.start
+                };
+                let first_end = text[open..].find('\n').map_or(block.end, |n| open + n);
+                let last_start = text[..block.end].rfind('\n').map_or(open, |n| n + 1);
+                m.add(open..block.end, Role::Meta);
+                m.add(open..first_end, Role::Marker);
+                m.add(last_start..block.end, Role::Marker);
+            }
             _ => {}
         }
     }
@@ -481,6 +505,18 @@ mod tests {
         let text = "- one\n- [ ] open\n- [x] closed\n1. first\n";
         assert_eq!(with(text, Role::Marker), "- |- [ ]|- [x]|1. ");
         assert_eq!(with(text, Role::Done), "closed");
+    }
+
+    #[test]
+    fn frontmatter_is_data_not_headings_or_quotes() {
+        let text = "---\nname: weekly\ndescription: >\n  Long text\n---\n\n# Weekly\n";
+        assert_eq!(
+            with(text, Role::Meta),
+            "---\nname: weekly\ndescription: >\n  Long text\n---"
+        );
+        assert_eq!(with(text, Role::Heading), "# Weekly\n");
+        assert_eq!(with(text, Role::Quote), "");
+        assert_eq!(with(text, Role::Marker), "---|---|# ");
     }
 
     #[test]

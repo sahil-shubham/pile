@@ -75,6 +75,14 @@ pub struct Typography {
 pub struct Space {
     /// The writing column's width (~68 characters at the body size).
     pub column: Pixels,
+    /// Room past the column for wrapped lines drawn wider than they were measured (bold): the
+    /// editor is this much wider than the column and wraps this much early.
+    pub wrap_headroom: Pixels,
+    /// Room left of the column for line numbers (three digits and their margin).
+    pub gutter: Pixels,
+    /// The narrowest the page gets before the sidebar folds away and the Ask panel takes the
+    /// window.
+    pub min_page: Pixels,
     /// Space between the title bar and the first line.
     pub top: Pixels,
     /// Minimum space beside the column in a narrow window.
@@ -149,6 +157,9 @@ impl Style {
             },
             space: Space {
                 column: px(680.),
+                wrap_headroom: px(48.),
+                gutter: px(40.),
+                min_page: px(360.),
                 top: px(28.),
                 side: px(32.),
                 chrome: px(14.),
@@ -174,6 +185,7 @@ impl Style {
         editor.set_editor_style(self.editor());
         editor.set_cursor_blink(self.caret.blink, cx);
         editor.set_cursor_width(self.caret.thin, cx);
+        editor.set_wrap_headroom(self.space.wrap_headroom, cx);
     }
 
     /// The editor's colours and markdown styles. Text colour, font and line height come from the
@@ -233,7 +245,10 @@ impl Style {
             ),
             (Role::Link, HighlightStyle::color(p.accent)),
             (Role::Url, HighlightStyle::color(p.faint)),
-            (Role::Quote, HighlightStyle::color(p.muted)),
+            // A quote is still reading matter: near-ink, so a long quoted paragraph stays legible.
+            (Role::Quote, HighlightStyle::color(p.ink.opacity(0.78))),
+            // Frontmatter is data: muted, never bold or coloured like a heading.
+            (Role::Meta, HighlightStyle::color(p.muted)),
             (
                 Role::Done,
                 HighlightStyle {

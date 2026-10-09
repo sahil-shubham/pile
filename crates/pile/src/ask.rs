@@ -2,8 +2,9 @@
 //! the answer streams in, ⌘. stops it, Esc goes back to the page. The conversation runs on its own
 //! thread (`pile_agent::Session`); its events arrive over a channel and only this panel repaints.
 //!
-//! The first ⌘L without an endpoint shows the setup: base URL, model, key. The endpoint and model
-//! go to `.pile/settings.json`, the key to the macOS keychain.
+//! The first ⌘L without a model shows the setup: an OpenRouter key and a model. The model goes to
+//! `.pile/settings.json`, the key to the macOS keychain. (Other OpenAI-compatible endpoints work
+//! through `settings.json`'s `base_url`; the setup only offers OpenRouter for now.)
 
 use std::sync::mpsc;
 use std::time::Duration;
@@ -26,6 +27,8 @@ use crate::{IndentItem, NewLine, OutdentItem};
 /// The panel's key context; its bindings are in `crate::init`.
 pub const CONTEXT: &str = "AskPanel";
 const KEYCHAIN_USER: &str = "api-key";
+/// What the model field starts with; any OpenRouter model id works.
+const DEFAULT_MODEL: &str = "anthropic/claude-sonnet-4.5";
 /// How often the agent's events are taken in while an answer streams: once a frame.
 const POLL: Duration = Duration::from_millis(16);
 
@@ -59,7 +62,6 @@ pub struct Turn {
 }
 
 struct Setup {
-    base_url: Entity<InputState>,
     model: Entity<InputState>,
     key: Entity<InputState>,
     error: Option<SharedString>,
@@ -185,7 +187,7 @@ impl Ask {
             self.show_setup(window, cx);
         }
         match &self.setup {
-            Some(setup) => setup.base_url.update(cx, |i, cx| i.focus(window, cx)),
+            Some(setup) => setup.key.update(cx, |i, cx| i.focus(window, cx)),
             None => self.composer.update(cx, |c, cx| c.focus(window, cx)),
         }
         cx.notify();
@@ -207,30 +209,12 @@ impl Ask {
                 input
             })
         };
+        let model = current
+            .as_ref()
+            .map_or(DEFAULT_MODEL.to_owned(), |e| e.model.clone());
         self.setup = Some(Setup {
-            base_url: field(
-                "https://openrouter.ai/api/v1",
-                current
-                    .as_ref()
-                    .map_or(OPENROUTER.into(), |e| e.base_url.clone()),
-                false,
-                window,
-                cx,
-            ),
-            model: field(
-                "Model, e.g. anthropic/claude-sonnet-4.5 or llama3.2",
-                current.as_ref().map_or(String::new(), |e| e.model.clone()),
-                false,
-                window,
-                cx,
-            ),
-            key: field(
-                "API key (not needed on this Mac)",
-                String::new(),
-                true,
-                window,
-                cx,
-            ),
+            key: field("sk-or-…", String::new(), true, window, cx),
+            model: field(DEFAULT_MODEL, model, false, window, cx),
             error: None,
         });
     }
@@ -238,13 +222,7 @@ impl Ask {
     /// Saves the setup: endpoint and model to settings, the key to the keychain.
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(setup) = &mut self.setup else { return };
-        let base_url = setup
-            .base_url
-            .read(cx)
-            .value()
-            .trim()
-            .trim_end_matches('/')
-            .to_owned();
+        let base_url = OPENROUTER.to_owned();
         let model = setup.model.read(cx).value().trim().to_owned();
         let key = Some(setup.key.read(cx).value().trim().to_owned()).filter(|k| !k.is_empty());
         let endpoint = Endpoint {
@@ -252,14 +230,12 @@ impl Ask {
             model: model.clone(),
             key: key.clone(),
         };
-        let check = if model.is_empty() {
+        let check = if key.is_none() {
+            Err("Paste your OpenRouter key".to_owned())
+        } else if model.is_empty() {
             Err("Choose a model".to_owned())
         } else {
-            endpoint.request(&[], &[]).map(|_| ()).map_err(|e| {
-                let mut e = e.to_string();
-                e[..1].make_ascii_uppercase();
-                e
-            })
+            Ok(())
         };
         if let Err(error) = check {
             setup.error = Some(error.into());
@@ -443,56 +419,65 @@ impl Ask {
     /// Tab: the next setup field.
     fn next_field(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(setup) = &self.setup else { return };
-        let fields = [&setup.base_url, &setup.model, &setup.key];
+        let fields = [&setup.key, &setup.model];
         let at = fields
             .iter()
             .position(|f| f.focus_handle(cx).is_focused(window))
             .unwrap_or(0);
-        let next = if back { (at + 2) % 3 } else { (at + 1) % 3 };
+        let n = fields.len();
+        let next = if back { (at + n - 1) % n } else { (at + 1) % n };
         fields[next].update(cx, |f, cx| f.focus(window, cx));
     }
 
     fn render_setup(&self, setup: &Setup, style: &Style) -> impl IntoElement {
         let p = style.palette;
-        let label = |text: &'static str| {
+        let small = style.type_.small_size;
+        let label = |text: &'static str| div().text_size(small).text_color(p.muted).child(text);
+        // A single-line input fills the height it's given, so each sits in a box of one line.
+        let field = |input: &Entity<InputState>| {
             div()
-                .text_size(style.type_.small_size)
-                .text_color(p.muted)
-                .child(text)
+                .flex_none()
+                .h(px(34.))
+                .px_2()
+                .flex()
+                .items_center()
+                .border_1()
+                .border_color(p.faint)
+                .rounded_md()
+                .child(Input::new(input))
         };
         div()
+            .flex_none()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_1()
             .p(style.space.chrome)
-            .child(div().child("Connect a model"))
+            .line_height(gpui_kit::relative(1.4))
+            .child(div().pb_1().child("Connect OpenRouter"))
             .child(
                 div()
-                    .text_size(style.type_.small_size)
+                    .pb_2()
+                    .text_size(small)
                     .text_color(p.muted)
-                    .child(
-                        "OpenRouter (only providers that keep nothing), a model on this Mac \
-                         (Ollama: http://localhost:11434/v1, LM Studio: http://localhost:1234/v1), \
-                         or any OpenAI-compatible endpoint.",
-                    ),
+                    .child("Paste a key from openrouter.ai/keys. It's kept in your keychain."),
             )
-            .child(label("Endpoint"))
-            .child(Input::new(&setup.base_url))
-            .child(label("Model"))
-            .child(Input::new(&setup.model))
             .child(label("Key"))
-            .child(Input::new(&setup.key))
+            .child(field(&setup.key))
+            .child(div().h_2())
+            .child(label("Model"))
+            .child(field(&setup.model))
             .children(
                 setup
                     .error
                     .clone()
-                    .map(|e| div().text_color(p.danger).child(e)),
+                    .map(|e| div().pt_2().text_size(small).text_color(p.danger).child(e)),
             )
             .child(
                 div()
-                    .text_size(style.type_.small_size)
+                    .pt_2()
+                    .text_size(small)
                     .text_color(p.muted)
-                    .child("↩ to connect"),
+                    .child("↩ to connect · ⇥ next field"),
             )
     }
 
@@ -607,8 +592,8 @@ impl Render for Ask {
             .id("ask")
             .key_context(CONTEXT)
             .track_focus(&self.focus)
-            .w(style.space.panel)
-            .h_full()
+            // The window decides the width (beside the page, or all of a narrow window).
+            .size_full()
             .flex()
             .flex_col()
             .border_l_1()

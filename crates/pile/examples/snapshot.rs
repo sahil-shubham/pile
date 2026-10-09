@@ -55,7 +55,10 @@ fn main() {
             base_url: model.url.clone(),
             model: "fake-model".into(),
         };
-        let settings = pile::settings::Settings { agent: Some(agent) };
+        let settings = pile::settings::Settings {
+            agent: Some(agent),
+            ..Default::default()
+        };
         settings.save(&pile).unwrap();
         model
     });
@@ -69,13 +72,31 @@ fn main() {
     let (handle, pad) = cx
         .update(|cx| {
             let mut options = pile::window_options(true, cx);
+            // PILE_SNAPSHOT_SIZE=WxH, in points (default 900x640).
+            let (w, h) = std::env::var("PILE_SNAPSHOT_SIZE")
+                .ok()
+                .and_then(|s| {
+                    let (w, h) = s.split_once('x')?;
+                    Some((w.parse().ok()?, h.parse().ok()?))
+                })
+                .unwrap_or((900., 640.));
             options.window_bounds = Some(WindowBounds::Windowed(gpui_kit::Bounds {
                 origin: Default::default(),
-                size: size(px(900.), px(640.)),
+                size: size(px(w), px(h)),
             }));
             options.show = false;
+            // PILE_SNAPSHOT_OPEN=path shows that file instead of today's page.
+            let open = std::env::var_os("PILE_SNAPSHOT_OPEN").map(std::path::PathBuf::from);
             gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| Pad::today(pile.clone(), window, cx))
+                cx.new(|cx| match open {
+                    Some(path) => {
+                        let path = path.canonicalize().unwrap_or(path);
+                        let root = path.parent().unwrap().to_path_buf();
+                        let shown = Some(pile::pad::Shown::File(path));
+                        Pad::new(pile.clone(), root, shown, window, cx)
+                    }
+                    None => Pad::today(pile.clone(), window, cx),
+                })
             })
         })
         .unwrap();

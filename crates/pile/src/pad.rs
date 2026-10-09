@@ -23,8 +23,8 @@ use gpui_kit::base::input::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, IntoElement, MouseButton, Render,
-    SharedString, Subscription, Window, WindowBounds, canvas, div, relative,
+    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, IntoElement, MouseButton, Pixels,
+    Render, SharedString, Subscription, Window, WindowBounds, canvas, div, px, relative,
 };
 use jiff::Zoned;
 use jiff::civil::Date;
@@ -37,6 +37,7 @@ use std::sync::mpsc;
 use crate::ask::{About, Ask};
 use crate::markdown::{ListItem, MarkdownHighlighter, OnEnter, on_enter};
 use crate::quick_open::{QuickOpen, QuickOpenEvent};
+use crate::settings::Settings;
 use crate::sidebar::{Sidebar, SidebarEvent, View};
 use crate::style::{self, Style};
 use crate::windows::{self, WindowState};
@@ -59,6 +60,15 @@ pub enum Shown {
     Day(Date),
     /// Any file, by absolute path.
     File(PathBuf),
+}
+
+/// Which parts of a window are drawn at its current width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub sidebar: bool,
+    pub page: bool,
+    /// The Ask panel fills the window instead of sitting beside the page.
+    pub panel_full: bool,
 }
 
 /// Shown instead of the editor for a file pile can't edit as text.
@@ -107,6 +117,8 @@ pub struct Pad {
     bounds: Option<[f32; 4]>,
     /// Holds keyboard focus when there's no document to type in.
     focus: FocusHandle,
+    /// Line numbers in the margin (`settings.json` → `editor.line_numbers`).
+    line_numbers: bool,
     _overlays: Vec<Subscription>,
     /// `None` when the page couldn't be opened; the editor is then read-only.
     writer: Option<Writer>,
@@ -147,11 +159,12 @@ impl Pad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let line_numbers = Settings::load(&pile).editor.line_numbers;
         let editor = cx.new(|cx| {
             let mut editor = EditorState::new(window, cx)
                 .language(MarkdownHighlighter::LANGUAGE)
                 .soft_wrap(true)
-                .line_number(false)
+                .line_number(line_numbers)
                 .scroll_beyond_last_line(Some(12));
             editor.set_highlighter_factory(
                 Rc::new(|language| {
@@ -183,7 +196,16 @@ impl Pad {
                     this.flush_and_save(cx);
                 }
             }),
-            cx.observe_window_bounds(window, |this, window, _| {
+            cx.observe_window_bounds(window, |this, window, cx| {
+                // Focus can't stay in a sidebar that folded away.
+                let layout = this.layout(window.viewport_size().width, cx);
+                if !layout.sidebar
+                    && this
+                        .sidebar()
+                        .is_some_and(|s| s.focus_handle(cx).contains_focused(window, cx))
+                {
+                    this.back_to_page(window, cx);
+                }
                 if let WindowBounds::Windowed(b) = window.window_bounds() {
                     this.bounds = Some([
                         f32::from(b.origin.x),
@@ -236,6 +258,7 @@ impl Pad {
             quick_open: None,
             bounds: None,
             focus: cx.focus_handle(),
+            line_numbers,
             _overlays: Vec::new(),
             writer: None,
             editor,
@@ -516,6 +539,25 @@ impl Pad {
         window.set_window_title(&self.title());
         self.update_sidebar(cx);
         cx.notify();
+    }
+
+    /// What fits in a window `width` wide. The page keeps at least `min_page`: the sidebar folds
+    /// away first (it comes back when the window widens), then the Ask panel takes the window.
+    pub fn layout(&self, width: Pixels, cx: &App) -> Layout {
+        let space = Style::get(cx).space;
+        let panel_full = self.panel_open && width < space.panel + space.min_page;
+        let beside = if self.panel_open && !panel_full {
+            space.panel
+        } else {
+            px(0.)
+        };
+        let sidebar =
+            self.sidebar_open && !panel_full && width >= space.sidebar + space.min_page + beside;
+        Layout {
+            sidebar,
+            page: !panel_full,
+            panel_full,
+        }
     }
 
     /// The title bar's text: the day, the file's name, or the folder's.
@@ -1118,8 +1160,14 @@ fn render_card(card: &Card, style: &Style, cx: &mut Context<Pad>) -> impl IntoEl
 }
 
 impl Render for Pad {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let style = Style::get(cx).clone();
+        let layout = self.layout(window.viewport_size().width, cx);
+        let gutter = if self.line_numbers {
+            style.space.gutter
+        } else {
+            px(0.)
+        };
         let p = style.palette;
         let notice = self.notice.clone().map(|text| {
             div()
@@ -1203,46 +1251,67 @@ impl Render for Pad {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .children(self.sidebar().cloned())
-                    .children(self.card.as_ref().map(|card| render_card(card, &style, cx)))
-                    .when(self.card.is_none() && self.shown.is_none(), |row| {
-                        row.child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .justify_center()
-                                .pt(style.space.top)
-                                .text_color(p.muted)
-                                .child("⌘P to open a file here"),
-                        )
+                    .children(self.sidebar().cloned().filter(|_| layout.sidebar))
+                    .when(layout.page, |row| {
+                        row.children(self.card.as_ref().map(|card| render_card(card, &style, cx)))
                     })
-                    .when(self.card.is_none() && self.shown.is_some(), |row| {
-                        row.child(
-                            div()
-                                .id("page")
-                                .flex_1()
-                                .min_w_0()
-                                .h_full()
-                                .flex()
-                                .justify_center()
-                                .px(style.space.side)
-                                .pt(style.space.top)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.editor.update(cx, |e, cx| e.focus(window, cx))
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .w(style.space.column)
-                                        .max_w_full()
-                                        .h_full()
-                                        .child(Editor::new(&self.editor)),
-                                ),
-                        )
-                    })
-                    .when(self.panel_open, |row| row.child(self.ask.clone())),
+                    .when(
+                        layout.page && self.card.is_none() && self.shown.is_none(),
+                        |row| {
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .justify_center()
+                                    .pt(style.space.top)
+                                    .text_color(p.muted)
+                                    .child("⌘P to open a file here"),
+                            )
+                        },
+                    )
+                    .when(
+                        layout.page && self.card.is_none() && self.shown.is_some(),
+                        |row| {
+                            row.child(
+                                div()
+                                    .id("page")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full()
+                                    .flex()
+                                    .justify_center()
+                                    .px(style.space.side)
+                                    .pt(style.space.top)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.editor.update(cx, |e, cx| e.focus(window, cx))
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            // Line numbers to the left of the column, headroom for
+                                            // wide (bold) lines to its right; the margin balances
+                                            // them so the text itself stays centred.
+                                            .ml((style.space.wrap_headroom - gutter).max(px(0.)))
+                                            .w(gutter
+                                                + style.space.column
+                                                + style.space.wrap_headroom)
+                                            .max_w_full()
+                                            .h_full()
+                                            .child(Editor::new(&self.editor)),
+                                    ),
+                            )
+                        },
+                    )
+                    .when(self.panel_open, |row| {
+                        let panel = div().h_full().child(self.ask.clone());
+                        row.child(if layout.panel_full {
+                            panel.flex_1().min_w_0()
+                        } else {
+                            panel.flex_none().w(style.space.panel)
+                        })
+                    }),
             )
             .children(self.quick_open.clone().map(|panel| {
                 div()

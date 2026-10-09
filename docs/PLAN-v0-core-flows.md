@@ -128,6 +128,7 @@ hidden.)*
 
 | Markdown | Looks like |
 |---|---|
+| `---` frontmatter at the top of a file | Muted, as data: never styled as headings or quotes *(built)* |
 | `# Heading` | `#` dimmed; heading text bold + accent colour. Same size as body text (base `Editor` has one line height; that's also iA Writer's look) |
 | `**bold**`, `_italic_`, `~~strike~~` | Rendered bold / italic / struck; the markers dimmed |
 | `` `code` `` | Tinted background; markers dimmed |
@@ -159,6 +160,15 @@ hidden.)*
   Light and dark are two sets of the same tokens. They are projected into gpui-base's theme and the editor's
   colours, and switch when the system appearance changes. Views read `Style::get(cx)` and never hard-code a value.
   Until fonts are bundled, the body is the system font and code is Menlo.
+
+**Column, type and margins** *(built)*: the column is 680 px (~68–75 characters), centred, in the system font (SF
+Pro) at 17 px with 1.65 line height. Line numbers sit in a 40 px gutter left of the column (on by default;
+`editor.line_numbers` in `.pile/settings.json`). The editor wraps 48 px short of its right edge: it measures lines
+in the regular weight, so a long **bold** run would otherwise be clipped (the real fix, wrapping with styled runs,
+is a gpui-base change; `vendor/README.md`).
+
+**Narrow windows** *(built)*: the page keeps at least 360 px. The sidebar folds away first (and returns when the
+window widens; focus moves to the page if it was in the sidebar), then the Ask panel takes the whole window.
 
 ### 4.2 Writing aids (ours, since the editor has no on-Enter rules)
 

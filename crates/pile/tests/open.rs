@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gpui_kit::TestAppContext;
+use gpui_kit::{AppContext as _, TestAppContext};
 use pile::pad::Shown;
 use pile::sidebar::View;
 use pile::windows::{self, PadWindow};
@@ -352,5 +352,57 @@ fn files_that_are_not_text_or_not_pile_pages(cx: &mut TestAppContext) {
     app.type_text(&main, "Basil.\n");
     app.wait(1_000);
     assert_eq!(disk.read(&note), format!("{dendron}Basil.\n"));
+    app.quit();
+}
+
+#[gpui_kit::test]
+fn a_narrow_window_folds_the_sidebar_and_gives_ask_the_window(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let mut app = launch(cx, &disk.pile);
+    let main = app.main();
+    let layout = |app: &mut App| {
+        app.cx
+            .update_window(main.window, |_, window, cx| {
+                main.pad.read(cx).layout(window.viewport_size().width, cx)
+            })
+            .unwrap()
+    };
+    let resize = |app: &mut App, w: f32| {
+        app.cx.simulate_window_resize(
+            main.window,
+            gpui_kit::size(gpui_kit::px(w), gpui_kit::px(800.)),
+        );
+        app.wait(16);
+    };
+
+    app.keys(&main, "cmd-shift-l");
+    assert!(layout(&mut app).sidebar);
+    // Narrow: the sidebar folds away and the caret goes back to the page, where typing works.
+    resize(&mut app, 520.);
+    assert_eq!(
+        layout(&mut app),
+        pile::pad::Layout {
+            sidebar: false,
+            page: true,
+            panel_full: false
+        }
+    );
+    app.type_text(&main, "narrow");
+    assert_eq!(app.body(&main), "narrow");
+    // Wide again: it comes back as it was.
+    resize(&mut app, 1100.);
+    assert!(layout(&mut app).sidebar);
+
+    // Ask in a narrow window takes the whole window rather than squeezing the page to nothing.
+    resize(&mut app, 520.);
+    app.keys(&main, "cmd-l");
+    assert_eq!(
+        layout(&mut app),
+        pile::pad::Layout {
+            sidebar: false,
+            page: false,
+            panel_full: true
+        }
+    );
     app.quit();
 }
