@@ -96,8 +96,14 @@ current folder opening in their own window (`research/notes-corpus.md` §B 3.8).
   focused instead of a duplicate.
 - Every window remembers its frame, sidebar state and last document. Closing the main window doesn't quit; ⌘Q
   does.
-- The window title is the document's quiet line ("Thursday, 8 October" for a day page, the file name otherwise).
-  There's no toolbar or status bar. Chrome appears only when asked for.
+- **No system title bar.** pile draws its own:
+  - 40 px tall and the page's colour, with the window buttons inset at (16, 14).
+  - The day ("Friday, 9 October", or the file name) in the centre, in the small muted size.
+  - The save state on the right.
+  - Dragging it moves the window; double-clicking zooms, per the system setting.
+
+  The window keeps a system title (the same text) for Mission Control and the Window menu. There's no toolbar
+  or status bar; chrome appears only when asked for.
 
 ## 4. The editor
 

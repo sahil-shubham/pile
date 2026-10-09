@@ -12,7 +12,7 @@ Re-measure with `scripts/bench.sh [--launch]`; budgets live in `bench/budgets.js
 | Launch to first frame, p50 of 5 | 147 ms | — | kernel exec → first frame with the page |
 | Idle CPU, window open | 0.5 % | 0.5 % | average over 5 s, measured 2 s after launch settles |
 | Idle memory (physical footprint) | 88 MB | 150 MB | Activity Monitor's "Memory" for the process |
-| Keystroke → frame, 25 KB page | p50 0.4 ms, p99 1.4 ms | p99 16 ms | headless, real text system, layout + paint (no GPU present) |
+| Keystroke → frame, 25 KB page | p50 0.7 ms, p99 1.4 ms, worst 1.5 ms | p99 16 ms | headless, real text system, layout + paint (no GPU present). A ~250-keystroke session replayed through the real bindings: typing at the end, typo fixes with backspace and ⌥⌫, Enter, ⌘V, arrows, ⌘Z/⌘⇧Z, and typing at the top of the page. The bench checks the saved page ends up as a person would expect, or the timings don't count |
 | First render of a 25 KB page | 39 ms | 100 ms | headless, window open + page open + first layout/paint |
 | Edit-log record (one 100 ms batch) | p99 61 µs | 1 ms | 5,000 batches typed into a 25 KB page |
 | Save (atomic write + `F_FULLFSYNC`) | p50 12 ms | 15 ms | 25 KB page; runs off the typing path |

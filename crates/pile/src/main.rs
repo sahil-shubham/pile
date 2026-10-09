@@ -1,6 +1,6 @@
 use std::time::SystemTime;
 
-use gpui_kit::{AppContext as _, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui_kit::AppContext as _;
 use pile::pad::Pad;
 use pile_core::PileDir;
 
@@ -38,16 +38,8 @@ fn main() {
     gpui_kit::application().run(move |cx| {
         pile::init(cx);
         let bench = pile::perf::bench_mode();
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(size(px(900.), px(820.)), cx)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("pile".into()),
-                ..Default::default()
-            }),
-            // A measured launch must not take focus from whatever the user is doing.
-            focus: !bench,
-            ..Default::default()
-        };
+        // A measured launch must not take focus from whatever the user is doing.
+        let options = pile::window_options(!bench, cx);
         let private = pile_dir.private();
         let (window, pad) = gpui_kit::open_window(options, cx, |window, cx| {
             cx.new(|cx| Pad::new(pile_dir, window, cx))

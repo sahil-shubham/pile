@@ -7,7 +7,9 @@
 use gpui_kit::base::Theme;
 use gpui_kit::base::ThemeAppearance;
 use gpui_kit::base::input::InputEditorStyle;
-use gpui_kit::{App, Global, Hsla, Pixels, SharedString, Window, WindowAppearance, px, rgb};
+use gpui_kit::{
+    App, Global, Hsla, Pixels, Point, SharedString, Window, WindowAppearance, point, px, rgb,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Appearance {
@@ -56,12 +58,16 @@ pub struct Typography {
 pub struct Space {
     /// The writing column's width (~68 characters at the body size).
     pub column: Pixels,
-    /// Space above the first line.
+    /// Space between the title bar and the first line.
     pub top: Pixels,
     /// Minimum space beside the column in a narrow window.
     pub side: Pixels,
     /// Inset of small chrome (notices, the save indicator) from the window edge.
     pub chrome: Pixels,
+    /// Height of pile's own title bar, which also holds the window buttons.
+    pub titlebar: Pixels,
+    /// Where the window buttons sit, from the window's top-left corner.
+    pub window_buttons: Point<Pixels>,
 }
 
 #[derive(Clone, Debug)]
@@ -112,9 +118,11 @@ impl Style {
             },
             space: Space {
                 column: px(680.),
-                top: px(56.),
+                top: px(28.),
                 side: px(32.),
                 chrome: px(14.),
+                titlebar: px(40.),
+                window_buttons: point(px(16.), px(14.)),
             },
         }
     }

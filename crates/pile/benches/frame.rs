@@ -9,8 +9,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
-    AppContext, AssetSource, HeadlessAppContext, Result, SharedString, WindowBounds, WindowOptions,
-    px, size,
+    AppContext, AssetSource, HeadlessAppContext, Result, SharedString, WindowBounds, px, size,
 };
 use pile::pad::Pad;
 use pile_core::PileDir;
@@ -71,19 +70,15 @@ fn main() {
     let start = Instant::now();
     let (handle, _) = cx
         .update(|cx| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(gpui_kit::Bounds {
-                        origin: Default::default(),
-                        size: size(px(900.), px(820.)),
-                    })),
-                    focus: true,
-                    show: false,
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| cx.new(|cx| Pad::new(pile.clone(), window, cx)),
-            )
+            let mut options = pile::window_options(true, cx);
+            options.window_bounds = Some(WindowBounds::Windowed(gpui_kit::Bounds {
+                origin: Default::default(),
+                size: size(px(900.), px(820.)),
+            }));
+            options.show = false;
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| Pad::new(pile.clone(), window, cx))
+            })
         })
         .unwrap();
     // Opening a window lays out and paints its first frame; this covers opening the page too.
@@ -96,20 +91,51 @@ fn main() {
         "first_render_25kb_ms",
     );
 
+    // A writing session on that page, one event per keystroke, each followed by its frame:
+    // typing at the end, fixing typos, moving around, undo/redo, pasting, and typing at the top
+    // (where every line below moves).
     let mut frames = Vec::new();
-    for i in 0..300 {
-        let ch = ["a", " ", "b", "\n"][i % 4];
+    let mut frame_for = |cx: &mut HeadlessAppContext, event: Event| {
         let start = Instant::now();
         cx.update_window(handle, |_, window, cx| {
-            window.input(ch, cx);
+            match event {
+                Event::Char(c) => window.input(c, cx),
+                Event::Key(k) => window.press(k, cx),
+            }
             window.render_frame(cx);
         })
         .unwrap();
         frames.push(start.elapsed());
+        // Let the edit log and autosave run between keystrokes, as they would.
+        cx.advance_clock(std::time::Duration::from_millis(60));
         cx.run_until_parked();
+    };
+    cx.update(|cx| {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+            "> A pasted quote that runs long enough to wrap onto a second line in the column.\n"
+                .into(),
+        ))
+    });
+    for event in session() {
+        frame_for(&mut cx, event);
     }
+    // The session must have done what a person would see, or the timings mean nothing.
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    let saved = std::fs::read_to_string(pile.day_page(day_of(&now()))).unwrap();
+    let body = Page::parse(&saved).body().to_owned();
+    assert!(body.starts_with("Top of the page note, added later. Morning pages"));
+    assert!(body.contains("- keep the edit log boring\n> A pasted quote"));
+    assert!(
+        body.ends_with("That one is right. Done for now."),
+        "{}",
+        &body[body.len() - 80..]
+    );
+    let events = frames.len();
     let p50 = pct(&mut frames, 0.5);
     let p99 = pct(&mut frames, 0.99);
+    let worst = *frames.last().unwrap();
+    report("session_keystrokes", events as f64, "events", "");
     report("keystroke_frame_p50", p50.as_secs_f64() * 1e3, "ms", "");
     report(
         "keystroke_frame_p99",
@@ -117,6 +143,7 @@ fn main() {
         "ms",
         "keystroke_frame_p99_ms",
     );
+    report("keystroke_frame_worst", worst.as_secs_f64() * 1e3, "ms", "");
 
     std::process::exit(i32::from(failed));
 }
@@ -124,4 +151,49 @@ fn main() {
 /// A fixed, valid id: benches shouldn't depend on randomness.
 fn ulid_like() -> ulid::Ulid {
     ulid::Ulid::from_parts(1_760_000_000_000, 42)
+}
+
+#[derive(Clone, Copy)]
+enum Event {
+    Char(&'static str),
+    Key(&'static str),
+}
+
+fn chars(text: &'static str) -> impl Iterator<Item = Event> {
+    text.char_indices()
+        .map(move |(i, c)| Event::Char(&text[i..i + c.len_utf8()]))
+}
+
+fn keys(keys: &'static str) -> impl Iterator<Item = Event> {
+    keys.split(' ').map(Event::Key)
+}
+
+/// About 250 keystrokes of a realistic session.
+fn session() -> Vec<Event> {
+    let mut events: Vec<Event> = Vec::new();
+    // Writing at the end of the page.
+    events.extend(keys("enter enter"));
+    events.extend(chars(
+        "Afternoon. The meeting moved, so there is time to think about teh",
+    ));
+    events.extend(keys("backspace backspace backspace"));
+    events.extend(chars("the launch plan and what to cut."));
+    events.extend(keys("enter"));
+    events.extend(chars("- cut the browser extension"));
+    events.extend(keys("enter"));
+    events.extend(chars("- keep the edit log boring boring"));
+    events.extend(keys("alt-backspace backspace enter"));
+    // A pasted quote and a reply.
+    events.extend(keys("cmd-v"));
+    events.extend(chars("That one is right."));
+    // Moving around: back up a few lines, add a word, undo it, redo it.
+    events.extend(keys("up up up end"));
+    events.extend(chars(" today"));
+    events.extend(keys("cmd-z cmd-shift-z"));
+    // Typing at the very top: everything below moves.
+    events.extend(keys("cmd-up"));
+    events.extend(chars("Top of the page note, added later. "));
+    events.extend(keys("cmd-down"));
+    events.extend(chars(" Done for now."));
+    events
 }

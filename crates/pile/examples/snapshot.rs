@@ -10,8 +10,7 @@ use std::sync::Arc;
 
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
-    AppContext, AssetSource, HeadlessAppContext, Result, SharedString, WindowBounds, WindowOptions,
-    px, size,
+    AppContext, AssetSource, HeadlessAppContext, Result, SharedString, WindowBounds, px, size,
 };
 use pile::pad::Pad;
 use pile_core::PileDir;
@@ -46,19 +45,15 @@ fn main() {
     cx.update(pile::init);
     let (handle, pad) = cx
         .update(|cx| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(gpui_kit::Bounds {
-                        origin: Default::default(),
-                        size: size(px(900.), px(640.)),
-                    })),
-                    focus: true,
-                    show: false,
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| cx.new(|cx| Pad::new(pile.clone(), window, cx)),
-            )
+            let mut options = pile::window_options(true, cx);
+            options.window_bounds = Some(WindowBounds::Windowed(gpui_kit::Bounds {
+                origin: Default::default(),
+                size: size(px(900.), px(640.)),
+            }));
+            options.show = false;
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| Pad::new(pile.clone(), window, cx))
+            })
         })
         .unwrap();
     cx.update_window(handle, |_, window, cx| {

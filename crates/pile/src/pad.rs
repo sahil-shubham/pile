@@ -143,6 +143,16 @@ impl Pad {
         &self.save_state
     }
 
+    /// The one-line notice shown under the title bar, if any.
+    pub fn notice(&self) -> Option<&str> {
+        self.notice.as_deref()
+    }
+
+    /// The caret's byte offset in the body.
+    pub fn caret(&self, cx: &App) -> usize {
+        self.editor.read(cx).cursor()
+    }
+
     fn load_day(&mut self, date: Date, window: &mut Window, cx: &mut Context<Self>) {
         let at = now();
         let (doc, notice) = match Doc::open_day(&self.pile, date, &at) {
@@ -186,7 +196,7 @@ impl Pad {
             editor.set_selected_range(body.len()..body.len(), cx);
             editor.focus(window, cx);
         });
-        window.set_window_title(&date.strftime("%A, %-d %B").to_string());
+        window.set_window_title(&day_title(date));
         cx.notify();
     }
 
@@ -335,17 +345,42 @@ impl Pad {
             SaveState::Saved(at) => (format!("Saved {}", at.strftime("%H:%M")).into(), p.muted),
             SaveState::Failed(reason) => (reason.clone(), p.danger),
         };
-        Some(
-            div()
-                .id("save-state")
-                .absolute()
-                .bottom(style.space.chrome)
-                .right(style.space.chrome)
-                .text_size(style.type_.small_size)
-                .text_color(color)
-                .child(text),
-        )
+        Some(div().id("save-state").text_color(color).child(text))
     }
+
+    /// pile's own title bar: the day, the save state, and room for the window buttons. Dragging it
+    /// moves the window; double-clicking zooms, as the system title bar would.
+    fn titlebar(&self, style: &Style) -> impl IntoElement {
+        div()
+            .id("titlebar")
+            .relative()
+            .flex_none()
+            .h(style.space.titlebar)
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(style.type_.small_size)
+            .text_color(style.palette.muted)
+            .on_mouse_down(MouseButton::Left, |event, window, _| {
+                if event.click_count == 2 {
+                    window.titlebar_double_click();
+                } else {
+                    window.start_window_move();
+                }
+            })
+            .child(div().id("title").child(day_title(self.date)))
+            .child(
+                div()
+                    .absolute()
+                    .right(style.space.chrome)
+                    .children(self.indicator(style)),
+            )
+    }
+}
+
+fn day_title(date: Date) -> String {
+    date.strftime("%A, %-d %B").to_string()
 }
 
 impl Render for Pad {
@@ -376,21 +411,23 @@ impl Render for Pad {
             .capture_action(cx.listener(|this, _: &Redo, _, cx| this.tag(Src::Redo, cx)))
             .capture_action(cx.listener(|this, _: &Paste, _, cx| this.tag(Src::Paste, cx)))
             .on_action(cx.listener(|this, _: &Today, window, cx| this.go_today(window, cx)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    this.editor.update(cx, |e, cx| e.focus(window, cx))
-                }),
-            )
+            .child(self.titlebar(&style))
             .children(notice)
             .child(
                 div()
+                    .id("page")
                     .flex_1()
                     .min_h_0()
                     .flex()
                     .justify_center()
                     .px(style.space.side)
                     .pt(style.space.top)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.editor.update(cx, |e, cx| e.focus(window, cx))
+                        }),
+                    )
                     .child(
                         div()
                             .w(style.space.column)
@@ -399,6 +436,5 @@ impl Render for Pad {
                             .child(Editor::new(&self.editor)),
                     ),
             )
-            .children(self.indicator(&style))
     }
 }
