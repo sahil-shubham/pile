@@ -28,6 +28,18 @@ fn main() {
         std::process::exit(2);
     }
 
+    if pile::perf::bench_mode() {
+        // A measured launch must end: if the window never becomes key (screen locked, another
+        // app holding focus), report it and exit instead of hanging the benchmark.
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            println!(
+                r#"{{"k":"timeout","reason":"no typeable frame within 30 s (screen locked or unfocused?)"}}"#
+            );
+            std::process::exit(3);
+        });
+    }
+
     let pile_dir = match PileDir::from_env().and_then(|dir| dir.ensure().map(|()| dir)) {
         Ok(dir) => dir,
         Err(error) => {
@@ -43,9 +55,8 @@ fn main() {
         mark("launched");
         pile::init(cx);
         mark("init");
-        let bench = pile::perf::bench_mode();
-        // A measured launch must not take focus from whatever the user is doing.
-        let options = pile::window_options(!bench, cx);
+        // Measured launches (PILE_BENCH) behave exactly like real ones: focused, in front.
+        let options = pile::window_options(true, cx);
         let private = pile_dir.private();
         let (window, pad) = gpui_kit::open_window(options, cx, |window, cx| {
             mark("window");
@@ -58,8 +69,6 @@ fn main() {
                 pile::perf::start(&private, main_at, window, pad)
             })
             .expect("window is open");
-        if !bench {
-            cx.activate(true);
-        }
+        cx.activate(true);
     });
 }

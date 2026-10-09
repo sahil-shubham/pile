@@ -7,9 +7,10 @@
 //! quitting or when the day changes. A quiet indicator says when the page was last saved; problems
 //! are shown until they're resolved.
 
+use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::base::input::{
     Editor, EditorState, Enter, IndentInline, InputEvent, InputHighlighter, OutdentInline, Paste,
@@ -18,7 +19,7 @@ use gpui_kit::base::input::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, Entity, IntoElement, MouseButton, Render, SharedString, Subscription, Window,
-    div, relative,
+    canvas, div, relative,
 };
 use jiff::Zoned;
 use jiff::civil::Date;
@@ -77,6 +78,7 @@ pub struct Pad {
     disk_events: Option<mpsc::Receiver<Event>>,
     /// A save was requested and its result hasn't come back yet.
     awaiting: bool,
+    paint_probe: Rc<RefCell<PaintProbe>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -95,7 +97,7 @@ impl Pad {
                 }),
                 cx,
             );
-            editor.set_editor_style(Style::get(cx).editor());
+            Style::get(cx).clone().apply_to(&mut editor, cx);
             editor
         });
         pile_core::perf::mark("editor");
@@ -123,9 +125,9 @@ impl Pad {
             }),
             // Whatever changes the style (appearance today, settings later), the editor follows.
             cx.observe_global::<Style>(|this, cx| {
-                let editor_style = Style::get(cx).editor();
+                let style = Style::get(cx).clone();
                 this.editor.update(cx, |editor, cx| {
-                    editor.set_editor_style(editor_style);
+                    style.apply_to(editor, cx);
                     cx.notify();
                 });
                 cx.notify();
@@ -159,6 +161,7 @@ impl Pad {
             ticking: false,
             disk_events: None,
             awaiting: false,
+            paint_probe: Rc::default(),
             _subscriptions: subscriptions,
         };
         this.load_day(day_of(&now()), window, cx);
@@ -527,6 +530,49 @@ impl Pad {
                     .children(self.indicator(style)),
             )
     }
+
+    /// Arms the paint probe: the next frame this view paints records when it was painted. Used
+    /// to measure keystroke → frame on a real window.
+    pub fn arm_paint_probe(&mut self, cx: &mut Context<Self>) {
+        self.paint_probe.borrow_mut().arm();
+        cx.notify();
+    }
+
+    /// When the armed frame was painted, if it has been.
+    /// When the armed frame was painted: a monotonic instant (for durations within this process)
+    /// and the wall clock (to line up with launch marks, which start before `main`).
+    pub fn take_paint_probe(&self) -> Option<(Instant, SystemTime)> {
+        self.paint_probe.borrow_mut().take()
+    }
+}
+
+/// Records the moment a frame was painted, once, when armed.
+#[derive(Default)]
+struct PaintProbe {
+    armed: bool,
+    painted_at: Option<(Instant, SystemTime)>,
+}
+
+impl PaintProbe {
+    fn arm(&mut self) {
+        self.armed = true;
+        self.painted_at = None;
+    }
+
+    fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    fn painted(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.painted_at = Some((Instant::now(), SystemTime::now()));
+        }
+    }
+
+    fn take(&mut self) -> Option<(Instant, SystemTime)> {
+        self.painted_at.take()
+    }
 }
 
 fn day_title(date: Date) -> String {
@@ -593,5 +639,13 @@ impl Render for Pad {
                             .child(Editor::new(&self.editor)),
                     ),
             )
+            .children(self.paint_probe.borrow().is_armed().then(|| {
+                // Painted after the page, so its paint time is when the frame with the change
+                // was drawn and handed to the GPU.
+                let probe = self.paint_probe.clone();
+                canvas(|_, _, _| (), move |_, _, _, _| probe.borrow_mut().painted())
+                    .absolute()
+                    .size_0()
+            }))
     }
 }

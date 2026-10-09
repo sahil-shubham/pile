@@ -68,7 +68,8 @@ impl App<'_> {
     fn wait(&mut self, ms: u64) {
         self.cx.executor().advance_clock(Duration::from_millis(ms));
         self.cx.run_until_parked();
-        self.cx.update(|cx| self.pad.update(cx, |pad, cx| pad.wait_for_disk(cx)));
+        self.cx
+            .update(|cx| self.pad.update(cx, |pad, cx| pad.wait_for_disk(cx)));
         self.cx.run_until_parked();
     }
 

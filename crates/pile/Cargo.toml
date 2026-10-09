@@ -21,3 +21,7 @@ ulid = "3"
 [[bench]]
 name = "frame"
 harness = false
+
+[features]
+# GPUI's built-in frame and input-latency histograms (what Zed ships). Used by `scripts/bench.sh`.
+profiler = ["gpui-kit/profiler"]

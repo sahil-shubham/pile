@@ -1,49 +1,42 @@
 #!/usr/bin/env bash
-# Runs pile's benchmarks against bench/budgets.json and prints one JSON line per measurement.
+# Runs pile's benchmarks against bench/budgets.json (tripwires; the baseline lives in docs/SPIKES.md).
 #
-#   scripts/bench.sh            binary size, edit-log, headless frame benches
-#   scripts/bench.sh --launch   also N=5 real launches (opens a window that does not take focus)
+#   scripts/bench.sh               binary size, edit-log bench, headless frame bench
+#   scripts/bench.sh --launch [N]  also N real launches (default 20, +2 warm-ups discarded): each opens a
+#                                  focused window, types into it, idles, and quits. Takes the foreground.
 #
-# Exits non-zero if any measurement is over budget.
+# Don't run it alongside a build or another bench: everything here is timing.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-budget() { sed -n "s/.*\"$1\": *\([0-9.]*\).*/\1/p" bench/budgets.json; }
-over() { awk -v v="$1" -v b="$2" 'BEGIN { exit !(v > b) }'; }
 failed=0
-report() { # name value unit budget-key
-  local b; b=$(budget "$4")
-  local is_over=false
-  if [[ -n "$b" ]] && over "$2" "$b"; then is_over=true; failed=1; fi
-  printf '{"bench":"%s","value":%s,"unit":"%s","budget":%s,"over":%s}\n' "$1" "$2" "$3" "${b:-null}" "$is_over"
-}
+budget() { sed -n "s/.*\"$1\": *\([0-9.]*\).*/\1/p" bench/budgets.json; }
 
-cargo build --release -q -p pile
+cargo build --release -q -p pile --features profiler
 bytes=$(stat -f %z target/release/pile)
-report binary_size "$(awk -v b="$bytes" 'BEGIN { printf "%.1f", b / 1048576 }')" MB binary_mb
+size=$(awk -v b="$bytes" 'BEGIN { printf "%.1f", b / 1048576 }')
+over=$(awk -v v="$size" -v b="$(budget binary_mb)" 'BEGIN { print (v > b) ? "true" : "false" }')
+[[ $over == true ]] && failed=1
+printf '{"bench":"binary_size","value":%s,"unit":"MB","budget":%s,"over":%s}\n' "$size" "$(budget binary_mb)" "$over"
 
 cargo bench -q -p pile-core --bench log 2>/dev/null || failed=1
 cargo bench -q -p pile --bench frame 2>/dev/null || failed=1
 
 if [[ "${1:-}" == "--launch" ]]; then
-  runs=5
+  runs=${2:-20}
+  # Fail closed: a locked screen or sleeping display stops windows from becoming key, and a
+  # throttled or blocked window would record a number that isn't pile's.
+  state=$(swift -e 'import CoreGraphics; let d = CGSessionCopyCurrentDictionary() as? [String: Any]; print((d?["CGSSessionScreenIsLocked"] as? Int ?? 0) == 1 ? "locked" : (CGDisplayIsAsleep(CGMainDisplayID()) != 0 ? "asleep" : "ok"))' 2>/dev/null || echo unknown)
+  if [[ $state != ok ]]; then
+    echo "bench: screen is $state; launch benchmarks need an unlocked, awake display" >&2
+    exit 2
+  fi
+  warmups=2
   scratch=$(mktemp -d)
   trap 'rm -rf "$scratch"' EXIT
-  frames=()
-  typeable=()
-  for _ in $(seq "$runs"); do
-    out=$(PILE_BENCH=1 PILE_DIR="$scratch" target/release/pile)
-    launch=$(grep '"k":"launch"' <<<"$out")
-    frames+=("$(sed -n 's/.*"exec_to_frame_ms":\([0-9.]*\).*/\1/p' <<<"$launch")")
-    typeable+=("$(sed -n 's/.*"exec_to_typeable_ms":\([0-9.]*\).*/\1/p' <<<"$launch")")
-    idle=$(grep '"k":"sample"' <<<"$out" | tail -1)
-  done
-  median() { printf '%s\n' "$@" | sort -n | awk '{ a[NR] = $1 } END { print a[int((NR + 1) / 2)] }'; }
-  report launch_to_first_frame_p50 "$(median "${frames[@]}")" ms ""
-  # The headline: exec until a keystroke goes through the real input path and is painted.
-  report launch_to_typing_p50 "$(median "${typeable[@]}")" ms launch_p50_ms
-  report idle_cpu "$(sed -n 's/.*"cpu_pct":\([0-9.]*\).*/\1/p' <<<"$idle")" '%' idle_cpu_pct
-  report idle_footprint "$(sed -n 's/.*"footprint_mb":\([0-9.]*\).*/\1/p' <<<"$idle")" MB idle_footprint_mb
+  for _ in $(seq $((runs + warmups))); do
+    PILE_BENCH=1 PILE_DIR="$scratch" target/release/pile
+  done | python3 scripts/bench_summary.py "$warmups" || failed=1
 fi
 
 exit "$failed"

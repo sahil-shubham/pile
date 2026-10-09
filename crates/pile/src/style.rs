@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use gpui_kit::base::Theme;
 use gpui_kit::base::ThemeAppearance;
-use gpui_kit::base::input::{HighlightStyleResolver, InputEditorStyle};
+use gpui_kit::base::input::{EditorState, HighlightStyleResolver, InputEditorStyle};
 use gpui_kit::{
-    App, FontStyle, FontWeight, Global, HighlightStyle, Hsla, Pixels, Point, SharedString,
+    App, Context, FontStyle, FontWeight, Global, HighlightStyle, Hsla, Pixels, Point, SharedString,
     StrikethroughStyle, Window, WindowAppearance, point, px, rgb,
 };
 
@@ -87,12 +87,22 @@ pub struct Space {
     pub window_buttons: Point<Pixels>,
 }
 
+/// The caret: steady (no blinking), thin while writing. `wide` is the fat caret, for a mode where
+/// keys act on text instead of typing it, should pile grow one.
+#[derive(Clone, Copy, Debug)]
+pub struct Caret {
+    pub blink: bool,
+    pub thin: Pixels,
+    pub wide: Pixels,
+}
+
 #[derive(Clone, Debug)]
 pub struct Style {
     pub appearance: Appearance,
     pub palette: Palette,
     pub type_: Typography,
     pub space: Space,
+    pub caret: Caret,
 }
 
 impl Global for Style {}
@@ -141,11 +151,23 @@ impl Style {
                 titlebar: px(40.),
                 window_buttons: point(px(16.), px(14.)),
             },
+            caret: Caret {
+                blink: false,
+                thin: px(2.),
+                wide: px(9.),
+            },
         }
     }
 
     pub fn get(cx: &App) -> &Style {
         cx.global::<Style>()
+    }
+
+    /// Applies everything the editor takes from the style: colours, markdown styles, the caret.
+    pub fn apply_to(&self, editor: &mut EditorState, cx: &mut Context<EditorState>) {
+        editor.set_editor_style(self.editor());
+        editor.set_cursor_blink(self.caret.blink, cx);
+        editor.set_cursor_width(self.caret.thin, cx);
     }
 
     /// The editor's colours and markdown styles. Text colour, font and line height come from the

@@ -2,17 +2,14 @@
 //! footprint and CPU are sampled every minute while pile runs, into `.pile/perf.jsonl`.
 //! `pile perf` summarises.
 //!
-//! "Can type" means: the window is active and the caret is in the page (normal launches), or a
-//! synthetic keystroke went through the real input path into the page and the frame showing it
-//! was painted (bench mode).
+//! "Can type" means the window is key, the caret is in the page, and (bench mode) a keystroke has
+//! gone through the real input path into the page and the frame showing it has been painted.
 //!
-//! `PILE_BENCH=1` (with a scratch `PILE_DIR`) runs one measured launch: the window opens without
-//! taking focus, the keystroke probe runs, the app sits idle, prints its launch and idle records as
-//! JSON lines, and quits.
+//! `PILE_BENCH=1` (with a scratch `PILE_DIR`) runs one measured launch: the window opens and takes
+//! focus like a normal launch, the keystroke probe runs, more keystrokes measure steady-state
+//! typing latency, the app sits idle, prints its records as JSON lines, and quits.
 
-use std::cell::RefCell;
 use std::path::Path;
-use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::{AnyWindowHandle, App, AppContext as _, Entity, Keystroke, Window};
@@ -25,10 +22,10 @@ const SAMPLE_EVERY: Duration = Duration::from_secs(60);
 const BENCH_SETTLE: Duration = Duration::from_secs(2);
 const BENCH_IDLE: Duration = Duration::from_secs(5);
 /// In bench mode: keystrokes typed after launch settles, one every `KEYSTROKE_GAP`.
-const KEYSTROKE_PROBES: usize = 20;
-const KEYSTROKE_GAP: Duration = Duration::from_millis(150);
-/// Frames to wait for the window to become active before giving up on "typeable".
-const FOCUS_FRAMES: u32 = 300;
+const KEYSTROKE_PROBES: usize = 30;
+const KEYSTROKE_GAP: Duration = Duration::from_millis(120);
+/// Frames to wait for focus, or for a probed frame to paint, before giving up.
+const MAX_FRAMES: u32 = 300;
 
 pub fn bench_mode() -> bool {
     std::env::var_os("PILE_BENCH").is_some()
@@ -40,36 +37,11 @@ pub fn start(private: &Path, main_at: SystemTime, window: &Window, pad: Entity<P
     window.on_next_frame(move |window, cx| {
         let frame_at = SystemTime::now();
         mark("first_frame");
-        if bench_mode() {
-            probe_keystroke(window, pad, frame_at, log, cx);
-        } else {
-            wait_for_focus(window, pad, frame_at, log, FOCUS_FRAMES, cx);
-        }
+        wait_for_focus(window, pad, frame_at, log, MAX_FRAMES, cx);
     });
 }
 
-/// Types one character through the window's real input path and records the frame that shows it.
-fn probe_keystroke(
-    window: &mut Window,
-    pad: Entity<Pad>,
-    frame_at: SystemTime,
-    log: PerfLog,
-    cx: &mut App,
-) {
-    let before = pad.read(cx).body(cx).len();
-    let keystroke = Keystroke::parse("x").expect("valid keystroke");
-    window.dispatch_keystroke(keystroke, cx);
-    let landed = pad.read(cx).body(cx).len() == before + 1;
-    mark("keystroke_handled");
-    let handle = window.window_handle();
-    window.on_next_frame(move |_, cx| {
-        mark("keystroke_painted");
-        let typeable = landed.then(|| (SystemTime::now(), "keystroke"));
-        record(log, frame_at, typeable, Some(handle), cx);
-    });
-}
-
-/// Records "typeable" on the first frame where the window is active and the caret is in the page.
+/// Waits for the first frame where the window is key and the caret is in the page.
 fn wait_for_focus(
     window: &mut Window,
     pad: Entity<Pad>,
@@ -79,7 +51,12 @@ fn wait_for_focus(
     cx: &mut App,
 ) {
     if window.is_window_active() && pad.read(cx).editor_focused(window, cx) {
-        record(log, frame_at, Some((SystemTime::now(), "focus")), None, cx);
+        mark("focused");
+        if bench_mode() {
+            probe_keystroke(window, pad, frame_at, log, cx);
+        } else {
+            record(log, frame_at, Some((SystemTime::now(), "focus")), None, cx);
+        }
     } else if frames_left == 0 {
         record(log, frame_at, None, None, cx);
     } else {
@@ -89,11 +66,52 @@ fn wait_for_focus(
     }
 }
 
+/// Types one character through the window's real input path and records when the frame showing
+/// it was painted.
+fn probe_keystroke(
+    window: &mut Window,
+    pad: Entity<Pad>,
+    frame_at: SystemTime,
+    log: PerfLog,
+    cx: &mut App,
+) {
+    let landed = type_probe(window, &pad, cx);
+    mark("keystroke_handled");
+    let target = (window.window_handle(), pad.clone());
+    after_paint(window, pad, MAX_FRAMES, move |painted, _, cx| {
+        mark("keystroke_painted");
+        let typeable = painted.filter(|_| landed).map(|at| (at, "keystroke"));
+        record(log, frame_at, typeable, Some(target), cx);
+    });
+}
+
+/// Dispatches a keystroke and arms the paint probe. Returns whether the character reached the page.
+fn type_probe(window: &mut Window, pad: &Entity<Pad>, cx: &mut App) -> bool {
+    let before = pad.read(cx).body(cx).len();
+    window.dispatch_keystroke(Keystroke::parse("x").expect("valid keystroke"), cx);
+    pad.update(cx, |pad, cx| pad.arm_paint_probe(cx));
+    pad.read(cx).body(cx).len() == before + 1
+}
+
+/// Calls `then` with when the armed frame was painted, checking at the start of each frame.
+fn after_paint(
+    window: &mut Window,
+    pad: Entity<Pad>,
+    frames_left: u32,
+    then: impl FnOnce(Option<SystemTime>, &mut Window, &mut App) + 'static,
+) {
+    window.on_next_frame(move |window, cx| match pad.read(cx).take_paint_probe() {
+        Some((_, at)) => then(Some(at), window, cx),
+        None if frames_left == 0 => then(None, window, cx),
+        None => after_paint(window, pad, frames_left - 1, then),
+    });
+}
+
 fn record(
     mut log: PerfLog,
     frame_at: SystemTime,
     typeable: Option<(SystemTime, &str)>,
-    window: Option<AnyWindowHandle>,
+    window: Option<(AnyWindowHandle, Entity<Pad>)>,
     cx: &mut App,
 ) {
     let bench = bench_mode();
@@ -104,27 +122,8 @@ fn record(
     cx.spawn(async move |cx| {
         if bench {
             cx.background_executor().timer(BENCH_SETTLE).await;
-            // Steady-state keystroke → frame on screen, once launch work has settled.
-            if let Some(window) = window {
-                let latencies = Rc::new(RefCell::new(Vec::new()));
-                for _ in 0..KEYSTROKE_PROBES {
-                    let latencies = latencies.clone();
-                    let _ = cx.update_window(window, |_, window, cx| {
-                        let start = Instant::now();
-                        window.dispatch_keystroke(Keystroke::parse("x").expect("valid"), cx);
-                        window.on_next_frame(move |_, _| {
-                            latencies
-                                .borrow_mut()
-                                .push(start.elapsed().as_secs_f64() * 1e3)
-                        });
-                    });
-                    cx.background_executor().timer(KEYSTROKE_GAP).await;
-                }
-                let ms: Vec<f64> = latencies
-                    .borrow()
-                    .iter()
-                    .map(|v| (v * 10.0).round() / 10.0)
-                    .collect();
+            if let Some((window, pad)) = window {
+                let ms = steady_keystrokes(window, pad, cx).await;
                 println!("{}", serde_json::json!({"k": "keystrokes", "ms": ms}));
             }
             let _ = log.sample();
@@ -139,6 +138,58 @@ fn record(
         }
     })
     .detach();
+}
+
+/// Keystroke → painted frame, for keystrokes typed at a steady pace once launch has settled.
+async fn steady_keystrokes(
+    window: AnyWindowHandle,
+    pad: Entity<Pad>,
+    cx: &mut gpui_kit::AsyncApp,
+) -> Vec<f64> {
+    let mut ms = Vec::new();
+    for _ in 0..KEYSTROKE_PROBES {
+        let typed = cx.update_window(window, |_, window, cx| {
+            let start = Instant::now();
+            type_probe(window, &pad, cx);
+            start
+        });
+        cx.background_executor().timer(KEYSTROKE_GAP).await;
+        if let Ok(start) = typed {
+            let painted = cx.update(|cx| pad.read(cx).take_paint_probe());
+            if let Some((at, _)) = painted {
+                ms.push((at.duration_since(start).as_secs_f64() * 1e4).round() / 10.0);
+            }
+        }
+    }
+    #[cfg(feature = "profiler")]
+    let _ = cx.update_window(window, |_, window, _| print_gpui_profile(window));
+    ms
+}
+
+/// GPUI's own histograms (built with `--features profiler`): input → present on the CPU side
+/// (after `present_drawable` + `commit` returned; not GPU completion or photons), and draw time.
+#[cfg(feature = "profiler")]
+fn print_gpui_profile(window: &Window) {
+    let input = window.input_latency_snapshot();
+    let frames = window.frame_duration_snapshot();
+    // hdrhistogram's type isn't re-exported; a macro avoids naming it.
+    macro_rules! summary {
+        ($h:expr) => {{
+            let h = &$h;
+            let ms = |q: f64| (h.value_at_quantile(q) as f64 / 1e5).round() / 10.0;
+            serde_json::json!({"n": h.len(), "p50": ms(0.5), "p95": ms(0.95), "p99": ms(0.99), "max": ms(1.0)})
+        }};
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "k": "gpui",
+            "input_to_present_ms": summary!(input.latency_histogram),
+            "draw_ms": summary!(frames.draw_duration_histogram),
+            "dirty_to_present_ms": summary!(frames.dirty_to_present_histogram),
+            "mid_draw_events_dropped": input.mid_draw_events_dropped,
+        })
+    );
 }
 
 fn print_record(record: Option<PerfRecord>) {

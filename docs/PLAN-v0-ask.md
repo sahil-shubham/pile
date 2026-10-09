@@ -69,6 +69,22 @@ about the current page, newest first. Typing filters across all threads; Enter o
 **Edit-log link**: each quote records the page's edit-log sequence number at the moment you asked. Later, "show the
 page as it was when I asked" is a replay away (`PLAN-v0-edit-log.md`).
 
+**Feedback you give while using pile.** You tell the agent what's rough as you go ("the caret is too thin", "saving
+felt slow after lunch") and it keeps it, so nothing depends on you remembering to write it down.
+- One write tool exists, and only one: `note_feedback(text, about?)`. It **appends** a dated entry to
+  `~/Pile/agent/feedback.md`, a plain file in your pile that you can read, edit or delete like any page:
+
+  ```markdown
+  ## 2026-10-09 14:32 · caret
+  The caret is too thin on the dark theme. (said while writing in days/2026-10-09.md)
+  ```
+- The agent calls it when you're clearly telling it about pile itself, and says so in the thread ("Noted in
+  feedback.md"). It never edits or removes entries; your edits win.
+- It's the one exception to "the agent can't change your files", and it's narrow: one file, append-only, in the
+  agent's own folder. The read-only test covers everything else.
+- Later, the agent can read `feedback.md` back to summarise what to fix, and a coding agent working on pile can
+  read it as its to-do list.
+
 ## 3. Engine
 
 Pile's own small loop, one implementation of the ACP-shaped `ThreadBackend` (`PLAN-v0-agent-platform.md` §1;
