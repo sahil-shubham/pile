@@ -4,12 +4,29 @@
 //! The tokens are also projected into gpui-base's theme, so base controls (and the editor's
 //! selection and caret) follow the same palette.
 
+use std::sync::Arc;
+
 use gpui_kit::base::Theme;
 use gpui_kit::base::ThemeAppearance;
-use gpui_kit::base::input::InputEditorStyle;
+use gpui_kit::base::input::{HighlightStyleResolver, InputEditorStyle};
 use gpui_kit::{
-    App, Global, Hsla, Pixels, Point, SharedString, Window, WindowAppearance, point, px, rgb,
+    App, FontStyle, FontWeight, Global, HighlightStyle, Hsla, Pixels, Point, SharedString,
+    StrikethroughStyle, Window, WindowAppearance, point, px, rgb,
 };
+
+use crate::markdown::Role;
+
+/// Resolves markdown roles to styles for the editor.
+pub struct MarkdownStyles(Vec<(Role, HighlightStyle)>);
+
+impl HighlightStyleResolver for MarkdownStyles {
+    fn style(&self, name: &str) -> Option<HighlightStyle> {
+        self.0
+            .iter()
+            .find(|(role, _)| role.name() == name)
+            .map(|(_, style)| *style)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Appearance {
@@ -131,7 +148,8 @@ impl Style {
         cx.global::<Style>()
     }
 
-    /// The editor's colours. Text colour, font and line height come from the surrounding element.
+    /// The editor's colours and markdown styles. Text colour, font and line height come from the
+    /// surrounding element.
     pub fn editor(&self) -> InputEditorStyle {
         InputEditorStyle {
             foreground: self.palette.ink,
@@ -140,8 +158,62 @@ impl Style {
             border: self.palette.faint,
             selection: self.palette.selection,
             caret: self.palette.accent,
+            highlight_styles: Arc::new(self.markdown()),
             ..InputEditorStyle::default()
         }
+    }
+
+    /// How each markdown role looks. Markers are quiet; nothing changes size.
+    pub fn markdown(&self) -> MarkdownStyles {
+        let p = &self.palette;
+        let struck = StrikethroughStyle {
+            thickness: px(1.),
+            color: Some(p.muted),
+        };
+        let tint = p.faint.opacity(0.22);
+        MarkdownStyles(vec![
+            (Role::Marker, HighlightStyle::color(p.faint)),
+            (
+                Role::Heading,
+                HighlightStyle {
+                    font_weight: Some(FontWeight::BOLD),
+                    ..HighlightStyle::color(p.accent)
+                },
+            ),
+            (Role::Strong, FontWeight::BOLD.into()),
+            (Role::Emphasis, FontStyle::Italic.into()),
+            (
+                Role::Strike,
+                HighlightStyle {
+                    strikethrough: Some(struck),
+                    ..HighlightStyle::color(p.muted)
+                },
+            ),
+            (
+                Role::Code,
+                HighlightStyle {
+                    background_color: Some(tint),
+                    ..Default::default()
+                },
+            ),
+            (
+                Role::CodeBlock,
+                HighlightStyle {
+                    background_color: Some(p.faint.opacity(0.12)),
+                    ..Default::default()
+                },
+            ),
+            (Role::Link, HighlightStyle::color(p.accent)),
+            (Role::Url, HighlightStyle::color(p.faint)),
+            (Role::Quote, HighlightStyle::color(p.muted)),
+            (
+                Role::Done,
+                HighlightStyle {
+                    strikethrough: Some(struck),
+                    ..HighlightStyle::color(p.muted)
+                },
+            ),
+        ])
     }
 
     fn project(&self, cx: &mut App) {

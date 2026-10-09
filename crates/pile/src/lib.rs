@@ -1,6 +1,7 @@
 //! The pile app: one window showing today's pile.
 
 pub mod history;
+pub mod markdown;
 pub mod pad;
 pub mod perf;
 pub mod style;

@@ -12,7 +12,7 @@ Re-measure with `scripts/bench.sh [--launch]`; budgets live in `bench/budgets.js
 | Launch to first frame, p50 of 5 | 147 ms | — | kernel exec → first frame with the page |
 | Idle CPU, window open | 0.5 % | 0.5 % | average over 5 s, measured 2 s after launch settles |
 | Idle memory (physical footprint) | 88 MB | 150 MB | Activity Monitor's "Memory" for the process |
-| Keystroke → frame, 25 KB page | p50 0.7 ms, p99 1.4 ms, worst 1.5 ms | p99 16 ms | headless, real text system, layout + paint (no GPU present). A ~250-keystroke session replayed through the real bindings: typing at the end, typo fixes with backspace and ⌥⌫, Enter, ⌘V, arrows, ⌘Z/⌘⇧Z, and typing at the top of the page. The bench checks the saved page ends up as a person would expect, or the timings don't count |
+| Keystroke → frame, 25 KB page, styled | p50 0.75 ms, p99 1.5 ms, worst 2.1 ms | p99 16 ms | headless, real text system, layout + paint (no GPU present). A ~250-keystroke session replayed through the real bindings: typing at the end, typo fixes with backspace and ⌥⌫, Enter, ⌘V, arrows, ⌘Z/⌘⇧Z, and typing at the top of the page. The bench checks the saved page ends up as a person would expect, or the timings don't count. The markdown styling (a full pulldown-cmark reparse per change) added ~0.1 ms at p99 |
 | First render of a 25 KB page | 39 ms | 100 ms | headless, window open + page open + first layout/paint |
 | Edit-log record (one 100 ms batch) | p99 61 µs | 1 ms | 5,000 batches typed into a 25 KB page |
 | Save (atomic write + `F_FULLFSYNC`) | p50 12 ms | 15 ms | 25 KB page; runs off the typing path |
@@ -36,7 +36,8 @@ Notes:
 - **Undo**: base undo works and is logged with `src: undo` (window test).
 - **Still open**:
   - IME and emoji through a real input method;
-  - the markdown styling layer's cost per keystroke;
+  - ~~the markdown styling layer's cost per keystroke~~: answered, ~0.1 ms at p99 on a 25 KB page (full reparse per
+    change; incremental parsing isn't needed at this size);
   - programmatic fold of frontmatter (the editor currently only ever sees the body, so this may not be needed);
   - `fade_out` for focus mode.
 

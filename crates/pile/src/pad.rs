@@ -5,9 +5,10 @@
 //! close and quit. The log is fully synced at least every 2 s while typing. A quiet indicator says
 //! when the page was last saved; problems are shown until they're resolved.
 
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::base::input::{Editor, EditorState, InputEvent, Paste, Redo, Undo};
+use gpui_kit::base::input::{Editor, EditorState, InputEvent, InputHighlighter, Paste, Redo, Undo};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, Entity, IntoElement, MouseButton, Render, SharedString, Subscription, Window,
@@ -20,6 +21,7 @@ use pile_core::time::now;
 use pile_core::{Doc, Opened, PileDir, Src};
 
 use crate::Today;
+use crate::markdown::MarkdownHighlighter;
 use crate::style::{self, Style};
 
 const TICK: Duration = Duration::from_millis(100);
@@ -65,9 +67,17 @@ impl Pad {
     pub fn new(pile: PileDir, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| {
             let mut editor = EditorState::new(window, cx)
+                .language(MarkdownHighlighter::LANGUAGE)
                 .soft_wrap(true)
                 .line_number(false)
                 .scroll_beyond_last_line(Some(12));
+            editor.set_highlighter_factory(
+                Rc::new(|language| {
+                    (language == MarkdownHighlighter::LANGUAGE)
+                        .then(|| Box::new(MarkdownHighlighter::new()) as Box<dyn InputHighlighter>)
+                }),
+                cx,
+            );
             editor.set_editor_style(Style::get(cx).editor());
             editor
         });
@@ -90,13 +100,17 @@ impl Pad {
                     this.flush_and_save(cx);
                 }
             }),
-            cx.observe_window_appearance(window, |this, window, cx| {
-                if style::follow_window(window, cx) {
-                    let editor_style = Style::get(cx).editor();
-                    this.editor
-                        .update(cx, |editor, _| editor.set_editor_style(editor_style));
+            cx.observe_window_appearance(window, |_, window, cx| {
+                style::follow_window(window, cx);
+            }),
+            // Whatever changes the style (appearance today, settings later), the editor follows.
+            cx.observe_global::<Style>(|this, cx| {
+                let editor_style = Style::get(cx).editor();
+                this.editor.update(cx, |editor, cx| {
+                    editor.set_editor_style(editor_style);
                     cx.notify();
-                }
+                });
+                cx.notify();
             }),
             cx.on_app_quit(|this, cx| {
                 this.close_doc(cx);

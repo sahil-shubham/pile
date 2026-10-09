@@ -1,5 +1,5 @@
 {
-  "_comment": "Upper limits; a bench run fails when a measurement exceeds one. Raise a limit only with a reason in the commit.",
+  "_comment": "Tripwires, not targets: rough ceilings set from the plan's goals before anything was measured, so a large regression fails the run. The measured baseline lives in docs/SPIKES.md; compare against that.",
   "binary_mb": 20,
   "log_record_p99_us": 1000,
   "log_open_5k_edits_ms": 100,
