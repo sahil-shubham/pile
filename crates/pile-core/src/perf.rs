@@ -11,6 +11,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::time::{now, stamp};
 
+/// Named moments in this launch, in order. `mark` is cheap (one lock, one push) and is meant to be
+/// called a handful of times on the way to the first frame.
+static MARKS: parking_lot::Mutex<Vec<(&'static str, SystemTime)>> =
+    parking_lot::Mutex::new(Vec::new());
+
+/// Records that the launch reached `label` now.
+pub fn mark(label: &'static str) {
+    let at = SystemTime::now();
+    MARKS.lock().push((label, at));
+}
+
+fn take_marks() -> Vec<(&'static str, SystemTime)> {
+    std::mem::take(&mut *MARKS.lock())
+}
+
 /// Process counters at one moment.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Usage {
@@ -112,6 +127,10 @@ pub enum PerfRecord {
         /// painted; bench mode) or `focus` (the window was active with the caret in the page).
         typeable_by: Option<String>,
         footprint_mb: Option<f64>,
+        /// Every `mark` of this launch: (label, ms since exec, or since `main` when exec is
+        /// unknown), in order. Consecutive differences are the phases.
+        #[serde(default)]
+        marks: Vec<(String, f64)>,
     },
     /// Periodic cost of staying open.
     Sample {
@@ -174,6 +193,13 @@ impl PerfLog {
             exec_to_typeable_ms: exec.zip(typeable).and_then(|(e, (at, _))| between(e, at)),
             typeable_by: typeable.map(|(_, by)| by.to_owned()),
             footprint_mb: usage().map(|u| mb(u.footprint)),
+            marks: {
+                let origin = exec.unwrap_or(self.main_at);
+                take_marks()
+                    .into_iter()
+                    .map(|(label, at)| (label.to_owned(), between(origin, at).unwrap_or(0.0)))
+                    .collect()
+            },
         };
         self.last = usage().map(|u| (SystemTime::now(), u.cpu));
         self.append(&record)?;

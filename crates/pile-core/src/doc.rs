@@ -89,6 +89,13 @@ impl Doc {
         self.unsaved
     }
 
+    /// Whether the page exists on disk (a day page doesn't until its first keystroke).
+    pub fn has_file(&self) -> bool {
+        self.log
+            .as_ref()
+            .is_some_and(|log| log.last_save().is_some())
+    }
+
     /// Records the editor's body into the log. The first non-empty body of a new day page creates
     /// the page (id, created, updated) and writes the file at once, so its id is findable after a
     /// crash.

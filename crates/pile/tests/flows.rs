@@ -63,8 +63,12 @@ impl App<'_> {
         self.wait(90);
     }
 
+    /// Lets `ms` pass. The writer thread runs on real time, so waiting also lets it finish what it
+    /// was sent, as it would have in that time, and delivers its results.
     fn wait(&mut self, ms: u64) {
         self.cx.executor().advance_clock(Duration::from_millis(ms));
+        self.cx.run_until_parked();
+        self.cx.update(|cx| self.pad.update(cx, |pad, cx| pad.wait_for_disk(cx)));
         self.cx.run_until_parked();
     }
 
@@ -223,13 +227,15 @@ fn quitting_and_coming_back_restores_the_page_exactly(
 ) {
     let disk = Disk::new();
     let mut app = launch(cx, &disk.pile);
-    app.type_text("First thought of the day.\nSecond line.");
+    app.type_text("First thought of the day.\nSecond line");
+    // Quit the instant the last key lands: no tick, no autosave has seen it.
+    app.cx.simulate_input(app.window, ".");
     app.quit();
     let before = disk.bytes().unwrap();
     assert_eq!(
         disk.page().body(),
         "First thought of the day.\nSecond line.",
-        "quitting saves"
+        "quitting saves everything typed, including the last keystroke"
     );
 
     let mut app = launch(cx2, &disk.pile);

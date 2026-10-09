@@ -69,6 +69,7 @@ fn main() {
     for _ in 0..8 {
         cx.advance_clock(std::time::Duration::from_millis(100));
         cx.run_until_parked();
+        cx.update(|cx| pad.update(cx, |pad, cx| pad.wait_for_disk(cx)));
     }
     // The window reports the system appearance when it opens; override it afterwards.
     if std::env::var("PILE_APPEARANCE").as_deref() == Ok("dark") {

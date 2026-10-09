@@ -3,6 +3,7 @@ use std::time::SystemTime;
 use gpui_kit::AppContext as _;
 use pile::pad::Pad;
 use pile_core::PileDir;
+use pile_core::perf::mark;
 
 fn main() {
     let main_at = SystemTime::now();
@@ -35,16 +36,23 @@ fn main() {
         }
     };
 
-    gpui_kit::application().run(move |cx| {
+    mark("main");
+    let app = gpui_kit::application();
+    mark("platform");
+    app.run(move |cx| {
+        mark("launched");
         pile::init(cx);
+        mark("init");
         let bench = pile::perf::bench_mode();
         // A measured launch must not take focus from whatever the user is doing.
         let options = pile::window_options(!bench, cx);
         let private = pile_dir.private();
         let (window, pad) = gpui_kit::open_window(options, cx, |window, cx| {
+            mark("window");
             cx.new(|cx| Pad::new(pile_dir, window, cx))
         })
         .expect("failed to open the pile window");
+        mark("first_draw");
         window
             .update(cx, |_, window, _| {
                 pile::perf::start(&private, main_at, window, pad)

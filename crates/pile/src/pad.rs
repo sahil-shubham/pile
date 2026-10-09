@@ -1,9 +1,11 @@
 //! The main window: today's pile in one editor, saved through the edit log.
 //!
-//! There is no save command. Every editor change is batched for up to 100 ms and written to the
-//! log (write-ahead); the file follows 300 ms after typing pauses, and on blur, day change, window
-//! close and quit. The log is fully synced at least every 2 s while typing. A quiet indicator says
-//! when the page was last saved; problems are shown until they're resolved.
+//! There is no save command. Every editor change is batched for up to 100 ms and handed to the
+//! page's writer thread, which appends it to the log (write-ahead); the file follows 300 ms after
+//! typing pauses, and on blur, day change, window close and quit. The log is fully synced at least
+//! every 2 s while typing. The UI thread never waits on the disk, except to finish writing when
+//! quitting or when the day changes. A quiet indicator says when the page was last saved; problems
+//! are shown until they're resolved.
 
 use std::ops::Range;
 use std::rc::Rc;
@@ -22,7 +24,9 @@ use jiff::Zoned;
 use jiff::civil::Date;
 use pile_core::pile::day_of;
 use pile_core::time::now;
+use pile_core::writer::{Event, Writer};
 use pile_core::{Doc, Opened, PileDir, Src};
+use std::sync::mpsc;
 
 use crate::markdown::{ListItem, MarkdownHighlighter, OnEnter, on_enter};
 use crate::style::{self, Style};
@@ -42,7 +46,7 @@ struct Batch {
 pub enum SaveState {
     /// Nothing written yet (a day page before its first keystroke).
     Empty,
-    /// Typing is in the log but not yet in the file.
+    /// Typing is on its way to the file.
     Pending,
     /// The file matches what's on screen, as of this time.
     Saved(Zoned),
@@ -50,20 +54,29 @@ pub enum SaveState {
     Failed(SharedString),
 }
 
+/// The UI side of saving: *when* to record, save and sync (on the UI's clock). The writer thread
+/// does the I/O, so typing never waits on the disk.
 pub struct Pad {
     pile: PileDir,
     date: Date,
     /// `None` when the page couldn't be opened; the editor is then read-only.
-    doc: Option<Doc>,
+    writer: Option<Writer>,
     editor: Entity<EditorState>,
     notice: Option<SharedString>,
     save_state: SaveState,
     batch: Option<Batch>,
     next_src: Src,
+    /// Updates sent to the writer, and how many of them the last save request covered.
+    sent: u64,
+    save_requested: u64,
     last_change: Instant,
     last_sync: Instant,
     unsynced: bool,
     ticking: bool,
+    /// Results from the writer, taken in on the tick.
+    disk_events: Option<mpsc::Receiver<Event>>,
+    /// A save was requested and its result hasn't come back yet.
+    awaiting: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -85,6 +98,7 @@ impl Pad {
             editor.set_editor_style(Style::get(cx).editor());
             editor
         });
+        pile_core::perf::mark("editor");
         let subscriptions = vec![
             cx.subscribe_in(
                 &editor,
@@ -131,19 +145,24 @@ impl Pad {
         let mut this = Self {
             pile,
             date: day_of(&now()),
-            doc: None,
+            writer: None,
             editor,
             notice: None,
             save_state: SaveState::Empty,
             batch: None,
             next_src: Src::Key,
+            sent: 0,
+            save_requested: 0,
             last_change: at,
             last_sync: at,
             unsynced: false,
             ticking: false,
+            disk_events: None,
+            awaiting: false,
             _subscriptions: subscriptions,
         };
         this.load_day(day_of(&now()), window, cx);
+        pile_core::perf::mark("page");
         this
     }
 
@@ -169,6 +188,15 @@ impl Pad {
     /// The caret's byte offset in the body.
     pub fn caret(&self, cx: &App) -> usize {
         self.editor.read(cx).cursor()
+    }
+
+    /// Blocks until everything sent to the disk so far is done and takes in its results. Tests and
+    /// benches use this to observe the end of a flow; the app itself never waits.
+    pub fn wait_for_disk(&mut self, cx: &mut Context<Self>) {
+        if let Some(writer) = &self.writer {
+            writer.settle();
+        }
+        self.take_disk_events(cx);
     }
 
     fn load_day(&mut self, date: Date, window: &mut Window, cx: &mut Context<Self>) {
@@ -202,10 +230,22 @@ impl Pad {
             .unwrap_or_default();
         let readonly = doc.is_none();
         self.save_state = match &doc {
-            Some(doc) if doc.path().exists() => SaveState::Saved(at),
+            Some(doc) if doc.has_file() => SaveState::Saved(at),
             _ => SaveState::Empty,
         };
-        self.doc = doc;
+        self.sent = 0;
+        self.save_requested = 0;
+        self.unsynced = false;
+        (self.writer, self.disk_events) = match doc {
+            Some(doc) => {
+                let (events, inbox) = mpsc::channel();
+                let writer = Writer::spawn(doc, move |event| {
+                    let _ = events.send(event);
+                });
+                (Some(writer), Some(inbox))
+            }
+            None => (None, None),
+        };
         self.date = date;
         self.notice = notice;
         self.editor.update(cx, |editor, cx| {
@@ -216,6 +256,33 @@ impl Pad {
         });
         window.set_window_title(&day_title(date));
         cx.notify();
+    }
+
+    /// Takes in what the writer reported. Results are polled on the UI's own tick rather than
+    /// pushed, so the writer thread never wakes the UI (and tests stay deterministic).
+    fn take_disk_events(&mut self, cx: &mut Context<Self>) {
+        let Some(inbox) = &self.disk_events else {
+            return;
+        };
+        let events: Vec<Event> = inbox.try_iter().collect();
+        for event in events {
+            match event {
+                Event::Saved { updates, at } => {
+                    // Only "saved" if nothing newer has been sent or typed since.
+                    if updates == self.sent && self.batch.is_none() {
+                        self.save_state = SaveState::Saved(at);
+                    }
+                    if updates >= self.save_requested {
+                        self.awaiting = false;
+                    }
+                }
+                Event::Failed(reason) => {
+                    self.save_state = SaveState::Failed(format!("Not saved: {reason}").into());
+                    self.awaiting = false;
+                }
+            }
+            cx.notify();
+        }
     }
 
     fn go_today(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -264,82 +331,67 @@ impl Pad {
     /// keep running.
     fn tick(&mut self, cx: &mut Context<Self>) -> bool {
         self.flush(cx);
+        self.take_disk_events(cx);
         let clock = cx.background_executor().now();
-        let unsaved = self.doc.as_ref().is_some_and(Doc::is_unsaved);
-        if unsaved && clock.duration_since(self.last_change) >= SAVE_AFTER {
-            self.save(cx);
+        if self.sent > self.save_requested && clock.duration_since(self.last_change) >= SAVE_AFTER {
+            self.request_save(cx);
         } else if self.unsynced && clock.duration_since(self.last_sync) >= SYNC_EVERY {
-            self.sync(cx);
+            if let Some(writer) = &self.writer {
+                writer.sync();
+            }
+            self.unsynced = false;
+            self.last_sync = clock;
         }
-        let keep =
-            self.batch.is_some() || self.doc.as_ref().is_some_and(Doc::is_unsaved) || self.unsynced;
+        let keep = self.batch.is_some()
+            || self.sent > self.save_requested
+            || self.unsynced
+            || self.awaiting;
         self.ticking = keep;
         keep
     }
 
-    /// Records pending editor changes into the log.
+    /// Sends pending editor changes to the writer, which appends them to the log.
     fn flush(&mut self, cx: &mut Context<Self>) {
         let Some(batch) = self.batch.take() else {
             return;
         };
-        let Some(doc) = self.doc.as_mut() else {
+        let Some(writer) = &self.writer else {
             return;
         };
-        let body = self.editor.read(cx).value();
-        let at = now();
-        match doc.update(&body, batch.src, &batch.t0, &at) {
-            Ok(()) => {
-                self.unsynced = true;
-                // Creating a page writes the file immediately.
-                if !doc.is_unsaved() {
-                    self.save_state = SaveState::Saved(at);
-                    cx.notify();
-                }
-            }
-            Err(error) => self.fail("Your writing couldn't be recorded", error, cx),
-        }
+        writer.update(
+            self.editor.read(cx).value().to_string(),
+            batch.src,
+            batch.t0,
+        );
+        self.sent += 1;
+        self.unsynced = true;
     }
 
-    fn save(&mut self, cx: &mut Context<Self>) {
-        let Some(doc) = self.doc.as_mut() else {
+    fn request_save(&mut self, cx: &mut Context<Self>) {
+        let Some(writer) = &self.writer else {
             return;
         };
-        let at = now();
-        match doc.save(&at) {
-            Ok(_) => {
-                self.unsynced = false;
-                self.last_sync = cx.background_executor().now();
-                self.save_state = SaveState::Saved(at);
-                cx.notify();
-            }
-            Err(error) => self.fail("Not saved", error, cx),
-        }
-    }
-
-    fn sync(&mut self, cx: &mut Context<Self>) {
-        let result = self.doc.as_ref().map_or(Ok(()), Doc::sync);
-        match result {
-            Ok(()) => {
-                self.unsynced = false;
-                self.last_sync = cx.background_executor().now();
-            }
-            Err(error) => self.fail("Your writing couldn't be recorded", error, cx),
-        }
+        writer.save();
+        self.save_requested = self.sent;
+        self.awaiting = true;
+        // A save syncs the log too.
+        self.unsynced = false;
+        self.last_sync = cx.background_executor().now();
     }
 
     fn flush_and_save(&mut self, cx: &mut Context<Self>) {
         self.flush(cx);
-        if self.doc.as_ref().is_some_and(Doc::is_unsaved) {
-            self.save(cx);
+        if self.sent > self.save_requested {
+            self.request_save(cx);
         }
     }
 
+    /// Sends what's left and waits for the writer to save, record the close and stop. Used when
+    /// quitting and when the day changes; nothing else waits on the disk.
     fn close_doc(&mut self, cx: &mut Context<Self>) {
         self.flush(cx);
-        if let Some(doc) = self.doc.as_mut()
-            && let Err(error) = doc.close(&now())
-        {
-            self.fail("Not saved", error, cx);
+        if let Some(writer) = self.writer.take() {
+            writer.close();
         }
     }
 
@@ -433,11 +485,6 @@ impl Pad {
                 cx,
             );
         }
-    }
-
-    fn fail(&mut self, what: &str, error: std::io::Error, cx: &mut Context<Self>) {
-        self.save_state = SaveState::Failed(format!("{what}: {error}").into());
-        cx.notify();
     }
 
     fn indicator(&self, style: &Style) -> Option<impl IntoElement> {

@@ -68,7 +68,7 @@ fn main() {
     cx.update(pile::init);
 
     let start = Instant::now();
-    let (handle, _) = cx
+    let (handle, pad) = cx
         .update(|cx| {
             let mut options = pile::window_options(true, cx);
             options.window_bounds = Some(WindowBounds::Windowed(gpui_kit::Bounds {
@@ -122,6 +122,9 @@ fn main() {
     // The session must have done what a person would see, or the timings mean nothing.
     cx.advance_clock(std::time::Duration::from_secs(1));
     cx.run_until_parked();
+    cx.update(|cx| pad.update(cx, |pad, cx| pad.wait_for_disk(cx)));
+    cx.run_until_parked();
+    cx.update(|cx| pad.update(cx, |pad, cx| pad.wait_for_disk(cx)));
     let saved = std::fs::read_to_string(pile.day_page(day_of(&now()))).unwrap();
     let body = Page::parse(&saved).body().to_owned();
     assert!(body.starts_with("Top of the page note, added later. Morning pages"));

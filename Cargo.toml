@@ -20,12 +20,8 @@ codegen-units = 1
 panic = "abort"
 strip = "symbols"
 
-# Debug GPUI and text shaping are unusably slow; optimise them even in dev.
-[profile.dev.package."gpui-pre"]
-opt-level = 3
-[profile.dev.package."gpui-base"]
-opt-level = 3
-[profile.dev.package."taffy"]
-opt-level = 3
-[profile.dev.package."ropey"]
-opt-level = 3
+# Release code with symbols, for profilers (samply). `cargo build --profile profiling`.
+[profile.profiling]
+inherits = "release"
+strip = false
+debug = "line-tables-only"
