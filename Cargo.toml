@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/pile-core", "crates/pile"]
+members = ["crates/pile-core", "crates/pile-agent", "crates/pile"]
 # Vendored crates are patched dependencies, not workspace members.
 exclude = ["vendor"]
 
@@ -12,6 +12,7 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 pile-core = { path = "crates/pile-core" }
+pile-agent = { path = "crates/pile-agent" }
 # Exact pin: gpui-kit minors break APIs and each release moves the gpui-pre snapshot.
 # default-features = false keeps gpui-component, its theme and assets out (base only).
 gpui-kit = { version = "=0.7.1", default-features = false }

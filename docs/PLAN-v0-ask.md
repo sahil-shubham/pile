@@ -1,7 +1,7 @@
 # pile v0: Ask, the third flow (read-only agent)
 
-Status: **Plan (2026-10-08), rev 2026-10-09; next to build** (`PLAN-v0-core-flows.md` §10, M3). Work has started
-in `crates/pile-agent`, not yet committed; nothing here is built yet. Child of `PLAN-roadmap.md` rev 4. This is the
+Status: **Plan (2026-10-08); first slice built 2026-10-09** (`PLAN-v0-core-flows.md` §10, M3). What's built and
+what isn't yet is in §8. Child of `PLAN-roadmap.md` rev 4. This is the
 smallest agent that makes pile agent-first. It reuses decisions from the parked plans
 (`archive/PLAN-agent-and-threads.md` §4, `archive/PLAN-providers-and-privacy.md`) and cuts them to what this flow
 needs.
@@ -96,8 +96,10 @@ comparison in `research/agent-engine.md`):
 - Tool-call fragments are accumulated by index. This covers OpenRouter, Ollama's whole calls and LM Studio's
   fragments.
 - `max_steps` 15.
-- HTTP + SSE run on a small dedicated runtime; deltas reach GPUI over a bounded channel. Spike S3 picks the
-  client.
+- *(Built)* HTTP + SSE: blocking `ureq` with macOS's own TLS and trust store (no async runtime) on the conversation's own thread, the same
+  arrangement as the page's writer. Events reach the panel over a channel the panel polls once a frame while an
+  answer is on its way, and not at all otherwise. ⌘. stops the panel at once; the thread drops the connection at
+  the next streamed line.
 - About 1,500 lines with the client. No zeroclaw, rig or Codex dependency.
 
 ## 4. Models: OpenRouter or any OpenAI-compatible endpoint
@@ -163,6 +165,24 @@ Delta-style changes, threads beyond the current page's list and the filter, sub-
 anchored in the page, margin markers for asked passages, skills you invoke with `/`, running skill scripts,
 external ACP agents, built-in web access, reminders, a second model, compaction (threads stay short; the context
 meter warns near the limit).
+
+## 8. What's built (2026-10-09)
+
+| Part | State | Where |
+|---|---|---|
+| Keys: ⌘L, ⌥⌘L, ⌘J, ⌘↩, ⌘., Esc, ⌘⇧C; Enter is a newline in the composer | Built | `crates/pile/src/lib.rs`, `ask.rs` |
+| Panel: thread title, model chip with the endpoint's promise, quotes, tool lines, streamed markdown, Stopped / errors inline | Built | `crates/pile/src/ask.rs` |
+| No selection: the whole page goes with the first question; the agent reads it itself after that | Built | `pile_agent::session` |
+| Loop: sans-IO `Run`, fragments by index, 15 steps | Built | `pile_agent::run` |
+| Tools: `read_file` (open buffer first), `list`, `search`, `read_skill`, `note_feedback`; scope + deny list | Built. `search` is a plain walk (no `grep-searcher`/`ignore` yet) | `pile_agent::tools` |
+| System prompt: pile, `agent/SOUL.md`, the skill index | Built | `pile_agent::session::system_prompt` |
+| Privacy invariant (one request builder; ZDR block on OpenRouter only; `http://` only to loopback) | Built, unit-tested | `pile_agent::endpoint` |
+| Setup on first ⌘L: endpoint, model, key → `.pile/settings.json` + keychain | Built (paste a key) | `ask.rs`, `settings.rs` |
+| Errors: no ZDR provider, key rejected, out of credits, rate limit, unreachable | Built (message only; no action buttons yet) | `pile_agent::session` |
+| Threads: `.pile/threads/<ulid>.jsonl` (user, request body, assistant, tool, usage, error, stopped) | Built | `pile_agent::store` |
+| Tests | `crates/pile/tests/ask.rs` (4 flows through the real window against a fake model server), `crates/pile-agent/tests/session.rs` (4), unit tests incl. the read-only test | |
+| Not yet | OpenRouter OAuth login; Ollama / LM Studio detection; model picker (ZDR list, `/models` probe); thread list, filter, reopening old threads; click a quote to find it in the page; edit-log sequence on quotes; marking a crash mid-answer as interrupted (the partial answer is only written when its stream ends); context meter; narrow-window overlay; MCP (`PLAN-v0-agent-platform.md`) | |
+| Not measured | Acceptance 1 (⌘L < 50 ms), 2 (typing while streaming), 6 (offline against Ollama) | |
 
 ## Open questions
 

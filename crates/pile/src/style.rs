@@ -85,6 +85,8 @@ pub struct Space {
     pub titlebar: Pixels,
     /// Where the window buttons sit, from the window's top-left corner.
     pub window_buttons: Point<Pixels>,
+    /// Width of the Ask panel beside the page.
+    pub panel: Pixels,
 }
 
 /// The caret: steady (no blinking), thin while writing. `wide` is the fat caret, for a mode where
@@ -150,6 +152,7 @@ impl Style {
                 chrome: px(14.),
                 titlebar: px(40.),
                 window_buttons: point(px(16.), px(14.)),
+                panel: px(400.),
             },
             caret: Caret {
                 blink: false,
@@ -251,7 +254,11 @@ impl Style {
         colors.surface_foreground = self.palette.ink;
         colors.muted_foreground = self.palette.muted;
         colors.border = self.palette.faint;
-        colors.accent = self.palette.accent;
+        // Base's `primary` is pile's accent (links, focus); base's `accent` is a quiet tint behind
+        // things (inline code in answers, hovered rows), the same tint as code in the page.
+        colors.primary = self.palette.accent;
+        colors.accent = self.palette.faint.opacity(0.22);
+        colors.accent_foreground = self.palette.ink;
         colors.ring = self.palette.accent;
         colors.selection = self.palette.selection;
         colors.destructive = self.palette.danger;

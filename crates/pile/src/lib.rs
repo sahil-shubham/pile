@@ -1,9 +1,11 @@
 //! The pile app: one window showing today's pile.
 
+pub mod ask;
 pub mod history;
 pub mod markdown;
 pub mod pad;
 pub mod perf;
+pub mod settings;
 pub mod style;
 
 use gpui_kit::{
@@ -24,11 +26,27 @@ actions!(
         IndentItem,
         /// Shift-Tab on a list item: un-nest it.
         OutdentItem,
+        /// ⌘L: a new thread about the selection, or the page.
+        AskAbout,
+        /// ⌥⌘L: add the selection to the current thread.
+        AddToThread,
+        /// ⌘J: show or hide the thread panel.
+        TogglePanel,
+        /// ⌘↩ in the composer.
+        SendQuestion,
+        /// ⌘.: stop the answer.
+        StopAnswer,
+        /// Esc in the panel: back to the page.
+        BackToPage,
+        /// ⌘⇧C: copy the last answer as markdown.
+        CopyAnswer,
     ]
 );
 
 /// The editor's key context in gpui-base.
 const EDITOR: &str = "Input";
+/// A text field inside the Ask panel.
+const ASK_INPUT: &str = "AskPanel > Input";
 
 /// Registers base behaviour, the style and pile's key bindings. The menu bar is separate
 /// (`set_menus`): building it costs ~10 ms, so the app does it after the first frame.
@@ -42,6 +60,15 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("enter", NewLine, Some(EDITOR)),
         KeyBinding::new("tab", IndentItem, Some(EDITOR)),
         KeyBinding::new("shift-tab", OutdentItem, Some(EDITOR)),
+        KeyBinding::new("cmd-l", AskAbout, None),
+        KeyBinding::new("alt-cmd-l", AddToThread, None),
+        KeyBinding::new("cmd-j", TogglePanel, None),
+        KeyBinding::new("cmd-shift-c", CopyAnswer, None),
+        // In the editor too: gpui-base binds ⌘. there.
+        KeyBinding::new("cmd-.", StopAnswer, None),
+        KeyBinding::new("cmd-.", StopAnswer, Some(EDITOR)),
+        KeyBinding::new("cmd-enter", SendQuestion, Some(ASK_INPUT)),
+        KeyBinding::new("escape", BackToPage, Some(ASK_INPUT)),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
 }

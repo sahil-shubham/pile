@@ -13,7 +13,7 @@ what's built and the decisions made while building it.
 | **Built** | Perf from day one: launch marks, `.pile/perf.jsonl` + `pile perf`, `PILE_BENCH` launches, `scripts/bench.sh`, GPUI's histograms behind `--features profiler`; baseline in `SPIKES.md` | `crates/pile/src/perf.rs`, `scripts/`, `bench/` |
 | **Built** | Vendored, patched gpui-kit and gpui-base (precompiled shaders, steady caret) | `vendor/README.md` |
 | **In progress** | The rest of Write: launch-time work (`SPIKES.md`, "What can be done"), the 20-run launch baseline, IME/emoji check; not yet: frontmatter quiet line, ⌘/ raw view, focus/typewriter modes, find, text size, bundled fonts, `syntect`, external-change watching while open | `PLAN-v0-core-flows.md` §4, §9 |
-| **Next** | Ask (`PLAN-v0-ask.md`), before Open any file; work has started in `crates/pile-agent`, not yet committed | `PLAN-v0-core-flows.md` §10 |
+| **Built (first slice)** | Ask: ⌘L/⌥⌘L/⌘J/⌘↩/⌘./Esc/⌘⇧C, the thread panel with streamed markdown, read-only tools plus `note_feedback`, OpenRouter (ZDR-pinned) or any OpenAI-compatible endpoint, key in the keychain, threads in `.pile/threads/`. Not yet: OAuth login, model picker, thread list, MCP; full list in `PLAN-v0-ask.md` §8 | `crates/pile-agent`, `crates/pile/src/ask.rs` |
 | **Not started** | Open any file (⌘P, sidebar, windows per folder, open routes, back/forward); skills, MCP, sandbox | `PLAN-v0-core-flows.md` §3, §6–7; `PLAN-v0-agent-platform.md` |
 
 ## The product in two sentences

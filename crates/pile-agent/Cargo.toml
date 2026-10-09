@@ -1,0 +1,23 @@
+[package]
+name = "pile-agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+jiff = "0.2.38"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ulid = "3"
+# macOS's own TLS and trust store (Security.framework), not a bundled TLS stack and root list.
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+parking_lot = { version = "0.12", optional = true }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+pile-agent = { path = ".", features = ["test-support"] }
+
+[features]
+# The fake model server (`pile_agent::fake`), for tests in this crate and in the app.
+test-support = ["dep:parking_lot"]

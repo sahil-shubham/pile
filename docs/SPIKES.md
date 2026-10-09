@@ -22,7 +22,7 @@ All numbers: M-series Mac, macOS 27.0, 60 Hz display, release build, 2026-10-09.
 
 | Measurement | Value | Tripwire | Notes |
 |---|---|---|---|
-| Binary size | 7.0 MB | 20 MB | stripped, LTO, precompiled shaders included |
+| Binary size | 11.2 MB | 20 MB | stripped, LTO, precompiled shaders included. Was 7.0 MB before Ask: the agent and HTTP with macOS's TLS add ~1.5 MB (bundled rustls added ~2.2 MB), gpui-base's markdown `TextView` for answers ~2.7 MB (it brings `markdown` and `html5ever`) |
 | **Launch to typing**, p50 | **~180–200 ms** | 300 ms | focused; 3 clean runs (167–207). A 20-run baseline is pending, see below |
 | Keystroke → painted | p50 ~5–8 ms, p99 ~17 ms | 16 ms (p99) | focused, 60 Hz. Alternates ~1 ms and ~9 ms: the frame waits for the next display-link tick half the time |
 | Idle CPU, window open | 0.3 % | 0.5 % | steady caret; was 0.5 % with the blinking caret repainting twice a second |

@@ -3,7 +3,8 @@
 //!
 //! cargo run -p pile --example snapshot -- out.png [text to type]
 //!
-//! Uses a throwaway pile folder unless PILE_DIR is set.
+//! Uses a throwaway pile folder unless PILE_DIR is set. `PILE_SNAPSHOT_ASK="question"` also asks
+//! that question (⌘L, type, ⌘↩) of a fake model and shows the thread panel.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -36,6 +37,27 @@ fn main() {
         .filter(|_| std::env::var_os("PILE_DIR").is_some())
         .unwrap_or_else(|| PileDir::new(scratch.path()));
     pile.ensure().unwrap();
+    let question = std::env::var("PILE_SNAPSHOT_ASK").ok();
+    let _model = question.as_ref().map(|_| {
+        let model = pile_agent::fake::FakeModel::start(vec![
+            pile_agent::fake::Reply::Tool {
+                name: "search",
+                arguments: serde_json::json!({"query": "apples"}),
+            },
+            pile_agent::fake::Reply::Text(vec![
+                "You wrote about the market twice:\n\n",
+                "- **pears** in the morning\n- *apples* later, with `figs`\n\n",
+                "Nothing else mentions fruit.",
+            ]),
+        ]);
+        let agent = pile::settings::AgentSettings {
+            base_url: model.url.clone(),
+            model: "fake-model".into(),
+        };
+        let settings = pile::settings::Settings { agent: Some(agent) };
+        settings.save(&pile).unwrap();
+        model
+    });
 
     let mut cx = HeadlessAppContext::with_platform(
         gpui_kit::platform::current_platform(true).text_system(),
@@ -70,6 +92,26 @@ fn main() {
         cx.advance_clock(std::time::Duration::from_millis(100));
         cx.run_until_parked();
         cx.update(|cx| pad.update(cx, |pad, cx| pad.wait_for_disk(cx)));
+    }
+    if let Some(question) = &question {
+        // One step at a time: focus moves to the composer between them.
+        type Step<'a> = &'a dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App);
+        let steps: [Step; 3] = [
+            &|window, cx| window.dispatch_action(Box::new(pile::AskAbout), cx),
+            &|window, cx| window.input(question, cx),
+            &|window, cx| window.dispatch_action(Box::new(pile::SendQuestion), cx),
+        ];
+        for step in steps {
+            cx.update_window(handle, |_, window, cx| step(window, cx))
+                .unwrap();
+            cx.run_until_parked();
+        }
+        let ask = cx.update(|cx| pad.read(cx).ask().clone());
+        cx.update(|cx| ask.read(cx).settle());
+        for _ in 0..4 {
+            cx.advance_clock(std::time::Duration::from_millis(50));
+            cx.run_until_parked();
+        }
     }
     // The window reports the system appearance when it opens; override it afterwards.
     if std::env::var("PILE_APPEARANCE").as_deref() == Ok("dark") {

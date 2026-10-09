@@ -18,8 +18,8 @@ use gpui_kit::base::input::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Entity, IntoElement, MouseButton, Render, SharedString, Subscription, Window,
-    canvas, div, relative,
+    App, ClipboardItem, Context, Entity, IntoElement, MouseButton, Render, SharedString,
+    Subscription, Window, canvas, div, relative,
 };
 use jiff::Zoned;
 use jiff::civil::Date;
@@ -29,9 +29,13 @@ use pile_core::writer::{Event, Writer};
 use pile_core::{Doc, Opened, PileDir, Src};
 use std::sync::mpsc;
 
+use crate::ask::{About, Ask};
 use crate::markdown::{ListItem, MarkdownHighlighter, OnEnter, on_enter};
 use crate::style::{self, Style};
-use crate::{IndentItem, NewLine, OutdentItem, Today};
+use crate::{
+    AddToThread, AskAbout, BackToPage, CopyAnswer, IndentItem, NewLine, OutdentItem, SendQuestion,
+    StopAnswer, Today, TogglePanel,
+};
 
 const TICK: Duration = Duration::from_millis(100);
 const SAVE_AFTER: Duration = Duration::from_millis(300);
@@ -79,6 +83,9 @@ pub struct Pad {
     /// A save was requested and its result hasn't come back yet.
     awaiting: bool,
     paint_probe: Rc<RefCell<PaintProbe>>,
+    /// The Ask panel beside the page, and whether it's shown.
+    ask: Entity<Ask>,
+    panel_open: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -144,6 +151,7 @@ impl Pad {
         });
 
         let at = cx.background_executor().now();
+        let ask = cx.new(|cx| Ask::new(pile.clone(), window, cx));
         let mut this = Self {
             pile,
             date: day_of(&now()),
@@ -162,6 +170,8 @@ impl Pad {
             disk_events: None,
             awaiting: false,
             paint_probe: Rc::default(),
+            ask,
+            panel_open: false,
             _subscriptions: subscriptions,
         };
         this.load_day(day_of(&now()), window, cx);
@@ -531,6 +541,62 @@ impl Pad {
             )
     }
 
+    pub fn ask(&self) -> &Entity<Ask> {
+        &self.ask
+    }
+
+    pub fn panel_open(&self) -> bool {
+        self.panel_open
+    }
+
+    /// What a question asked now would be about: this page, the selection, the text on screen.
+    fn about(&self, cx: &App) -> About {
+        let path = self.pile.day_page(self.date);
+        let page = path
+            .strip_prefix(self.pile.root())
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        let editor = self.editor.read(cx);
+        let quote = editor.selected_text().to_string();
+        About {
+            page,
+            quote: Some(quote).filter(|q| !q.trim().is_empty()),
+            page_text: editor.value().to_string(),
+        }
+    }
+
+    /// ⌘L starts a thread; ⌥⌘L adds the selection to the current one.
+    fn ask_about(&mut self, add: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let about = self.about(cx);
+        self.panel_open = true;
+        self.ask.update(cx, |ask, cx| {
+            if add {
+                ask.add_quote(about, window, cx)
+            } else {
+                ask.start(about, window, cx)
+            }
+        });
+        cx.notify();
+    }
+
+    /// ⌘J: hidden → shown with focus in it; focus in the panel → hidden; focus in the page → panel.
+    fn toggle_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.panel_open && self.ask.read(cx).contains_focus(window, cx) {
+            self.panel_open = false;
+            self.back_to_page(window, cx);
+        } else {
+            self.panel_open = true;
+            self.ask.update(cx, |ask, cx| ask.focus_in(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn back_to_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |e, cx| e.focus(window, cx));
+        cx.notify();
+    }
+
     /// Arms the paint probe: the next frame this view paints records when it was painted. Used
     /// to measure keystroke → frame on a real window.
     pub fn arm_paint_probe(&mut self, cx: &mut Context<Self>) {
@@ -614,30 +680,61 @@ impl Render for Pad {
             .on_action(
                 cx.listener(|this, _: &OutdentItem, window, cx| this.indent_item(true, window, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &AskAbout, window, cx| this.ask_about(false, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &AddToThread, window, cx| this.ask_about(true, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &TogglePanel, window, cx| this.toggle_panel(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &BackToPage, window, cx| this.back_to_page(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &SendQuestion, window, cx| {
+                this.ask.update(cx, |ask, cx| ask.send(window, cx))
+            }))
+            .on_action(cx.listener(|this, _: &StopAnswer, _, cx| {
+                this.ask.update(cx, |ask, cx| ask.stop(cx))
+            }))
+            .on_action(cx.listener(|this, _: &CopyAnswer, _, cx| {
+                if let Some(answer) = this.ask.read(cx).last_answer() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(answer.to_owned()));
+                }
+            }))
             .child(self.titlebar(&style))
             .children(notice)
             .child(
                 div()
-                    .id("page")
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .justify_center()
-                    .px(style.space.side)
-                    .pt(style.space.top)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.editor.update(cx, |e, cx| e.focus(window, cx))
-                        }),
-                    )
                     .child(
                         div()
-                            .w(style.space.column)
-                            .max_w_full()
+                            .id("page")
+                            .flex_1()
+                            .min_w_0()
                             .h_full()
-                            .child(Editor::new(&self.editor)),
-                    ),
+                            .flex()
+                            .justify_center()
+                            .px(style.space.side)
+                            .pt(style.space.top)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.editor.update(cx, |e, cx| e.focus(window, cx))
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .w(style.space.column)
+                                    .max_w_full()
+                                    .h_full()
+                                    .child(Editor::new(&self.editor)),
+                            ),
+                    )
+                    .when(self.panel_open, |row| row.child(self.ask.clone())),
             )
             .children(self.paint_probe.borrow().is_armed().then(|| {
                 // Painted after the page, so its paint time is when the frame with the change
