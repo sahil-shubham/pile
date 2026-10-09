@@ -1,6 +1,7 @@
 //! pile's GPUI-free core: the pile folder, pages, saving, and the edit log.
 
 pub mod doc;
+pub mod files;
 pub mod log;
 pub mod page;
 pub mod perf;

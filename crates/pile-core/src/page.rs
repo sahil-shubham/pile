@@ -70,6 +70,16 @@ impl Page {
         })
     }
 
+    /// The first line with words in the body, without a heading's `#`s: how a page is named in
+    /// lists (quick open, threads).
+    pub fn first_line(&self) -> &str {
+        self.body
+            .lines()
+            .map(|l| l.trim().trim_start_matches('#').trim())
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+    }
+
     pub fn id(&self) -> Option<&str> {
         self.field("id").filter(|id| !id.is_empty())
     }

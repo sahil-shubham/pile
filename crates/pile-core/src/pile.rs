@@ -43,6 +43,29 @@ impl PileDir {
         self.root.join(".pile")
     }
 
+    /// The dates that have a day page, oldest first.
+    pub fn day_pages(&self) -> Vec<Date> {
+        let mut dates: Vec<Date> = std::fs::read_dir(self.days())
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter_map(|e| day_of_path(&e.path()))
+            .collect();
+        dates.sort();
+        dates
+    }
+
+    /// The date of `path` if it's one of this pile's day pages.
+    pub fn day_of(&self, path: &Path) -> Option<Date> {
+        let date = day_of_path(path)?;
+        (path.parent()? == self.days()).then_some(date)
+    }
+
+    /// Whether `path` is inside this pile (lexically; resolve symlinks first if it matters).
+    pub fn contains(&self, path: &Path) -> bool {
+        path.starts_with(&self.root)
+    }
+
     pub fn ensure(&self) -> io::Result<()> {
         std::fs::create_dir_all(self.days())?;
         std::fs::create_dir_all(self.root.join("agent").join("skills"))?;
@@ -51,7 +74,34 @@ impl PileDir {
     }
 }
 
+/// `days/2026-10-09.md` → 2026-10-09.
+fn day_of_path(path: &Path) -> Option<Date> {
+    if path.extension()? != "md" {
+        return None;
+    }
+    path.file_stem()?.to_str()?.parse().ok()
+}
+
 /// The day a moment belongs to: its local calendar date. Days start at local midnight.
 pub fn day_of(at: &Zoned) -> Date {
     at.date()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn day_pages_are_found_by_name_in_days_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let pile = PileDir::new(dir.path());
+        pile.ensure().unwrap();
+        for name in ["2026-10-09.md", "2026-09-30.md", "notes.md", "2026-13-01.md", "2026-10-08.txt"] {
+            std::fs::write(pile.days().join(name), "").unwrap();
+        }
+        let d = |s: &str| s.parse::<Date>().unwrap();
+        assert_eq!(pile.day_pages(), [d("2026-09-30"), d("2026-10-09")]);
+        assert_eq!(pile.day_of(&pile.days().join("2026-10-09.md")), Some(d("2026-10-09")));
+        assert_eq!(pile.day_of(&dir.path().join("2026-10-09.md")), None);
+    }
 }
