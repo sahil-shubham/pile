@@ -23,6 +23,7 @@ Research (dated snapshots with sources; plans cite them by section):
 | `research/sandboxing.md` | Seatbelt status, Codex/Anthropic/Gemini profiles, Rust crates, bhatti/krucible numbers, clonefile, proxies |
 | `research/notes-corpus.md` | Your real notes (Obsidian Second-Brain, Typora-era) counted; Typora's model |
 | `research/liminal.md` | The Tauri/days attempt: what it built, what it planned, what carries over |
+| `research/typora.md` | Typora 1.14 studied from its source, CSS, release notes and hands-on use: why it won, how each part works, what pile takes (details in `research/typora/`) |
 | `research/editor-crates.md` | Rust editor building blocks by layer; engines usable in GPUI; effort for live preview |
 | `research/zorite-editor.md` | zorite-editor deep dive (Typora-style engine, for step 4) |
 | `research/gpui-base.md` | gpui-base inventory: what it gives, what pile builds |
