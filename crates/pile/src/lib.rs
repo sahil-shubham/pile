@@ -4,6 +4,8 @@ pub mod ask;
 pub mod history;
 pub mod markdown;
 pub mod pad;
+pub mod quick_open;
+pub mod sidebar;
 pub mod perf;
 pub mod settings;
 pub mod style;
@@ -70,6 +72,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-enter", SendQuestion, Some(ASK_INPUT)),
         KeyBinding::new("escape", BackToPage, Some(ASK_INPUT)),
     ]);
+    quick_open::init(cx);
+    sidebar::init(cx);
     cx.on_action(|_: &Quit, cx| cx.quit());
 }
 

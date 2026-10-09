@@ -1,7 +1,9 @@
 //! One open document: the page on disk, its edit log, and the write-ahead save path.
 //!
-//! The editor only sees the body. Every change goes to the log first (`update`), then reaches the
-//! file on `save`, which also stamps `updated` when the body changed.
+//! Pages pile created (day pages: `id`, `created`, `updated` frontmatter) show only their body in the
+//! editor, and saving stamps `updated` when the body changed. Every other file is shown and saved
+//! whole, frontmatter included, and pile never adds anything to it. Every change goes to the log
+//! first (`update`), then reaches the file on `save`.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -37,21 +39,38 @@ pub struct Doc {
     unsaved: bool,
     /// The body changed since the last save (so `updated` should move).
     body_changed: bool,
+    /// A pile page: the editor sees the body, pile keeps the frontmatter. Otherwise the whole file.
+    managed: bool,
+    /// Created as a pile page (with frontmatter) on its first keystroke: day pages.
+    new_page: bool,
 }
 
 impl Doc {
+    /// A day page: created as a pile page on its first keystroke.
     pub fn open_day(pile: &PileDir, date: Date, now: &Zoned) -> io::Result<(Doc, Opened)> {
-        Self::open(pile.day_page(date), pile.private(), now)
+        Self::open_as(pile.day_page(date), pile.private(), true, now)
     }
 
+    /// Any file. A missing one is created, plain, on its first keystroke.
     pub fn open(path: PathBuf, private: PathBuf, now: &Zoned) -> io::Result<(Doc, Opened)> {
+        Self::open_as(path, private, false, now)
+    }
+
+    fn open_as(
+        path: PathBuf,
+        private: PathBuf,
+        new_page: bool,
+        now: &Zoned,
+    ) -> io::Result<(Doc, Opened)> {
         let mut doc = Doc {
             path,
             private,
-            page: Page::parse(""),
+            page: Page::whole(""),
             log: None,
             unsaved: false,
             body_changed: false,
+            managed: new_page,
+            new_page,
         };
         let text = match std::fs::read(&doc.path) {
             Ok(bytes) => String::from_utf8(bytes)
@@ -59,9 +78,11 @@ impl Doc {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((doc, Opened::Normal)),
             Err(e) => return Err(e),
         };
-        let id = doc_id(&Page::parse(&text), &doc.path);
+        let parsed = Page::parse(&text);
+        doc.managed = is_pile_page(&parsed);
+        let id = doc_id(&parsed, &doc.path);
         let (mut log, recovery) = DocLog::open(&doc.private, &id, &doc.path, now)?;
-        doc.page = Page::parse(log.text());
+        doc.page = doc.page_of(log.text());
         log.opened(now)?;
         log.sync()?;
         doc.log = Some(log);
@@ -75,6 +96,14 @@ impl Doc {
             Recovery::Both { unsaved_seq } => Opened::Conflict { unsaved_seq },
         };
         Ok((doc, opened))
+    }
+
+    fn page_of(&self, text: &str) -> Page {
+        if self.managed {
+            Page::parse(text)
+        } else {
+            Page::whole(text)
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -105,11 +134,16 @@ impl Doc {
         }
         let log = match &mut self.log {
             Some(log) => log,
-            None => {
+            None if self.new_page => {
                 let id = Ulid::generate();
                 self.page = Page::new(id, now);
                 let (mut log, _) = DocLog::open(&self.private, &id.to_string(), &self.path, now)?;
                 log.record(&self.page.text(), Src::Meta, now, now)?;
+                self.log.insert(log)
+            }
+            None => {
+                let id = doc_id(&self.page, &self.path);
+                let (log, _) = DocLog::open(&self.private, &id, &self.path, now)?;
                 self.log.insert(log)
             }
         };
@@ -156,6 +190,12 @@ impl Doc {
         }
         Ok(())
     }
+}
+
+/// Whether pile manages this page's frontmatter: a ULID `id` and a `created`, as pile writes them.
+/// (Dendron's notes have `id` and `created` too, with other formats; those are left alone.)
+fn is_pile_page(page: &Page) -> bool {
+    page.id().is_some_and(|id| id.parse::<Ulid>().is_ok()) && page.field("created").is_some()
 }
 
 /// The page's own id, or a stable id derived from its path for files pile didn't create.
@@ -291,5 +331,46 @@ mod tests {
             .unwrap()
             .1;
         assert_eq!(Page::parse(&a).body(), "a");
+    }
+
+    #[test]
+    fn files_pile_did_not_create_are_edited_whole_and_never_stamped() {
+        let (dir, pile, _) = setup();
+        let now = at("2026-10-08T09:00[Asia/Kolkata]");
+        // Dendron's frontmatter has an id and created too, in its own formats.
+        let skill = "---\nid: k3x9wq2bz7c1v0n8m4l5j6h\ncreated: 1696000000000\nupdated: 1696000000000\n---\n# Weekly\n";
+        let path = dir.path().join("agent/skills/SKILL.md");
+        std::fs::write(&path, skill).unwrap();
+        let (mut doc, _) = Doc::open(path.clone(), pile.private(), &now).unwrap();
+        assert_eq!(doc.body(), skill, "frontmatter is part of what you edit");
+        let edited = skill.replace("# Weekly", "# Weekly review");
+        doc.update(&edited, Src::Key, &now, &now).unwrap();
+        doc.save(&at("2026-10-08T10:00[Asia/Kolkata]")).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited, "nothing stamped or added");
+
+        // A missing file is created plain on the first keystroke, and reopens the same way.
+        let new = dir.path().join("notes/idea.md");
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        let (mut doc, _) = Doc::open(new.clone(), pile.private(), &now).unwrap();
+        doc.update("an idea\n", Src::Key, &now, &now).unwrap();
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "an idea\n");
+        doc.close(&now).unwrap();
+        let (doc, opened) = Doc::open(new, pile.private(), &now).unwrap();
+        assert_eq!((doc.body(), opened), ("an idea\n", Opened::Normal));
+    }
+
+    #[test]
+    fn a_day_page_opened_as_a_file_is_still_a_pile_page() {
+        let (_dir, pile, day) = setup();
+        let now = at("2026-10-08T09:00[Asia/Kolkata]");
+        let (mut doc, _) = Doc::open_day(&pile, day, &now).unwrap();
+        doc.update("morning\n", Src::Key, &now, &now).unwrap();
+        doc.close(&now).unwrap();
+        let (mut doc, _) = Doc::open(pile.day_page(day), pile.private(), &now).unwrap();
+        assert_eq!(doc.body(), "morning\n");
+        doc.update("morning\nnoon\n", Src::Key, &now, &now).unwrap();
+        doc.save(&at("2026-10-08T12:00[Asia/Kolkata]")).unwrap();
+        let page = Page::parse(&std::fs::read_to_string(pile.day_page(day)).unwrap());
+        assert_eq!(page.field("updated"), Some("2026-10-08T12:00:00+05:30"));
     }
 }

@@ -26,6 +26,14 @@ impl Page {
         }
     }
 
+    /// A file pile shows and saves as it is, frontmatter and all.
+    pub fn whole(text: &str) -> Self {
+        Self {
+            front: None,
+            body: text.to_owned(),
+        }
+    }
+
     pub fn parse(text: &str) -> Self {
         match front_len(text) {
             Some(len) => Self {
