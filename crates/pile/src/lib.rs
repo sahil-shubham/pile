@@ -30,7 +30,8 @@ actions!(
 /// The editor's key context in gpui-base.
 const EDITOR: &str = "Input";
 
-/// Registers base behaviour, the style, pile's key bindings and the app menu.
+/// Registers base behaviour, the style and pile's key bindings. The menu bar is separate
+/// (`set_menus`): building it costs ~10 ms, so the app does it after the first frame.
 pub fn init(cx: &mut App) {
     gpui_kit::base::init(cx);
     style::init(cx);
@@ -43,6 +44,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("shift-tab", OutdentItem, Some(EDITOR)),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
+}
+
+/// The app menu in the macOS menu bar.
+pub fn set_menus(cx: &mut App) {
     cx.set_menus([Menu::new("pile").items([MenuItem::action("Quit pile", Quit)])]);
 }
 

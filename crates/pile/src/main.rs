@@ -55,6 +55,8 @@ fn main() {
         mark("launched");
         pile::init(cx);
         mark("init");
+        // Ask to come forward now, so becoming key overlaps building the window.
+        cx.activate(true);
         // Measured launches (PILE_BENCH) behave exactly like real ones: focused, in front.
         let options = pile::window_options(true, cx);
         let private = pile_dir.private();
@@ -66,9 +68,10 @@ fn main() {
         mark("first_draw");
         window
             .update(cx, |_, window, _| {
-                pile::perf::start(&private, main_at, window, pad)
+                pile::perf::start(&private, main_at, window, pad);
+                // Nothing needs the menu bar before the page is on screen.
+                window.on_next_frame(|_, cx| pile::set_menus(cx));
             })
             .expect("window is open");
-        cx.activate(true);
     });
 }

@@ -1,51 +1,93 @@
 # Spikes and measurements
 
 Answers to the M0 spikes (`PLAN-v0-core-flows.md` §10) and the perf baseline, with how each was measured.
-Re-measure with `scripts/bench.sh [--launch]`; budgets live in `bench/budgets.json`.
+Re-measure with `scripts/bench.sh [--launch [N]]`. `bench/budgets.json` holds tripwires (rough ceilings set before
+anything was measured); this file holds the measured baseline. How other projects measure, and what pile copies,
+is in `research/benchmarking.md`.
 
-## Perf baseline (2026-10-09, M-series Mac, macOS 27.0, release build)
+All numbers: M-series Mac, macOS 27.0, 60 Hz display, release build, 2026-10-09.
 
-| Measurement | Value | Budget | How |
+## What "launch" and "typing" mean here
+
+- **Launch to typing**: from the kernel starting the process (`proc_pidinfo` start time) until the window is key,
+  the caret is in the page, a keystroke has gone through the window's real input path into the page, and the frame
+  showing it has been painted. Measured with the window taking focus, as a real launch does.
+- **Keystroke to painted**: a keystroke dispatched through the real input path → the frame showing it painted
+  (monotonic clock), typed 30 times at 120 ms intervals after launch settles. "Painted" is the end of GPUI's draw,
+  before the drawable is presented; the display adds up to one more refresh. GPUI's own histogram (built with
+  `--features profiler`) reports input → present on the CPU side, the number Zed ships.
+- Neither includes the keyboard (8–22 ms) or the panel; only a camera measures that (`research/benchmarking.md` §5).
+
+## Baseline
+
+| Measurement | Value | Tripwire | Notes |
 |---|---|---|---|
-| Binary size (stripped, LTO) | 6.6 MB | 20 MB | `target/release/pile` |
-| **Launch to typing**, p50 of 5 | **197 ms** | 300 ms | kernel exec → a synthetic `x` goes through the window's real input path into the page and the frame showing it is painted |
-| Launch to first frame, p50 of 5 | 147 ms | — | kernel exec → first frame with the page |
-| Idle CPU, window open | 0.5 % | 0.5 % | average over 5 s, measured 2 s after launch settles |
-| Idle memory (physical footprint) | 88 MB | 150 MB | Activity Monitor's "Memory" for the process |
-| Keystroke → frame, 25 KB page, styled | p50 0.75 ms, p99 1.5 ms, worst 2.1 ms | p99 16 ms | headless, real text system, layout + paint (no GPU present). A ~250-keystroke session replayed through the real bindings: typing at the end, typo fixes with backspace and ⌥⌫, Enter, ⌘V, arrows, ⌘Z/⌘⇧Z, and typing at the top of the page. The bench checks the saved page ends up as a person would expect, or the timings don't count. The markdown styling (a full pulldown-cmark reparse per change) added ~0.1 ms at p99 |
-| First render of a 25 KB page | 39 ms | 100 ms | headless, window open + page open + first layout/paint |
-| Edit-log record (one 100 ms batch) | p99 61 µs | 1 ms | 5,000 batches typed into a 25 KB page |
-| Save (atomic write + `F_FULLFSYNC`) | p50 12 ms | 15 ms | 25 KB page; runs off the typing path |
-| Reopen a page with 5,000 logged edits | 4 ms | 100 ms | replay with hash checks at run boundaries (was 94 ms checking every edit) |
+| Binary size | 7.0 MB | 20 MB | stripped, LTO, precompiled shaders included |
+| **Launch to typing**, p50 | **~180–200 ms** | 300 ms | focused; 3 clean runs (167–207). A 20-run baseline is pending, see below |
+| Keystroke → painted | p50 ~5–8 ms, p99 ~17 ms | 16 ms (p99) | focused, 60 Hz. Alternates ~1 ms and ~9 ms: the frame waits for the next display-link tick half the time |
+| Idle CPU, window open | 0.3 % | 0.5 % | steady caret; was 0.5 % with the blinking caret repainting twice a second |
+| Idle memory (physical footprint) | ~36 MB | 150 MB | was ~88 MB while GPUI compiled its shaders at runtime |
+| Keystroke → frame, headless, 25 KB styled page | p50 1.0 ms, p99 2.2 ms | — | CPU layout + paint only; ~250-keystroke replayed session with correctness checks |
+| Edit-log record (one 100 ms batch) | p99 61 µs | 1 ms | on the writer thread, not the UI thread |
+| Save (atomic write + `F_FULLFSYNC`) | p50 12 ms | 15 ms | on the writer thread |
+| Reopen a page with 5,000 logged edits | 4 ms | 100 ms | hash checks at run boundaries |
 
-Notes:
-- The launch bench opens a real window **without taking focus**; it measures pile's side of "you can type". Window
-  activation by macOS (the window becoming key when you click the Dock icon) isn't included.
-- In normal use, each launch is recorded in `.pile/perf.jsonl` with "typeable" defined as the first frame where the
-  window is active and the caret is in the page. Footprint and CPU are sampled every minute. `pile perf` summarises.
-- Acceptance 1 in the core-flows plan asks for ≤ 150 ms warm launch to caret. We're at 197 ms to typing and 147 ms to
-  first frame; the gap is open work.
-- Idle CPU sits right at its budget. The likely cause is the caret blink repainting twice a second; look into it
-  before raising the budget.
+**Pending (needs an unlocked screen; the bench refuses to run otherwise):** `scripts/bench.sh --launch 20`. The
+first attempt at 20 runs hung on a locked screen; the bench now fails closed and has a 30 s watchdog.
 
-## S1: the editor for prose (partly answered)
+**Retracted:** the earlier "keystroke → frame 36 ms" was measured on an unfocused window. GPUI limits inactive
+windows to ~30 fps (`FrameRateLimit::Inactive`), so it measured the throttle, not pile.
 
-- **Soft wrap with a proportional font**: works. gpui-base `Editor` wraps at the 680 px column with the system font
-  at 17 px and line height 1.65 (headless snapshots, light and dark).
-- **Typing speed on a 25 KB page**: p99 1.4 ms per keystroke frame, far inside the 16 ms budget.
-- **Undo**: base undo works and is logged with `src: undo` (window test).
-- **Still open**:
-  - IME and emoji through a real input method;
-  - ~~the markdown styling layer's cost per keystroke~~: answered, ~0.1 ms at p99 on a 25 KB page (full reparse per
-    change; incremental parsing isn't needed at this size);
-  - programmatic fold of frontmatter (the editor currently only ever sees the body, so this may not be needed);
-  - `fade_out` for focus mode.
+## Where launch time goes
+
+Per-phase medians from 15 launches (window not yet taking focus, runtime-compiled shaders: the phases up to the first
+frame are the same code), plus the focus phase from 3 focused runs. Attribution inside phases from a sampling profile
+(samply, 10 kHz, main thread).
+
+| Phase | p50 | Whose | What happens (from the profile) |
+|---|---|---|---|
+| exec → `main` | 5 ms | macOS | dyld loads the binary and frameworks |
+| `main` → platform | 45 ms | GPUI | `MacKeyboardLayout::new` (HIToolbox, ~13 ms), power observers (~8 ms), NSApplication setup, text system |
+| platform → launched | 12 ms | macOS | AppKit finishes launching (Apple Events, `didFinishLaunching`) |
+| launched → init | 13 ms | pile + GPUI | gpui-base init, style; `set_menus` is **~10 ms** of it (NSMenu, loads a framework) |
+| init → window | 33 ms | GPUI + macOS | `NSWindow` creation and first layout in AppKit (~24 ms), Metal device and layer |
+| window → page | 8 ms | pile | editor entity, open today's page, edit log recovery check |
+| page → first frame | 9 ms | GPUI | first draw and present |
+| first frame → focused | ~45 ms | macOS | the window becoming key after `activate` |
+| focused → keystroke painted | ~3–15 ms | pile + GPUI | one keystroke, then wait for the next frame |
+
+Ours (pile code) is about 15 ms of ~190. The rest is GPUI's platform setup and macOS window/app activation.
+
+### What can be done, in order of expected gain
+
+| Idea | Expected gain | Risk | Status |
+|---|---|---|---|
+| Activate the app **before** creating the window, so becoming key overlaps window setup | up to ~45 ms | low | applied (`a278bd3`+1), not yet measured |
+| Set the menu bar **after** the first frame | ~10 ms | low | applied, not yet measured |
+| Keyboard layout lookup lazily, or off the main thread (GPUI patch) | ~13 ms | medium (vendor patch) | investigate |
+| Power observers after first frame (GPUI patch) | ~8 ms | medium | investigate |
+| Instruments App Launch template to confirm AppKit/window costs | — | — | with Xcode now |
+| Present-time probe (`addPresentedHandler` on the drawable) to measure to the screen, not the paint | — | dev-only swizzle | later (`research/benchmarking.md` §7.1) |
+
+## S1: the editor for prose
+
+- **Soft wrap with a proportional font**: works (680 px column, system font 17 px, line height 1.65).
+- **Typing speed on a 25 KB page**: well inside budget; markdown styling (full reparse per change) costs ~0.1 ms.
+- **Undo**: works and is logged as `src: undo`.
+- **Caret**: gpui-base's caret blinked with no way to stop it; patched (`vendor/README.md`), now steady.
+- **Still open**: IME and emoji through a real input method; `fade_out` for focus mode.
 
 ## Findings along the way
 
-- `gpui-component 0.7.1` isn't in a stale local crates.io index cache; enabling `gpui-kit/test-support` needed an
-  index refresh (`cargo info gpui-component@0.7.1`) before it resolved.
+- Without full Xcode, gpui-kit compiles GPUI's ~1,900-line shader source at launch: ~310 ms on a machine's first
+  launch, ~0.5 ms after macOS caches it, plus ~50 MB of memory. Now precompiled (needs Xcode's Metal toolchain:
+  `xcodebuild -downloadComponent MetalToolchain`).
+- `samply` could not profile pile while shaders compiled at runtime (the profiler's injection blocked
+  `MTLCompilerService`); with precompiled shaders the obstacle is gone.
+- Benchmarks hang on a locked screen (windows never become key). `bench.sh` checks first; `PILE_BENCH` launches
+  exit after 30 s with a `timeout` record.
 - The headless renderer (`HeadlessAppContext` + `current_headless_renderer`) gives real Metal screenshots without
-  Screen Recording permission: `cargo run -p pile --example snapshot -- out.png "text"` (`PILE_APPEARANCE=dark`
-  for dark). Its executor runs on a simulated clock: run tasks until parked, then advance the clock.
-- The window reports the system appearance when it opens, so a style override must be applied after the window opens.
+  Screen Recording permission: `cargo run -p pile --example snapshot -- out.png "text"` (`PILE_APPEARANCE=dark`).
+  Its executor runs on a simulated clock; the writer thread runs on real time, so tests settle it explicitly.
+- `gpui-component 0.7.1` needed a crates.io index refresh (`cargo info gpui-component@0.7.1`) before
+  `gpui-kit/test-support` resolved.
