@@ -1,16 +1,17 @@
 //! The main window: today's pile in one editor, saved through the edit log.
 //!
-//! Every editor change is batched for up to 100 ms and then written to the log (write-ahead).
-//! The file follows 300 ms after typing pauses, and on blur, ⌘S, day change, window close and quit.
-//! The log is fully synced at least every 2 s while typing.
+//! There is no save command. Every editor change is batched for up to 100 ms and written to the
+//! log (write-ahead); the file follows 300 ms after typing pauses, and on blur, day change, window
+//! close and quit. The log is fully synced at least every 2 s while typing. A quiet indicator says
+//! when the page was last saved; problems are shown until they're resolved.
 
 use std::time::{Duration, Instant};
 
-use gpui_kit::base::Theme;
 use gpui_kit::base::input::{Editor, EditorState, InputEvent, Paste, Redo, Undo};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Context, Entity, IntoElement, MouseButton, Render, SharedString, Subscription, Window, div, px,
+    App, Context, Entity, IntoElement, MouseButton, Render, SharedString, Subscription, Window,
+    div, relative,
 };
 use jiff::Zoned;
 use jiff::civil::Date;
@@ -18,21 +19,29 @@ use pile_core::pile::day_of;
 use pile_core::time::now;
 use pile_core::{Doc, Opened, PileDir, Src};
 
-use crate::{Save, Today};
+use crate::Today;
+use crate::style::{self, Style};
 
 const TICK: Duration = Duration::from_millis(100);
 const SAVE_AFTER: Duration = Duration::from_millis(300);
 const SYNC_EVERY: Duration = Duration::from_secs(2);
-const COLUMN: f32 = 680.;
 
 struct Batch {
     t0: Zoned,
     src: Src,
 }
 
-enum Notice {
-    Info(SharedString),
-    Error(SharedString),
+/// Where the page stands relative to the disk.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SaveState {
+    /// Nothing written yet (a day page before its first keystroke).
+    Empty,
+    /// Typing is in the log but not yet in the file.
+    Pending,
+    /// The file matches what's on screen, as of this time.
+    Saved(Zoned),
+    /// The last attempt failed; retried on the next change.
+    Failed(SharedString),
 }
 
 pub struct Pad {
@@ -41,7 +50,8 @@ pub struct Pad {
     /// `None` when the page couldn't be opened; the editor is then read-only.
     doc: Option<Doc>,
     editor: Entity<EditorState>,
-    notice: Option<Notice>,
+    notice: Option<SharedString>,
+    save_state: SaveState,
     batch: Option<Batch>,
     next_src: Src,
     last_change: Instant,
@@ -54,10 +64,12 @@ pub struct Pad {
 impl Pad {
     pub fn new(pile: PileDir, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| {
-            EditorState::new(window, cx)
+            let mut editor = EditorState::new(window, cx)
                 .soft_wrap(true)
                 .line_number(false)
-                .scroll_beyond_last_line(Some(12))
+                .scroll_beyond_last_line(Some(12));
+            editor.set_editor_style(Style::get(cx).editor());
+            editor
         });
         let subscriptions = vec![
             cx.subscribe_in(
@@ -78,6 +90,14 @@ impl Pad {
                     this.flush_and_save(cx);
                 }
             }),
+            cx.observe_window_appearance(window, |this, window, cx| {
+                if style::follow_window(window, cx) {
+                    let editor_style = Style::get(cx).editor();
+                    this.editor
+                        .update(cx, |editor, _| editor.set_editor_style(editor_style));
+                    cx.notify();
+                }
+            }),
             cx.on_app_quit(|this, cx| {
                 this.close_doc(cx);
                 async {}
@@ -89,16 +109,18 @@ impl Pad {
             true
         });
 
+        let at = cx.background_executor().now();
         let mut this = Self {
             pile,
             date: day_of(&now()),
             doc: None,
             editor,
             notice: None,
+            save_state: SaveState::Empty,
             batch: None,
             next_src: Src::Key,
-            last_change: Instant::now(),
-            last_sync: Instant::now(),
+            last_change: at,
+            last_sync: at,
             unsynced: false,
             ticking: false,
             _subscriptions: subscriptions,
@@ -107,31 +129,43 @@ impl Pad {
         this
     }
 
+    /// The text in the editor.
+    pub fn body(&self, cx: &App) -> String {
+        self.editor.read(cx).value().to_string()
+    }
+
+    /// Whether the caret is in the page (keyboard focus within the window).
+    pub fn editor_focused(&self, window: &Window, cx: &App) -> bool {
+        gpui_kit::Focusable::focus_handle(&self.editor, cx).is_focused(window)
+    }
+
+    pub fn save_state(&self) -> &SaveState {
+        &self.save_state
+    }
+
     fn load_day(&mut self, date: Date, window: &mut Window, cx: &mut Context<Self>) {
         let at = now();
         let (doc, notice) = match Doc::open_day(&self.pile, date, &at) {
             Ok((doc, opened)) => {
                 let notice = match opened {
                     Opened::Normal => None,
-                    Opened::Recovered => Some(Notice::Info(
-                        "Recovered writing that hadn't been saved yet.".into(),
-                    )),
-                    Opened::Conflict { unsaved_seq } => Some(Notice::Info(
+                    Opened::Recovered => {
+                        Some("Recovered writing that hadn't been saved yet.".into())
+                    }
+                    Opened::Conflict { unsaved_seq } => Some(
                         format!(
                             "This page changed outside pile while you had unsaved writing. \
                              Your version is kept: pile history {} --seq {unsaved_seq}",
                             doc.path().display()
                         )
                         .into(),
-                    )),
+                    ),
                 };
                 (Some(doc), notice)
             }
             Err(error) => (
                 None,
-                Some(Notice::Error(
-                    format!("Couldn't open today's page: {error}").into(),
-                )),
+                Some(format!("Couldn't open today's page: {error}").into()),
             ),
         };
         let body = doc
@@ -139,6 +173,10 @@ impl Pad {
             .map(|d| d.body().to_owned())
             .unwrap_or_default();
         let readonly = doc.is_none();
+        self.save_state = match &doc {
+            Some(doc) if doc.path().exists() => SaveState::Saved(at),
+            _ => SaveState::Empty,
+        };
         self.doc = doc;
         self.date = date;
         self.notice = notice;
@@ -150,11 +188,6 @@ impl Pad {
         });
         window.set_window_title(&date.strftime("%A, %-d %B").to_string());
         cx.notify();
-    }
-
-    /// The text in the editor.
-    pub fn body(&self, cx: &gpui_kit::App) -> String {
-        self.editor.read(cx).value().to_string()
     }
 
     fn go_today(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -179,7 +212,11 @@ impl Pad {
             });
         }
         self.next_src = Src::Key;
-        self.last_change = Instant::now();
+        self.last_change = cx.background_executor().now();
+        if !matches!(self.save_state, SaveState::Pending | SaveState::Failed(_)) {
+            self.save_state = SaveState::Pending;
+            cx.notify();
+        }
         if !self.ticking {
             self.ticking = true;
             cx.spawn(async move |this, cx| {
@@ -199,10 +236,11 @@ impl Pad {
     /// keep running.
     fn tick(&mut self, cx: &mut Context<Self>) -> bool {
         self.flush(cx);
+        let clock = cx.background_executor().now();
         let unsaved = self.doc.as_ref().is_some_and(Doc::is_unsaved);
-        if unsaved && self.last_change.elapsed() >= SAVE_AFTER {
+        if unsaved && clock.duration_since(self.last_change) >= SAVE_AFTER {
             self.save(cx);
-        } else if self.unsynced && self.last_sync.elapsed() >= SYNC_EVERY {
+        } else if self.unsynced && clock.duration_since(self.last_sync) >= SYNC_EVERY {
             self.sync(cx);
         }
         let keep =
@@ -220,9 +258,17 @@ impl Pad {
             return;
         };
         let body = self.editor.read(cx).value();
-        match doc.update(&body, batch.src, &batch.t0, &now()) {
-            Ok(()) => self.unsynced = true,
-            Err(error) => self.fail("Couldn't record your writing", error, cx),
+        let at = now();
+        match doc.update(&body, batch.src, &batch.t0, &at) {
+            Ok(()) => {
+                self.unsynced = true;
+                // Creating a page writes the file immediately.
+                if !doc.is_unsaved() {
+                    self.save_state = SaveState::Saved(at);
+                    cx.notify();
+                }
+            }
+            Err(error) => self.fail("Your writing couldn't be recorded", error, cx),
         }
     }
 
@@ -230,16 +276,15 @@ impl Pad {
         let Some(doc) = self.doc.as_mut() else {
             return;
         };
-        match doc.save(&now()) {
+        let at = now();
+        match doc.save(&at) {
             Ok(_) => {
                 self.unsynced = false;
-                self.last_sync = Instant::now();
-                if matches!(self.notice, Some(Notice::Error(_))) {
-                    self.notice = None;
-                    cx.notify();
-                }
+                self.last_sync = cx.background_executor().now();
+                self.save_state = SaveState::Saved(at);
+                cx.notify();
             }
-            Err(error) => self.fail("Couldn't save", error, cx),
+            Err(error) => self.fail("Not saved", error, cx),
         }
     }
 
@@ -248,9 +293,9 @@ impl Pad {
         match result {
             Ok(()) => {
                 self.unsynced = false;
-                self.last_sync = Instant::now();
+                self.last_sync = cx.background_executor().now();
             }
-            Err(error) => self.fail("Couldn't sync the edit log", error, cx),
+            Err(error) => self.fail("Your writing couldn't be recorded", error, cx),
         }
     }
 
@@ -266,7 +311,7 @@ impl Pad {
         if let Some(doc) = self.doc.as_mut()
             && let Err(error) = doc.close(&now())
         {
-            self.fail("Couldn't save", error, cx);
+            self.fail("Not saved", error, cx);
         }
     }
 
@@ -278,40 +323,59 @@ impl Pad {
     }
 
     fn fail(&mut self, what: &str, error: std::io::Error, cx: &mut Context<Self>) {
-        self.notice = Some(Notice::Error(format!("{what}: {error}").into()));
+        self.save_state = SaveState::Failed(format!("{what}: {error}").into());
         cx.notify();
+    }
+
+    fn indicator(&self, style: &Style) -> Option<impl IntoElement> {
+        let p = &style.palette;
+        let (text, color): (SharedString, _) = match &self.save_state {
+            SaveState::Empty => return None,
+            SaveState::Pending => ("Saved".into(), p.faint),
+            SaveState::Saved(at) => (format!("Saved {}", at.strftime("%H:%M")).into(), p.muted),
+            SaveState::Failed(reason) => (reason.clone(), p.danger),
+        };
+        Some(
+            div()
+                .id("save-state")
+                .absolute()
+                .bottom(style.space.chrome)
+                .right(style.space.chrome)
+                .text_size(style.type_.small_size)
+                .text_color(color)
+                .child(text),
+        )
     }
 }
 
 impl Render for Pad {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tokens = Theme::global(cx).tokens.colors;
-        let notice = self.notice.as_ref().map(|notice| {
-            let (text, color) = match notice {
-                Notice::Info(text) => (text.clone(), tokens.muted_foreground),
-                Notice::Error(text) => (text.clone(), tokens.destructive),
-            };
+        let style = Style::get(cx).clone();
+        let p = style.palette;
+        let notice = self.notice.clone().map(|text| {
             div()
                 .w_full()
-                .px_4()
+                .px(style.space.chrome)
                 .py_2()
-                .text_sm()
-                .text_color(color)
+                .text_size(style.type_.small_size)
+                .text_color(p.muted)
                 .child(text)
         });
         div()
             .id("pad")
+            .relative()
             .size_full()
             .flex()
             .flex_col()
-            .bg(tokens.background)
-            .text_color(tokens.foreground)
-            .text_size(px(17.))
+            .bg(p.paper)
+            .text_color(p.ink)
+            .font_family(style.type_.body_family.clone())
+            .text_size(style.type_.body_size)
+            .line_height(relative(style.type_.line_height))
             .capture_action(cx.listener(|this, _: &Undo, _, cx| this.tag(Src::Undo, cx)))
             .capture_action(cx.listener(|this, _: &Redo, _, cx| this.tag(Src::Redo, cx)))
             .capture_action(cx.listener(|this, _: &Paste, _, cx| this.tag(Src::Paste, cx)))
             .on_action(cx.listener(|this, _: &Today, window, cx| this.go_today(window, cx)))
-            .on_action(cx.listener(|this, _: &Save, _, cx| this.flush_and_save(cx)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -325,14 +389,16 @@ impl Render for Pad {
                     .min_h_0()
                     .flex()
                     .justify_center()
-                    .pt(px(56.))
+                    .px(style.space.side)
+                    .pt(style.space.top)
                     .child(
                         div()
-                            .w(px(COLUMN))
+                            .w(style.space.column)
                             .max_w_full()
                             .h_full()
                             .child(Editor::new(&self.editor)),
                     ),
             )
+            .children(self.indicator(&style))
     }
 }

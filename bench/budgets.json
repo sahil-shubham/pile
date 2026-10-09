@@ -1,0 +1,12 @@
+{
+  "_comment": "Upper limits; a bench run fails when a measurement exceeds one. Raise a limit only with a reason in the commit.",
+  "binary_mb": 20,
+  "log_record_p99_us": 1000,
+  "log_open_5k_edits_ms": 100,
+  "save_p50_ms": 15,
+  "first_render_25kb_ms": 100,
+  "keystroke_frame_p99_ms": 16,
+  "launch_p50_ms": 300,
+  "idle_cpu_pct": 0.5,
+  "idle_footprint_mb": 150
+}

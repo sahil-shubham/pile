@@ -130,6 +130,14 @@ Every character you typed stays on screen; markdown is styled so the structure r
 - **Fonts**: iA Writer Quattro for markdown, iA Writer Mono for code (SIL OFL, from IBM Plex, bundled). ⌘= / ⌘-
   size. Column max ~68ch, centred; line height ~1.6; generous top margin; soft wrap on for markdown.
 - Light and dark follow the system; one carefully tuned theme each. No theme picker in v0.
+- **The style system** (`crates/pile/src/style.rs`) is the only place colours, type and spacing are defined:
+  - colour roles: `paper`, `ink`, `muted`, `faint`, `accent`, `selection`, `danger`;
+  - type: body and mono families, body size, line height, small size;
+  - space: column, top margin, side margin, chrome inset.
+
+  Light and dark are two sets of the same tokens. They are projected into gpui-base's theme and the editor's
+  colours, and switch when the system appearance changes. Views read `Style::get(cx)` and never hard-code a value.
+  Until fonts are bundled, the body is the system font and code is Menlo.
 
 ### 4.2 Writing aids (ours, since the editor has no on-Enter rules)
 
@@ -148,8 +156,8 @@ Every character you typed stays on screen; markdown is styled so the structure r
 
 ## 5. Saving: there is no save
 
-- Autosave **every** file, 300 ms after typing pauses, and on blur, window close and quit. ⌘S exists for muscle
-  memory and does the same thing.
+- Autosave **every** file, 300 ms after typing pauses, and on blur, window close and quit. **There is no save
+  command**: saving is pile's job, not the user's.
 - **Write-ahead**: every change reaches the edit log within 100 ms, *before* the file is written. A crash between
   file saves loses nothing the log has (`PLAN-v0-edit-log.md`, durability and recovery). The next launch replays
   the rest.
@@ -161,8 +169,12 @@ Every character you typed stays on screen; markdown is styled so the structure r
   (inode, size, mtime, content hash):
   - Unchanged buffer: reload silently, caret stays on its line.
   - Unsaved typing in pile: a one-line banner, *Keep mine · Take theirs · Compare*.
-- **Problems are loud, everything else is silent**: read-only file, permission denied, disk full or a deleted
-  folder shows a banner that stays until resolved. A successful save shows nothing.
+- **A quiet indicator, loud problems**:
+  - Bottom-right, small and muted: "Saved 14:32".
+  - While typing it fades to the faint colour.
+  - Read-only file, permission denied, disk full or a deleted folder: the indicator turns `danger` and states the
+    problem until it's resolved.
+  - Nothing pops up and nothing asks.
 - Day pages: the file and its frontmatter are created on the first keystroke of the day, so an empty day leaves
   no file.
 - **The day starts at midnight** in your Mac's current time zone. The page you're writing in never switches under
@@ -209,7 +221,6 @@ Every character you typed stays on screen; markdown is styled so the structure r
 | Tab / ⇧Tab | Indent / outdent list item |
 | ⌘F / ⌥⌘F | Find / replace |
 | ⌘= / ⌘- / ⌘0 | Text size / reset |
-| ⌘S | Save (does what autosave does) |
 | ⌘W / ⌘Q | Close window / quit |
 | ⌘L / ⌥⌘L | Ask about selection or page (new thread) / add selection to current thread (`PLAN-v0-ask.md`) |
 | ⌘J | Show/hide thread panel; move focus page ↔ panel |
@@ -225,7 +236,17 @@ All measured on the release build on your Mac, not argued:
 
 1. **Launch to caret** in today's page: ≤ 150 ms warm, ≤ 400 ms cold.
 2. **Keystroke to pixels**: < 16 ms p99 while typing in a 25 KB page with styling on.
-3. **Idle**: 0 % CPU with a window open and nothing happening; RSS measured and pinned in `bench/`.
+3. **Idle**: 0 % CPU with a window open and nothing happening; footprint measured and pinned in
+   `bench/budgets.json`.
+
+   **Measured from day one, two ways**:
+   - `scripts/bench.sh` runs the benches against the budgets and fails when one is exceeded:
+     - binary size;
+     - edit-log record p99, save p50, reopen with 5k edits;
+     - headless first render and keystroke-to-frame on a 25 KB page;
+     - with `--launch`, real launch-to-first-frame, idle CPU and footprint.
+   - The app records its own launch time and samples footprint and CPU every minute into `.pile/perf.jsonl`;
+     `pile perf` summarises it. Local only.
 4. **Never lose writing**: `kill -9` at random moments while typing (scripted, 1,000 runs) never leaves a corrupt
    or empty file. On relaunch, the recovered text is missing at most the last 100 ms of typing.
 5. **Lossless**:
@@ -242,7 +263,7 @@ All measured on the release build on your Mac, not argued:
 
 | Step | Contents | Done when |
 |---|---|---|
-| **M0 skeleton + spikes** | Workspace (`pile-core` and `pile-agent` without GPUI, `pile-app`), signed dev `.app`, `bench/` | S1–S4 answered in `docs/SPIKES.md` |
+| **M0 skeleton + spikes** | Workspace (`pile-core` and `pile-agent` without GPUI, `pile-app`), signed dev `.app`, `bench/` + `scripts/bench.sh` + in-app perf log | S1–S4 answered in `docs/SPIKES.md` |
 | — S1 editor for prose | Base `Editor`: soft wrap with a proportional font, the styling layer at keystroke speed, programmatic fold of frontmatter, `fade_out` for focus mode, IME, 25 KB page | All pass, or the gap and its fix are named |
 | — S2 open routes | Finder/Dock/`pile path` into a running instance; document types in Info.plist | All three routes work |
 | — S3 http | SSE streaming + cancel from a small owned runtime (reqwest) vs `gpui-pre-reqwest-client`; binary size delta | Stream to the UI, cancel within one chunk |

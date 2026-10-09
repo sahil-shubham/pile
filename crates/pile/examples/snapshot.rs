@@ -44,7 +44,7 @@ fn main() {
         gpui_kit::platform::current_headless_renderer,
     );
     cx.update(pile::init);
-    let (handle, _) = cx
+    let (handle, pad) = cx
         .update(|cx| {
             gpui_kit::open_window(
                 WindowOptions {
@@ -66,9 +66,24 @@ fn main() {
         if !text.is_empty() {
             window.input(&text.join(" ").replace("\\n", "\n"), cx);
         }
-        window.render_frame(cx);
     })
     .unwrap();
+    // Let the autosave run so the indicator shows its settled state. The headless app runs on a
+    // simulated clock: start the spawned work first, then step time forward.
+    cx.run_until_parked();
+    for _ in 0..8 {
+        cx.advance_clock(std::time::Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+    // The window reports the system appearance when it opens; override it afterwards.
+    if std::env::var("PILE_APPEARANCE").as_deref() == Ok("dark") {
+        cx.update(|cx| pile::style::set(pile::style::Appearance::Dark, cx));
+        cx.update(|cx| cx.refresh_windows());
+    }
+    let state = cx.update(|cx| format!("{:?}", pad.read(cx).save_state()));
+    println!("save state: {state}");
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
     let image = cx.capture_screenshot(handle).unwrap();
     image.save(&out).unwrap();
     println!("{out}: {}x{}", image.width(), image.height());

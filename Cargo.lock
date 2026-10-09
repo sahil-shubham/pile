@@ -4997,7 +4997,9 @@ dependencies = [
  "image",
  "jiff",
  "pile-core",
+ "serde_json",
  "tempfile",
+ "ulid",
 ]
 
 [[package]]

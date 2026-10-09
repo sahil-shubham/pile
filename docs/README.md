@@ -10,6 +10,7 @@ flows, down to keys and acceptance criteria).
 | `PLAN-v0-edit-log.md` | The write-ahead edit log: line format, records, durability, recovery, any-point reads, tests |
 | `PLAN-v0-ask.md` | Ask (read-only agent): interaction, tools, engine, endpoints + privacy, threads, acceptance |
 | `PLAN-v0-agent-platform.md` | Compatibility (skills, MCP, ACP slot), day-1 Seatbelt sandbox, concurrent threads and Delta-style workspaces |
+| `SPIKES.md` | Spike answers and the perf baseline (launch to typing, idle cost, keystroke frames, edit log); re-measure with `scripts/bench.sh` |
 | `archive/` | Rev 1–3 plans (agent, providers, skills/reminders, shell/bar, roadmap rev 3), parked material for later steps |
 
 Research (dated snapshots with sources; plans cite them by section):

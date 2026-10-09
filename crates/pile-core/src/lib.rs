@@ -3,6 +3,7 @@
 pub mod doc;
 pub mod log;
 pub mod page;
+pub mod perf;
 pub mod pile;
 pub mod save;
 pub mod time;

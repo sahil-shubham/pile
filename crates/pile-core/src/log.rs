@@ -278,15 +278,41 @@ struct State {
 
 /// Replays a segment's records. Stops before the first record that doesn't verify; returns the
 /// state so far and how many records were applied. `None` if not even the opening snap verifies.
+///
+/// Edits are applied in place and their hashes checked where a run of edits ends (before any
+/// other record, at `stop`, at the end of the segment). If such a check fails, the segment is
+/// replayed again checking every edit, to stop exactly before the bad one.
 fn replay(
     objects: &Path,
     records: &[Record],
     stop: impl Fn(&Record) -> bool,
 ) -> Option<(State, usize)> {
+    replay_pass(objects, records, &stop, false).unwrap_or_else(|| {
+        replay_pass(objects, records, &stop, true).expect("a checked pass always completes")
+    })
+}
+
+/// One replay pass. In the fast pass (`check_each == false`), `None` means a check failed and the
+/// caller should replay checking every edit.
+fn replay_pass(
+    objects: &Path,
+    records: &[Record],
+    stop: &dyn Fn(&Record) -> bool,
+    check_each: bool,
+) -> Option<Option<(State, usize)>> {
     let mut state = State::default();
+    // The hash of the last edit applied without checking.
+    let mut unchecked: Option<&str> = None;
     for (i, record) in records.iter().enumerate() {
-        if i > 0 && stop(record) {
-            return Some((state, i));
+        let stopping = i > 0 && stop(record);
+        if (stopping || !matches!(record, Record::Edit { .. }))
+            && let Some(h) = unchecked.take()
+            && state_hash(&state.text) != h
+        {
+            return None;
+        }
+        if stopping {
+            return Some(Some((state, i)));
         }
         let ok = match record {
             Record::Snap { s, obj, len, .. } => match get_object(objects, obj, *len) {
@@ -300,11 +326,23 @@ fn replay(
             },
             _ if i == 0 => false,
             Record::Edit { s, ops, h, .. } => {
-                let mut next = state.text.clone();
-                let ok = *s == state.seq + 1 && apply(&mut next, ops) && state_hash(&next) == *h;
+                let in_sequence = *s == state.seq + 1;
+                let ok = if check_each {
+                    let mut next = state.text.clone();
+                    let ok = in_sequence && apply(&mut next, ops) && state_hash(&next) == *h;
+                    if ok {
+                        state.text = next;
+                    }
+                    ok
+                } else {
+                    if !(in_sequence && apply(&mut state.text, ops)) {
+                        return None;
+                    }
+                    unchecked = Some(h);
+                    true
+                };
                 if ok {
                     state.seq = *s;
-                    state.text = next;
                     state.edits_since_snap += 1;
                     state.bytes_since_snap += ops.iter().map(|(_, _, t)| t.len()).sum::<usize>();
                 }
@@ -320,14 +358,19 @@ fn replay(
             Record::Open { s, .. } | Record::Close { s, .. } => *s <= state.seq,
         };
         if !ok {
-            return (i > 0).then_some((state, i));
+            return Some((i > 0).then_some((state, i)));
         }
         if matches!(record, Record::Snap { .. }) {
             state.edits_since_snap = 0;
             state.bytes_since_snap = 0;
         }
     }
-    Some((state, records.len()))
+    if let Some(h) = unchecked
+        && state_hash(&state.text) != h
+    {
+        return None;
+    }
+    Some(Some((state, records.len())))
 }
 
 fn segment_date(path: &Path) -> Option<Date> {
@@ -835,6 +878,27 @@ mod tests {
                 "tail truncated at {cut}"
             );
         }
+    }
+
+    #[test]
+    fn an_edit_that_does_not_reproduce_its_hash_stops_replay_just_before_it() {
+        let f = fixture();
+        let (mut log, _) = DocLog::open(&f.private, "doc", &f.page, &day1(9, 0)).unwrap();
+        for text in ["a", "ab", "abc", "abcd"] {
+            log.record(text, Src::Key, &day1(9, 1), &day1(9, 1))
+                .unwrap();
+        }
+        drop(log);
+        let path = segment(&f, "2026-10-08");
+        let mut records = scan(&fs::read(&path).unwrap()).records;
+        if let Record::Edit { ops, .. } = &mut records[3] {
+            ops[0].2 = "x".into(); // a well-formed, checksummed line whose edit is wrong
+        }
+        fs::write(&path, records.iter().flat_map(encode).collect::<Vec<u8>>()).unwrap();
+
+        let (log, _) = DocLog::open(&f.private, "doc", &f.page, &day1(9, 5)).unwrap();
+        assert_eq!(log.text(), "ab");
+        assert!(path.with_extension("log.damaged").exists());
     }
 
     #[test]

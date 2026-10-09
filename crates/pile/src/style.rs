@@ -1,0 +1,181 @@
+//! pile's style system: one set of tokens (colour, type, space) per appearance. Every view reads
+//! `Style::get(cx)`; nothing hard-codes a colour or size.
+//!
+//! The tokens are also projected into gpui-base's theme, so base controls (and the editor's
+//! selection and caret) follow the same palette.
+
+use gpui_kit::base::Theme;
+use gpui_kit::base::ThemeAppearance;
+use gpui_kit::base::input::InputEditorStyle;
+use gpui_kit::{App, Global, Hsla, Pixels, SharedString, Window, WindowAppearance, px, rgb};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Appearance {
+    Light,
+    Dark,
+}
+
+impl From<WindowAppearance> for Appearance {
+    fn from(appearance: WindowAppearance) -> Self {
+        match appearance {
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => Appearance::Dark,
+            WindowAppearance::Light | WindowAppearance::VibrantLight => Appearance::Light,
+        }
+    }
+}
+
+/// Colour roles. Named by what they do, not where they're used.
+#[derive(Clone, Copy, Debug)]
+pub struct Palette {
+    /// The page.
+    pub paper: Hsla,
+    /// Writing.
+    pub ink: Hsla,
+    /// Secondary text: notices, the save indicator.
+    pub muted: Hsla,
+    /// Barely there: markdown markers, rules.
+    pub faint: Hsla,
+    /// Links, the caret, focus.
+    pub accent: Hsla,
+    pub selection: Hsla,
+    /// Problems that need attention.
+    pub danger: Hsla,
+}
+
+#[derive(Clone, Debug)]
+pub struct Typography {
+    pub body_family: SharedString,
+    pub mono_family: SharedString,
+    pub body_size: Pixels,
+    /// Line height as a multiple of the font size.
+    pub line_height: f32,
+    pub small_size: Pixels,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Space {
+    /// The writing column's width (~68 characters at the body size).
+    pub column: Pixels,
+    /// Space above the first line.
+    pub top: Pixels,
+    /// Minimum space beside the column in a narrow window.
+    pub side: Pixels,
+    /// Inset of small chrome (notices, the save indicator) from the window edge.
+    pub chrome: Pixels,
+}
+
+#[derive(Clone, Debug)]
+pub struct Style {
+    pub appearance: Appearance,
+    pub palette: Palette,
+    pub type_: Typography,
+    pub space: Space,
+}
+
+impl Global for Style {}
+
+fn hex(value: u32) -> Hsla {
+    rgb(value).into()
+}
+
+impl Style {
+    pub fn for_appearance(appearance: Appearance) -> Self {
+        let palette = match appearance {
+            Appearance::Light => Palette {
+                paper: hex(0xFBFAF7),
+                ink: hex(0x1F1D1A),
+                muted: hex(0x77736B),
+                faint: hex(0xB4AFA6),
+                accent: hex(0x2F6AA3),
+                selection: hex(0x2F6AA3).opacity(0.18),
+                danger: hex(0xB3261E),
+            },
+            Appearance::Dark => Palette {
+                paper: hex(0x1B1A18),
+                ink: hex(0xE8E5DF),
+                muted: hex(0x9A958C),
+                faint: hex(0x5E5A54),
+                accent: hex(0x86AEDB),
+                selection: hex(0x86AEDB).opacity(0.28),
+                danger: hex(0xF2867C),
+            },
+        };
+        Style {
+            appearance,
+            palette,
+            type_: Typography {
+                body_family: ".SystemUIFont".into(),
+                mono_family: "Menlo".into(),
+                body_size: px(17.),
+                line_height: 1.65,
+                small_size: px(12.),
+            },
+            space: Space {
+                column: px(680.),
+                top: px(56.),
+                side: px(32.),
+                chrome: px(14.),
+            },
+        }
+    }
+
+    pub fn get(cx: &App) -> &Style {
+        cx.global::<Style>()
+    }
+
+    /// The editor's colours. Text colour, font and line height come from the surrounding element.
+    pub fn editor(&self) -> InputEditorStyle {
+        InputEditorStyle {
+            foreground: self.palette.ink,
+            muted_foreground: self.palette.muted,
+            background: self.palette.paper,
+            border: self.palette.faint,
+            selection: self.palette.selection,
+            caret: self.palette.accent,
+            ..InputEditorStyle::default()
+        }
+    }
+
+    fn project(&self, cx: &mut App) {
+        let theme = Theme::global_mut(cx);
+        theme.appearance = match self.appearance {
+            Appearance::Light => ThemeAppearance::Light,
+            Appearance::Dark => ThemeAppearance::Dark,
+        };
+        let colors = &mut theme.tokens.colors;
+        colors.background = self.palette.paper;
+        colors.foreground = self.palette.ink;
+        colors.surface = self.palette.paper;
+        colors.surface_foreground = self.palette.ink;
+        colors.muted_foreground = self.palette.muted;
+        colors.border = self.palette.faint;
+        colors.accent = self.palette.accent;
+        colors.ring = self.palette.accent;
+        colors.selection = self.palette.selection;
+        colors.destructive = self.palette.danger;
+    }
+}
+
+/// Installs the style for the system's current appearance. Call after `gpui_kit::base::init`.
+pub fn init(cx: &mut App) {
+    set(Appearance::from(cx.window_appearance()), cx);
+}
+
+/// Switches to `appearance` if it differs from the current style. Returns whether it changed.
+pub fn set(appearance: Appearance, cx: &mut App) -> bool {
+    if cx
+        .try_global::<Style>()
+        .is_some_and(|s| s.appearance == appearance)
+    {
+        return false;
+    }
+    let style = Style::for_appearance(appearance);
+    style.project(cx);
+    cx.set_global(style);
+    true
+}
+
+/// Follows the window's appearance (light/dark) as the system changes it.
+pub fn follow_window(window: &Window, cx: &mut App) -> bool {
+    set(Appearance::from(window.appearance()), cx)
+}
