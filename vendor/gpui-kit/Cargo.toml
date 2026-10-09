@@ -404,7 +404,6 @@ features = [
     "font-kit",
     "x11",
     "wayland",
-    "runtime_shaders",
 ]
 package = "gpui-pre-platform"
 

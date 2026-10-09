@@ -691,7 +691,7 @@ impl<M: InputModeKind> TextElement<M> {
                         cursor_x,
                         bounds.top() + cursor_pos.y + ((line_height - cursor_height) / 2.),
                     ),
-                    size(CURSOR_WIDTH, cursor_height),
+                    size(state.cursor_width, cursor_height),
                 ),
                 is_active,
             });
@@ -710,7 +710,7 @@ impl<M: InputModeKind> TextElement<M> {
             info.bounds.origin.x += scroll_offset.x;
             // Right-aligned text keeps the caret inside the viewport edge.
             if last_layout.text_align == TextAlign::Right {
-                info.bounds.origin.x = info.bounds.origin.x.min(bounds.right() - CURSOR_WIDTH);
+                info.bounds.origin.x = info.bounds.origin.x.min(bounds.right() - state.cursor_width);
             }
         }
         scroll_offset.y = clamp_auto_grow_vertical_scroll_offset(

@@ -385,6 +385,8 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) scroll_beyond_last_line: Option<usize>,
     pub(super) cursor_surrounding_lines: Option<usize>,
     pub(super) blink_cursor: Entity<BlinkCursor>,
+    /// Painted width of the caret (pile patch: configurable, default `CURSOR_WIDTH`).
+    pub(super) cursor_width: Pixels,
     pub(super) loading: bool,
     /// The cursors and selections.
     ///
@@ -725,6 +727,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             scroll_beyond_last_line: None,
             cursor_surrounding_lines: None,
             blink_cursor,
+            cursor_width: CURSOR_WIDTH,
             undo_manager,
             inline_tokens: None,
             pending_token: None,
@@ -1235,6 +1238,22 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
         self.cursor_surrounding_lines = lines;
         cx.notify();
+    }
+
+    /// Whether the caret blinks (default: yes). A steady caret doesn't repaint the view while idle.
+    pub fn set_cursor_blink(&mut self, blink: bool, cx: &mut Context<Self>) {
+        self.blink_cursor
+            .update(cx, |cursor, cx| cursor.set_blinking(blink, cx));
+        cx.notify();
+    }
+
+    /// The caret's painted width (default 1.5 px on macOS, 2 px elsewhere). A wide caret can mark a
+    /// mode, as a block cursor does.
+    pub fn set_cursor_width(&mut self, width: Pixels, cx: &mut Context<Self>) {
+        if self.cursor_width != width {
+            self.cursor_width = width;
+            cx.notify();
+        }
     }
 
     /// Set the default value of the input field.

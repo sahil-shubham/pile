@@ -1,0 +1,4 @@
+# Build against full Xcode (Metal shader compiler, Instruments) even when `xcode-select` points at the
+# Command Line Tools. gpui-pre-apple's build script compiles GPUI's shaders with `xcrun metal`.
+[env]
+DEVELOPER_DIR = "/Applications/Xcode.app/Contents/Developer"

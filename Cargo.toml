@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/pile-core", "crates/pile"]
+# Vendored crates are patched dependencies, not workspace members.
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.0.1"
@@ -13,6 +15,11 @@ pile-core = { path = "crates/pile-core" }
 # Exact pin: gpui-kit minors break APIs and each release moves the gpui-pre snapshot.
 # default-features = false keeps gpui-component, its theme and assets out (base only).
 gpui-kit = { version = "=0.7.1", default-features = false }
+
+# pile's patches to these crates: see vendor/README.md.
+[patch.crates-io]
+gpui-kit = { path = "vendor/gpui-kit" }
+gpui-base = { path = "vendor/gpui-base" }
 
 [profile.release]
 lto = "fat"
