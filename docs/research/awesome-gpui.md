@@ -1,5 +1,7 @@
 # awesome-gpui — full catalogue and deep dives
 
+> **Corrected 2026-10-09:** velotype, writ, Gmark and Cditor are missing here; see `block-editor.md`.
+
 Research snapshot, 2026-10-08. Sources read: https://github.com/zed-industries/awesome-gpui README (all entries) and repo source of hi5, zorite-editor, vellum, Scratchpad, Fulgur, zlyph, ropy, Steward, Loungy, Fast Forward, tty7, Zeron, Waku, RED, Base GPUI, Bezel, adabraka-ui, gpui-tea, gpui-devtools.
 Claims carry their source URL or file:line; `[INFERENCE]` marks unverified guesses. Feeds `docs/PLAN-*.md`.
 

@@ -1,5 +1,9 @@
 # Editor building blocks in Rust — what's popular, what fits GPUI
 
+> **Corrected 2026-10-09 by `block-editor.md`.** This survey missed velotype (a 591★ Apache-2.0 Typora-style block
+> editor on GPUI) and writ, and its §1.3 ruling-out of Parley inside GPUI is contradicted by Cditor's working
+> Parley→GPUI glyph bridge. The recommendation in §4 (adopt zorite) is superseded there.
+
 Research snapshot, 2026-10-08. Sources: lib.rs/crates.io stats, GitHub, docs.rs (gpui-pre 0.3.8, parley), zed crates/{editor,rope,text,sum_tree,markdown} Cargo.toml and display_map sources. `[INFERENCE]`/`[UNVERIFIED]` mark guesses.
 
 ---
