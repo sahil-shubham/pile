@@ -43,7 +43,7 @@ depends on the caret is allowed, by type, to change vertical structure.
 
 | # | Invariant | Made true by |
 |---|---|---|
-| I1 | **The document is the file's bytes.** No normalisation of line endings, trailing newline, table padding, list markers or emphasis characters. Bytes outside an edit's range never change. | `Text` stores raw bytes (D2). The only mutation is `ChangeSet::apply` (D3). Commands produce minimal edits (D16, D17). A property test asserts it for every command (D22). |
+| I1 | **The document is the file's bytes.** No normalisation of line endings, trailing newline, table padding, list markers or emphasis characters. Bytes outside an edit's range never change. | `Text` stores raw bytes (D2). The only mutation is `ChangeSet::apply` (D3). Commands produce minimal edits (D16, D17). A property test asserts it for every command (D20). |
 | I2 | **State changes only through transactions.** Typing, IME, commands, undo, parse results, external reloads and agent writes are all transactions. | `EditorState` has no `&mut` API; `apply(&Transaction) -> EditorState` (D4). |
 | I3 | **Positions are UTF-8 byte offsets on char boundaries.** UTF-16 (IME, AccessKit), display offsets (hidden markers) and pixels are separate types, converted at named boundaries. | Newtypes; `Transaction::new` and `Selection::new` assert boundaries (D3, D5, D11). |
 | I4 | **Structure comes from the document, appearance from the caret.** Block kinds, block heights and block widgets come from the parse. The caret can only hide or show markers inside a line. A block's line height never depends on reveal state. | Two decoration types; reveal can only produce `InlineDecorations` (D9). |
@@ -245,10 +245,11 @@ Measured on this Mac, release, 20 runs (`research/editor-core/parsing.md` §4):
 | @lezer/markdown full / 1-char incremental | 0.80 / 0.10 ms | 6.7 / 0.26 ms | 72 / 0.39 ms | 410 / 3.4 ms |
 | pulldown, one 3–16 KB window | 6–24 µs | | | |
 
-- **Parser:** `pulldown-cmark =0.13.4` (MIT). It is the fastest measured, passes all 652 CommonMark 0.31.2 examples
-  with extensions on (`pulldown-cmark/tests/lib.rs:24-62`), gives byte ranges and a broken-link callback. Options:
-  `TABLES | TASKLISTS | STRIKETHROUGH`, plus `OLD_FOOTNOTES` and `MATH` when those features arrive. **Never**
-  `YAML_STYLE_METADATA_BLOCKS` (it is structurally absent from `ParseConfig`).
+- **Parser:** pulldown-cmark (MIT), **vendored into pile-markdown** at a reviewed upstream `main` commit (D23 says
+  why: no release has the fixes, and crates.io refuses git dependencies). It is the fastest measured, passes all 652
+  CommonMark 0.31.2 examples with extensions on (`pulldown-cmark/tests/lib.rs:24-62`), gives byte ranges and a
+  broken-link callback. Options: `TABLES | TASKLISTS | STRIKETHROUGH`, plus `OLD_FOOTNOTES` and `MATH` when those
+  features arrive. **Never** `YAML_STYLE_METADATA_BLOCKS` (it is structurally absent from `ParseConfig`).
 - **Frontmatter** is pile-markdown's own scanner at byte 0 (`---` line, closing `---` or `...`), as `72628f7` now
   does in pile.
 - **Window reparse at top-level-block granularity** (`parsing.md` §5.2-5.3). The window starts at a blank-separated
@@ -278,10 +279,7 @@ Measured on this Mac, release, 20 runs (`research/editor-core/parsing.md` §4):
   inserts and deletes each token of a hazard alphabet at every offset of every CommonMark/GFM example;
   `cargo-fuzz` targets for edit scripts and for the parser alone; a super-linearity test (time `n` vs `2n`); and
   range goldens with one case per span kind enforced by an exhaustive `match` (comrak `src/tests/sourcepos.rs:520-646`).
-- **Known parser bug:** pulldown-cmark issue #1129 panics on 0.13.4 and was reproduced (`parsing.md` §2.6). pile's
-  release profile is `panic = "abort"` (`Cargo.toml:28`), so a parser panic would crash the app mid-typing. The
-  pin is exact, the fuzz targets run before any bump, and the inputs that trigger #1129 are added to the
-  regression corpus. Whether to parse inside `catch_unwind` is open question 7.
+- **Crashes:** see D23. The parse never takes the editor down.
 
 ### D8 — The block model and span kinds
 
@@ -424,9 +422,15 @@ CM6 enforces "selection-dependent decorations may not add block widgets or hide 
   `infra.md` §2.2). pile-markdown follows AppKit, with a Unicode Script lookup for the base character.
 - **Words:** a `WordBreaker` trait with two queries, motion boundaries and the word at a point, because AppKit has
   two granularities (⌥→ stops at `CFStringTokenizer` boundaries, 北京大学 as one word; double-click and ⌥⌫ split
-  北京|大学). The default is UAX #29 plus AppKit's skip-separators rule, which matched AppKit exactly for Latin,
-  markdown punctuation, Hebrew, Devanagari and emoji. pile-editor's macOS implementation uses `CFStringTokenizer`
-  for spans with CJK or Thai (exact parity, no binary cost); see open question 5.
+  北京|大学). **Each platform uses its own segmenter** (decided 2026-10-10), so word motion feels native everywhere
+  and costs nothing where the OS already has one:
+
+  | Platform | Segmenter | Cost |
+  |---|---|---|
+  | Any (pile-markdown's default) | UAX #29 (`unicode-segmentation`) plus AppKit's skip-separators rule: matched AppKit exactly for Latin, markdown punctuation, Hebrew, Devanagari and emoji (`infra.md` §2.2) | none |
+  | macOS | `CFStringTokenizer` for spans with CJK or Thai: exact AppKit parity | none: system framework |
+  | Windows | ICU's break iterator (`ubrk_open`), part of Windows since 10 1703 (`icuuc.dll`) and in `icu.dll` since 1903 ([Microsoft](https://learn.microsoft.com/en-us/windows/win32/intl/international-components-for-unicode--icu-)). Whether its data includes the CJK/Thai dictionaries is checked when the Windows port starts | none: system DLL |
+  | Linux | `icu_segmenter` dictionaries (matched AppKit's double-click for Chinese and Thai), in Linux builds only; there is no system segmenter to rely on | +~3.8 MB |
 - **Kill ring:** ⌃K kills to the end of the paragraph into a buffer separate from the clipboard and ⌃Y yanks it
   (verified on `NSTextView`, `infra.md` §3.2).
 
@@ -490,9 +494,25 @@ against Muya's test names (`research/block-editor/muya.md` §4, §10).
 
 - A fenced or indented code block is a **card block widget** with the code font, its own line height, and the
   language label at the top right shown while the caret is inside (Typora, `hands.md` §5).
-- **Highlighting** comes from a host `Highlighter` trait (`fn highlight(lang, text) -> Vec<(Range, StyleKey)>`),
-  run off the UI thread and cached by `(block id, content hash, language)`; until it returns, the block shows
-  unhighlighted. pile-editor ships no highlighter of its own; open question 4.
+- **Highlighting** comes from a host `Highlighter` trait (`fn highlight(lang: Option<&str>, text) -> Vec<(Range,
+  CodeClass)>`), run off the UI thread and cached by `(block id, content hash, language)`; until it returns, the
+  block shows unhighlighted. `CodeClass` is a fixed vocabulary of nine classes: plain, comment, string, number,
+  keyword, type, function, constant, operator (gpu-lexer's output classes, `~/ref/gpu-lexer/architecture.md:5`),
+  so an `EditorStyle` colours code the same whichever highlighter produced it, and a theme like xydark's Oceanic
+  palette maps onto it directly. pile-editor ships no highlighter of its own.
+- **Which highlighter pile provides is measured in E5, not chosen now.** Three candidates:
+
+  | Candidate | For | Against |
+  |---|---|---|
+  | syntect | Pure Rust, TextMate grammars, every language Sahil uses | Grammar bundle size; regex cost per block |
+  | tree-sitter-highlight | Exact for its grammars | A grammar per language (0.5–1 MB each, `research/awesome-gpui.md` §2.1) |
+  | gpu-lexer, ported to the CPU | MIT, one 41,321-weight model (31 KB) for every language, no language tag needed; 83.0% per-part agreement with Shiki on held-out code (`~/ref/gpu-lexer/MODEL_CARD.md`) | Colours 33% of plain tokens; its card names Markdown, SQL and shell as weak; it runs on WebGPU, which GPUI doesn't expose, so it means porting its tokenizer and ~1,100-line shader to Rust (its authors note CPU wins for small snippets anyway) |
+
+  Sahil's fences pull both ways: of ~7,800 code blocks in his notes, skills and docs (2026-10-10 count), **20% have
+  no language**, which only gpu-lexer can colour, while bash/sh are 34% of the labelled ones, Python 21%, Go 9%,
+  SQL 3.5% (gpu-lexer's weak spots include his most common). E5 measures each on that corpus: binary size, p99
+  latency per block, agreement with a reference labelling, and the false-colour rate on plain tokens (the "calm"
+  measure). A grammar for labelled fences plus the model for unlabelled ones is a possible outcome.
 - **Caret in and out:** ↑ on the first line and ↓ on the last leave the block keeping `goal_x`; an empty paragraph
   is always available after a code block or table at the end of the document, written to disk only when it gets
   text (Typora's "unholdable" paragraph, `source.md` §7).
@@ -544,7 +564,8 @@ against Muya's test names (`research/block-editor/muya.md` §4, §10).
 | IME | `replace_and_mark_text_in_range` sequences for Japanese, Chinese, Korean and dead keys in headless GPUI; reveal frozen; one undo group; plus a manual matrix on real input methods before each release | I7, D13 |
 | Keymap | every binding against the decoded `StandardKeyBinding.dict`; AppKit parity cases from the `probes/appkit` Swift probes | D15 |
 | a11y | the AccessKit tree for a fixture document: runs ≤255 graphemes, ids stable across an edit in another block | D19 |
-| Performance | D23's budgets in CI | I10 |
+| Performance | D21's budgets in CI | I10 |
+| Crash-freedom | fuzz targets per PR and nightly; super-linearity tests; small-stack parse tests; a `ParserFault` flow test that a forced panic leaves the window plain and editing working | D23 |
 
 Every permanent test follows pile's rule: it must fail when the behaviour breaks (mutation-checked when written),
 and it never pins wording or incidental structure.
@@ -568,10 +589,60 @@ and it never pins wording or incidental structure.
 - Both crates start at `0.1.0` and follow semver; `pile-markdown` is usable without GPUI and can stabilise first.
 - A pile-editor release pins the same `gpui-pre` as gpui-kit and moves only when gpui-kit does; the release notes say
   which gpui-kit it matches.
-- `NOTICE` lists ported code and its licences (CodeMirror 6 MIT, parley example Apache-2.0/MIT, velotype
-  Apache-2.0 if any code is taken, gpui-bidi MIT). **No code from Zed's GPL crates** (rope, text, editor,
-  multi_buffer, language); they are read for ideas only.
+- `NOTICE` lists ported and vendored code and its licences (CodeMirror 6 MIT, pulldown-cmark MIT (D23), parley
+  example Apache-2.0/MIT, velotype Apache-2.0 if any code is taken, gpui-bidi MIT). **No code from Zed's GPL
+  crates** (rope, text, editor, multi_buffer, language); they are read for ideas only.
 - docs.rs documentation with a runnable minimal example app, and pile as the real one.
+
+### D23 — Parsing never crashes the editor
+
+Sahil's bar (2026-10-10): the markdown parser never crashes. Measured while deciding this
+(`research/editor-core/probes/never-panic/`):
+
+- **pile was crashable by a typed document.** pulldown-cmark 0.13.4's offset iterator panics on `- [o]:u` followed by
+  a line of spaces and a tab (issue #1129). pile's release build aborts on panic, so a day page containing it would
+  have closed pile on every launch. Fixed in pile (`e1aa85b`) by moving to upstream `main`, with a regression test.
+- **No release has the fix.** The 0.13.x releases branch from 0.13.0 (Feb 2025); `main` fixed #1129 in `edee73b`
+  (2025-02-15, found by bisecting) and it was never released. 0.13.4 also panics on #1084's input and is quadratic on
+  footnote definitions with footnotes on (100k definitions: 2.29 s on 0.13.4, 33 ms on `main`).
+- **Upstream doesn't fuzz the editor's path.** Its fuzz target iterates events (`fuzz/fuzz_targets/parse.rs`); nothing
+  exercises `into_offset_iter`, where #1129 lives. A libFuzzer target on that path, seeded with Sahil's markdown,
+  rediscovered #1129 on 0.13.4 in about 3.5 minutes (4.1M inputs). `main` under the same target:
+  25 minutes, 6 workers, 42.1M inputs: **no failure with pile's options or with
+  none**; 2,737 failures with every option on, all one family: the unreleased `:::` container extension reports a
+  range past the end of the text (`:::s`, 4 bytes → `ContainerBlock` at `0..5`). An editor slicing by that range
+  panics. pile never enables that extension, the vendored copy's option set is fixed in code, and the bug goes
+  upstream.
+- **Depth doesn't overflow the stack.** 1M nested `>`, brackets and emphasis and 3,000-deep lists parse in linear time
+  on both versions; nothing recursive was hit.
+
+Four layers, each covering what the one before can't:
+
+1. **Own the parser source.** pulldown-cmark (MIT, 14.8k lines) is vendored as a private module of pile-markdown at a
+   reviewed `main` commit, recorded in `VENDOR.md` with every local change. crates.io refuses git dependencies, and a
+   crash fix can't wait for upstream's release cadence. Each fix goes upstream as a PR; when a release contains
+   everything the vendored copy has, pile-markdown depends on it and the copy is deleted.
+2. **Fuzz the paths pile uses, continuously.** cargo-fuzz targets: the offset iterator over pile's option sets,
+   asserting every range is in bounds and on a char boundary; ingest into `TopBlock`s; edit scripts through
+   `EditorState::apply` with the differential oracle (D7); and a super-linearity layer in the style of upstream's
+   `dos-fuzzer` plus the probe's 30 repetition patterns as permanent `n` vs `2n` tests. Seeds: the CommonMark spec,
+   upstream's regression specs, Sahil's corpus and every crasher ever found. Each PR runs every target for 5 minutes;
+   a nightly run goes for hours. Any finding becomes a failing regression test before it is fixed. (ASan builds hang
+   at startup on this macOS; Rust needs none to catch panics, so targets build with `-s none`.)
+3. **Our side can't panic by construction.** pile-markdown's syntax and decoration modules deny `clippy::unwrap_used`,
+   `expect_used`, `panic`, `indexing_slicing`, `string_slice` and `unreachable`. Ingest checks every range the parser
+   returns (in bounds, on a char boundary, inside its parent) and treats a bad one as plain text. Tree walks are
+   iterative, and parse tests run on a thread with a 256 KB stack so recursion fails in tests, not for users.
+4. **Contain whatever is left.** pile builds with `panic = "unwind"`, and each window parse plus ingest runs under
+   `catch_unwind`. On a panic, that window shows as plain paragraphs (text visible, unstyled), the document is
+   untouched (parsing never writes), editing continues, and the next edit retries. The input goes to the host as a
+   `ParserFault` event; pile writes it to `.pile/faults/` so it becomes a regression test. Measured cost: pile's
+   release binary goes from 11.6 to 13.8 MB (+2.2 MB, within the 20 MB budget). Hosts that build with
+   `panic = "abort"` lose only this layer.
+
+What `catch_unwind` can't catch, the layers above cover: stack overflow (no recursion, small-stack tests), aborts
+(none in the parser path), and hangs (the super-linearity layer, and parses above the threshold already run off the
+UI thread, D7).
 
 ---
 
@@ -579,7 +650,7 @@ and it never pins wording or incidental structure.
 
 ### In
 
-Everything in D1–D22: the state core, the window parser, decorations and reveal, structure editing, tables, code
+Everything in D1–D23: the state core, the window parser, decorations and reveal, structure editing, tables, code
 blocks, images, the element with its heightmap and scrolling, input and IME, the macOS keymap, source, focus and
 typewriter modes, find and replace, accessibility, bidi, the host API, pile's cutover, publishing.
 
@@ -619,14 +690,17 @@ Gate: all ported suites green; proptests run with 10k cases in CI; `pile-markdow
 
 ### E1 — Syntax (`pile-markdown::syntax`)
 
-1. Frontmatter scanner (from `72628f7`, moved here).
-2. Ingest of pulldown events into `TopBlock`s with marker spans; range goldens per span kind; today's `marks()`
-   tests as goldens.
-3. `SumTree<TopBlock>` with relative lengths and stable ids.
-4. Window reparse (§D7) with the freshness rules; reference-definition and footnote tables.
-5. Oracle, locality floor, spec sweep, fuzz targets, super-linearity test; budgets measured in CI.
+1. Vendor pulldown-cmark at a reviewed `main` commit with `VENDOR.md`; its spec suite runs in our CI (D23).
+2. Frontmatter scanner (from `72628f7`, moved here).
+3. Ingest of pulldown events into `TopBlock`s with marker spans, range checks and the no-panic lints; range goldens
+   per span kind; today's `marks()` tests as goldens.
+4. `SumTree<TopBlock>` with relative lengths and stable ids.
+5. Window reparse (§D7) with the freshness rules; reference-definition and footnote tables.
+6. Oracle, locality floor, spec sweep, fuzz targets (offset path, ingest, edit scripts), super-linearity tests,
+   small-stack tests, `catch_unwind` containment with `ParserFault`; budgets measured in CI.
 
-Gate: oracle green over the sweep and 1 h of fuzzing with no failure; D21's parse budgets met.
+Gate: oracle green over the sweep; 1 h of every fuzz target with no failure; no super-linear pattern; D21's parse
+budgets met.
 
 ### E2 — Decorations, reveal and commands (`pile-markdown`, still no GPUI)
 
@@ -718,7 +792,7 @@ Gate: VoiceOver reads and navigates a fixture document; an RTL fixture places th
 | Risk | Mitigation |
 |---|---|
 | ropey 2 is a beta with known unreleased fixes (CRLF pairs split by slices, `try_slice` panics) | The `Text` newtype limits a swap to one module; build with `from_str`; no slice-based line queries; CRLF proptests with small chunks. Re-evaluate at ropey 2.0 final or crop 0.4.4 (crop had the best snapshot memory, 2.6 KB per edit, but a data race fixed only in an unreleased commit). |
-| pulldown-cmark panics on some input (#1129) with `panic = "abort"` in release | Exact pin; fuzz targets before any bump; #1129's input in the regression corpus; open question 7 decides whether parsing runs under `catch_unwind`. |
+| The parser panics or goes quadratic on some input (0.13.4 does both) | D23: vendored upstream `main` with fixes upstreamed, continuous fuzzing of the offset path, panic-free ingest by lint, `catch_unwind` containment with `panic = "unwind"` (+2.2 MB). |
 | The window reparse is subtly wrong for some construct | The differential oracle runs after every edit in tests and fuzzing, and in debug builds; any disagreement is a failing test with the edit script attached. Worst case, widening to a full parse is always correct. |
 | gpui-pre moves weekly and every gpui-kit bump moves it | pile-markdown has no GPUI. pile-editor touches a known set of GPUI APIs (text system, input handler, element, a11y); a CI job builds against gpui-kit's pin. Releases follow gpui-kit's bumps, not GPUI's. |
 | IME bugs only appear with real input methods | Headless sequences cover the protocol; a manual matrix runs on the real app before each release; the composition is document text, which is Zed's proven model. |
@@ -758,8 +832,11 @@ paragraphs here.
 5. **pulldown-cmark's metadata option swallows mid-document text:** `a\n\n---\ntext\n\nmore\n---\n` parses as
    `MetadataBlock 3..21` (probe `parsing.md` §2). pile's highlighter had it on; fixed in `72628f7` with a
    regression test.
-6. **pulldown-cmark 0.13.4 panics on #1129's input** (reproduced, `parsing.md` §2.6); pile's release profile is
-   `panic = "abort"` (`Cargo.toml:28`).
+6. **pulldown-cmark 0.13.4 panics on #1129's input and on a typable variant**, `- [o]:u` then a line of spaces and a
+   tab; pile's release profile is `panic = "abort"` (`Cargo.toml:28`), so pile was crashable. Fixed on upstream
+   `main` by `edee73b` (bisected) and never released; pile moved to `main` in `e1aa85b` (D23).
+11. **`panic = "unwind"` costs 2.2 MB:** pile release 11.6 MB with abort, 13.8 MB with unwind (same commit, both
+    built 2026-10-10).
 7. **The edit log already takes sequential ops** `(from, to, insert)` (`log.rs:67-74, 156-171`), so `ChangeSet`
    feeds it without a diff.
 8. **GPUI facts this design rests on:** one font size per `shape_text` call (`text_system.rs:1228-1241`); no caret
@@ -776,27 +853,22 @@ paragraphs here.
 
 ## Open questions
 
-1. **How is frontmatter shown?** As a muted source block (today) or folded to one line when the caret is outside it?
-   It is a block decoration from the parse either way, so either respects I4. Lean: folded to one line showing the
-   keys, expanding when the caret enters.
+1. ~~How is frontmatter shown?~~ **Decided 2026-10-10:** shown, as a muted source block (as pile does today). Folding
+   it can come later; it is a block decoration from the parse either way.
 2. **Should pile still hide its own day-page frontmatter?** Today `Doc` gives the editor only the body of pages pile
    created (`doc.rs`). With frontmatter rendered natively, pile could pass whole files everywhere and drop the body
    split. Lean: yes, decided at E6.
 3. **Accessibility for off-screen blocks.** Viewport-only is cheap; the whole document lets VoiceOver read past the
    viewport but costs per frame in proportion to the document (GPUI rebuilds the tree every frame). Lean:
    viewport plus a "read all" path that lays out ahead on demand. Decide in E7 with measurements.
-4. **Which highlighter does pile provide?** syntect (pure Rust with `fancy-regex`) or tree-sitter-highlight with
-   per-language grammars (each 0.5–1 MB, zorite's note, `research/awesome-gpui.md` §2.1). Not measured yet; decide
-   in E5 with binary-size and latency numbers. pile-editor ships neither.
-5. **CJK and Thai word boundaries:** `CFStringTokenizer` on macOS (exact AppKit parity, no binary cost) or
-   `icu_segmenter` dictionaries behind a feature (+~3.8 MB, cross-platform). Lean: `CFStringTokenizer` on macOS,
-   UAX #29 elsewhere until there is another platform.
+4. ~~Which highlighter?~~ **Decided 2026-10-10:** measured in E5 on Sahil's fences (D17): syntect, tree-sitter, and a
+   CPU port of gpu-lexer, behind one nine-class `CodeClass` vocabulary.
+5. ~~CJK and Thai word boundaries?~~ **Decided 2026-10-10:** each platform's own segmenter (D14): `CFStringTokenizer`
+   on macOS, ICU in Windows, `icu_segmenter` dictionaries on Linux, UAX #29 as the portable default.
 6. **`DefaultKeyBinding.dict`.** Honouring users' custom key bindings needs GPUI to pass the selector through
    `doCommandBySelector`. Lean: include it in the same `gpui-pre-macos` patch as the marked-text discard, mapping
    selector names to pile-editor actions.
-7. **Parser panics with `panic = "abort"`.** Option A: keep abort, rely on the pin and fuzzing. Option B: build
-   pile with `panic = "unwind"` and parse under `catch_unwind`, falling back to showing the window's blocks as
-   plain paragraphs. Lean: A, revisited if fuzzing finds a second panic.
+7. ~~Parser panics with `panic = "abort"`?~~ **Decided 2026-10-10:** the parser never crashes the editor (D23).
 8. **Block-marker reveal.** Typora never shows `#`, bullets or `>`; Muya shows `#` when the caret is on it. Lean:
    Typora's default with the option, decided by Sahil's use in E6.
 

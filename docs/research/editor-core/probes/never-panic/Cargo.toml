@@ -1,0 +1,13 @@
+[package]
+name = "neverpanic"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+pd_rel = { package = "pulldown-cmark", version = "=0.13.4", default-features = false }
+pd_main = { package = "pulldown-cmark", git = "https://github.com/pulldown-cmark/pulldown-cmark", rev = "953e44a", default-features = false, features = ["std"] }
+
+[profile.release]
+debug = 1
+
+[workspace]

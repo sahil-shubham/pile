@@ -1,0 +1,27 @@
+[package]
+name = "fuzz-offset"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+pd_rel = { package = "pulldown-cmark", version = "=0.13.4", default-features = false }
+pd_main = { package = "pulldown-cmark", git = "https://github.com/pulldown-cmark/pulldown-cmark", rev = "953e44a", default-features = false, features = ["std"] }
+
+[[bin]]
+name = "offset_main"
+path = "fuzz_targets/offset_main.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "offset_rel"
+path = "fuzz_targets/offset_rel.rs"
+test = false
+doc = false
+
+[workspace]
