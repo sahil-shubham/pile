@@ -528,6 +528,16 @@ mod tests {
     }
 
     #[test]
+    fn a_list_item_holding_only_a_link_definition_is_styled() {
+        // pulldown-cmark 0.13.4's offset iterator panics on these (issue #1129): a list item whose
+        // only content is a link reference definition, then a blank line with a tab past the
+        // item's indent. With `panic = "abort"` that closed pile, on every launch for a day page.
+        assert_eq!(with("- [o]:u\n    \t", Role::Marker), "- ");
+        assert_eq!(with("> - [o]:u\n>     \t", Role::Marker), "> - |> ");
+        assert_eq!(with("+\t[\u{0}]:d\n\u{b}", Role::Marker), "+\t");
+    }
+
+    #[test]
     fn dashes_further_down_are_rules_not_frontmatter() {
         // Two thematic breaks around a paragraph: pulldown's metadata option read this as YAML.
         let text = "a\n\n---\ntext\n\nmore\n---\n";
