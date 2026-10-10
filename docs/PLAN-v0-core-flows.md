@@ -116,6 +116,10 @@ current folder opening in their own window (`research/notes-corpus.md` §B 3.8).
 
 ## 4. The editor
 
+> **Superseded for markdown by `PLAN-editor.md` (2026-10-10).** This section describes the editor as built today
+> (gpui-base `Editor`, styled source). pile-editor replaces it for markdown at tranche E6; until then this is what
+> runs.
+
 **In plain words:** the editor is the part that handles typing, the caret, selection, undo, line wrapping and
 drawing text. v0 has exactly one, used for day pages, `SOUL.md`, skill files, JSON and scripts alike: gpui-base's
 `Editor` (`research/editor-crates.md` §2).

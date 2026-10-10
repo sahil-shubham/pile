@@ -10,6 +10,7 @@ Start at **`PLAN-roadmap.md`** (what pile is, why the scope is cut, and what's b
 | `PLAN-v0-edit-log.md` | The write-ahead edit log as built: line format, records, writer-thread durability, recovery, any-point reads, tests |
 | `PLAN-v0-ask.md` | Ask (read-only agent): interaction, tools, engine, endpoints + privacy, threads, acceptance |
 | `PLAN-v0-agent-platform.md` | Compatibility (skills, MCP, ACP slot), day-1 Seatbelt sandbox, concurrent threads and Delta-style workspaces |
+| `PLAN-editor.md` | pile-editor: the Typora-model editor as two crates (`pile-markdown`, `pile-editor`): invariants, decisions with evidence, tranches E0–E7, risks, open questions |
 | `SPIKES.md` | Spike answers and the perf baseline (launch to typing, idle cost, keystroke frames, edit log); re-measure with `scripts/bench.sh`. `bench/budgets.json` holds tripwires, not targets |
 | `../vendor/README.md` | Vendored gpui-kit and gpui-base: which patches (precompiled Metal shaders, steady caret) and why |
 | `archive/` | Rev 1–3 plans (agent, providers, skills/reminders, shell/bar, roadmap rev 3), parked material for later steps |
@@ -25,6 +26,7 @@ Research (dated snapshots with sources; plans cite them by section):
 | `research/liminal.md` | The Tauri/days attempt: what it built, what it planned, what carries over |
 | `research/typora.md` | Typora 1.14 studied from its source, CSS, release notes and hands-on use: why it won, how each part works, what pile takes (details in `research/typora/`) |
 | `research/block-editor.md` | Building a Typora-model block editor in GPUI: what exists in Rust (velotype, writ, …), why so few, what GPUI gives, component plan and estimate (details in `research/block-editor/`) |
+| `research/editor-core/` | Evidence for `PLAN-editor.md`, read in source: CodeMirror 6 state and view, Zed's editor, markdown parsers (measured), ropes, segmentation vs AppKit, macOS key bindings, AccessKit; benchmark and AppKit probe sources |
 | `research/editor-crates.md` | Rust editor building blocks by layer; engines usable in GPUI; effort for live preview |
 | `research/zorite-editor.md` | zorite-editor deep dive (Typora-style engine, for step 4) |
 | `research/gpui-base.md` | gpui-base inventory: what it gives, what pile builds |

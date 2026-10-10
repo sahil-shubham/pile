@@ -1,0 +1,19 @@
+[package]
+name = "md-parse-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+pulldown-cmark = { version = "0.13", default-features = false }
+comrak = { version = "0.56", default-features = false }
+markdown = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = false
+
+# Standalone: not part of the pile workspace.
+[workspace]

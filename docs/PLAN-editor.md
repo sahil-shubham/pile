@@ -1,0 +1,881 @@
+# pile-editor — a Typora-model markdown editor for GPUI, built to last
+
+Status: **Plan (2026-10-10).** Nothing in this document is built yet. It replaces the editor half of
+`PLAN-v0-core-flows.md` §4 once it lands; the rest of pile (edit log, writer, windows, Ask) stays as it is.
+
+This plan is the result of reading, not recalling. The exemplars were cloned at `~/ref/` and read in source:
+**CodeMirror 6** (state, view, commands, language, lang-markdown, four live-preview projects built on it),
+**@lezer/markdown**, **Zed** (rope, sum_tree, text, editor, gpui), **pulldown-cmark**, **comrak**,
+**markdown-rs**, **ropey 1 and 2**, **crop**, **xi-rope**, **unicode-segmentation**, **icu4x segmenter**,
+**AccessKit**, **parley**, **egui**, **masonry**, plus the editors studied earlier: **Typora 1.14** (its shipped
+source and behaviour on Sahil's machine), **Muya** (MarkText), **velotype**, **writ**, **zorite**, **Vellum**.
+Measurements were taken on this Mac (M4). The evidence, with file:line citations, is in
+`research/editor-core/` (this plan's companion) and in `research/typora.md` and `research/block-editor.md`
+(the two studies that led here).
+
+Decided with Sahil (2026-10-10):
+- Two crates, **`pile-markdown`** (no GPUI) and **`pile-editor`** (GPUI). Both names were free on crates.io
+  (404 from the API, 2026-10-10).
+- Licence **MIT OR Apache-2.0**.
+- GPUI is **`gpui-pre`, pinned to whatever gpui-kit pins** (`=0.3.8` today, `vendor/gpui-kit/Cargo.toml:374-376`).
+- The crates live **in this repo** and are published to crates.io from it.
+- **No spike-shaped shortcuts.** Each piece is built to the architecture below the first time.
+
+---
+
+## The thesis, in one paragraph
+
+**Every Typora-style editor we read either rewrites the file or lets the caret move the page.** The ones that
+store a tree and serialise it back rewrite bytes nobody touched: velotype changed 11 untouched lines for one typed
+word, including `company_type` → `company*type` (`research/block-editor.md` §1), and Muya normalised 9 of 20
+hand-written samples by design (`research/block-editor/muya.md` §0). The ones that keep the source and hide markers
+with decorations let selection-dependent hiding leak into vertical layout: atomic-editor shipped a heightmap
+corruption from exactly that (`research/editor-core/cm6-view.md` §6.3), and layout shift on reveal is "the single
+most repeated complaint across the category" (silkdown `docs/ux-guide.md:24-27`). Typora gets both right, and its
+release notes show what that cost: caret bugs around inline atoms in 10 releases, IME in 9, lists in 12
+(`research/typora/releases.md` §3). pile-editor takes Typora's model and makes its two failure modes
+**unrepresentable**: the document is the file's bytes and can only change through a `ChangeSet`, and nothing that
+depends on the caret is allowed, by type, to change vertical structure.
+
+---
+
+## Invariants (the contract every tranche is tested against)
+
+| # | Invariant | Made true by |
+|---|---|---|
+| I1 | **The document is the file's bytes.** No normalisation of line endings, trailing newline, table padding, list markers or emphasis characters. Bytes outside an edit's range never change. | `Text` stores raw bytes (D2). The only mutation is `ChangeSet::apply` (D3). Commands produce minimal edits (D16, D17). A property test asserts it for every command (D22). |
+| I2 | **State changes only through transactions.** Typing, IME, commands, undo, parse results, external reloads and agent writes are all transactions. | `EditorState` has no `&mut` API; `apply(&Transaction) -> EditorState` (D4). |
+| I3 | **Positions are UTF-8 byte offsets on char boundaries.** UTF-16 (IME, AccessKit), display offsets (hidden markers) and pixels are separate types, converted at named boundaries. | Newtypes; `Transaction::new` and `Selection::new` assert boundaries (D3, D5, D11). |
+| I4 | **Structure comes from the document, appearance from the caret.** Block kinds, block heights and block widgets come from the parse. The caret can only hide or show markers inside a line. A block's line height never depends on reveal state. | Two decoration types; reveal can only produce `InlineDecorations` (D9). |
+| I5 | **Reveal freezes during IME composition and pointer drags; position mapping never freezes.** | `RevealInput` carries the freeze; decorations are always mapped through changes (D10). |
+| I6 | **Undo restores bytes and selection exactly, and grouping is explicit.** | Inverted `ChangeSet` + selections per event; isolate barriers for structural commands (D6). |
+| I7 | **IME composition is document text inside one undo group.** Input rules, auto-pair and reveal are suspended while text is marked. | D13. |
+| I8 | **`pile-markdown` has no GPUI; neither crate knows about pile.** pile-specific behaviour comes through config and host traits. | Crate graph; CI builds `pile-markdown` alone (D24). |
+| I9 | **The incremental parse equals a full parse.** | Differential oracle after every edit in tests and fuzzing (D7). |
+| I10 | **No frame waits on work proportional to the document above 1 MB.** | Window reparse; background full parse above the threshold; budgets in CI (D7, D23). |
+
+---
+
+## Current state: what pile has, and what carries over
+
+- **The editor today** is gpui-base's code `Editor`, vendored and patched (steady caret, caret width, wrap headroom;
+  `vendor/README.md`), with pile's highlighter (`crates/pile/src/markdown.rs`: `marks()` assigns roles to every
+  byte, `on_enter` continues lists) and pile's style projection. It draws every character in one font at one line
+  height. It cannot hide markers, size headings, or lay a table out as a grid (`research/block-editor.md` §3).
+- **The edit log already speaks changes.** A logged edit is a list of sequential `(from, to, insert)` ops
+  (`crates/pile-core/src/log.rs:67-74, 156-171`), today produced by diffing the whole body against the last state
+  (`log.rs:129-154`; `Doc::update(&str)`, `doc.rs:131`). A `ChangeSet` iterates into exactly that shape, so the
+  diff goes away and the log records what the user did rather than what a diff guessed.
+- **The writer thread, atomic save, recovery and history CLI** (`pile-core`) are unchanged by this plan.
+- **Tests and tooling that carry over:** whole-flow tests through the real window (`crates/pile/tests/*.rs`),
+  mutation-checking as a habit, the headless Metal snapshot tool (`crates/pile/examples/snapshot.rs`), the launch
+  and keystroke bench (`scripts/bench.sh`, `docs/SPIKES.md`).
+- **Found and fixed while writing this plan:** pulldown-cmark's YAML metadata option fires at *any* block start and
+  scans ahead for a closing `---`, so a document with two thematic breaks around a paragraph was styled as
+  frontmatter (probe in `research/editor-core/parsing.md` §2; fix and regression test in `72628f7`).
+
+---
+
+## Architecture
+
+```
+                         ┌──────────────────────── pile (app) ────────────────────────┐
+                         │ windows, day pages, Ask, writer thread, edit log, settings │
+                         │ host impls: Highlighter, ImageSource, LinkOpener, Style    │
+                         └──────────────▲───────────────────────────┬─────────────────┘
+               Changed{changes, origin} │                           │ new(text, config), dispatch(command),
+               SelectionChanged         │                           │ apply_external(changes, origin)
+┌───────────────────────────────────────┴─────── pile-editor (GPUI) ┴────────────────────────────────┐
+│ MarkdownEditor entity ── EditorElement (one element: layout, paint, hit-test, a11y)                  │
+│   layout/: BlockLayout cache (shape_text per block), ConcealMap (display↔source, Bias)               │
+│   heightmap/: SumTree<BlockHeight> (estimated → measured px), viewport, scroll anchor               │
+│   input/: EntityInputHandler + IME, mouse, keymap (macOS StandardKeyBinding), clipboard             │
+│   widgets/: table grid, code card, checkbox, image, rule, frontmatter                               │
+│   impl pile_markdown::Layout (vertical / visual motion) for the laid-out document                   │
+└───────────────────────────────────────▲────────────────────────────────────────────────────────────┘
+                                        │ EditorState (immutable, O(1) clone)
+┌─────────────────────────────── pile-markdown (no GPUI) ────────────────────────────────────────────┐
+│ text (Text over ropey) · change (ChangeSet) · selection · transaction · state · history            │
+│ syntax: frontmatter scan, window reparse (pulldown-cmark), SumTree<TopBlock>, marker spans, refdefs │
+│ decorations: BlockDecorations (from parse) · InlineDecorations (reveal) · side bands, mapping       │
+│ commands (pure): edit, structure (Enter/Backspace/Tab), auto-pair, input rules, tables, kill ring  │
+│ segment: graphemes, backspace rule, WordBreaker                                                     │
+└─────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+One keystroke, end to end:
+
+```mermaid
+sequenceDiagram
+  participant K as Key / IME
+  participant E as pile-editor
+  participant S as pile-markdown
+  participant P as pile
+  K->>E: action or replace_text_in_range
+  E->>S: command(&state, &layout) → TransactionSpec
+  S->>S: update(): resolve, filter, Transaction
+  S->>S: apply(): doc → selection → history → syntax window → decorations
+  S-->>E: new EditorState
+  E->>E: relayout changed blocks, remap scroll anchor, paint
+  E-->>P: Changed { changes, origin }
+  P->>P: writer thread: log ops, save on its schedule
+```
+
+---
+
+## Decisions
+
+Each decision states what, why (with evidence), and what it rules out. Alternatives get a paragraph each at the
+end.
+
+### D1 — The source text is the document
+
+The document is the file's bytes, edited in place. Markers are hidden by decorations over the source, as in
+CodeMirror 6 and in Typora (whose leaf blocks keep their raw inline markdown, `research/typora/source.md` §1.1).
+Rendering is a function of `(text, parse, selection)`.
+
+- Evidence: Typora changed only the edited line when editing a deliberately odd file
+  (`research/typora/hands.md` §9). velotype and Muya, which store trees, rewrote untouched lines.
+- Rules out: an attribute tree, ProseMirror-style schemas, serialise-on-save.
+
+### D2 — `Text`: a private newtype over `ropey =2.0.0-beta.1`
+
+- **Byte-indexed** edits and queries (`ropey-2.x/CHANGELOG.md:48`), matching pulldown-cmark and GPUI shaping.
+- **Line metric `LF_CR`**, which is CommonMark's definition of a line ending (`ropey-2.x/src/lib.rs:250-275`).
+  ropey 1's default counts Unicode line separators CommonMark doesn't; crop doesn't treat a lone CR as a break.
+- **O(1) clone** (3.8–4.6 ns measured), so `EditorState` is a value. One edit after a clone path-copies about
+  3.9 KB at 1 MB (`research/editor-core/infra.md` §1.2).
+- **Already in pile's graph** at the same exact pin through gpui-base, so there is one copy.
+- **Private:** `pub struct Text(ropey::Rope)` exposes ~15 methods (`len`, `line_at`, `line`, `slice`, `chunks`,
+  `byte_to_utf16`, `utf16_to_byte`, `is_char_boundary`, `floor_char_boundary`, `ptr_eq`, …). ropey 2 is a beta
+  with 29 unreleased fixes (CRLF pairs split by slices, `try_slice` panics); the newtype confines a swap to one
+  module.
+- Mitigations for the beta: build with `Rope::from_str` (not the chunked builder), query lines on the rope rather
+  than on slices that may cut a CRLF, CRLF-heavy property tests, run tests with ropey's small-chunk feature so
+  chunk boundaries are hit constantly (`ropey-2.x/src/tree/mod.rs:17-20`).
+
+### D3 — `ChangeSet`: a port of CodeMirror 6's `change.ts` (MIT)
+
+- **Representation:** whole-document sections `Keep(len) | Replace { del, ins }` plus one inserted `Text` per
+  `Replace`. Canonical form is kept by a single append path (`addSection`, `change.ts:384-391`). Fields are
+  private, so a non-canonical set cannot be built.
+- **Operations:** `apply` (asserts the document length), `compose`, `map(over, before)` (the OT transform),
+  `invert(base)`, `map_pos(pos, Assoc)`, `map_pos_tracked(pos, Assoc, Track)`, `changed_ranges()`
+  (`change.ts:105-142, 219-232, 404-424, 428-528`).
+- **Specs refer to the base document in any order;** callers never compute shifted offsets (`change.ts:316-338`).
+- **Length mismatches are `assert!`, not `debug_assert!`:** one integer compare, and it turns silent corruption into
+  a crash at the call site.
+- **Laws as property tests**, ported from `state/test/test-change.ts:239-316`: `A∘B.map(A) == B∘A.map(B,true)`,
+  compose = sequential apply, associativity, invert round-trips, plus "every mapped position is in bounds and on a
+  char boundary".
+- **What pile's edit log receives:** `changes.iter_sequential()` → `Vec<(from, to, String)>` in the log's existing
+  format. No diffing.
+- Unlike CM6, there is **no line-separator splitting** in `ChangeSet::new` (CM6 splits on `/\r\n?|\n/` and rejoins,
+  `change.ts:335`; `state.ts:275-282`). Inserted text is stored verbatim (I1).
+
+### D4 — `EditorState` and `Transaction`: CM6's model without its extension system
+
+- **State is a concrete struct:** `{ doc: Text, version: u64, selection: Selection, history: Arc<History>,
+  syntax: Arc<Syntax>, decorations: Arc<BlockDecorations>, config: Arc<Config> }`. `apply` updates fields in a
+  fixed order: doc → selection → history → syntax window → block decorations. That is the static form of CM6's
+  facet dependency graph (`research/editor-core/cm6-state.md` §3.3).
+- **`TransactionSpec`:** `edits` (against the base doc), `selection`, `effects`, `origin`, `scroll_into_view`,
+  `filter`. Multiple specs merge by mapping, as `mergeTransaction` does (`transaction.ts:310-328`).
+- **`Origin`** is typed: `user_event: UserEvent` (an enum with a parent relation: `Input::{Type, Compose, Paste,
+  Drop}`, `Delete::{Backward, Forward, Selection, Cut}`, `Select::{Keyboard, Pointer}`, `Undo`, `Redo`,
+  `Structure(&'static str)`, `External`, `Agent`), `history: HistoryPolicy::{Record, Skip, Isolate(_)}`,
+  `remote: bool`, and `time` from an **injected `Clock`** (CM6 adds `Date.now()` in the constructor,
+  `transaction.ts:186-187`; tests inject it, `test-history.ts:18-21`).
+- **Effects** are a closed enum (`SyntaxParsed { base_version, syntax }`, `ScrollTo`, `SetRevealFreeze`, …) plus
+  `Host(Arc<dyn HostEffect>)` with a `map` method.
+- **Filters:** a list on `Config` with CM6's two powers, suppress ranges and rewrite the spec
+  (`transaction.ts:356-390`). Undo never passes through filters (`history.ts:377`).
+- **Background results enter through transactions.** A finished background parse is
+  `Effect::SyntaxParsed`; if the document moved on, it is mapped or discarded and rescheduled, never applied
+  in place (CM6 `language.ts:627-630`).
+- No `Facet`, `StateField`, `Compartment` or precedence. Reconfiguring is swapping `Arc<Config>`. If third parties
+  need their own state later, an `AnyMap` keyed by `TypeId` can be added without breaking the core.
+
+### D5 — `Selection`: ranges with `assoc` and a pixel goal
+
+- `SelRange { anchor, head, assoc: Option<Assoc>, goal_x: Option<Px>, bidi: Option<u8> }`, CM6's shape
+  (`selection.ts:3-65`). `Selection { ranges: SmallVec<[SelRange; 1]>, main }`, sorted and merged on construction
+  (`selection.ts:184-226`).
+- **`assoc` matters twice:** it decides whether a caret at `**bold**|` touches the span (D10), and it decides which
+  visual row a caret at a wrap point is drawn on. GPUI has no affinity at wrap points: the first byte of a wrapped
+  row reports the end of the previous row (experiment, `research/block-editor/gpui.md` §1.1).
+- **`goal_x` is in layout pixels**, opaque to pile-markdown, kept by vertical motion and dropped by any other
+  motion (CM6 `cursor.ts:115-136`; Zed `SelectionGoal::HorizontalPosition`, `movement.rs:119-155`). Headings,
+  tables and code blocks have different fonts, so a column index is meaningless.
+- **Mapping:** a non-empty range maps `from` with `After` and `to` with `Before`, so it does not grow when text is
+  typed at its edges (`selection.ts:69-78`; Zed `selections_collection.rs:1166-1182`).
+- Multiple ranges are supported by the model from day one (tables' column edits use `change_by_range`); the UI
+  exposes a single selection until there is a reason not to.
+
+### D6 — History: inverted changes, Typora's grouping, explicit barriers
+
+- **An event stores** the inverted `ChangeSet`, inverted effects, the selection before and the selections after
+  (`history.ts:158-216`). Memory is proportional to the edit, not the document (snapshot undo would cost about
+  4 MB per 1,000 steps on a 1 MB note, `infra.md` §1.2).
+- **Grouping is Typora's**, which measures from the group's start: typing in one block joins the open group for
+  up to **3 s from its first keystroke**, and switching between insert and delete closes it
+  (`research/typora/source.md` §8; `hands.md` §10). CM6 measures 500 ms since the *last* edit
+  (`history.ts:319-337`), so pile's `History` stores `group_started` in addition to `prev_time`. The window and
+  rule are `Config`, defaulting to Typora's.
+- **Barriers are data:** structural commands (Enter, list toggles, table operations, paste, formatting) close the
+  group before and after (`Isolate::Full`), as Zed's `finalize_last_transaction` does (`text.rs:339-345`).
+- **IME composition always joins** its own group, and the commit lands in the same group (CM6
+  `history.ts:327-328`; Zed `input.rs:3073-3085`).
+- **External and agent edits** are `HistoryPolicy::Skip, remote: true`: they are mapped into the top event
+  eagerly and into older events lazily when those are popped (`history.ts:276-305`). Undo after an agent edit
+  undoes the user's own edit, shifted correctly.
+- **Undo clears marked text** (Zed `editor.rs:7981-7999`) and carries `scroll_into_view`.
+- **Tests run with an injected clock and grouping off unless opted in** ("a footgun", Zed `text.rs:225-230`). The
+  CM6 history test suite is ported as-is (`commands/test/test-history.ts`).
+
+### D7 — Parsing: pulldown-cmark as a window parser over a block tree
+
+Measured on this Mac, release, 20 runs (`research/editor-core/parsing.md` §4):
+
+| Parser | 10 KB | 100 KB | 1 MB | 5 MB (p50) |
+|---|---|---|---|---|
+| pulldown-cmark 0.13.4, offset iter | 18 µs | 206 µs | 2.53 ms | 11.4 ms |
+| comrak | 86 µs | 746 µs | 7.16 ms | 26.6 ms |
+| markdown-rs | 0.70 ms | 9.94 ms | 252 ms | 2.5 s (super-linear) |
+| @lezer/markdown full / 1-char incremental | 0.80 / 0.10 ms | 6.7 / 0.26 ms | 72 / 0.39 ms | 410 / 3.4 ms |
+| pulldown, one 3–16 KB window | 6–24 µs | | | |
+
+- **Parser:** `pulldown-cmark =0.13.4` (MIT). It is the fastest measured, passes all 652 CommonMark 0.31.2 examples
+  with extensions on (`pulldown-cmark/tests/lib.rs:24-62`), gives byte ranges and a broken-link callback. Options:
+  `TABLES | TASKLISTS | STRIKETHROUGH`, plus `OLD_FOOTNOTES` and `MATH` when those features arrive. **Never**
+  `YAML_STYLE_METADATA_BLOCKS` (it is structurally absent from `ParseConfig`).
+- **Frontmatter** is pile-markdown's own scanner at byte 0 (`---` line, closing `---` or `...`), as `72628f7` now
+  does in pile.
+- **Window reparse at top-level-block granularity** (`parsing.md` §5.2-5.3). The window starts at a blank-separated
+  top-level boundary whose predecessor isn't a list or indented code, and ends at the first old boundary at which
+  the new parse is *fresh* (nothing open that could continue). The freshness rules are decidable from the window's
+  last block: headings, rules and closed fences are always fresh; paragraphs, tables, quotes and HTML 6–7 need a
+  blank line before the boundary; lists also need the next line to be unindented and not an item; indented code
+  needs the next line indented < 4. An unclosed fence or HTML 1–5 block widens to the end of the document.
+- **Blocks live in a `SumTree<TopBlock>`** (`gpui-pre-sum-tree` 0.3.8, Apache-2.0, identical to Zed's `sum_tree` at
+  `f16f965`, `research/editor-core/zed.md` §0) with **relative lengths**, so the shift after an edit is O(log n).
+  `TopBlock`s **tile** the document after the frontmatter with no gaps; blank lines belong to the preceding block.
+- **Stable block ids**: reused by content-hash and position matching across a splice (Vellum `document.rs:615-640`
+  does this by signature). Every cache (layout, height, a11y node ids) is keyed by them.
+- **Document-global dependencies:** reference definitions are kept in a document-level table and injected through
+  the broken-link callback; if the effective definition for any label changes, or a window redefines a label
+  defined earlier, the parse widens to the whole document (`parsing.md` §5.4). Footnotes use the old syntax so
+  their existence is resolved in pile-markdown, not by the parser.
+- **Gaps in pulldown's ranges become explicit marker spans at ingest:** the table delimiter row, list markers,
+  emphasis and strong delimiters, code-span backticks, link brackets and URLs, reference definitions
+  (`parsing.md` §2.2). The decoration layer never infers syntax from gaps.
+- **Sync vs background:** the window reparse runs synchronously in `apply`. A widen-to-end parse runs synchronously
+  up to 1 MB (2.7 ms p99) and on a background task above 2 MB, with the stale blocks shown until
+  `Effect::SyntaxParsed` arrives (I10).
+- **Verification (I9):** a differential oracle compares `(event, range)` sequences of the incremental parse against a
+  full parse after every edit in tests, and in debug builds behind a feature; a locality floor asserts that a
+  one-character edit in a paragraph reparses no more than that block and its predecessor; an exhaustive sweep
+  inserts and deletes each token of a hazard alphabet at every offset of every CommonMark/GFM example;
+  `cargo-fuzz` targets for edit scripts and for the parser alone; a super-linearity test (time `n` vs `2n`); and
+  range goldens with one case per span kind enforced by an exhaustive `match` (comrak `src/tests/sourcepos.rs:520-646`).
+- **Known parser bug:** pulldown-cmark issue #1129 panics on 0.13.4 and was reproduced (`parsing.md` §2.6). pile's
+  release profile is `panic = "abort"` (`Cargo.toml:28`), so a parser panic would crash the app mid-typing. The
+  pin is exact, the fuzz targets run before any bump, and the inputs that trigger #1129 are added to the
+  regression corpus. Whether to parse inside `catch_unwind` is open question 7.
+
+### D8 — The block model and span kinds
+
+- `TopBlock { len, kind, id, closed: bool, spans: Vec<Span> }` with spans relative to the block start and asserted
+  to lie within it.
+- `BlockKind`: `Paragraph`, `Heading(1..=6, Atx|Setext)`, `Quote`, `List { ordered, tight }`, `Code(Fenced|Indented)`,
+  `Table`, `Html(1..=7)`, `Rule`, `Frontmatter`, `Math` (when added). Nested structure (list items, quote
+  children, table rows and cells) is a tree inside the top block.
+- `SpanKind` is an exhaustive enum: `Strong`, `Emphasis`, `Strike`, `Code`, `Link`, `Image`, `Autolink`,
+  `TaskMarker`, `Marker(MarkerKind)`, `Url`, `RefDef`, `FootnoteRef`, `Escape`, `HtmlInline`, `HardBreak`. Every
+  kind has a range golden (D7).
+- pile's current `marks()` tests become goldens for the new ingest, so today's behaviour is the floor.
+
+### D9 — Decorations: two types, so the caret cannot change structure
+
+CM6 enforces "selection-dependent decorations may not add block widgets or hide line breaks" with a runtime throw
+(`buildtile.ts:515-519`), and atomic-editor still shipped a heightmap corruption by freezing rebuilds on edits
+(`atomic-editor/CHANGELOG.md:147-157`). pile-markdown makes it a type:
+
+- **`BlockDecorations`**, computed from the parse only: block styles (heading level, quote depth, list indent,
+  code block, frontmatter), block widgets (table grid, code card, image, rule, checkbox list item) and
+  multi-line hides (fence lines when the caret is outside a fence are handled as a block widget state, not a
+  hide). The heightmap reads only these.
+- **`InlineDecorations`**, computed from `(BlockDecorations, RevealInput)`: marks (styles over spans), hides
+  (ranges inside one line, never containing a line break), inline widgets (task checkbox, inline image). The type
+  has no constructor for anything that spans a line break.
+- Both are **sorted interval sets with integer side bands** for a total order at one position (CM6
+  `decoration.ts:171-185`), built only through a builder that asserts order (`rangeset.ts:492-494`), and mapped
+  through every `ChangeSet` with a per-kind `MapMode` (`decoration.ts:333`). Mapping never pauses (I5).
+- **Widget identity** (`eq`) is part of the widget type, and for the table grid it is structural (rows × columns),
+  so the grid keeps its layout and the caret and IME survive keystrokes inside a cell (atomic-editor
+  `docs/architecture.md:221-252`). Widget `eq` has its own tests (rich-markdoc's `eq` compared a value with itself
+  and never re-rendered, `renderBlock.ts:24-26`).
+- **Block widgets have no external margins;** their height includes all spacing (atomic-editor
+  `CHANGELOG.md:278-285`; CM6 `decoration.ts:63-67`).
+
+### D10 — The reveal rule
+
+- **Inline:** reveal the markers of the **outermost inline span whose closed range `[from, to]` contains the head**,
+  using `assoc` at the edges, with every marker nested inside it (Typora `brush.expand`,
+  `research/typora/source.md` §1.3; closest open implementation: rich-markdoc `richEdit.ts:55-57`). A caret in
+  plain text reveals nothing. With a selection, the spans at both ends reveal (Typora `:6401-6415`); spans the
+  selection merely covers do not.
+- **Block markers** (`#`, list bullets and numbers, `>`, table pipes) are not shown; structure is edited with keys
+  (Space, Enter, Backspace, Tab rules in D16). This is Typora's default (`expandSimpleBlock: false`,
+  `frame.pretty.js:32585`); showing the focused block's markers is a `Config` option, as in Typora.
+- **Fences:** the whole fence (both fence lines) shows while the caret is inside the code block
+  (atomic-editor `inline-preview.ts:439-452`).
+- **Frozen while marked text exists and while the pointer is down** (atomic-editor's pointer-down freeze until
+  100 ms after pointer-up, `docs/architecture.md:123-142`; silkdown's composition guard, `plugin.ts:68-71`).
+  `RevealInput { head, anchor, assoc, freeze: Option<Freeze> }`; while frozen, the previous reveal set is mapped,
+  not recomputed.
+- **What still shifts:** revealing `**` changes a line's width and can change its wrap count. Line height never
+  changes (I4). Typora accepts this; atomic-editor measured ~0.003 CLS per 10 caret moves for inline reveal against
+  ~0.1 for block-level reveal (`docs/architecture.md:44-62`). Revealed markers are drawn in the muted marker colour.
+- **Mid-typing flicker:** `**foo **` isn't emphasis by CommonMark flanking rules, so bold toggles on each space.
+  While the caret is between delimiters it just typed, the span keeps its style until the caret leaves
+  (atomic-editor `docs/architecture.md:277-289`).
+
+### D11 — Layout: one shaped paragraph per block, a conceal map per block
+
+- Each block is shaped with `window.text_system().shape_text(display_text, font_size, runs, wrap_width)` at its
+  kind's font size. One size per call is GPUI's limit (`TextRun` has no size, `gpui/text_system.rs:1228-1241`) and
+  Typora's model never needs more: a heading is its own block.
+- `display_text` is the block's source minus hidden ranges. A **`ConcealMap`** per block maps display ↔ source with
+  `clip(pos, Bias)` semantics: a position inside a hidden range snaps to its start with `Left` and its end with
+  `Right` (Zed `fold_map.rs:1079-1100`). Hit-testing, caret placement, `bounds_for_range` and AccessKit all go
+  through it. Blocks are small, so the map is a sorted vector per block, not a global tree.
+- **Caret stops are visible graphemes.** Motion steps, then clips; motion code never knows about hiding (Zed
+  `movement.rs:39-47`). Because the reveal rule shows markers next to the caret, the caret never needs to enter a
+  hidden range, which avoids CM6's two-stops-per-atom problem (`cm6-view.md` §1.3).
+- **Inline atoms** (checkbox, inline image) are `LineFragment::Element { width, len }` between shaped text runs, as
+  Zed lays out fold placeholders and inlays (`element.rs:7354-7372`).
+- **Caches:** GPUI's two-frame `LineLayoutCache` handles reshaping of unchanged lines
+  (`line_layout.rs:458-485`). pile-editor keeps a `BlockLayout` cache keyed by `(block id, content hash, width,
+  reveal key, style epoch)` holding the wrapped lines, the conceal map and the measured height. The edited block is
+  laid out **synchronously before** input handlers and bounds queries read it; zorite and Vellum both carry
+  one-frame-stale geometry bugs from not doing this (`block-editor/gpui.md` §2.3).
+- **Mixed sizes inside one line** (superscript, inline math) are rendered as inline atoms. If a real need appears,
+  Cditor's Parley-shaping-painted-through-GPUI bridge (`layout_adapter/paint.rs:150-341`) is the escape hatch.
+
+### D12 — Heights, viewport and scrolling: one element, a pixel height tree, an anchored scroll
+
+- **One `EditorElement`** lays out and paints the visible blocks itself, rather than GPUI's `list()`. Cross-block
+  selection painting, vertical motion, hit-testing, IME geometry and AccessKit runs all need every visible block's
+  layout in one coordinate space, and motion past the viewport needs height estimates for blocks `list()` has
+  never rendered (`zed.md` §5.2; `block-editor/gpui.md` §4).
+- **Heights:** `SumTree<BlockHeight { px, measured }>` aligned with the block tree. Estimates come from an oracle
+  (`line_height(kind) × estimated_rows(len − hidden, width)`) that refreshes when a new line height appears; layout
+  overwrites estimates with measurements; an edited block keeps its old measured height until re-laid out
+  (CM6 `heightmap.ts:12-75, 315-334`).
+- **Viewport:** visible range plus 1,000 px of over-render biased toward the scroll direction, recomputed only when
+  the current one no longer covers the screen (hysteresis, CM6 `viewstate.ts:391-436`), plus the blocks holding the
+  selection's endpoints so the caret and IME always have real geometry (`viewstate.ts:194-205`).
+- **Scroll position is `(block id, offset px)`,** not a pixel y (Zed `scroll.rs:35-57`). After an edit the anchor is
+  mapped through the change; after layout the difference is corrected, but only while focused or within 100 ms of
+  user scrolling, and any user scroll drops the anchor (CM6 `editorview.ts:426-500`).
+- **Autoscroll requests are data** resolved in prepaint with fresh metrics (Zed `autoscroll.rs:493-496`,
+  `element.rs:8656-8683`). The normal margin is Typora's 140 px (`research/typora/source.md` §3).
+- **Layout converges in a bounded loop:** lay out visible blocks → if measured heights moved the anchor, correct →
+  lay out again, at most a fixed number of passes with a debug assertion beyond it (Zed's depth-limited
+  re-prepaint, `element.rs:9257-9279`; CM6's 6-iteration loop with "Viewport failed to stabilize").
+
+### D13 — Input and IME
+
+- **One `EntityInputHandler` on the editor.** GPUI activates one handler per frame
+  (`gpui/window.rs:5253-5267`); one owner keeps cross-block selection, undo and the change stream in one place.
+- **The IME sees the active block only** via `text_input_editable_range` (`gpui/platform.rs:2327-2343`), as CM6's
+  EditContext path exposes a window of the document (`domobserver.ts:530-534`).
+- **UTF-16 conversion goes through the rope's metric** (O(log n)), never through `str` scans.
+- **Composition is real document text** inside one transaction group, drawn with an underline decoration; the
+  commit joins the group (Zed `input.rs:2948-3086`). While marked text exists: auto-pair, input rules and list
+  continuation are off (Zed disables autoclose for dead-key layouts, `input.rs:3040-3047`), and reveal is frozen.
+  Enter during composition commits first; a composition never spans a block split (CM6 refuses multi-line
+  compositions, `docview.ts:610-611`).
+- **`bounds_for_range` returns the real union rectangle** of the range from the block layout, wrap- and
+  conceal-aware. Zed returns a caret-sized rectangle and has an open bug about it (#59636).
+- **`character_index_for_point`** goes through the conceal map with `Bias::Left`.
+- `window.invalidate_character_coordinates()` after every selection or layout change (Zed `selection.rs:1543`).
+- **Not copied:** the IME selection mapping in GPUI's `examples/input.rs`, which is wrong (#64389, open).
+- **Platform gap:** gpui-pre-macos has no way to tell AppKit to discard marked text (no `discardMarkedText`;
+  `zed.md` §4.3). Without it, a dead-key backtick left pending survives a click and lands at the old position
+  (#62058, open); backtick is markdown's code marker. pile carries a vendor patch to `gpui-pre-macos` exposing it,
+  called on mouse-down, focus loss and undo, and offers it upstream.
+
+### D14 — Motion, segmentation and deletion
+
+- **Pure commands** (logical character and word motion, deletion, newline, select word and line, history) are
+  `fn(&EditorState) -> Option<TransactionSpec>` in pile-markdown. **Layout-dependent commands** (vertical motion,
+  visual line boundaries, visual left/right in bidi text) take `&dyn Layout`, implemented by pile-editor (CM6 puts
+  these on `EditorView`, `cm6-state.md` §6.8).
+- **Vertical motion** is CM6's y-scan: step half a line in y, hit-test at `goal_x`, stop when the found position's
+  midline has passed the start (`cursor.ts:128-137`). It handles headings, wrapped lines, tables and images without
+  special cases, and falls back to height estimates outside the laid-out region.
+- **Graphemes:** extended clusters from `unicode-segmentation 1.13` on each block's contiguous text (never the
+  chunked `GraphemeCursor`, which has open correctness and panic bugs #115, #139, #170). This matched AppKit's →
+  stops in all eight scripts tested on a real `NSTextView` (`infra.md` §2.2).
+- **Backspace is not plain cluster deletion on macOS:** AppKit deletes a whole cluster for Latin, Cyrillic, emoji
+  and Hangul, but one code point at a time for Arabic, Hebrew, Indic, Thai, Lao, Khmer and Myanmar (probe,
+  `infra.md` §2.2). pile-markdown follows AppKit, with a Unicode Script lookup for the base character.
+- **Words:** a `WordBreaker` trait with two queries, motion boundaries and the word at a point, because AppKit has
+  two granularities (⌥→ stops at `CFStringTokenizer` boundaries, 北京大学 as one word; double-click and ⌥⌫ split
+  北京|大学). The default is UAX #29 plus AppKit's skip-separators rule, which matched AppKit exactly for Latin,
+  markdown punctuation, Hebrew, Devanagari and emoji. pile-editor's macOS implementation uses `CFStringTokenizer`
+  for spans with CJK or Thai (exact parity, no binary cost); see open question 5.
+- **Kill ring:** ⌃K kills to the end of the paragraph into a buffer separate from the clipboard and ⌃Y yanks it
+  (verified on `NSTextView`, `infra.md` §3.2).
+
+### D15 — Keys: pile-editor's own macOS keymap
+
+GPUI ignores the selector AppKit resolves and re-dispatches the original keystroke
+(`gpui-pre-macos/window.rs:3481-3497`), and ⌃ chords never reach AppKit's text system (`:2708-2737`). So no GPUI
+app gets the Mac text keys for free, and gpui-base binds only some of them (⌃A goes to the visual line start, which
+AppKit doesn't do).
+
+- pile-editor ships a keymap reproducing `StandardKeyBinding.dict` (decoded in `infra.md` §3.1), with actions named
+  after the selectors (`MoveWordLeft`, `MoveToBeginningOfParagraph`, `DeleteToEndOfParagraph`, `Yank`, `Transpose`,
+  `InsertNewlineIgnoringFieldEditor`, …). A table-driven test checks every binding against the decoded dictionary.
+- Semantics verified on a real `NSTextView`: ⌘←/⌘→/⌘⌫ act on the visual line, ⌃A/⌃E/⌃K on the paragraph; Home,
+  End, PgUp and PgDn without modifiers scroll without moving the caret.
+- Printable keys are never bound in the editor context, so GPUI's "IME first for printable keys" path keeps working
+  (`window.rs:2637-2776`).
+- Markdown keys (⌘B, ⌘I, ⌘K, ⌘1–⌘6, ⌥⌘T, …) are Typora's defaults (`research/typora/style.md` §8), as commands the
+  host can rebind.
+- `~/Library/KeyBindings/DefaultKeyBinding.dict` is not honoured; open question 6.
+
+### D16 — Structure editing, input rules and auto-pair
+
+Behaviour is specified by Typora's observed rules (`research/typora/hands.md` §2-3, `source.md` §4-5) and checked
+against Muya's test names (`research/block-editor/muya.md` §4, §10).
+
+- **Convert on Space:** `- `, `* `, `+ `, `1. `, `1) `, `> `, `- [ ] `. **On leaving the line or Enter:** `# `…`###### `.
+  **On Enter:** ```` ``` ````+lang, `~~~`, `|a|b|`, `---`, `***`. Conversion is a source edit only when the source
+  must change (it usually doesn't: `- ` already is a list).
+- **Enter** continues lists and tasks (copying the sibling's marker style, `*   ` stays `*   `,
+  `hands.md` §9), leaves an empty item or quote line one level, splits inline formatting balanced (Typora
+  `smartSplit`, `source.md` §5.2). **Backspace at a block start** removes exactly one level per press: task →
+  item → outdent → paragraph → merge; heading → paragraph; after a rule, the first press selects it.
+  **Tab / Shift-Tab** nest and un-nest items with the list's existing indent unit.
+- **Auto-pair:** brackets and quotes on, markdown symbols off by default (Typora's defaults); typing a closer steps
+  over it; Backspace after an opener deletes both; a selection is wrapped. Each pairing is its own undo step.
+  Off while marked text exists (D13).
+- Every structural command is a minimal `ChangeSet` (I1) with `Isolate::Full` history (D6).
+
+### D17 — Tables and code blocks
+
+**Tables** (Typora's single largest feature and two of its data-loss bugs, `releases.md` §2.5):
+
+- A `Table` top block is rendered as a **grid block widget**: columns sized from content between a minimum and a
+  maximum, long cells **wrap** and the row grows, wide tables scroll horizontally inside the widget
+  (Typora `base.css` `figure{overflow-x:auto}`, `style.md` §2).
+- **Cells are source ranges.** A caret in a cell is an ordinary source position; typing in a cell is an ordinary
+  edit of that row's line. The grid never flips to source wholesale (a "category-killing" failure,
+  silkdown `docs/ux-guide.md:650-663`).
+- **Keys:** Tab / Shift-Tab to the next / previous cell selecting its content (Tab in the last cell adds a row),
+  Enter to the cell below and out of the table from the last row, ⌘Enter adds a row, ⇧⌘⌫ deletes one, ⌥↑/⌥↓ move
+  a row (Typora, `hands.md` §4).
+- **Source style is preserved:** rows nobody edited are never re-padded. A row pile-editor creates copies its
+  neighbour's style (padded or compact); a column added to a padded table pads that column only. Typora keeps an
+  untouched table verbatim and pads to 4–60 columns once it restructures (`source.md` §6); pile-editor never
+  re-pads rows the user didn't touch. `|` inside a cell is escaped except inside code spans.
+- Table model operations (insert/delete row and column, move, align) are pure functions in pile-markdown from
+  `(Table, op) → ChangeSet`, property-tested for minimality.
+
+**Code blocks:**
+
+- A fenced or indented code block is a **card block widget** with the code font, its own line height, and the
+  language label at the top right shown while the caret is inside (Typora, `hands.md` §5).
+- **Highlighting** comes from a host `Highlighter` trait (`fn highlight(lang, text) -> Vec<(Range, StyleKey)>`),
+  run off the UI thread and cached by `(block id, content hash, language)`; until it returns, the block shows
+  unhighlighted. pile-editor ships no highlighter of its own; open question 4.
+- **Caret in and out:** ↑ on the first line and ↓ on the last leave the block keeping `goal_x`; an empty paragraph
+  is always available after a code block or table at the end of the document, written to disk only when it gets
+  text (Typora's "unholdable" paragraph, `source.md` §7).
+- Tab inside a code block inserts the block's indent unit; Shift-Tab outdents.
+
+### D18 — Style and host API
+
+- **`EditorStyle`** (fonts, sizes per block kind, line heights, colours for text, markers, URLs, selection, caret,
+  code, table rules, focus-mode dim), supplied by the host. pile-editor depends on GPUI only, not gpui-kit, so any
+  GPUI app can use it; pile maps its own `Style` into it.
+- **Host API:** `MarkdownEditor::new(text, config, style, providers, cx)`; `text()`, `selection()`,
+  `dispatch(command)`, `apply_external(changes, origin)` (for reloads and agent writes); events `Changed { changes,
+  origin, version }` and `SelectionChanged`. **Providers:** `Highlighter`, `ImageSource` (async, returns size and
+  pixels), `LinkOpener`, `WordBreaker` (default given). pile's edit log subscribes to `Changed`.
+- **View modes** that need layout belong to pile-editor: source mode (no decorations; caret and scroll kept exactly,
+  which Typora took until 1.13 to get right, `releases.md` §2.1), focus mode (dim every leaf block but the caret's,
+  instant colour swap, the row in a table, the line in code; lifted while wheel-scrolling, `source.md` §2),
+  typewriter mode (half-viewport padding, re-centre about 200 ms after typing pauses, wheel input briefly ignored
+  after an automatic scroll, `source.md` §3). Find and replace highlights matches through hidden markers by
+  revealing them.
+
+### D19 — Accessibility and bidi
+
+- **Accessibility:** the element's role is `MultilineTextInput`; it emits synthetic `TextRun` leaves in document
+  order, one per (block, visual line, style span) and at most 255 graphemes (AccessKit indexes with `u8`,
+  `accesskit-0.24.1/src/lib.rs:1580`). The text is the **displayed** text; `character_lengths` are grapheme byte
+  lengths; `word_starts` come from the same `WordBreaker` as motion (AccessKit warns that mismatched word boundaries
+  give "unpredictable results", `lib.rs:2048-2072`). Node ids are `(block id, line index, run index)` so they
+  survive edits elsewhere. The template is parley's `examples/editor/src/accessibility.rs`; GPUI's own guide
+  example counts chars, not graphemes, and is not copied. `SetTextSelection` is ignored while composing (Masonry
+  `text_area.rs:837-841`).
+- **Bidi:** CoreText already orders RTL glyphs, but GPUI's index↔x mapping and wrapping assume left-to-right
+  (`line_layout.rs:108-117, 193`). Paragraph direction per block from the first strong character
+  (`unicode-bidi 0.3.18`), logical-order line breaking, a level-aware index↔x map and visual arrow motion. zorite's
+  `gpui-bidi 0.1.1` (MIT, `gpui-pre 0.3`) implements this for GPUI and is adopted or vendored after a compile check
+  against 0.3.8.
+
+### D20 — Testing: what proves each invariant
+
+| Layer | Test | Proves |
+|---|---|---|
+| Text, ChangeSet | proptests of the CM6 laws (`test-change.ts:239-316`), CRLF-heavy text, ropey small chunks | I1, I3 |
+| History | CM6's history suite ported with an injected clock; Typora's grouping cases from `hands.md` §10 | I6 |
+| Syntax | differential oracle after every edit; locality floor; spec sweep × hazard alphabet; fuzz; super-linearity; range goldens per span kind | I9, I10 |
+| Decorations | reveal tables in the style of silkdown's `reveal.spec.ts` (caret positions × expected visible markers); a compile-fail test that reveal cannot build a block decoration | I4, D10 |
+| Commands | Typora's input-rule, Enter, Backspace, Tab and auto-pair tables (`hands.md` §2-3) as table tests; **byte fidelity**: random documents from the 905-file corpus × random command scripts, asserting bytes outside each `ChangeSet` are identical | I1, D16 |
+| Tables | model ops minimal and style-preserving; Typora's table scenarios (`hands.md` §4) | D17 |
+| Element | headless GPUI flows through real bindings (pile's harness), layout snapshots through the headless Metal renderer, scroll-anchor stability under edits above the viewport | D11, D12 |
+| IME | `replace_and_mark_text_in_range` sequences for Japanese, Chinese, Korean and dead keys in headless GPUI; reveal frozen; one undo group; plus a manual matrix on real input methods before each release | I7, D13 |
+| Keymap | every binding against the decoded `StandardKeyBinding.dict`; AppKit parity cases from the `probes/appkit` Swift probes | D15 |
+| a11y | the AccessKit tree for a fixture document: runs ≤255 graphemes, ids stable across an edit in another block | D19 |
+| Performance | D23's budgets in CI | I10 |
+
+Every permanent test follows pile's rule: it must fail when the behaviour breaks (mutation-checked when written),
+and it never pins wording or incidental structure.
+
+### D21 — Performance budgets
+
+| Measure | Budget | Today / evidence |
+|---|---|---|
+| Window reparse per keystroke (paragraph, heading, table) | ≤ 50 µs | 6–24 µs measured (`parsing.md` §4) |
+| Window reparse inside a long list | ≤ 0.5 ms | ≤ ~0.2 ms for < 100 KB |
+| Full parse, synchronous | ≤ 1 MB (≤ 2.7 ms p99) | above 2 MB on a background task |
+| Keystroke → frame, CPU, 25 KB page (headless) | ≤ 2 ms p99 | 2.2 ms p99 with today's editor (`docs/SPIKES.md`) |
+| Keystroke → frame, CPU, 1 MB document | ≤ 4 ms p99 | target |
+| Keystroke → painted, real window | within the next frame | 17.9 ms p99 at 60 Hz today (`docs/SPIKES.md`) |
+| Scroll frame, CPU | ≤ 4 ms p99 | target |
+| Open a 1 MB file to first frame | ≤ 50 ms | target |
+| Undo history memory | proportional to edits, not document size | inverted changes (D6) |
+
+### D22 — Versioning and publishing
+
+- Both crates start at `0.1.0` and follow semver; `pile-markdown` is usable without GPUI and can stabilise first.
+- A pile-editor release pins the same `gpui-pre` as gpui-kit and moves only when gpui-kit does; the release notes say
+  which gpui-kit it matches.
+- `NOTICE` lists ported code and its licences (CodeMirror 6 MIT, parley example Apache-2.0/MIT, velotype
+  Apache-2.0 if any code is taken, gpui-bidi MIT). **No code from Zed's GPL crates** (rope, text, editor,
+  multi_buffer, language); they are read for ideas only.
+- docs.rs documentation with a runnable minimal example app, and pile as the real one.
+
+---
+
+## Scope
+
+### In
+
+Everything in D1–D22: the state core, the window parser, decorations and reveal, structure editing, tables, code
+blocks, images, the element with its heightmap and scrolling, input and IME, the macOS keymap, source, focus and
+typewriter modes, find and replace, accessibility, bidi, the host API, pile's cutover, publishing.
+
+### Out (deliberately deferred)
+
+- **Math and diagrams.** RaTeX (`ratex-gpui`) and mermaid are the known routes (`research/editor-crates.md` §1.6);
+  `$$` blocks would be another "swallows forward" construct for the window parser (`parsing.md` §5.1). Their own
+  plan, after publishing.
+- **HTML blocks and inline HTML rendering.** Shown as styled source, as Typora shows raw inline HTML in monospace.
+- **Spell checking.** NSSpellChecker underlines and the suggestion menu are a macOS integration of their own.
+- **Rich paste** (HTML → markdown). Plain-text paste with markdown parsing is in; HTML conversion needs a converter
+  and has Typora's longest bug tail (`releases.md` §2.8).
+- **Multi-cursor UI.** The selection model supports it (D5).
+- **Collaboration and CRDTs.** Single writer; external and agent edits are remote transactions (D6).
+- **Vim mode.** It is a command layer over pile-markdown's commands and a fat caret; its own plan.
+- **Export.**
+
+---
+
+## Tranches
+
+Ordered so each makes the next cheaper, and so nothing is built on a layer that is about to change. pile keeps
+today's editor until E6 replaces it.
+
+### E0 — The state core (`pile-markdown`: text, change, selection, transaction, state, history)
+
+The foundation everything maps through. No markdown yet.
+
+1. `Text` over ropey with the D2 surface and its CRLF and small-chunk tests.
+2. `ChangeSet` ported from `change.ts`, with the CM6 example tables (`test-change.ts:33-179`) and the laws as
+   proptests.
+3. `Selection` with `assoc` and `goal_x`; normalisation tests (`test-selection.ts:14-42`).
+4. `TransactionSpec`, `Origin`, `Effect`, filters, `EditorState::update` / `apply`, the injected `Clock`.
+5. `History` with Typora grouping, barriers, remote mapping; the CM6 history suite ported.
+
+Gate: all ported suites green; proptests run with 10k cases in CI; `pile-markdown` builds with no GPUI in its graph.
+
+### E1 — Syntax (`pile-markdown::syntax`)
+
+1. Frontmatter scanner (from `72628f7`, moved here).
+2. Ingest of pulldown events into `TopBlock`s with marker spans; range goldens per span kind; today's `marks()`
+   tests as goldens.
+3. `SumTree<TopBlock>` with relative lengths and stable ids.
+4. Window reparse (§D7) with the freshness rules; reference-definition and footnote tables.
+5. Oracle, locality floor, spec sweep, fuzz targets, super-linearity test; budgets measured in CI.
+
+Gate: oracle green over the sweep and 1 h of fuzzing with no failure; D21's parse budgets met.
+
+### E2 — Decorations, reveal and commands (`pile-markdown`, still no GPUI)
+
+1. `BlockDecorations` and `InlineDecorations` with side bands, builders and mapping.
+2. The reveal rule with `assoc`, selection ends and freeze; reveal tables.
+3. Commands: logical motion and deletion with graphemes and AppKit's backspace rule, `WordBreaker`, kill ring,
+   Enter / Backspace / Tab structure rules, input rules, auto-pair, formatting toggles.
+4. Table model operations.
+
+Gate: Typora rule tables and the byte-fidelity property over the corpus green.
+
+### E3 — The element (`pile-editor`)
+
+1. `BlockLayout` per block with `ConcealMap`; the layout cache.
+2. Height tree, oracle, viewport with endpoint blocks, scroll anchor, autoscroll in prepaint, the bounded layout
+   loop.
+3. Caret and selection painting (CM6's top / between / bottom decomposition per block, `layer.ts:102-191`),
+   hit-testing, mouse (click, double, triple, drag with autoscroll, pointer freeze).
+4. `impl Layout`: vertical y-scan, visual line boundaries.
+5. The macOS keymap and its table test.
+6. `EditorStyle`, host API, events.
+
+Gate: headless flows for typing, motion and selection across headings, lists and quotes; snapshot images reviewed;
+keystroke → frame CPU budget at 25 KB and 1 MB.
+
+### E4 — Input and IME
+
+1. `EntityInputHandler` with the active-block editable range and rope-backed UTF-16.
+2. Composition as document text, grouping, suspensions, freeze; real `bounds_for_range`.
+3. The `gpui-pre-macos` vendor patch for discarding marked text; upstream PR.
+
+Gate: IME sequences in headless GPUI; the manual matrix (Japanese Kotoeri, Chinese Pinyin, Korean, dead keys on a
+US International layout, emoji picker, dictation) passes on the real app.
+
+### E5 — Blocks: tables, code, images
+
+Tables and code first, as Sahil asked; they stand on E0–E4.
+
+1. Code card, language label, `Highlighter` provider, caret in and out, the trailing paragraph.
+2. Table grid: column sizing, wrapping cells, horizontal scroll, keys, structural ops through the model, cell
+   editing through ordinary source positions.
+3. Images through `ImageSource` with estimated heights until loaded; task checkboxes; rules; frontmatter block.
+
+Gate: Typora's table and fence scenarios (`hands.md` §4-5) as flows; byte fidelity holds through every table op.
+
+### E6 — pile cutover
+
+1. `pad.rs` uses `MarkdownEditor`; the edit log takes `Changed` events (no more whole-body diff in
+   `Doc::update`); agent writes and external reloads go through `apply_external`.
+2. Source mode, focus mode, typewriter mode, find and replace.
+3. **Delete** what this replaces: pile's highlighter and `on_enter` list aids in `markdown.rs` (moved into
+   pile-markdown commands), the gpui-base `Editor` usage and the patches made only for it (wrap headroom).
+4. Benchmarks against today: keystroke and launch numbers in `docs/SPIKES.md` must not regress.
+
+Gate: pile's whole flow suite green on the new editor; Sahil uses it on his own notes and skill files for a week
+before the old path is deleted.
+
+### E7 — Accessibility, bidi, publishing
+
+1. AccessKit runs and selection, `SetTextSelection`.
+2. Bidi through `gpui-bidi`.
+3. `NOTICE`, docs.rs docs, the example app, CHANGELOG; publish `pile-markdown 0.1.0` and `pile-editor 0.1.0`.
+
+Gate: VoiceOver reads and navigates a fixture document; an RTL fixture places the caret correctly; `cargo publish
+--dry-run` clean for both crates.
+
+---
+
+## What is already right in pile, and should not be "improved"
+
+- **The edit log and the writer thread.** The UI never waits on the disk, every change is logged before it can be
+  lost, saves are atomic and fsynced (`pile-core/src/{log,writer,save}.rs`). The editor only changes what feeds
+  them: real changes instead of a diff.
+- **Byte-faithful saving of files pile didn't create** (`doc.rs`, "edited whole and never stamped",
+  `557ece1`). pile-editor's I1 is the same rule one layer up.
+- **The flow-test discipline:** tests drive the real window through real key bindings and are checked to fail when
+  the behaviour breaks. pile-editor's tests follow it.
+- **The steady caret and the thin / wide caret tokens** (`style.rs`). They become `EditorStyle` fields.
+- **`markdown.rs`'s role tests.** They encode what pile already gets right about markers, setext headings, closing
+  `#`s, quotes and fences; they become E1's goldens.
+- **Typora's measured numbers in `research/typora.md`** are the default values here (3 s grouping, 140 px scroll
+  margin, 200 ms typewriter re-centre, 4–60 table padding when restructuring), so behaviour is chosen once, with a
+  source.
+
+---
+
+## Risk + mitigations
+
+| Risk | Mitigation |
+|---|---|
+| ropey 2 is a beta with known unreleased fixes (CRLF pairs split by slices, `try_slice` panics) | The `Text` newtype limits a swap to one module; build with `from_str`; no slice-based line queries; CRLF proptests with small chunks. Re-evaluate at ropey 2.0 final or crop 0.4.4 (crop had the best snapshot memory, 2.6 KB per edit, but a data race fixed only in an unreleased commit). |
+| pulldown-cmark panics on some input (#1129) with `panic = "abort"` in release | Exact pin; fuzz targets before any bump; #1129's input in the regression corpus; open question 7 decides whether parsing runs under `catch_unwind`. |
+| The window reparse is subtly wrong for some construct | The differential oracle runs after every edit in tests and fuzzing, and in debug builds; any disagreement is a failing test with the edit script attached. Worst case, widening to a full parse is always correct. |
+| gpui-pre moves weekly and every gpui-kit bump moves it | pile-markdown has no GPUI. pile-editor touches a known set of GPUI APIs (text system, input handler, element, a11y); a CI job builds against gpui-kit's pin. Releases follow gpui-kit's bumps, not GPUI's. |
+| IME bugs only appear with real input methods | Headless sequences cover the protocol; a manual matrix runs on the real app before each release; the composition is document text, which is Zed's proven model. |
+| GPUI drops AppKit selectors and has no marked-text discard | pile-editor binds the full standard keymap itself; the discard is a small vendor patch to `gpui-pre-macos` offered upstream. If upstream declines, it stays a documented patch in `vendor/README.md`. |
+| Reveal shifts text sideways and annoys people | Line height never changes (I4); only the touched span reveals; pointer and composition freezes; revealed markers drawn muted. Measured against atomic-editor's CLS method in E3's snapshot tests. |
+| Heights drift from reality and clicks land wrong (atomic-editor's margin bug) | Block widgets have no external margins; heights are measured after layout; the bounded layout loop asserts convergence; a test clicks every block of a long fixture after scrolling. |
+| Scope grows and pile goes months without editor improvements | pile keeps today's editor until E6; each tranche has a gate and lands on its own; tables and code (E5) come right after the foundations they stand on. |
+| AccessKit cost grows with document size if every block emits runs | Viewport and endpoint blocks only, until open question 3 says otherwise. |
+| Licence contamination from reading GPL code | No code from Zed's GPL crates; `NOTICE` lists every port; MIT/Apache sources only. |
+
+---
+
+## Phasing
+
+1. **E0 → `pile-markdown` state core**, merged when its suites are green. Not published.
+2. **E1, E2** on top; still no GPUI.
+3. **E3, E4** in `pile-editor`, exercised by its own example app, not by pile.
+4. **E5** tables and code.
+5. **E6** cutover in pile; a week of Sahil's real use; then deletion of the old path.
+6. **E7**; publish 0.1.0 of both crates.
+7. Move this plan to `docs/archive/` when E7 ships; the design moves into the crates' docs.
+
+Deferred work (math, diagrams, rich paste, spell check, vim mode, multi-cursor UI) gets its own plans, not
+paragraphs here.
+
+---
+
+## Pre-flight verifications (done while writing this plan)
+
+1. **Both crate names are free:** `GET https://crates.io/api/v1/crates/{pile-markdown,pile-editor}` → 404
+   (2026-10-10).
+2. **`gpui-pre-sum-tree` 0.3.8 is already in pile's graph** through gpui-base (`cargo tree -i gpui-pre-sum-tree`),
+   and its `src/` is identical to Zed's Apache-2.0 `sum_tree` at `f16f965` (`diff -rq`, `zed.md` §0).
+3. **`ropey =2.0.0-beta.1` is already in pile's graph** at the same exact pin through gpui-base
+   (`cargo tree -i ropey`; `vendor/gpui-base/Cargo.toml:115-121`).
+4. **gpui-kit pins `gpui-pre =0.3.8`** (`vendor/gpui-kit/Cargo.toml:374-376`).
+5. **pulldown-cmark's metadata option swallows mid-document text:** `a\n\n---\ntext\n\nmore\n---\n` parses as
+   `MetadataBlock 3..21` (probe `parsing.md` §2). pile's highlighter had it on; fixed in `72628f7` with a
+   regression test.
+6. **pulldown-cmark 0.13.4 panics on #1129's input** (reproduced, `parsing.md` §2.6); pile's release profile is
+   `panic = "abort"` (`Cargo.toml:28`).
+7. **The edit log already takes sequential ops** `(from, to, insert)` (`log.rs:67-74, 156-171`), so `ChangeSet`
+   feeds it without a diff.
+8. **GPUI facts this design rests on:** one font size per `shape_text` call (`text_system.rs:1228-1241`); no caret
+   affinity at wrap points (experiment); one active input handler per frame (`window.rs:5253-5267`);
+   `text_input_editable_range` exists (`platform.rs:2327-2343`); selectors dropped (`gpui-pre-macos/window.rs:3481-3497`);
+   no marked-text discard (grep); AccessKit 0.24 synthetic children are leaves rebuilt every frame
+   (`window/a11y.rs:43-83, 342-361`).
+9. **AppKit behaviour** this design copies was observed on a real `NSTextView` on macOS 27: visual vs paragraph line
+   commands, the separate kill buffer, per-script backspace, two word granularities (`probes/appkit/*.swift`,
+   `infra.md` §2-3).
+10. **Parse costs** were measured, not estimated (`probes/parse-bench`, `parsing.md` §4).
+
+---
+
+## Open questions
+
+1. **How is frontmatter shown?** As a muted source block (today) or folded to one line when the caret is outside it?
+   It is a block decoration from the parse either way, so either respects I4. Lean: folded to one line showing the
+   keys, expanding when the caret enters.
+2. **Should pile still hide its own day-page frontmatter?** Today `Doc` gives the editor only the body of pages pile
+   created (`doc.rs`). With frontmatter rendered natively, pile could pass whole files everywhere and drop the body
+   split. Lean: yes, decided at E6.
+3. **Accessibility for off-screen blocks.** Viewport-only is cheap; the whole document lets VoiceOver read past the
+   viewport but costs per frame in proportion to the document (GPUI rebuilds the tree every frame). Lean:
+   viewport plus a "read all" path that lays out ahead on demand. Decide in E7 with measurements.
+4. **Which highlighter does pile provide?** syntect (pure Rust with `fancy-regex`) or tree-sitter-highlight with
+   per-language grammars (each 0.5–1 MB, zorite's note, `research/awesome-gpui.md` §2.1). Not measured yet; decide
+   in E5 with binary-size and latency numbers. pile-editor ships neither.
+5. **CJK and Thai word boundaries:** `CFStringTokenizer` on macOS (exact AppKit parity, no binary cost) or
+   `icu_segmenter` dictionaries behind a feature (+~3.8 MB, cross-platform). Lean: `CFStringTokenizer` on macOS,
+   UAX #29 elsewhere until there is another platform.
+6. **`DefaultKeyBinding.dict`.** Honouring users' custom key bindings needs GPUI to pass the selector through
+   `doCommandBySelector`. Lean: include it in the same `gpui-pre-macos` patch as the marked-text discard, mapping
+   selector names to pile-editor actions.
+7. **Parser panics with `panic = "abort"`.** Option A: keep abort, rely on the pin and fuzzing. Option B: build
+   pile with `panic = "unwind"` and parse under `catch_unwind`, falling back to showing the window's blocks as
+   plain paragraphs. Lean: A, revisited if fuzzing finds a second panic.
+8. **Block-marker reveal.** Typora never shows `#`, bullets or `>`; Muya shows `#` when the caret is on it. Lean:
+   Typora's default with the option, decided by Sahil's use in E6.
+
+---
+
+## Alternatives considered (one paragraph each)
+
+**Port velotype to gpui-pre.** It is the only large GPUI Typora-style editor (591★, Apache-2.0, ~48k lines of
+editor core) and it already has per-block IME, cross-block selection and tables. Rejected: it stores inline text as
+an attribute tree and serialises markdown canonically by design (a test asserts `1)` becomes `1.`,
+`src/editor/document.rs:2375`), and one typed word rewrote 11 untouched lines including a semantic change
+(`research/block-editor.md` §1). Making the source the truth touches its core assumption everywhere, so a port is
+not shorter than building on the right model. Its IME tests and table code remain reference reading.
+
+**Fork zorite-editor.** MIT, line-based, with live preview, tables and code cards. Rejected: the buffer is one
+`String` rebuilt on every edit, undo is whole-document snapshots capped at 256, the host cannot read or set the
+selection, undo emits no change event (so pile's log would miss it), and markers stay hidden at the caret
+(`research/block-editor.md` §1, `block-editor/gpui.md` §2.1).
+
+**Extend gpui-base's `Editor`.** It is a good code editor with IME and a rope. Rejected: uniform line height is
+assumed across wrapping, scrolling and hit-testing, so heading sizes, conceal and block widgets each need invasive
+patches (estimated 600–1,200 risky lines for the block layer alone, `research/block-editor.md` §4), carried as a
+vendor diff against a crate that moves with every gpui-kit release.
+
+**A hidden input widget bridged to a painted surface (Vellum).** It gets IME for free from an invisible text field.
+Rejected: three copies of the text, ~3.3k lines of bridge code, and vertical motion computed from the invisible
+field's layout rather than what is on screen (`block-editor/gpui.md` §2.2).
+
+**One entity per block, each with its own input handler (velotype).** Simple, and IME stays per block. Rejected in
+favour of one handler: GPUI activates one handler per frame anyway, and one owner keeps cross-block selection, undo
+grouping and the change stream for the edit log in one place.
+
+**GPUI's `list()` for virtualisation.** It gives variable heights and scroll anchoring for free. Rejected: items
+are separate elements, so cross-block selection painting, hit-testing, IME geometry and AccessKit runs would be
+stitched across per-item bounds, and motion beyond the rendered items still needs our own height estimates (D12).
+
+**Parley shaping painted through GPUI (Cditor).** It gives real mixed sizes and inline boxes inside one line.
+Not now: the block model never mixes sizes within a block, and owning font fallback and rasterisation edge cases
+(Cditor needs an exact-raster fallback for TTC, variable, synthesized and colour fonts) is a cost with no current
+payoff. Kept as the escape hatch (D11).
+
+**tree-sitter-md, a lezer-markdown port, comrak or markdown-rs as the parser.** tree-sitter-md is incremental but
+its README advises against it where correctness matters; porting lezer's container-level reuse means owning a
+CommonMark block parser; comrak is about 3× slower with line:column positions; markdown-rs is super-linear
+(2.5 s at 5 MB) and has had no commit since 2025-04 (`parsing.md` §3, §5.7). pulldown-cmark as a window parser is
+fast enough that top-level granularity costs microseconds.
+
+**A CRDT text model (Zed's `text` crate).** It makes concurrent edits converge. Rejected: pile has one writer;
+external reloads and agent writes are remote transactions mapped through history (D6). The CRDT machinery (clocks,
+fragments, visibility-toggle undo) solves a problem pile doesn't have, and the crate is GPL.
+
+**CodeMirror 6's extension system (facets, state fields, compartments).** It lets independent packages share one
+immutable state. Rejected: pile-markdown's state is a closed set known at compile time; a concrete struct with a
+fixed update order is simpler, faster and easier to read, and an `AnyMap` can be added later without breaking it.
+
+**Snapshot undo.** Simplest to write. Rejected: about 4 MB per 1,000 steps on a 1 MB note (measured), and snapshots
+cannot be mapped through an agent's edit, so undo after an agent write would discard it.
+
+---
+
+## Reference reading
+
+Cloned at `~/ref/`, and worth keeping for the next design question:
+
+| Exemplar | What to read it for |
+|---|---|
+| `codemirror/state/src/change.ts`, `selection.ts`, `transaction.ts`, `rangeset.ts` | the change algebra, selections with `assoc`, transactions, sorted interval sets with mapping |
+| `codemirror/commands/src/history.ts` | inverted-change undo, grouping, isolation, lazy mapping through remote changes |
+| `codemirror/view/src/heightmap.ts`, `viewstate.ts`, `editorview.ts:426-500`, `cursor.ts`, `layer.ts` | estimated vs measured heights, viewport hysteresis, scroll anchoring, vertical motion as a y-scan, selection rectangles |
+| `codemirror/view/src/domobserver.ts:527-746` | an app-owned text model talking to the platform IME (EditContext), the closest analogue to GPUI's input handler |
+| `codemirror/atomic-editor/docs/architecture.md`, `CHANGELOG.md` | the bugs a live-preview editor actually hits: layout shift, pointer freeze, stale decorations, widget margins |
+| `codemirror/silkdown/docs/ux-guide.md`, `gotchas.md` | what users of live preview complain about, and IME testing limits |
+| `lezer/markdown/src/markdown.ts:705, 1819-1872`, `test/test-incremental.ts` | block reuse by context hash; the incremental-vs-full test design |
+| `pulldown-cmark/pulldown-cmark/src/firstpass.rs`, `tests/` | the block state machine pile's window rules rest on; spec harness |
+| `comrak/src/tests/sourcepos.rs:520-646` | position goldens enforced exhaustively over node kinds |
+| `zed/crates/sum_tree`, `rope/src/{rope,chunk}.rs` | summaries and dimensions; per-chunk bitmaps (ideas only for rope) |
+| `zed/crates/editor/src/display_map/{fold_map,block_map}.rs`, `movement.rs`, `input.rs:2798-3143` | hiding as clip-with-bias, custom-height blocks, pixel goal motion, IME as real text (GPL: ideas only) |
+| `ropey-2.x/src` | the byte-indexed rope pile-markdown wraps |
+| `parley/examples/editor/src/accessibility.rs` | AccessKit text runs for a custom editor |
+| `velotype/src/components/block/input.rs`, `runtime/tests.rs:2041-2164`, `markdown/table.rs` | per-block IME on GPUI with tests; table layout |
+| `writ/src/segment_map.rs`, `GUI-EVAL.md` (history before `42ea311`) | the display↔source map as the load-bearing invariant; a toolkit comparison by someone who left GPUI |
+| `marktext/packages/muya/src/__tests__/`, `e2e/tests/` | an acceptance list for Typora behaviour, named after real issues |

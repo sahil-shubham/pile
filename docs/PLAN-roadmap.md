@@ -15,6 +15,7 @@ what's built and the decisions made while building it.
 | **In progress** | The rest of Write: launch-time work (`SPIKES.md`, "What can be done"), the 20-run launch baseline, IME/emoji check; not yet: frontmatter quiet line, ⌘/ raw view, focus/typewriter modes, find, text size, bundled fonts, `syntect`, external-change watching while open | `PLAN-v0-core-flows.md` §4, §9 |
 | **Built (first slice)** | Ask: ⌘L/⌥⌘L/⌘J/⌘↩/⌘./Esc/⌘⇧C, the thread panel with streamed markdown, read-only tools plus `note_feedback`, OpenRouter (ZDR-pinned) or any OpenAI-compatible endpoint, key in the keychain, threads in `.pile/threads/`. Not yet: OAuth login, model picker, thread list, MCP; full list in `PLAN-v0-ask.md` §8 | `crates/pile-agent`, `crates/pile/src/ask.rs` |
 | **Built** | Open any file: Finder / Dock / `pile path[:line]` / ⌘O, a window per folder, ⌘P, the sidebar (files, outline), back/forward, day stepping, cards for files that aren't text; `pile.app` bundle (`scripts/bundle.sh`) | `crates/pile/src/windows.rs`, `routes.rs`, `quick_open.rs`, `sidebar.rs`; `PLAN-v0-core-flows.md` §3, §6–7 |
+| **Planned** | pile-editor: a Typora-model markdown editor as two publishable crates, `pile-markdown` (no GPUI) and `pile-editor`; tranches E0–E7, tables and code in E5, pile switches over in E6 | `PLAN-editor.md` |
 | **Not started** | Skills, MCP, sandbox | `PLAN-v0-agent-platform.md` |
 
 ## The product in two sentences
@@ -75,10 +76,10 @@ Specs:
 | Decision | Choice | Why |
 |---|---|---|
 | Stack | Rust + GPUI via `gpui-kit = { version = "=0.7.1", default-features = false }` (gpui-base), patched in `vendor/` | Native, small, fast; we own the look (`research/gpui-base.md`) |
-| Editor | **One editor for every file**: gpui-base `Editor` | Production-proven (Longbridge Pro), rope-backed, IME, multi-cursor, undo, search; handles prose and code alike (`research/editor-crates.md`) |
-| Rendering | **Styled source** (iA Writer model): every character stays visible, markdown is styled, markers dimmed | You chose it; it needs no concealment layer; Typora's images/math come later |
-| Markdown styling | `pulldown-cmark` offset iterator (17.8M downloads/month) | Popular, CommonMark-correct, byte ranges per construct |
-| Code highlighting | `syntect` (3.9M downloads/month; bat, delta, Zola). *Planned*: fences are styled as one block today | One crate for fences and code files, no per-language grammar crates |
+| Editor | **pile-editor**, a Typora-model markdown editor of our own (`PLAN-editor.md`, *Planned*). Until it replaces it (tranche E6), the gpui-base `Editor` | Nothing in Rust does live preview without rewriting the file; built as two publishable crates, `pile-markdown` (no GPUI) and `pile-editor` (`research/block-editor.md`, `PLAN-editor.md`) |
+| Rendering | **Typora model** (decided 2026-10-09): markers hidden except in the span the caret touches, headings sized, tables as grids, code as cards. *Today*: styled source, every character visible | You dropped "every character visible" after studying Typora (`research/typora.md`) |
+| Markdown parsing | `pulldown-cmark =0.13.4` as a window parser over a block tree; frontmatter scanned at byte 0 only | Fastest measured (2.5 ms at 1 MB), spec-complete, byte ranges (`PLAN-editor.md` D7) |
+| Code highlighting | A host `Highlighter` in pile-editor; pile's choice (syntect or tree-sitter) is decided with size and latency numbers (`PLAN-editor.md` open question 4). *Today*: fences are styled as one block | The editor crate shouldn't impose a grammar set on other apps |
 | Day pages | **Today's pile**: one continuous, endless page per day (`~/Pile/days/YYYY-MM-DD.md`), day starts at local midnight, no ⌘N; Dendron-style `id`/`created`/`updated` frontmatter | Time metadata without timestamps in your text (core-flows §2) |
 | Edit log | Write-ahead, append-only JSON lines with checksums, op-based with snapshots: rebuild any document at any moment, recover a crash to within 100 ms | History can't be backfilled (`PLAN-v0-edit-log.md`) |
 | Window model | **Typora**: a window shows one document and has a hidden sidebar (files + outline); files outside `~/Pile` open in a window rooted at their folder. *Built* | You pointed at Typora (`research/notes-corpus.md` §B 3.8) |
@@ -105,7 +106,7 @@ Specs:
 | Provider extras: second model, usage views, OAuth branding | `archive/PLAN-providers-and-privacy.md` | When needed |
 | Live skills (`/name`, running scripts in the sandbox), reminders, routines | `archive/PLAN-skills-and-reminders.md`, `PLAN-v0-agent-platform.md` §3, §5 | Step 3. In v0 the agent reads skills; nothing runs |
 | Command bar, global summon, tray, resident mode | `archive/PLAN-shell-and-editor.md` §4.5, `research/mexit-sputlit.md` | When the agent needs it |
-| Typora rendering (images, math, hidden markers) | `research/zorite-editor.md`, `research/editor-crates.md` | Step 4 |
+| Math and diagrams in the editor | `PLAN-editor.md` (Scope: Out), `research/editor-crates.md` §1.6 | After pile-editor 0.1 |
 | Wiki links, Obsidian import, tags, full-text search | `research/notes-corpus.md` | Step 2, done by the agent |
 | Linux, release pipeline, license audit, open-sourcing | `archive/PLAN-roadmap-rev3.md` | Later |
 
@@ -121,7 +122,8 @@ capture).
    the past (liminal's Phase 4). Its output lives on its own surface, never in your pages. The `created`/`updated`
    metadata and the edit log recorded from v0 are what it works from.
 3. **Make it mine.** `SOUL.md` and skills (with sub-skills and references) become live; reminders.
-4. **Typora rendering.** Images, math and hidden markers: vendor `zorite-editor` or add a block layer to the editor.
+4. **Math and diagrams** in pile-editor (RaTeX, mermaid). Hidden markers, tables, code and images are no longer a
+   later step: they are `PLAN-editor.md`, now.
 
 Each step gets its own plan when it starts, grounded in the code at that time.
 
