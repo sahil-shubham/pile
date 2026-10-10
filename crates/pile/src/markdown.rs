@@ -162,17 +162,43 @@ impl Marks<'_> {
     }
 }
 
+/// The YAML frontmatter at the very start of `text`: its whole range, its opening `---` line and
+/// its closing `---` (or `...`) line, newlines excluded. Only at byte 0, as CommonMark tools read
+/// it; pulldown-cmark's own option also fires mid-document and swallows everything up to a later
+/// `---`.
+fn frontmatter(text: &str) -> Option<[Range<usize>; 3]> {
+    let mut lines = text.split_inclusive('\n').scan(0, |at, line| {
+        let start = *at;
+        *at += line.len();
+        Some((start, line.trim_end_matches(['\n', '\r'])))
+    });
+    let (_, first) = lines.next()?;
+    if first.trim_end() != "---" {
+        return None;
+    }
+    let (close, line) = lines.find(|(_, l)| matches!(l.trim_end(), "---" | "..."))?;
+    let end = close + line.len();
+    Some([0..end, 0..first.len(), close..end])
+}
+
 /// Roles for every byte of `text`.
 pub fn marks(text: &str) -> Vec<Roles> {
     let mut m = Marks {
         text,
         roles: vec![0; text.len()],
     };
-    let options = Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+    let mut base = 0;
+    if let Some([block, open, close]) = frontmatter(text) {
+        // The whole block, `---` lines included, is data; the `---` lines are markers.
+        m.add(block.clone(), Role::Meta);
+        m.add(open, Role::Marker);
+        m.add(close, Role::Marker);
+        base = block.end;
+    }
+    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut in_done_item: Vec<bool> = Vec::new();
-    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+    for (event, range) in Parser::new_ext(&text[base..], options).into_offset_iter() {
+        let range = range.start + base..range.end + base;
         match event {
             Event::Start(Tag::Heading { .. }) => {
                 m.add(range.clone(), Role::Heading);
@@ -261,24 +287,6 @@ pub fn marks(text: &str) -> Vec<Roles> {
             }
             Event::Text(_) if in_done_item.last() == Some(&true) => m.add(range, Role::Done),
             Event::Rule => m.add(range, Role::Marker),
-            Event::Start(Tag::MetadataBlock(_)) => {
-                // The whole block, `---` lines included, is data; the `---` lines are markers.
-                let block = range.start
-                    ..text[range.end..]
-                        .find('\n')
-                        .map_or(text.len(), |n| range.end + n);
-                let start = text[..block.start].trim_end_matches(['\n', '\r']);
-                let open = if start.ends_with("---") {
-                    start.len() - 3
-                } else {
-                    block.start
-                };
-                let first_end = text[open..].find('\n').map_or(block.end, |n| open + n);
-                let last_start = text[..block.end].rfind('\n').map_or(open, |n| n + 1);
-                m.add(open..block.end, Role::Meta);
-                m.add(open..first_end, Role::Marker);
-                m.add(last_start..block.end, Role::Marker);
-            }
             _ => {}
         }
     }
@@ -517,6 +525,15 @@ mod tests {
         assert_eq!(with(text, Role::Heading), "# Weekly\n");
         assert_eq!(with(text, Role::Quote), "");
         assert_eq!(with(text, Role::Marker), "---|---|# ");
+    }
+
+    #[test]
+    fn dashes_further_down_are_rules_not_frontmatter() {
+        // Two thematic breaks around a paragraph: pulldown's metadata option read this as YAML.
+        let text = "a\n\n---\ntext\n\nmore\n---\n";
+        assert_eq!(with(text, Role::Meta), "");
+        assert_eq!(with("---\nno: close\n", Role::Meta), "");
+        assert_eq!(with("---\nk: v\n...\nbody\n", Role::Meta), "---\nk: v\n...");
     }
 
     #[test]
