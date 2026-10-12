@@ -556,6 +556,11 @@ impl DocLog {
         self.state.saved.as_ref().map(|(s, h)| (*s, h.as_str()))
     }
 
+    /// This document's whole history, oldest first (as `history`).
+    pub fn history(&self) -> io::Result<Vec<Record>> {
+        read_history(&self.dir)
+    }
+
     fn write(&mut self, record: &Record) -> io::Result<()> {
         let line = encode(record);
         self.file
@@ -696,9 +701,12 @@ pub enum Target {
 
 /// All verifiable records of a document, oldest first. Damaged lines end their segment's reading.
 pub fn history(private: &Path, doc_id: &str) -> io::Result<Vec<Record>> {
-    let (dir, _) = DocLog::paths(private, doc_id);
+    read_history(&DocLog::paths(private, doc_id).0)
+}
+
+fn read_history(dir: &Path) -> io::Result<Vec<Record>> {
     let mut out = Vec::new();
-    for path in segments(&dir)? {
+    for path in segments(dir)? {
         out.extend(scan(&fs::read(path)?).records);
     }
     Ok(out)

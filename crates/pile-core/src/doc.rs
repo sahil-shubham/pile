@@ -12,6 +12,7 @@ use jiff::Zoned;
 use jiff::civil::Date;
 use ulid::Ulid;
 
+use crate::ages::Ages;
 use crate::log::{By, DocLog, Recovery, Src};
 use crate::page::Page;
 use crate::pile::PileDir;
@@ -116,6 +117,26 @@ impl Doc {
 
     pub fn is_unsaved(&self) -> bool {
         self.unsaved
+    }
+
+    /// When each byte of the body last changed, from the whole history. Bytes without history
+    /// (the file as pile first found it, a damaged stretch) have no age.
+    pub fn ages(&self) -> Ages {
+        let unknown = || Ages::unknown(self.body().len());
+        let Some(log) = &self.log else {
+            return unknown();
+        };
+        let Some(mut ages) = log
+            .history()
+            .ok()
+            .and_then(|records| Ages::from_history(&records))
+            .filter(|ages| ages.len() == log.text().len())
+        else {
+            return unknown();
+        };
+        // The editor shows the body; a pile page's frontmatter comes before it.
+        ages.skip(self.page.text().len() - self.body().len());
+        ages
     }
 
     /// Whether the page exists on disk (a day page doesn't until its first keystroke).

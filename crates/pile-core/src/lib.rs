@@ -1,5 +1,7 @@
-//! pile's GPUI-free core: the pile folder, pages, saving, and the edit log.
+//! pile's GPUI-free core: the pile folder, pages, saving, the edit log, and what it says about
+//! when each part of a document changed.
 
+pub mod ages;
 pub mod doc;
 pub mod files;
 pub mod log;
