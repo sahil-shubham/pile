@@ -21,7 +21,10 @@ struct App<'a> {
 fn launch<'a>(cx: &'a mut TestAppContext, pile: &PileDir) -> App<'a> {
     cx.update(pile::init);
     let p = pile.clone();
-    cx.update(|cx| windows::open_main(p, cx));
+    cx.update(|cx| {
+        windows::init(p, cx);
+        windows::open_main(cx);
+    });
     cx.run_until_parked();
     App { cx }
 }
@@ -269,6 +272,39 @@ fn a_folder_opens_with_its_files_and_quick_open(cx: &mut TestAppContext) {
     app.quit();
 }
 
+/// `pile .` on a cold start opens only that folder. ⌘T then brings today in beside it, and the
+/// folder window stays the home for its files.
+#[gpui_kit::test]
+fn launched_on_a_folder_today_comes_when_asked(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let readme = disk.write(&disk.outside.join("README.md"), "# code\n");
+    cx.update(pile::init);
+    let pile = disk.pile.clone();
+    // As `pile .` hands it over: the working directory joined with ".".
+    let dot = disk.outside.join(".");
+    cx.update(|cx| {
+        windows::init(pile, cx);
+        windows::open(&dot, None, cx);
+    });
+    cx.run_until_parked();
+    let mut app = App { cx };
+
+    let windows = app.windows();
+    assert_eq!(windows.len(), 1, "only the folder, no today window");
+    let folder = windows[0].clone();
+    assert_eq!(app.root(&folder), disk.outside);
+
+    app.keys(&folder, "cmd-t");
+    assert_eq!(app.windows().len(), 2);
+    let main = app.main();
+    assert_eq!(app.shown(&main), Some(today()));
+
+    app.open(&readme, None);
+    assert_eq!(app.windows().len(), 2, "no second window on the folder");
+    assert_eq!(app.shown(&folder), Some(Shown::File(readme)));
+    app.quit();
+}
+
 #[gpui_kit::test]
 fn the_sidebar_and_day_keys_move_through_the_pile(cx: &mut TestAppContext) {
     let disk = Disk::new();
@@ -404,5 +440,66 @@ fn a_narrow_window_folds_the_sidebar_and_gives_ask_the_window(cx: &mut TestAppCo
             panel_full: true
         }
     );
+    app.quit();
+}
+
+/// The writing column never runs under the sidebar or the Ask panel or off the window, and a
+/// wider window never gets a narrower one.
+#[gpui_kit::test]
+fn the_column_fits_the_page_at_every_width(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let mut app = launch(cx, &disk.pile);
+    let main = app.main();
+    let px = gpui_kit::px;
+    let measure = |app: &mut App, w: f32| {
+        app.cx
+            .simulate_window_resize(main.window, gpui_kit::size(px(w), px(800.)));
+        app.wait(16);
+        app.cx
+            .update_window(main.window, |_, window, cx| {
+                let pad = main.pad.read(cx);
+                let width = window.viewport_size().width;
+                (pad.layout(width, cx), pad.column(width, cx))
+            })
+            .unwrap()
+    };
+    let style = app.cx.update(|cx| pile::style::Style::get(cx).space);
+    let widths = [480., 700., 900., 1060., 1300., 1400., 1700., 1800., 2400.];
+    for (sidebar, panel) in [(false, false), (true, false), (true, true)] {
+        if sidebar {
+            app.keys(&main, "cmd-shift-l");
+        }
+        if panel {
+            app.keys(&main, "cmd-l");
+        }
+        let mut last = px(0.);
+        for w in widths {
+            let (layout, column) = measure(&mut app, w);
+            if !layout.page {
+                continue;
+            }
+            let mut page = px(w) - style.side * 2.;
+            if layout.sidebar {
+                page -= style.sidebar;
+            }
+            if panel && !layout.panel_full {
+                page -= style.panel;
+            }
+            assert!(
+                column.margin + column.editor <= page,
+                "{w} pt, sidebar {sidebar}, panel {panel}: {column:?} in {page:?}"
+            );
+            if !sidebar && !panel {
+                assert!(column.text >= last, "{w} pt narrowed the column");
+                last = column.text;
+            }
+        }
+        if panel {
+            app.keys(&main, "cmd-j");
+        }
+        if sidebar {
+            app.keys(&main, "cmd-shift-l");
+        }
+    }
     app.quit();
 }

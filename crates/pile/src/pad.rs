@@ -7,8 +7,9 @@
 //! page's writer thread, which appends it to the log (write-ahead); the file follows 300 ms after
 //! typing pauses, and on blur, day change, window close and quit. The log is fully synced at least
 //! every 2 s while typing. The UI thread never waits on the disk, except to finish writing a
-//! document it's leaving (switching documents, the day changing, quitting). A quiet indicator says
-//! when the page was last saved; problems are shown until they're resolved.
+//! document it's leaving (switching documents, the day changing, quitting). Saving is silent; a
+//! failed save is shown until it's resolved. When you stop, the caret's line says when it last
+//! changed and what changed it, from the edit log.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -18,16 +19,18 @@ use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::base::input::{
-    Editor, EditorState, Enter, IndentInline, InputEvent, InputHighlighter, OutdentInline, Paste,
-    Redo, Undo,
+    Editor, EditorState, Enter, IndentInline, InputEvent, InputHighlighter, MoveDown, MoveUp,
+    OutdentInline, Paste, Redo, Undo,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, ClipboardItem, Context, Entity, FocusHandle, Focusable, IntoElement, MouseButton, Pixels,
-    Render, SharedString, Subscription, Window, WindowBounds, canvas, div, px, relative,
+    Render, SharedString, Subscription, TextAlign, TextRun, Window, WindowBounds, canvas, div,
+    font, point, px, relative,
 };
-use jiff::Zoned;
+use jiff::{Timestamp, Zoned};
 use jiff::civil::Date;
+use pile_core::ages::{Ages, Change};
 use pile_core::pile::day_of;
 use pile_core::time::now;
 use pile_core::writer::{Event, Writer};
@@ -37,9 +40,9 @@ use std::sync::mpsc;
 use crate::ask::{About, Ask};
 use crate::markdown::{ListItem, MarkdownHighlighter, OnEnter, on_enter};
 use crate::quick_open::{QuickOpen, QuickOpenEvent};
-use crate::settings::Settings;
 use crate::sidebar::{Sidebar, SidebarEvent, View};
 use crate::style::{self, Style};
+use crate::vim::{self, Mode, Vim};
 use crate::windows::{self, WindowState};
 use crate::{
     AddToThread, AskAbout, BackToPage, CloseWindow, CopyAnswer, GoBack, GoForward, IndentItem,
@@ -50,6 +53,11 @@ use crate::{
 const TICK: Duration = Duration::from_millis(100);
 const SAVE_AFTER: Duration = Duration::from_millis(300);
 const SYNC_EVERY: Duration = Duration::from_secs(2);
+/// How long the page is still (no typing, the caret and scroll at rest) before the caret's line
+/// shows its age.
+const IDLE: Duration = Duration::from_secs(1);
+/// `jk` leaves Vim's Insert mode when the `k` follows within this (Vim's default `timeoutlen`).
+const JK_WITHIN: Duration = Duration::from_millis(1000);
 /// Files larger than this open read-only, without styling.
 const LARGE: u64 = 10 * 1024 * 1024;
 
@@ -71,6 +79,21 @@ pub struct Layout {
     pub panel_full: bool,
 }
 
+/// The writing column in the page: its text width, the editor box that holds it, and the margin
+/// left of that box which balances the headroom on its right.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Column {
+    pub text: Pixels,
+    pub margin: Pixels,
+    pub editor: Pixels,
+}
+
+/// What gpui-base's code editor keeps around the text inside its box, with line numbers and
+/// folding off: a gutter margin on the left, a margin on the right
+/// (`vendor/gpui-base/src/input/base/element.rs`, `LINE_NUMBER_RIGHT_MARGIN`, `RIGHT_MARGIN`).
+const EDITOR_INSET_LEFT: Pixels = px(6.);
+const EDITOR_INSET_RIGHT: Pixels = px(10.);
+
 /// Shown instead of the editor for a file pile can't edit as text.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Card {
@@ -90,8 +113,8 @@ pub enum SaveState {
     Empty,
     /// Typing is on its way to the file.
     Pending,
-    /// The file matches what's on screen, as of this time.
-    Saved(Zoned),
+    /// The file matches what's on screen.
+    Saved,
     /// The last attempt failed; retried on the next change.
     Failed(SharedString),
 }
@@ -117,14 +140,20 @@ pub struct Pad {
     bounds: Option<[f32; 4]>,
     /// Holds keyboard focus when there's no document to type in.
     focus: FocusHandle,
-    /// Line numbers in the margin (`settings.json` → `editor.line_numbers`).
-    line_numbers: bool,
     _overlays: Vec<Subscription>,
     /// `None` when the page couldn't be opened; the editor is then read-only.
     writer: Option<Writer>,
     editor: Entity<EditorState>,
     notice: Option<SharedString>,
     save_state: SaveState,
+    /// When each byte of the body last changed, and the body those ages describe.
+    ages: Ages,
+    last_body: String,
+    /// Bumped by anything that moves on the page; the page is idle once it stops for `IDLE`.
+    stirs: u64,
+    idle: bool,
+    /// The caret and scroll as last seen, to tell the editor moving from it merely redrawing.
+    at_rest: (Range<usize>, gpui_kit::Point<Pixels>),
     batch: Option<Batch>,
     next_src: Src,
     /// Updates sent to the writer, and how many of them the last save request covered.
@@ -142,6 +171,10 @@ pub struct Pad {
     /// The Ask panel beside the page, and whether it's shown.
     ask: Entity<Ask>,
     panel_open: bool,
+    /// Vim keys in the page, when they're on (`crate::VimKeys`).
+    vim: Option<Vim>,
+    /// When `j` was last typed in Insert mode and where the caret went, for `jk` to leave it.
+    jk: Option<(Instant, usize)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -159,12 +192,13 @@ impl Pad {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let line_numbers = Settings::load(&pile).editor.line_numbers;
         let editor = cx.new(|cx| {
             let mut editor = EditorState::new(window, cx)
                 .language(MarkdownHighlighter::LANGUAGE)
                 .soft_wrap(true)
-                .line_number(line_numbers)
+                .line_number(false)
+                // pile folds nothing; folding would reserve an empty 18 px gutter for its icons.
+                .folding(false)
                 .scroll_beyond_last_line(Some(12));
             editor.set_highlighter_factory(
                 Rc::new(|language| {
@@ -177,7 +211,7 @@ impl Pad {
             editor
         });
         pile_core::perf::mark("editor");
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.subscribe_in(
                 &editor,
                 window,
@@ -187,6 +221,16 @@ impl Pad {
                     _ => {}
                 },
             ),
+            // Anything that moves on the page (typing, the caret, scrolling) hides the line's age
+            // until it's still again.
+            cx.observe(&editor, |this, editor, cx| {
+                let editor = editor.read(cx);
+                let now = (editor.selected_range(), editor.scroll_offset());
+                if now != this.at_rest {
+                    this.at_rest = now;
+                    this.stirred(cx);
+                }
+            }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     if this.follows_today && this.shown != Some(Shown::Day(day_of(&now()))) {
@@ -225,7 +269,16 @@ impl Pad {
                     style.apply_to(editor, cx);
                     cx.notify();
                 });
+                this.sync_caret(cx);
                 cx.notify();
+            }),
+            cx.observe_global::<crate::VimKeys>(|this, cx| {
+                let on = crate::vim_keys(cx);
+                if on != this.vim.is_some() {
+                    this.vim = on.then(Vim::new);
+                    this.sync_caret(cx);
+                    cx.notify();
+                }
             }),
             cx.on_app_quit(|this, cx| {
                 this.remember(cx);
@@ -234,6 +287,21 @@ impl Pad {
             }),
         ];
         let pad = cx.entity();
+        // Vim sees every key first, while the page has the caret; what it takes never reaches
+        // the editor.
+        let handle = window.window_handle();
+        let weak = pad.downgrade();
+        subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() != handle {
+                return;
+            }
+            let Some(pad) = weak.upgrade() else {
+                return;
+            };
+            if pad.update(cx, |pad, cx| pad.vim_key(event, window, cx)) {
+                cx.stop_propagation();
+            }
+        }));
         window.on_window_should_close(cx, move |_, cx| {
             pad.update(cx, |pad, cx| {
                 pad.remember(cx);
@@ -258,12 +326,16 @@ impl Pad {
             quick_open: None,
             bounds: None,
             focus: cx.focus_handle(),
-            line_numbers,
             _overlays: Vec::new(),
             writer: None,
             editor,
             notice: None,
             save_state: SaveState::Empty,
+            ages: Ages::default(),
+            last_body: String::new(),
+            stirs: 0,
+            idle: false,
+            at_rest: (0..0, gpui_kit::Point::default()),
             batch: None,
             next_src: Src::Key,
             sent: 0,
@@ -277,9 +349,12 @@ impl Pad {
             paint_probe: Rc::default(),
             ask,
             panel_open: false,
+            vim: crate::vim_keys(cx).then(Vim::new),
+            jk: None,
             _subscriptions: subscriptions,
         };
         this.load(shown, window, cx);
+        this.sync_caret(cx);
         pile_core::perf::mark("page");
         this
     }
@@ -498,9 +573,11 @@ impl Pad {
         };
         let readonly = readonly || doc.is_none();
         self.save_state = match &doc {
-            Some(doc) if doc.has_file() => SaveState::Saved(at),
+            Some(doc) if doc.has_file() => SaveState::Saved,
             _ => SaveState::Empty,
         };
+        self.ages = doc.as_ref().map_or_else(Ages::default, Doc::ages);
+        self.last_body = body.clone();
         self.sent = 0;
         self.save_requested = 0;
         self.unsynced = false;
@@ -535,6 +612,11 @@ impl Pad {
             editor.set_readonly(readonly, cx);
             editor.set_selected_range(caret, cx);
         });
+        if let Some(vim) = self.vim.as_mut() {
+            vim.reset_mode();
+        }
+        self.jk = None;
+        self.sync_caret(cx);
         self.back_to_page(window, cx);
         window.set_window_title(&self.title());
         self.update_sidebar(cx);
@@ -560,6 +642,32 @@ impl Pad {
         }
     }
 
+    /// Where the writing column sits in a window `width` wide. The column is Typora's for that
+    /// window width (`Space::column`), narrowed to what the page leaves beside the sidebar and the
+    /// Ask panel. The headroom for wide bold lines sits to its right and is balanced on the left
+    /// while there's room, so the text itself stays centred.
+    pub fn column(&self, width: Pixels, cx: &App) -> Column {
+        let space = Style::get(cx).space;
+        let layout = self.layout(width, cx);
+        let mut page = width - space.side * 2.;
+        if layout.sidebar {
+            page -= space.sidebar;
+        }
+        if self.panel_open && !layout.panel_full {
+            page -= space.panel;
+        }
+        // What the editor box holds besides the text.
+        let around = EDITOR_INSET_LEFT + EDITOR_INSET_RIGHT + space.wrap_headroom;
+        let text = space.column(width).min(page - around).max(px(0.));
+        let balance = EDITOR_INSET_RIGHT + space.wrap_headroom - EDITOR_INSET_LEFT;
+        let margin = balance.min(page - text - around).max(px(0.));
+        Column {
+            text,
+            margin,
+            editor: text + around,
+        }
+    }
+
     /// The title bar's text: the day, the file's name, or the folder's.
     pub fn title(&self) -> String {
         match &self.shown {
@@ -578,10 +686,10 @@ impl Pad {
         let events: Vec<Event> = inbox.try_iter().collect();
         for event in events {
             match event {
-                Event::Saved { updates, at } => {
+                Event::Saved { updates, .. } => {
                     // Only "saved" if nothing newer has been sent or typed since.
                     if updates == self.sent && self.batch.is_none() {
-                        self.save_state = SaveState::Saved(at);
+                        self.save_state = SaveState::Saved;
                     }
                     if updates >= self.save_requested {
                         self.awaiting = false;
@@ -755,10 +863,10 @@ impl Pad {
         }
         self.next_src = Src::Key;
         self.last_change = cx.background_executor().now();
-        if !matches!(self.save_state, SaveState::Pending | SaveState::Failed(_)) {
+        if !matches!(self.save_state, SaveState::Failed(_)) {
             self.save_state = SaveState::Pending;
-            cx.notify();
         }
+        self.stirred(cx);
         if !self.ticking {
             self.ticking = true;
             cx.spawn(async move |this, cx| {
@@ -805,14 +913,58 @@ impl Pad {
         let Some(writer) = &self.writer else {
             return;
         };
-        writer.update(
-            self.editor.read(cx).value().to_string(),
-            batch.src,
-            batch.t0,
-        );
+        let body = self.editor.read(cx).value().to_string();
+        if let Some((from, to, inserted)) = pile_core::log::diff(&self.last_body, &body) {
+            let change = Change {
+                at: Timestamp::now(),
+                src: batch.src,
+            };
+            self.ages.replace(from..to, inserted.len(), Some(change));
+        }
+        writer.update(body.clone(), batch.src, batch.t0);
+        self.last_body = body;
         self.sent += 1;
         self.unsynced = true;
         self.update_sidebar(cx);
+    }
+
+    /// Something moved on the page: the line's age hides, and comes back once nothing has moved
+    /// for `IDLE`.
+    fn stirred(&mut self, cx: &mut Context<Self>) {
+        self.stirs += 1;
+        if self.idle {
+            self.idle = false;
+            cx.notify();
+        }
+        let stir = self.stirs;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(IDLE).await;
+            let _ = this.update(cx, |pad, cx| {
+                if pad.stirs == stir {
+                    pad.idle = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// When the caret's line last changed, and what changed it ("You, 3 days ago"), with the
+    /// offset of the line's end to draw it after. Only while the page is idle, the caret is in
+    /// it and nothing is selected.
+    pub fn line_age(&self, window: &Window, cx: &App) -> Option<(usize, SharedString)> {
+        if !self.idle || self.card.is_some() || !self.editor_focused(window, cx) {
+            return None;
+        }
+        if !self.editor.read(cx).selected_range().is_empty() {
+            return None;
+        }
+        let (text, line, _) = self.caret_line(cx);
+        if text.len() != self.ages.len() {
+            return None;
+        }
+        let change = self.ages.latest(line.clone())?;
+        Some((line.end, change.label(Timestamp::now()).into()))
     }
 
     fn request_save(&mut self, cx: &mut Context<Self>) {
@@ -935,19 +1087,188 @@ impl Pad {
         }
     }
 
+    /// The title bar's right side: a failed save until it's resolved; otherwise, with Vim keys,
+    /// the command being typed or the Visual mode.
     fn indicator(&self, style: &Style) -> Option<impl IntoElement> {
-        let p = &style.palette;
-        let (text, color): (SharedString, _) = match &self.save_state {
-            SaveState::Empty => return None,
-            SaveState::Pending => ("Saved".into(), p.faint),
-            SaveState::Saved(at) => (format!("Saved {}", at.strftime("%H:%M")).into(), p.muted),
-            SaveState::Failed(reason) => (reason.clone(), p.danger),
+        let (text, color) = match &self.save_state {
+            SaveState::Failed(reason) => (reason.clone(), style.palette.danger),
+            _ => (
+                self.vim.as_ref()?.status()?.into(),
+                style.palette.muted,
+            ),
         };
         Some(div().id("save-state").text_color(color).child(text))
     }
 
-    /// pile's own title bar: the day, the save state, and room for the window buttons. Dragging it
-    /// moves the window; double-clicking zooms, as the system title bar would.
+    pub fn vim_mode(&self) -> Option<Mode> {
+        self.vim.as_ref().map(Vim::mode)
+    }
+
+    /// A key on its way to the window: Vim takes it if it's on and the page has the caret.
+    /// Returns whether it took it. ⌘ shortcuts are always pile's.
+    fn vim_key(
+        &mut self,
+        event: &gpui_kit::KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.vim.is_none() || self.card.is_some() || !self.editor_focused(window, cx) {
+            return false;
+        }
+        let stroke = &event.keystroke;
+        let mods = stroke.modifiers;
+        if mods.platform || mods.function || (mods.alt && !mods.control) {
+            return false;
+        }
+        let typed = stroke
+            .key_char
+            .as_deref()
+            .filter(|_| !mods.control)
+            .and_then(|s| {
+                let mut chars = s.chars();
+                chars.next().filter(|_| chars.next().is_none())
+            });
+        let key = vim::Key {
+            name: typed.map_or_else(|| stroke.key.clone(), String::from),
+            ch: typed,
+            ctrl: mods.control,
+        };
+        let (text, selection, rows) = {
+            let editor = self.editor.read(cx);
+            let rows = editor.visible_row_range().map_or(30, |r| r.len());
+            (editor.value().to_string(), editor.selected_range(), rows)
+        };
+        let now = cx.background_executor().now();
+        let clipboard = || cx.read_from_clipboard().and_then(|item| item.text());
+        let ctx = vim::Ctx {
+            text: &text,
+            selection: selection.clone(),
+            clipboard: &clipboard,
+            page_lines: rows,
+        };
+        let Some(vim) = self.vim.as_mut() else {
+            return false;
+        };
+        let effects = if vim.mode() == Mode::Insert {
+            // `jk` typed quickly leaves Insert mode, taking the `j` back.
+            let jk = self.jk.take();
+            if typed == Some('j') && selection.is_empty() {
+                self.jk = Some((now, selection.start + 1));
+            }
+            match jk {
+                Some((at, caret))
+                    if typed == Some('k')
+                        && now.duration_since(at) <= JK_WITHIN
+                        && selection == (caret..caret)
+                        && text[..caret].ends_with('j') =>
+                {
+                    let mut without = text.clone();
+                    without.remove(caret - 1);
+                    let ctx = vim::Ctx {
+                        text: &without,
+                        selection: caret - 1..caret - 1,
+                        clipboard: &clipboard,
+                        page_lines: rows,
+                    };
+                    let mut effects = vec![vim::Effect::Edit {
+                        range: caret - 1..caret,
+                        text: String::new(),
+                    }];
+                    effects.extend(vim.escape_insert(&ctx));
+                    effects
+                }
+                _ => match vim.key(&key, &ctx) {
+                    Some(effects) => effects,
+                    None => return false,
+                },
+            }
+        } else {
+            match vim.key(&key, &ctx) {
+                Some(effects) => effects,
+                None => return false,
+            }
+        };
+        self.apply_vim(effects, window, cx);
+        self.sync_caret(cx);
+        cx.notify();
+        true
+    }
+
+    /// Carries out what Vim asked for, through the editor, so edits are logged and undoable
+    /// like typing.
+    fn apply_vim(&mut self, effects: Vec<vim::Effect>, window: &mut Window, cx: &mut Context<Self>) {
+        for effect in effects {
+            match effect {
+                vim::Effect::Edit { range, text } => {
+                    if range.is_empty() && text.is_empty() {
+                        continue;
+                    }
+                    self.editor.update(cx, |editor, cx| {
+                        editor.set_selected_range(range, cx);
+                        editor.replace(text, window, cx);
+                    });
+                }
+                vim::Effect::Cursor(at) => self
+                    .editor
+                    .update(cx, |editor, cx| editor.set_selected_range(at..at, cx)),
+                vim::Effect::Select(range) => self
+                    .editor
+                    .update(cx, |editor, cx| editor.set_selected_range(range, cx)),
+                vim::Effect::Clipboard(text) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+                vim::Effect::Undo | vim::Effect::Redo => {
+                    let action: Box<dyn gpui_kit::Action> = if effect == vim::Effect::Undo {
+                        Box::new(Undo)
+                    } else {
+                        Box::new(Redo)
+                    };
+                    window.dispatch_action(action, cx);
+                    // The editor selects what undo brought back; Vim puts the caret at its start.
+                    // Actions run deferred, so this goes after it.
+                    let editor = self.editor.clone();
+                    cx.defer(move |cx| {
+                        editor.update(cx, |editor, cx| {
+                            let at = editor.selected_range().start;
+                            editor.set_selected_range(at..at, cx);
+                        });
+                    });
+                }
+                vim::Effect::RowDown => window.dispatch_action(Box::new(MoveDown), cx),
+                vim::Effect::RowUp => window.dispatch_action(Box::new(MoveUp), cx),
+                vim::Effect::Save => self.flush_and_save(cx),
+                vim::Effect::Close => window.dispatch_action(Box::new(CloseWindow), cx),
+            }
+        }
+    }
+
+    /// Vim's Normal mode hides the editor's caret: pile paints a solid block over the character
+    /// instead, with the character on top (`paint_block_caret`). Everywhere else the thin caret
+    /// (in Visual mode the selection shows the extent).
+    fn sync_caret(&mut self, cx: &mut Context<Self>) {
+        let style = Style::get(cx).clone();
+        let mut editor_style = style.editor();
+        if self.vim_mode() == Some(Mode::Normal) {
+            // The page's colour, not transparent: gpui-base reads a transparent caret as unset
+            // and paints the text colour. The block covers it where it crosses text.
+            editor_style.caret = style.palette.paper;
+        }
+        self.editor.update(cx, |editor, cx| {
+            editor.set_editor_style(editor_style);
+            editor.set_cursor_width(style.caret.thin, cx);
+        });
+    }
+
+    /// Whether Normal mode's block is drawn: in Normal mode, while the page has the caret in an
+    /// active window.
+    fn block_caret(&self, window: &Window, cx: &App) -> bool {
+        self.vim_mode() == Some(Mode::Normal)
+            && window.is_window_active()
+            && self.editor_focused(window, cx)
+    }
+
+    /// pile's own title bar: the title, a failed save if there is one, and room for the window
+    /// buttons. Dragging it moves the window; double-clicking zooms, as the system title bar would.
     fn titlebar(&self, style: &Style) -> impl IntoElement {
         div()
             .id("titlebar")
@@ -1159,15 +1480,117 @@ fn render_card(card: &Card, style: &Style, cx: &mut Context<Pad>) -> impl IntoEl
         )
 }
 
+/// Vim's Normal-mode caret: a solid block the width of the character under the caret, with that
+/// character drawn over it in the page's colour, as a terminal shows it. With no character (an
+/// empty line, a line's end) it's the width of an `n`, the type's average letter. As tall as the
+/// type, centred in the line. Painted after the editor, from its caret and layout in this frame.
+fn paint_block_caret(editor: Entity<EditorState>, style: &Style) -> impl IntoElement {
+    let block = style.palette.accent;
+    let ink = style.palette.paper;
+    let family = style.type_.body_family.clone();
+    let size = style.type_.body_size;
+    canvas(
+        |_, _, _| (),
+        move |_, _, window, cx| {
+            let editor = editor.read(cx);
+            let at = editor.cursor();
+            let text = editor.text();
+            let under = (at < text.len())
+                .then(|| text.chars_at(at).next())
+                .flatten()
+                .filter(|c| *c != '\n');
+            let (Some(start), Some(shown)) = (editor.range_to_bounds(&(at..at)), editor.text_bounds())
+            else {
+                return;
+            };
+            if start.top() < shown.top() || start.bottom() > shown.bottom() {
+                return;
+            }
+            let text: SharedString = under.unwrap_or('n').to_string().into();
+            let run = TextRun {
+                len: text.len(),
+                font: font(family.clone()),
+                color: ink,
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let glyph = window.text_system().shape_line(text, size, &[run], None);
+            // The character's width as the page laid it out (bold is wider), unless it sits at a
+            // wrap point, where the next position is on the next row.
+            let width = under
+                .and_then(|c| editor.range_to_bounds(&(at + c.len_utf8()..at + c.len_utf8())))
+                .filter(|end| end.top() == start.top() && end.left() > start.left())
+                .map_or(glyph.width, |end| end.left() - start.left());
+            let height = glyph.ascent + glyph.descent;
+            let top = start.top() + (start.size.height - height) / 2.;
+            let bounds = gpui_kit::Bounds::new(
+                gpui_kit::point(start.left(), top),
+                gpui_kit::size(width, height),
+            );
+            window.paint_quad(gpui_kit::fill(bounds, block));
+            if under.is_some() {
+                let _ = glyph.paint(start.origin, start.size.height, TextAlign::Left, None, window, cx);
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// Draws `label` after the end of the line ending at byte `end`, in the editor's layout of this
+/// frame (the editor paints first), so it follows scrolling and wrapping. Left out when the line
+/// isn't on screen or the label wouldn't fit beside it.
+fn paint_line_age(
+    editor: Entity<EditorState>,
+    end: usize,
+    label: SharedString,
+    style: &Style,
+) -> impl IntoElement {
+    let gap = style.type_.body_size * 1.5;
+    let size = style.type_.small_size;
+    let run = TextRun {
+        len: label.len(),
+        font: font(style.type_.body_family.clone()),
+        color: style.palette.faint,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    canvas(
+        |_, _, _| (),
+        move |page, _, window, cx| {
+            let editor = editor.read(cx);
+            let (Some(at), Some(shown)) = (editor.range_to_bounds(&(end..end)), editor.text_bounds())
+            else {
+                return;
+            };
+            if at.top() < shown.top() || at.bottom() > shown.bottom() {
+                return;
+            }
+            let line = window.text_system().shape_line(label, size, &[run], None);
+            let origin = point(at.right() + gap, at.top());
+            if origin.x + line.width > page.right() {
+                return;
+            }
+            let _ = line.paint(origin, at.size.height, TextAlign::Left, None, window, cx);
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
 impl Render for Pad {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let style = Style::get(cx).clone();
         let layout = self.layout(window.viewport_size().width, cx);
-        let gutter = if self.line_numbers {
-            style.space.gutter
-        } else {
-            px(0.)
-        };
+        let line_age = self.line_age(window, cx);
+        let block = self.block_caret(window, cx);
+        let column = self.column(window.viewport_size().width, cx);
         let p = style.palette;
         let notice = self.notice.clone().map(|text| {
             div()
@@ -1275,6 +1698,7 @@ impl Render for Pad {
                             row.child(
                                 div()
                                     .id("page")
+                                    .relative()
                                     .flex_1()
                                     .min_w_0()
                                     .h_full()
@@ -1290,17 +1714,18 @@ impl Render for Pad {
                                     )
                                     .child(
                                         div()
-                                            // Line numbers to the left of the column, headroom for
-                                            // wide (bold) lines to its right; the margin balances
-                                            // them so the text itself stays centred.
-                                            .ml((style.space.wrap_headroom - gutter).max(px(0.)))
-                                            .w(gutter
-                                                + style.space.column
-                                                + style.space.wrap_headroom)
-                                            .max_w_full()
+                                            .flex_none()
+                                            .ml(column.margin)
+                                            .w(column.editor)
                                             .h_full()
                                             .child(Editor::new(&self.editor)),
-                                    ),
+                                    )
+                                    .children(line_age.map(|(end, label)| {
+                                        paint_line_age(self.editor.clone(), end, label, &style)
+                                    }))
+                                    .when(block, |page| {
+                                        page.child(paint_block_caret(self.editor.clone(), &style))
+                                    }),
                             )
                         },
                     )

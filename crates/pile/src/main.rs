@@ -22,14 +22,15 @@ fn main() {
         }
         _ => {}
     }
-    // `pile path[:line]`: hand it to the running pile (or start it) and exit.
+    // `pile path[:line]`, or a bare `pile` from the installed app's link: hand it to the running
+    // pile (or start it) and exit.
     let request = args
         .first()
         .filter(|a| !a.starts_with('-'))
         .map(|arg| routes::parse_arg(arg, &std::env::current_dir().unwrap_or_default()));
-    if let Some(request) = &request
+    if (request.is_some() || routes::from_terminal())
         && !pile::perf::bench_mode()
-        && routes::hand_off(request)
+        && routes::hand_off(request.as_ref())
     {
         return;
     }
@@ -81,17 +82,27 @@ fn main() {
         cx.activate(true);
         // Measured launches (PILE_BENCH) behave exactly like real ones: focused, in front.
         let private = pile_dir.private();
-        let main = windows::open_main(pile_dir, cx);
+        windows::init(pile_dir, cx);
+        // Started to open something (`pile .`, Finder, the Dock): open just that. Otherwise, or if
+        // it opened nothing, today's page.
+        let mut requests: Vec<routes::Request> = request.into_iter().collect();
+        while let Ok(list) = incoming.try_recv() {
+            requests.extend(list.iter().filter_map(|url| routes::parse_url(url)));
+        }
+        for request in &requests {
+            windows::open(&request.path, request.line, cx);
+        }
+        let first = windows::pads(cx)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| windows::open_main(cx));
         mark("first_draw");
-        let pad = main.pad.clone();
-        main.update(cx, |_, window, _| {
+        let pad = first.pad.clone();
+        first.update(cx, |_, window, _| {
             pile::perf::start(&private, main_at, window, pad);
             // Nothing needs the menu bar before the page is on screen.
             window.on_next_frame(|_, cx| pile::set_menus(cx));
         });
-        if let Some(request) = request {
-            windows::open(&request.path, request.line, cx);
-        }
         cx.spawn(async move |cx| {
             while let Some(list) = incoming.next().await {
                 cx.update(|cx| {

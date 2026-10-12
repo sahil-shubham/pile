@@ -2,8 +2,9 @@
 //!
 //! - Finder (double-click, Open With) and drops on the Dock icon arrive as `file://` URLs.
 //! - `pile path[:line]` in a terminal hands the path to the running app (or starts it) through
-//!   Launch Services as a `pile://open?path=…&line=…` URL, so there's only ever one pile writing
-//!   your files. Without an installed pile.app it runs in place.
+//!   Launch Services as a `pile://open?path=…&line=…` URL, and a bare `pile` from the installed
+//!   app's link just brings it forward, so there's only ever one pile writing your files. Without
+//!   an installed pile.app it runs in place.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -78,13 +79,24 @@ pub fn url(request: &Request) -> String {
     url
 }
 
-/// Hands the request to pile.app through Launch Services. Returns false when no pile.app is
-/// installed, in which case the caller runs pile itself.
-pub fn hand_off(request: &Request) -> bool {
-    Command::new("/usr/bin/open")
-        .args(["-b", "quest.pile", &url(request)])
-        .status()
-        .is_ok_and(|status| status.success())
+/// Hands the request to pile.app through Launch Services, or with no request just brings pile
+/// forward (starting it if needed). Returns false when no pile.app is installed, in which case
+/// the caller runs pile itself.
+pub fn hand_off(request: Option<&Request>) -> bool {
+    let mut open = Command::new("/usr/bin/open");
+    open.args(["-b", "quest.pile"]);
+    if let Some(request) = request {
+        open.arg(url(request));
+    }
+    open.status().is_ok_and(|status| status.success())
+}
+
+/// Whether this is the installed app's binary run from a terminal (through the `pile` link), as
+/// opposed to Launch Services starting pile.app (its parent is then launchd) or a dev build.
+pub fn from_terminal() -> bool {
+    let in_bundle = std::env::current_exe()
+        .is_ok_and(|exe| exe.to_string_lossy().contains(".app/Contents/MacOS/"));
+    in_bundle && std::os::unix::process::parent_id() != 1
 }
 
 fn encode(text: &str) -> String {

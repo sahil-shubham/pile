@@ -165,11 +165,15 @@ hidden.)*
   colours, and switch when the system appearance changes. Views read `Style::get(cx)` and never hard-code a value.
   Until fonts are bundled, the body is the system font and code is Menlo.
 
-**Column, type and margins** *(built)*: the column is 680 px (~68–75 characters), centred, in the system font (SF
-Pro) at 17 px with 1.65 line height. Line numbers sit in a 40 px gutter left of the column (on by default;
-`editor.line_numbers` in `.pile/settings.json`). The editor wraps 48 px short of its right edge: it measures lines
-in the regular weight, so a long **bold** run would otherwise be clipped (the real fix, wrapping with styled runs,
-is a gpui-base change; `vendor/README.md`).
+**Column, type and margins** *(built)*: the column is Typora's measure, taken off its Night theme on screen in a
+1060 pt window (text from x 103 to 954): **854 px** of text, **964** in windows from 1400 px and **1140** from 1800
+px (its `#write` max-width 914 / 1024 / 1200 less 30 px padding a side). Centred, in the system font (SF Pro) at 17
+px with 1.65 line height. No line numbers, and no fold gutter (gpui-base reserves 18 px for fold icons unless
+folding is off). The editor wraps 48 px short of its right edge: it measures lines in the regular weight, so a long
+**bold** run would otherwise be clipped (the real fix, wrapping with styled runs, is a gpui-base change;
+`vendor/README.md`). A matching margin on the left keeps the text centred. Beside the sidebar or the Ask panel, or
+in a narrow window, the column narrows to the page (32 px each side) and drops the balancing margin first
+(`Pad::column`).
 
 **Narrow windows** *(built)*: the page keeps at least 360 px. The sidebar folds away first (and returns when the
 window widens; focus moves to the page if it was in the sidebar), then the Ask panel takes the whole window.
@@ -190,6 +194,28 @@ window widens; focus moves to the page if it was in the sidebar), then the Ask p
   column).
 - IME, emoji, dictation and undo/redo come from the editor. Undo is logged as `src: undo` *(Built)*; Japanese
   input and emoji through a real input method are still to be checked (`SPIKES.md` S1).
+
+### 4.3 Vim keys *(built, off by default)*
+
+pile → Vim Keys turns them on in every window; `editor.vim` in `.pile/settings.json` remembers it.
+
+- **How:** `crates/pile/src/vim.rs` is a state machine with no GPUI in it: a key and the page's text go in, effects
+  come out (edits, caret moves, selections, the clipboard, undo/redo). The pad sees every key first through a
+  keystroke interceptor while the page has the caret, and applies the effects through the editor. Vim's edits are
+  ordinary editor changes: one undo step each, logged as `key` like typing, attributed and in the line's age.
+- **What:** Normal, Insert, Visual and Visual Line modes; counts; `h j k l w b e W B E 0 ^ $ gg G { } f F t T ; , %
+  + -`, `gj`/`gk` by displayed row, Ctrl-D/U; the operators `d c y > <` with any motion or text object (`iw aw iW
+  aW`, quotes, brackets, `ip ap`), doubled for whole lines; `x X s S r D C Y p P J ~ u` Ctrl-R; `i a I A o O`
+  (`o` on a list item continues the list, like Enter); `.`; `/ ? n N * #` (plain text, smartcase); `:w :q :wq :x
+  :N`; `jk` within a second leaves Insert mode (your Obsidian `imap jk <Esc>`).
+- **Where things show:** in Normal mode a solid block as tall as the type and as wide as the character under the
+  caret (an `n`'s width on an empty line), with the character on top in the page's colour (pile paints it; the
+  editor's caret is a fixed width); the thin caret in Insert and Visual (where the selection shows the extent); the
+  command being typed, the `/` or `:` line, or VISUAL on the right of the title bar.
+- **Choices:** yanks and deletes go to the system clipboard and `p` pastes from it (`clipboard=unnamed`); a mouse
+  selection is Visual mode; each page opens in Normal mode; ⌘ shortcuts are always pile's.
+- **Not yet:** registers, marks, macros, Replace mode, Visual Block, `.` after a Visual-mode change, regex search,
+  and keys typed through an input method (Japanese, Chinese, Korean), which go to the input method first.
 
 ## 5. Saving: there is no save
 
@@ -216,12 +242,16 @@ window widens; focus moves to the page if it was in the sidebar), then the Ask p
 
   *Built:* changes made while pile was closed are folded in on open; if you also had unsaved writing, yours is
   kept in the log and a notice under the title bar says how to get it (`pile history … --seq N`).
-- **A quiet indicator, loud problems** *(Built)*:
-  - In pile's title bar, on the right, small and muted: "Saved 14:32".
-  - While typing it fades to the faint colour.
-  - When a save fails (read-only file, permission denied, disk full, a deleted folder) it turns `danger` and
-    states the problem; the next change retries.
+- **Silent saving, loud problems** *(Built)*:
+  - Nothing says "saved": saving always happens, so a message about it is noise.
+  - When a save fails (read-only file, permission denied, disk full, a deleted folder), pile's title bar says so
+    on the right in `danger`; the next change retries.
   - Nothing pops up and nothing asks.
+- **The line's age** *(Built)*: when the page is still for a second (no typing, the caret and scroll at rest,
+  nothing selected), the caret's line shows, faint, after its end, when it last changed and what changed it: "You,
+  3 days ago", "Agent, 5 min ago", "Outside pile, yesterday". It comes from the edit log (`pile_core::ages`
+  replays the history on open and follows typing), so it covers every session. Text from before pile first opened
+  the file has no age and shows nothing.
 - Day pages: the file and its frontmatter are created on the first keystroke of the day, so an empty day leaves
   no file.
 - **The day starts at midnight** in your Mac's current time zone. The page you're writing in never switches under
@@ -252,7 +282,9 @@ without taking over; make it the default from Finder's Get Info.)*
 |---|---|
 | Finder double-click (pile set as default for `.md`, `.markdown`, `.txt`) or "Open With → pile" | §3 rules (inside `~/Pile` → main window; outside → its own window) |
 | Drag a file onto the Dock icon or a window | Same |
-| `pile path[:line]` in a terminal | Same; caret at `line`. If pile is running, the path is handed over a local socket (`~/Pile/.pile/pile.sock`, 0600) and the command exits immediately |
+| `pile path[:line]` in a terminal | Same; caret at `line`. Handed to the running pile (or it starts) and the command exits immediately |
+| `pile .` / `pile folder` | That folder's window. If pile wasn't running, only that window opens, not today's page too (the same holds for anything Finder or the Dock starts pile with); ⌘T brings today |
+| bare `pile` (the installed app's `~/.local/bin/pile` link, which `scripts/bundle.sh --install` makes) | Brings pile forward, starting it if needed; never a second pile on the same files |
 | ⌘O | System open dialog (GPUI can't start it in a given folder, so macOS shows the last one used) |
 | ⌘P / sidebar | Within the window's root |
 | Binary or non-UTF-8 file | A quiet card with the file's name, size and "Open in default app". Never garbled text |

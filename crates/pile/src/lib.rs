@@ -10,13 +10,15 @@ pub mod routes;
 pub mod settings;
 pub mod sidebar;
 pub mod style;
+pub mod vim;
 pub mod windows;
 
 use gpui_kit::{
-    App, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions, actions, px,
-    size,
+    App, Global, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions, actions,
+    px, size,
 };
 
+use crate::settings::Settings;
 use crate::style::Style;
 
 actions!(
@@ -61,6 +63,8 @@ actions!(
         /// ⌃⌘1 / ⌃⌘2: the sidebar's files or outline.
         ShowFiles,
         ShowOutline,
+        /// pile → Vim Keys: turn Vim keys in the page on or off, in every window.
+        ToggleVim,
     ]
 );
 
@@ -108,11 +112,37 @@ pub fn init(cx: &mut App) {
     quick_open::init(cx);
     sidebar::init(cx);
     cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &ToggleVim, cx| toggle_vim(cx));
+}
+
+/// Whether the page takes Vim keys (`editor.vim` in `.pile/settings.json`), for every window.
+pub struct VimKeys(pub bool);
+impl Global for VimKeys {}
+
+pub fn vim_keys(cx: &App) -> bool {
+    cx.try_global::<VimKeys>().is_some_and(|keys| keys.0)
+}
+
+fn toggle_vim(cx: &mut App) {
+    let on = !vim_keys(cx);
+    cx.set_global(VimKeys(on));
+    let pile = windows::pile(cx);
+    let mut settings = Settings::load(&pile);
+    settings.editor.vim = on;
+    if let Err(error) = settings.save(&pile) {
+        eprintln!("pile: couldn't save settings: {error}");
+    }
+    set_menus(cx);
 }
 
 /// The app menu in the macOS menu bar.
 pub fn set_menus(cx: &mut App) {
-    cx.set_menus([Menu::new("pile").items([MenuItem::action("Quit pile", Quit)])]);
+    let vim = vim_keys(cx);
+    cx.set_menus([Menu::new("pile").items([
+        MenuItem::action("Vim Keys", ToggleVim).checked(vim),
+        MenuItem::separator(),
+        MenuItem::action("Quit pile", Quit),
+    ])]);
 }
 
 /// The main window: no system title bar; pile draws its own and keeps the window buttons.

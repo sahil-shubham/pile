@@ -70,7 +70,7 @@ that, now with reading and the agent in it.
 
 | | What | Where |
 |---|---|---|
-| **Built** | Write, for day pages: today's page (`days/YYYY-MM-DD.md`), the write-ahead edit log and `pile history`, atomic saves on a per-page writer thread, title bar and "Saved HH:MM", style system, steady caret, line numbers, styled-source markdown with list/quote/task continuation | `crates/pile-core`, `crates/pile`; `PLAN-v0-core-flows.md`, `PLAN-v0-edit-log.md` |
+| **Built** | Write, for day pages: today's page (`days/YYYY-MM-DD.md`), the write-ahead edit log and `pile history`, atomic saves on a per-page writer thread (silent; only a failure shows), each line's age from the log when the page is still, title bar, style system, steady caret, styled-source markdown with list/quote/task continuation | `crates/pile-core`, `crates/pile`; `PLAN-v0-core-flows.md`, `PLAN-v0-edit-log.md` |
 | **Built** | Open any file: Finder / Dock / `pile path[:line]` / ⌘O, a window per folder, ⌘P, sidebar (files, outline), back/forward, day stepping; files pile didn't create are edited whole and never stamped; `pile.app` bundle | `PLAN-v0-core-flows.md` §3, §6–7 |
 | **Built (first slice)** | Ask: a read-only agent in a thread beside the page (⌘L), OpenRouter pinned to zero retention, threads in `.pile/threads/`; it writes only `agent/feedback.md` | `crates/pile-agent`, `PLAN-v0-ask.md` |
 | **Built** | Perf from day one (launch marks, `pile perf`, `scripts/bench.sh`); launch to typing 224 ms p50; idle 0.5 % CPU, 41.6 MB | `SPIKES.md` |

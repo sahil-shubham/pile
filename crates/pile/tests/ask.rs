@@ -22,7 +22,10 @@ struct App<'a> {
 fn launch<'a>(cx: &'a mut TestAppContext, pile: &PileDir) -> App<'a> {
     cx.update(pile::init);
     let pile = pile.clone();
-    let main = cx.update(|cx| pile::windows::open_main(pile, cx));
+    let main = cx.update(|cx| {
+        pile::windows::init(pile, cx);
+        pile::windows::open_main(cx)
+    });
     let (window, pad) = (main.window, main.pad);
     cx.run_until_parked();
     App { cx, window, pad }

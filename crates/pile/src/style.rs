@@ -73,13 +73,13 @@ pub struct Typography {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Space {
-    /// The writing column's width (~68 characters at the body size).
-    pub column: Pixels,
+    /// The writing column's width, by window width: (from this window width, column). Typora's
+    /// measure, read off its Night theme on screen: 854 px of text, 964 in windows from 1400 px,
+    /// 1140 from 1800 (`#write` max-width 914 / 1024 / 1200 less 30 px padding a side).
+    pub columns: [(Pixels, Pixels); 3],
     /// Room past the column for wrapped lines drawn wider than they were measured (bold): the
     /// editor is this much wider than the column and wraps this much early.
     pub wrap_headroom: Pixels,
-    /// Room left of the column for line numbers (three digits and their margin).
-    pub gutter: Pixels,
     /// The narrowest the page gets before the sidebar folds away and the Ask panel takes the
     /// window.
     pub min_page: Pixels,
@@ -87,7 +87,7 @@ pub struct Space {
     pub top: Pixels,
     /// Minimum space beside the column in a narrow window.
     pub side: Pixels,
-    /// Inset of small chrome (notices, the save indicator) from the window edge.
+    /// Inset of small chrome (notices, a failed save) from the window edge.
     pub chrome: Pixels,
     /// Height of pile's own title bar, which also holds the window buttons.
     pub titlebar: Pixels,
@@ -99,13 +99,23 @@ pub struct Space {
     pub sidebar: Pixels,
 }
 
-/// The caret: steady (no blinking), thin while writing. `wide` is the fat caret, for a mode where
-/// keys act on text instead of typing it, should pile grow one.
+impl Space {
+    /// The column for a window `width` wide, before it's fitted to the page.
+    pub fn column(&self, width: Pixels) -> Pixels {
+        self.columns
+            .iter()
+            .rev()
+            .find(|(from, _)| width >= *from)
+            .map_or(self.columns[0].1, |(_, column)| *column)
+    }
+}
+
+/// The caret: steady (no blinking) and thin. Vim's Normal-mode block is sized from the text it
+/// covers (`pad::paint_block_caret`).
 #[derive(Clone, Copy, Debug)]
 pub struct Caret {
     pub blink: bool,
     pub thin: Pixels,
-    pub wide: Pixels,
 }
 
 #[derive(Clone, Debug)]
@@ -156,9 +166,12 @@ impl Style {
                 small_size: px(12.),
             },
             space: Space {
-                column: px(680.),
+                columns: [
+                    (px(0.), px(854.)),
+                    (px(1400.), px(964.)),
+                    (px(1800.), px(1140.)),
+                ],
                 wrap_headroom: px(48.),
-                gutter: px(40.),
                 min_page: px(360.),
                 top: px(28.),
                 side: px(32.),
@@ -171,7 +184,6 @@ impl Style {
             caret: Caret {
                 blink: false,
                 thin: px(2.),
-                wide: px(9.),
             },
         }
     }

@@ -58,15 +58,21 @@ impl PadWindow {
     }
 }
 
-/// Opens the main window on today's page. The app calls this once at launch.
-pub fn open_main(pile: PileDir, cx: &mut App) -> PadWindow {
+/// Registers the pile this app instance writes to, and the settings that apply to every window.
+/// The app calls this once at launch, before any window opens.
+pub fn init(pile: PileDir, cx: &mut App) {
     // Paths are compared as the file system resolves them (the pile may be behind a symlink).
     let pile = pile.root().canonicalize().map_or(pile, PileDir::new);
-    let root = pile.root().to_path_buf();
+    cx.set_global(crate::VimKeys(crate::settings::Settings::load(&pile).editor.vim));
     cx.set_global(Windows {
         pile,
         open: Vec::new(),
     });
+}
+
+/// Opens the main window on today's page.
+pub fn open_main(cx: &mut App) -> PadWindow {
+    let root = pile(cx).root().to_path_buf();
     open_window(root, Some(Shown::Day(day_of(&now()))), cx)
 }
 
@@ -102,8 +108,7 @@ pub fn show_today(cx: &mut App) {
             });
         }
         None => {
-            let pile = pile(cx);
-            open_main(pile, cx);
+            open_main(cx);
         }
     }
 }

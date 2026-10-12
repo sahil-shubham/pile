@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use gpui_kit::{AnyWindowHandle, ClipboardItem, Entity, TestAppContext};
+use gpui_kit::{AnyWindowHandle, AppContext as _, ClipboardItem, Entity, TestAppContext};
 use pile::pad::{Pad, SaveState};
 use pile_core::doc::doc_id;
 use pile_core::log::{Record, Target, history, state_at};
@@ -27,7 +27,10 @@ struct App<'a> {
 fn launch<'a>(cx: &'a mut TestAppContext, pile: &PileDir) -> App<'a> {
     cx.update(pile::init);
     let pile = pile.clone();
-    let main = cx.update(|cx| pile::windows::open_main(pile, cx));
+    let main = cx.update(|cx| {
+        pile::windows::init(pile, cx);
+        pile::windows::open_main(cx)
+    });
     let (window, pad) = (main.window, main.pad);
     cx.run_until_parked();
     App { cx, window, pad }
@@ -83,6 +86,18 @@ impl App<'_> {
 
     fn save_state(&mut self) -> SaveState {
         self.cx.update(|cx| self.pad.read(cx).save_state().clone())
+    }
+
+    /// What the caret's line says about its last change, if anything: (where it's drawn, text).
+    fn line_age(&mut self) -> Option<(usize, String)> {
+        let pad = self.pad.clone();
+        self.cx
+            .update_window(self.window, |_, window, cx| {
+                pad.read(cx)
+                    .line_age(window, cx)
+                    .map(|(at, label)| (at, label.to_string()))
+            })
+            .unwrap()
     }
 
     fn notice(&mut self) -> Option<String> {
@@ -203,7 +218,7 @@ fn a_morning_of_writing_ends_up_on_disk_and_in_history(cx: &mut TestAppContext) 
         body.contains("- finish the edit log\n- call the bank\n- read the gpui-base docs"),
         "{body}"
     );
-    assert!(matches!(app.save_state(), SaveState::Saved(_)));
+    assert!(matches!(app.save_state(), SaveState::Saved));
     disk.assert_consistent(&body);
     let sources = disk.sources();
     assert_eq!(
@@ -313,6 +328,104 @@ fn edits_made_elsewhere_while_pile_was_closed_show_up(
     app.type_text(" Back in pile.");
     app.pause();
     disk.assert_consistent(&app.body());
+}
+
+#[gpui_kit::test]
+fn a_still_caret_says_when_its_line_changed_and_what_changed_it(
+    cx: &mut TestAppContext,
+    cx2: &mut TestAppContext,
+) {
+    let disk = Disk::new();
+    let mut app = launch(cx, &disk.pile);
+    app.type_text("Written in pile.");
+    app.quit();
+    let mut text = String::from_utf8(disk.bytes().unwrap()).unwrap();
+    text.push_str("\nAdded in another editor.");
+    std::fs::write(disk.page_path(), &text).unwrap();
+
+    // Back in pile, the caret is at the end of today: the line from the other editor.
+    let mut app = launch(cx2, &disk.pile);
+    assert_eq!(app.line_age(), None, "nothing until the page is still");
+    app.wait(1_100);
+    let body = app.body();
+    assert_eq!(
+        app.line_age(),
+        Some((body.len(), "Outside pile, just now".to_owned()))
+    );
+
+    // Moving hides it; once still, the first line's age comes from the history.
+    app.keys("up");
+    assert_eq!(app.line_age(), None);
+    app.wait(1_100);
+    assert_eq!(
+        app.line_age(),
+        Some(("Written in pile.".len(), "You, just now".to_owned()))
+    );
+
+    // Typing hides it too, and a selection keeps it away.
+    app.keys("end");
+    app.type_text(" More.");
+    assert_eq!(app.line_age(), None);
+    app.wait(1_100);
+    assert_eq!(
+        app.line_age(),
+        Some(("Written in pile. More.".len(), "You, just now".to_owned()))
+    );
+    app.keys("shift-left");
+    app.wait(1_100);
+    assert_eq!(app.line_age(), None);
+}
+
+#[gpui_kit::test]
+fn vim_keys_edit_the_page_through_the_log(cx: &mut TestAppContext) {
+    use pile::vim::Mode;
+    let disk = Disk::new();
+    let mut app = launch(cx, &disk.pile);
+    let mode = |app: &mut App| app.cx.update(|cx| app.pad.read(cx).vim_mode());
+    assert_eq!(mode(&mut app), None, "off until asked for");
+    app.cx.dispatch_action(app.window, pile::ToggleVim);
+    app.wait(16);
+    assert_eq!(mode(&mut app), Some(Mode::Normal));
+    assert!(pile::settings::Settings::load(&disk.pile).editor.vim, "remembered");
+
+    // In Normal mode letters are commands, not text.
+    app.keys("x");
+    assert_eq!(app.body(), "");
+    app.keys("i");
+    assert_eq!(mode(&mut app), Some(Mode::Insert));
+    app.keys("o n e space t w o space t h r e e escape");
+    assert_eq!(app.body(), "one two three");
+    assert_eq!(mode(&mut app), Some(Mode::Normal));
+    assert_eq!(app.caret(), "one two thre".len(), "on the last character typed");
+
+    app.keys("0 d w");
+    assert_eq!(app.body(), "two three");
+    app.keys("u");
+    assert_eq!(app.body(), "one two three");
+
+    // `jk` leaves Insert mode and takes its `j` back.
+    app.keys("A space f o j k");
+    assert_eq!(app.body(), "one two three fo");
+    assert_eq!(mode(&mut app), Some(Mode::Normal));
+    app.keys("y y p");
+    assert_eq!(app.body(), "one two three fo\none two three fo");
+    app.keys("d d");
+    assert_eq!(app.body(), "one two three fo");
+    app.pause();
+    disk.assert_consistent(&app.body());
+    assert!(
+        disk.sources()
+            .iter()
+            .all(|s| matches!(s, Src::Key | Src::Meta | Src::Undo)),
+        "vim's edits are logged as typing: {:?}",
+        disk.sources()
+    );
+
+    // Off again: keys type.
+    app.cx.dispatch_action(app.window, pile::ToggleVim);
+    app.wait(16);
+    app.keys("x");
+    assert_eq!(app.body(), "xone two three fo", "typed where `dd` left the caret");
 }
 
 #[gpui_kit::test]

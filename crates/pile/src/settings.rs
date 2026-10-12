@@ -1,5 +1,5 @@
 //! `.pile/settings.json`: what pile remembers between launches that isn't writing: the editor's
-//! options and the agent's endpoint and model (its key is in the macOS keychain, never here).
+//! keys and the agent's endpoint and model (its key is in the macOS keychain, never here).
 
 use std::io;
 
@@ -14,21 +14,11 @@ pub struct Settings {
     pub agent: Option<AgentSettings>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct EditorSettings {
-    /// Line numbers in the left margin.
-    #[serde(default = "yes")]
-    pub line_numbers: bool,
-}
-
-impl Default for EditorSettings {
-    fn default() -> Self {
-        Self { line_numbers: true }
-    }
-}
-
-fn yes() -> bool {
-    true
+    /// Vim keys in the page (`crate::vim`).
+    #[serde(default)]
+    pub vim: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

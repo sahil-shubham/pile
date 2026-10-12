@@ -15,21 +15,30 @@ Needs Rust 1.98+ and Xcode 27 with the Metal toolchain (`xcodebuild -downloadCom
 build uses Xcode even if `xcode-select` points at the Command Line Tools (`.cargo/config.toml`).
 
 ```sh
-scripts/bundle.sh --install                   # build, sign and install /Applications/pile.app
+scripts/bundle.sh --install                   # build, sign and install /Applications/pile.app (restarting a running pile); links `pile` in ~/.local/bin
+git config core.hooksPath .githooks           # once: every commit, merge, rebase and branch switch reinstalls in the background
 cargo run -p pile --release                   # or run it from here; writes to ~/Pile
 PILE_DIR=/tmp/pile-try cargo run -p pile      # a scratch pile
 cargo test --workspace                        # unit tests + whole user flows through the real window
 scripts/bench.sh --launch                     # perf against bench/budgets.json (opens pile.app 22 times)
 ```
 
+With the hooks on, `scripts/install-latest.sh` rebuilds after git changes the code and installs without
+interrupting you: a running pile keeps its build until you next open it. Builds log to `target/install.log`.
+
 The first ⌘L asks for a model: OpenRouter (requests only go to providers that keep nothing), a model on this Mac
 (Ollama `http://localhost:11434/v1`, LM Studio `http://localhost:1234/v1`) or any OpenAI-compatible endpoint. The
 key goes to the keychain. ⌘↩ sends, ⌘. stops, Esc goes back to the page, ⌘J shows or hides the thread.
 
 Any markdown or text file opens in pile: Finder's Open With, a drop on the Dock icon, ⌘O, or `pile path[:line]` in a
-terminal (link it once: `ln -sf /Applications/pile.app/Contents/MacOS/pile ~/.local/bin/pile`). Files in `~/Pile`
+terminal. `pile .` opens the current folder (only that window, if pile wasn't running), and a bare `pile` brings pile
+forward; both hand off to the one running pile. Files in `~/Pile`
 open in place in the main window; anything else gets a window for its folder. ⌘P finds a file, ⌘⇧L shows the
 folder and the outline, ⌘[ / ⌘] go back and forward, ⌥⌘[ / ⌥⌘] step through days.
+
+**Vim keys**: pile → Vim Keys (saved as `editor.vim` in `.pile/settings.json`). Normal, Insert, Visual and Visual
+Line; counts, motions, `d c y > <` with motions and text objects, `.`, `/ ? n N * #`, `:w :q :N`, and `jk` to leave
+Insert mode. Yanks go to the system clipboard. The full list is at the top of `crates/pile/src/vim.rs`.
 
 `pile history <file> [--at 14:00 | --seq N]` rebuilds a page as it was; `pile perf` summarises launch and running
 cost from the local perf log.

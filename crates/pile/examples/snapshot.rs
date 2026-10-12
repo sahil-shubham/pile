@@ -69,6 +69,7 @@ fn main() {
         gpui_kit::platform::current_headless_renderer,
     );
     cx.update(pile::init);
+    cx.update(|cx| pile::windows::init(pile.clone(), cx));
     let (handle, pad) = cx
         .update(|cx| {
             let mut options = pile::window_options(true, cx);
@@ -107,8 +108,8 @@ fn main() {
         }
     })
     .unwrap();
-    // Let the autosave run so the indicator shows its settled state. The headless app runs on a
-    // simulated clock: start the spawned work first, then step time forward.
+    // Let the autosave run. The headless app runs on a simulated clock: start the spawned work
+    // first, then step time forward.
     cx.run_until_parked();
     for _ in 0..8 {
         cx.advance_clock(std::time::Duration::from_millis(100));
@@ -148,6 +149,11 @@ fn main() {
             cx.advance_clock(std::time::Duration::from_millis(50));
             cx.run_until_parked();
         }
+    }
+    // Stand still long enough for the caret's line to show its age.
+    for _ in 0..12 {
+        cx.advance_clock(std::time::Duration::from_millis(100));
+        cx.run_until_parked();
     }
     // The window reports the system appearance when it opens; override it afterwards.
     if std::env::var("PILE_APPEARANCE").as_deref() == Ok("dark") {
