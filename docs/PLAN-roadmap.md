@@ -67,22 +67,62 @@ that, now with reading and the agent in it.
 
 ---
 
-## Status (2026-10-12)
+## Status (2026-10-13)
 
 | | What | Where |
 |---|---|---|
-| **Built** | Write, for day pages: today's page (`days/YYYY-MM-DD.md`), the write-ahead edit log and `pile history`, atomic saves on a per-page writer thread (silent; only a failure shows), each line's age from the log when the page is still, title bar, style system, steady caret, styled-source markdown with list/quote/task continuation | `crates/pile-core`, `crates/pile`; `PLAN-v0-core-flows.md`, `PLAN-v0-edit-log.md` |
-| **Built** | Open any file: Finder / Dock / `pile path[:line]` / ⌘O, a window per folder, ⌘P, sidebar (files, outline), back/forward, day stepping; files pile didn't create are edited whole and never given frontmatter, and their history follows them when moved while pile is closed; saving never rewrites frontmatter; `pile.app` bundle | `PLAN-v0-core-flows.md` §3, §6–7 |
-| **Built (first slice)** | Ask: a read-only agent in a thread beside the page (⌘L), OpenRouter pinned to zero retention, threads in `.pile/threads/`; it writes only `agent/feedback.md` | `crates/pile-agent`, `PLAN-v0-ask.md` |
-| **Built** | Perf from day one (launch marks, `pile perf`, `scripts/bench.sh`); launch to typing 224 ms p50; idle 0.5 % CPU, 41.6 MB | `SPIKES.md` |
-| **Planned, next** | **pile-editor**: the Typora-model editor as two publishable crates, `pile-markdown` (no GPUI) and `pile-editor`; tranches E0–E7 | `PLAN-editor.md` |
+| **Built** | Write, for day pages: today's page (`days/YYYY-MM-DD.md`), the write-ahead edit log and `pile history`, atomic saves on a per-page writer thread (silent; only a failure shows), each line's age from the log when the page is still, title bar, style system, styled-source markdown with list/quote/task continuation; one monospaced font from the installed ones (Iosevka, else Menlo) in a column that widens with the window; Vim keys (pile → Vim Keys) with a solid block caret | `crates/pile-core`, `crates/pile`; `PLAN-v0-core-flows.md` §4–5, `PLAN-v0-edit-log.md` |
+| **Built** | Open and find: Finder / Dock / `pile`, `pile .`, `pile path[:line]` / ⌘O, a window per folder, sidebar (files, outline), back/forward, day stepping; the picker: files (⌘P, `Space Space`) and text search (⌘⇧F, `Space /`) with a preview beside the list; history follows a moved file and survives moving the whole pile; saving never rewrites frontmatter; `pile.app` reinstalled after every commit | `PLAN-v0-core-flows.md` §3, §6–7 |
+| **Built (first slice)** | Ask: a read-only agent in a thread beside the page (⌘L), OpenRouter pinned to zero retention, threads in `.pile/threads/`, its character from `agent/SOUL.md`; it writes only `agent/feedback.md` | `crates/pile-agent`, `PLAN-v0-ask.md` |
+| **Built** | Perf from day one (launch marks, `pile perf`, `scripts/bench.sh`); launch to typing 224 ms p50; idle 0.5 % CPU, 41.6 MB (measured 2026-10-09, before the font, Vim and picker work) | `SPIKES.md` |
+| **In use** | Your journal: 614 Obsidian days copied into `~/Projects/journal` (`~/Pile` links to it), written in daily | — |
+| **Parked** | **pile-editor**, the Typora-model editor (E0–E7): styled source in one font is good enough for daily use; comes back if hidden markers or sized headings are missed | `PLAN-editor.md` |
 | **Researched** | **Threads**: own view, diff of a thread's changes, queued comments, where agent writes land, anchoring, attribution; decisions pending | `research/threads.md` → `PLAN-threads.md` |
 | **Researched** | Views and extensibility: the day page as a file inside a view; query blocks and agent sections; triggers and their guards | `research/extensibility.md` |
-| **Not started** | Agent platform: hosting external agents over ACP, skills, MCP, sandbox | `PLAN-v0-agent-platform.md` (to be revised after threads) |
+| **Not started** | Agent platform: hosting external agents over ACP, skills, MCP, sandbox (network off by default) | `PLAN-v0-agent-platform.md` (to be revised after threads) |
+
+## Backlog (2026-10-13)
+
+What's left, in the order it should go. Daily use comes first: whatever annoys you goes in `agent/feedback.md`, and
+that list reorders this one.
+
+**Next**
+1. **Pile chooses the journal folder**: pile → Journal Folder… (the system folder picker), kept in
+   `~/Library/Application Support/pile/`, read by the app and the `pile` command; then drop the `~/Pile` link.
+   `PILE_DIR` stays for tests.
+2. **Find things without remembering keys**: a View menu (and Vim leader keys) for the sidebar, Ask, today, the
+   picker; commands in the picker. Today they're keys only: ⌘⇧L sidebar (⌃⌘1 files, ⌃⌘2 outline), ⌘L ask, ⌘J the
+   thread panel.
+3. **Backup by pile**: commits the journal on its own (on quit, when the day changes), messages from the edit log,
+   to a private remote you name once; no git by hand. `.pile/` stays out (per-device).
+4. **Re-measure perf** (`scripts/bench.sh`): launch and idle after the font, Vim and picker work.
+
+**Soon**
+5. **Links and names**: following `[[links]]` (`gd`, ⌘-click), what a note's name is, backlinks. Designed fresh, not
+   Obsidian's. The 38 imported `[[Oct 01, 2024]]` links point at Obsidian's file names until then.
+6. **Vim**: one `u` per Insert session; `.` after Visual changes; registers and marks; `G`/`o` on a file's final line
+   break (pile shows an empty last line, so `o` there leaves a blank line Vim wouldn't).
+7. **Picker**: day pages as dates in the list ("16 Jun 2025:14"); searching the whole pile from a window opened on one
+   file (today it searches that file's folder).
+8. **Images**: show `![[…]]` and `![](…)` (42 in the imported days, files in `assets/`).
+
+**Then**
+9. **Threads** (`research/threads.md`): the one-writer rule (your note is written only by you; task state and output
+   live outside it and render around it), host decorations in the editor for that, queued comments.
+10. **Agent platform**: ACP agents, skills, MCP, Seatbelt sandbox, network off unless granted per thread.
+11. **More than one Mac**: edit logs are per device; history of edits made elsewhere arrives as one outside change.
+
+**Known and accepted for now**
+- Text from before pile first opened a file has no age. Ages are per line, not per word.
+- Under the block caret the letter is redrawn in the body font (all one family now, so it matches).
+- Notes added in Obsidian after the import don't reach the journal; the import was one-time.
 
 ---
 
-## Order
+## Order (rev 5, parked 2026-10-13)
+
+The longer arc below still holds for the editor and the agent, but the backlog above comes first: pile is used daily
+now, and that use decides what's next. The editor tranches wait until styled source stops being enough.
 
 ```mermaid
 flowchart LR
@@ -150,7 +190,7 @@ Each step gets its own plan, grounded in the code at that time.
 |---|---|---|
 | Math and diagrams in the editor | `PLAN-editor.md` (Scope: Out) | After pile-editor 0.1 |
 | Code plugins (WebAssembly) | `research/extensibility.md` §3 | Only if files, skills and views can't do something real |
-| Rich paste, spell check, vim mode, multi-cursor UI | `PLAN-editor.md` (Scope: Out) | Each with its own plan |
+| Rich paste, spell check, multi-cursor UI | `PLAN-editor.md` (Scope: Out) | Each with its own plan (Vim keys are built: `PLAN-v0-core-flows.md` §4.3) |
 | Capture from other apps (append to today from the phone, the launcher, other agents) | `research/extensibility.md` §2, §4 (the inbound door) | With the agent platform, through the editor |
 | Command bar, global summon, tray | `archive/PLAN-shell-and-editor.md` §4.5 | When the agent needs it |
 | Linux, Windows, release pipeline | `archive/PLAN-roadmap-rev3.md` | After the core |

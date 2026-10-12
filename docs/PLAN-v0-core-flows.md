@@ -411,6 +411,6 @@ Ask comes before Open any file, by your call.
 
 1. **Where agent files live**: `~/Pile/agent/` (pile's own, in ⌘P), with `~/.agents/skills/` also read
    (`PLAN-v0-agent-platform.md` §3). Settled unless you object.
-2. **Fonts**: iA Writer Quattro + Mono, or another pair you love?
+2. ~~**Fonts**~~: settled 2026-10-12: Iosevka from your xydark theme, one monospaced family (§4.1).
 3. The edit log's own questions: tick length, how wall time is recorded, history for files outside `~/Pile`
    (`PLAN-v0-edit-log.md`, open questions).
