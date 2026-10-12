@@ -1,0 +1,4 @@
+#!/bin/sh
+# Rebuilds and installs pile.app in the background after a branch switch (scripts/install-latest.sh).
+[ "$3" = 1 ] || exit 0
+exec scripts/install-latest.sh

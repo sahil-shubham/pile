@@ -2,7 +2,10 @@
 # Builds pile.app: the release binary in a signed macOS app bundle.
 #
 #   scripts/bundle.sh                  build target/release/bundle/pile.app
-#   scripts/bundle.sh --install        ... and install it as /Applications/pile.app
+#   scripts/bundle.sh --install        ... install it as /Applications/pile.app, with `pile` in ~/.local/bin;
+#                                      a running pile quits (saving, as ⌘Q does) and comes back on the new build
+#   scripts/bundle.sh --install-later  ... install it, leaving a running pile alone until it next starts
+#                                      (what the git hooks run: scripts/install-latest.sh)
 #   scripts/bundle.sh --icon           regenerate bundle/pile.icns from bundle/icon.swift
 #   PILE_FEATURES=profiler scripts/bundle.sh    build with cargo features (the launch bench does)
 #
@@ -44,15 +47,44 @@ identity=${PILE_SIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev
 codesign --force --sign "${identity:--}" "$app" 2>/dev/null
 echo "$app (signed: ${identity:-ad hoc})"
 
-if [[ "${1:-}" == "--install" ]]; then
-  if pgrep -xq pile; then
-    echo "pile is running; quit it (⌘Q) and run this again" >&2
-    exit 1
+if [[ "${1:-}" == --install || "${1:-}" == --install-later ]]; then
+  installed=/Applications/pile.app
+  running=$(pgrep -f "^$installed/Contents/MacOS/pile" || true)
+  if [[ -n $running && $1 == --install ]]; then
+    # Quit it the way ⌘Q does, so it saves every open page first.
+    osascript -e 'tell application id "quest.pile" to quit' >/dev/null
+    for _ in $(seq 50); do
+      pgrep -qf "^$installed/Contents/MacOS/pile" || break
+      sleep 0.2
+    done
+    if pgrep -qf "^$installed/Contents/MacOS/pile"; then
+      echo "pile didn't quit; nothing installed" >&2
+      exit 1
+    fi
   fi
-  rm -rf /Applications/pile.app
-  ditto "$app" /Applications/pile.app
+  # Copy beside it, then swap, so there's never a half-copied pile.app. A pile still running keeps
+  # the build it started with.
+  rm -rf "/Applications/.pile.app.new"
+  ditto "$app" "/Applications/.pile.app.new"
+  rm -rf "$installed"
+  mv "/Applications/.pile.app.new" "$installed"
   # Tell Launch Services about the new copy (icon, name) right away.
-  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f /Applications/pile.app
-  echo "installed /Applications/pile.app"
-  echo "for \`pile path[:line]\` in a terminal: ln -sf /Applications/pile.app/Contents/MacOS/pile ~/.local/bin/pile"
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$installed"
+  echo "installed $installed ($build)"
+  # `pile`, `pile .`, `pile path[:line]` in a terminal. Only ever replaces a link, never a file.
+  cli="$HOME/.local/bin/pile"
+  if [[ -e "$cli" && ! -L "$cli" ]]; then
+    echo "$cli exists and isn't a link; left alone" >&2
+  else
+    mkdir -p "$(dirname "$cli")"
+    ln -sfn /Applications/pile.app/Contents/MacOS/pile "$cli"
+    echo "linked $cli"
+    [[ ":$PATH:" == *":$HOME/.local/bin:"* ]] || echo "add ~/.local/bin to your PATH to use it" >&2
+  fi
+  if [[ -n $running && $1 == --install ]]; then
+    open -b quest.pile
+    echo "restarted pile"
+  elif [[ -n $running ]]; then
+    echo "pile is still running the previous build; the new one starts next time"
+  fi
 fi
