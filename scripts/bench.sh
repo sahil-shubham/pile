@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Runs pile's benchmarks against bench/budgets.json (tripwires; the baseline lives in docs/SPIKES.md).
 #
-#   scripts/bench.sh               binary size, edit-log bench, headless frame bench
-#   scripts/bench.sh --launch [N]  also N real launches of pile.app (default 20, +2 warm-ups discarded),
-#                                  opened through Launch Services like a click: each opens a focused
-#                                  window, types into it, idles, and quits. Takes the foreground.
+#   scripts/bench.sh                    binary size, edit-log bench, headless frame bench
+#   scripts/bench.sh --launch [N]       also N real launches of pile.app (default 20, +2 warm-ups discarded),
+#                                       opened through Launch Services like a click: each opens a focused
+#                                       window, types into it, idles, and quits. Takes the foreground.
+#     --pile DIR                        launch on a copy of the pile at DIR instead of an empty one (the
+#                                       copy is what gets typed into; DIR is never written)
+#     --open FILE                       open FILE (relative to the pile) instead of today's page
 #
 # Don't run it alongside a build or another bench: everything here is timing.
 set -euo pipefail
@@ -23,8 +26,18 @@ printf '{"bench":"binary_size","value":%s,"unit":"MB","budget":%s,"over":%s}\n' 
 cargo bench -q -p pile-core --bench log 2>/dev/null || failed=1
 cargo bench -q -p pile --bench frame 2>/dev/null || failed=1
 
-if [[ "${1:-}" == "--launch" ]]; then
-  runs=${2:-20}
+launch=false runs=20 pile_src="" open_rel=""
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --launch) launch=true; if [[ ${2:-} =~ ^[0-9]+$ ]]; then runs=$2; shift; fi ;;
+    --pile) pile_src=$2; shift ;;
+    --open) open_rel=$2; shift ;;
+    *) echo "bench: unknown argument $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+if $launch; then
   # Fail closed: a locked screen or sleeping display stops windows from becoming key, and a
   # throttled or blocked window would record a number that isn't pile's.
   state=$(swift -e 'import CoreGraphics; let d = CGSessionCopyCurrentDictionary() as? [String: Any]; print((d?["CGSSessionScreenIsLocked"] as? Int ?? 0) == 1 ? "locked" : (CGDisplayIsAsleep(CGMainDisplayID()) != 0 ? "asleep" : "ok"))' 2>/dev/null || echo unknown)
@@ -35,10 +48,24 @@ if [[ "${1:-}" == "--launch" ]]; then
   warmups=2
   scratch=$(mktemp -d)
   trap 'rm -rf "$scratch"' EXIT
+  pile_dir=$scratch
+  if [[ -n $pile_src ]]; then
+    pile_dir=$scratch/pile
+    # Not sockets or devices (a stale `.pile/ui.sock` would stop ditto and cp).
+    rsync -a --no-specials --no-devices "$pile_src/" "$pile_dir/"
+    # The probe types a character; in Vim's Normal mode that would be a command, not typing.
+    settings=$pile_dir/.pile/settings.json
+    [[ -f $settings ]] && python3 -c 'import json,sys; p=sys.argv[1]; s=json.load(open(p)); s.setdefault("editor", {})["vim"]=False; json.dump(s, open(p, "w"))' "$settings"
+  fi
+  open_path=()
+  if [[ -n $open_rel ]]; then
+    [[ -f $pile_dir/$open_rel ]] || { echo "bench: no $open_rel in the pile" >&2; exit 2; }
+    open_path=("$pile_dir/$open_rel")
+  fi
   # The bundle as installed, but with GPUI's histograms compiled in.
   PILE_FEATURES=profiler scripts/bundle.sh >/dev/null
-  python3 scripts/bench_launch.py target/release/bundle/pile.app $((runs + warmups)) "$scratch" |
-    python3 scripts/bench_summary.py "$warmups" || failed=1
+  python3 scripts/bench_launch.py target/release/bundle/pile.app $((runs + warmups)) "$pile_dir" \
+    ${open_path[@]+"${open_path[@]}"} | python3 scripts/bench_summary.py "$warmups" || failed=1
 fi
 
 exit "$failed"

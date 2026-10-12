@@ -20,7 +20,7 @@ All numbers: M-series Mac, macOS 27.0, 60 Hz display, release build, 2026-10-09.
   synthetic keys; it's useful while using a profiler build by hand.
 - Neither includes the keyboard (8–22 ms) or the panel; only a camera measures that (`research/benchmarking.md` §5).
 
-## Baseline
+## Baseline (2026-10-09, empty pile)
 
 | Measurement | Value | Tripwire | Notes |
 |---|---|---|---|
@@ -40,6 +40,53 @@ call; it's left at 16 ms and reported as over.
 
 **Retracted:** the earlier "keystroke → frame 36 ms" was measured on an unfocused window. GPUI limits inactive
 windows to ~30 fps (`FrameRateLimit::Inactive`), so it measured the throttle, not pile.
+
+## Re-measured 2026-10-13: the journal, one note, a session
+
+After the font, Vim, picker and search work, on a copy of the real journal (616 day pages, 17 MB; Vim off in the
+copy so the probe types). `scripts/bench.sh --launch N --pile DIR [--open FILE]` runs these.
+
+| Measurement | 2026-10-13 | 2026-10-09 |
+|---|---|---|
+| Binary size | 11.8 MB | 10.7–11.2 MB |
+| Edit-log record p99 / save p50 / reopen 5k edits | 78 µs / 11.0 ms / 5.3 ms | 61 µs / 12 ms / 4 ms |
+| Keystroke → frame, headless 25 KB page | p50 0.7, p99 1.1 ms | p50 1.0, p99 2.2 ms |
+| First render, headless 25 KB page | 42 ms | — |
+
+**Launch to typing**, 12 launches each after 2 warm-ups, the two kinds alternated launch by launch (runs done one
+after the other differed by 60 ms between batches, so only alternated runs compare):
+
+| Launch | Open → typing p50 (p90) | Idle CPU | Idle footprint | Keystroke → painted p99 |
+|---|---|---|---|---|
+| The journal, today's page | **262 ms** (278) | 0.5 % | 39.5 MB | 16.3 ms |
+| One note, 2.4 KB (p90 of day pages is 2.3 KB) | **311 ms** (337) | 0.5 % | 46.8 MB | 17.3 ms |
+| One note, 104 KB (the largest day page; own batch) | 492 ms (561) | 0.6 % | 51.9 MB | 17.5 ms |
+
+- The journal on its own, 20 launches in one batch: 216 ms p50 (p90 231), idle 0.7 % CPU, 49.7 MB.
+- A single note costs ~50 ms more than the journal: ~22 ms before `main` (exec → main 44 vs 22 ms, every launch:
+  Launch Services handing over a document; not pile's code) and ~16 ms in pile, which opens today's page first
+  and then the note (page → first draw 24 vs 8 ms).
+- The 104 KB note spends 187 ms between "page" and the first draw, in loading it: opening it with its history
+  25 ms, the markdown parse 0.35 ms; the rest is the vendored editor taking in the text, which recomputes soft wrap
+  for every line (`update_all` over the whole text) [inferred from the code, not profiled]. It scales with the
+  file: the headless 25 KB page takes 42 ms.
+
+**Memory through a session** (physical footprint, the journal copy, one window):
+
+| Step | Footprint |
+|---|---|
+| Launched on today's page | 40 MB |
+| Files picker open (616 days listed) | 94 MB |
+| Text search "the" (500 hits) | 95 MB |
+| + the preview open | 97 MB |
+| The 104 KB note open | 115 MB |
+| + the sidebar | 115 MB |
+| Back on today, 5 s later | 63 MB |
+
+The picker's +54 MB is the panel, not the files: on an empty pile it goes 37 → 91 MB when it opens and back to 41
+when it closes. [Not traced; the size suggests a window-sized GPU texture while the panel is up.] Peak in a full
+session stays under the 150 MB tripwire.
+
 
 ## Where launch time goes
 
