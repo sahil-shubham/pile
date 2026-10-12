@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use gpui_kit::base::Scrollbar;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, Context, EventEmitter, FocusHandle, Focusable, FontWeight, IntoElement, KeyBinding,
@@ -521,11 +522,27 @@ impl Render for Sidebar {
                     .child(div().text_color(p.faint).child("·"))
                     .child(self.render_tab(View::Outline, "Outline", &style, cx)),
             )
-            .child(
-                list.flex_1()
+            .child({
+                // The scrollbar is a sibling over the list, so it stays put while the rows scroll.
+                let scroll = match self.view {
+                    View::Files => self.files_scroll.clone(),
+                    View::Outline => self.outline_scroll.clone(),
+                };
+                div()
+                    .relative()
+                    .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .pb(style.space.chrome),
-            )
+                    .child(
+                        list.size_full()
+                            .overflow_y_scroll()
+                            .pb(style.space.chrome),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .child(Scrollbar::vertical(&scroll)),
+                    )
+            })
     }
 }
