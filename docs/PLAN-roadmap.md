@@ -9,19 +9,21 @@ where this roadmap supersedes them, it says so.
 
 ## The product
 
-**pile is where you write, read, and work with an agent, on plain markdown files you own.**
+**pile is where you write, read, and work with an agent, on files you own.** Markdown is what you write and read;
+the agent works with anything (scripts, JSON, CSV, HTML, images, APIs) to get things done.
 
 1. **One surface for writing and reading.** Day pages, notes, skill files, archived articles and reviews all open in
    the same editor: Typora-grade (markers hidden except where the caret is, headings sized, tables as grids, code as
    cards), byte-faithful (bytes you didn't touch never change), and never crashing.
 2. **The agent is how pile gets extended.** You say what you want ("carry my open tasks over", "review my month",
    "archive these links and keep a reading board"), and the agent turns it into skills, triggers and views you own as
-   files. pile doesn't build those behaviours; it builds the pieces they're made of.
+   files. A skill is whatever does the job: instructions, plus scripts that call APIs or process hundreds of files at
+   once, in any language. pile doesn't build those behaviours; it builds the pieces they're made of.
 3. **Threads are how you and the agent work together.** A thread has its own view: the conversation, and the diff of
    everything it changed. You select any part of the diff, the transcript or a file and start typing to leave a
-   comment; comments queue up in the thread; you send them in one go (Delta's model). Whatever the agent writes lands
-   through the editor: undoable, logged, labelled with what wrote it. Runs started by a trigger appear as threads too,
-   so nothing happens out of sight.
+   comment; comments queue up in the thread; you send them in one go (Delta's model). Whatever the agent changes in
+   your files reaches them through pile: the diff shows it, you apply it, and it's undoable, logged and labelled with
+   what wrote it. Runs started by a trigger appear as threads too, so nothing happens out of sight.
 
 ### What pile builds, and what people build with it
 
@@ -32,21 +34,26 @@ where this roadmap supersedes them, it says so.
 | Facts with sources: queries over notes (tasks, highlights, headings, frontmatter) that the agent and views share | Archiving articles with their discussions; a reading board |
 | Views: a file plus computed sections (the day page is one) | A morning brief; a habit tracker; a project dashboard |
 | Triggers (day created, schedule, command), with guards and per-device trust | Whatever they think of next |
-| Skills, MCP, external agents over ACP, a sandbox | |
+| Skills (instructions and scripts), MCP, external agents over ACP, a sandbox that lets them run | |
 
 The test for anything new: is it a piece, or one person's behaviour? Pieces go in pile; behaviours go in someone's
 `~/Pile/agent/`.
 
 ### Principles
 
-1. **Your files are the truth.** Plain markdown in `~/Pile` (and any folder you open). Bytes change only through
-   recorded edits; every edit, yours or the agent's or a trigger's, is undoable, in the edit log, and attributed.
-2. **Nothing out of sight.** The agent writes through the editor or not at all; background runs are threads you can
-   read; behaviours are files you can read.
-3. **Behaviours are files, in formats other tools use** (`SKILL.md`, `mcpServers` JSON, ACP). Permission to run them
-   automatically is per device and bound to their content.
-4. **Calm and fast.** Measured from day one (`SPIKES.md`); the parser never crashes the editor (`PLAN-editor.md` D23).
-5. **Local and private.** No account, no telemetry; model requests go only to zero-retention endpoints or to a model
+1. **Your files are the truth.** Your files in `~/Pile` (and any folder you open), markdown or not. Bytes change only
+   through recorded edits; every edit, yours or the agent's or a trigger's, is undoable, in the edit log, and
+   attributed.
+2. **The agent gets all the freedom it can use, inside a boundary.** It can run commands and scripts, call APIs, fetch
+   the web, install tools and write any file, in its own sandboxed workspace. The boundary is where its work meets
+   yours: what it changed in your files shows up as a diff in its thread and lands through pile, and it can't reach
+   your secrets (keys, SSH, other apps' data).
+3. **Nothing out of sight.** Every command it runs and every file it changes is in its thread; background runs are
+   threads you can read; behaviours are files you can read.
+4. **Behaviours are files, in formats other tools use** (`SKILL.md` with its `scripts/`, `mcpServers` JSON, ACP).
+   Permission to run them automatically is per device and bound to their content.
+5. **Calm and fast.** Measured from day one (`SPIKES.md`); the parser never crashes the editor (`PLAN-editor.md` D23).
+6. **Local and private.** No account, no telemetry; model requests go only to zero-retention endpoints or to a model
    on your machine.
 
 ### Why the core first (unchanged from rev 4)
@@ -118,15 +125,15 @@ Each step gets its own plan, grounded in the code at that time.
 | The document | The file's bytes; changes only through recorded changes; untouched bytes never change | `PLAN-editor.md` I1 |
 | Parsing | pulldown-cmark, vendored at a reviewed upstream commit, as a window parser; never crashes the editor (fuzzed, panic-free ingest, contained) | `PLAN-editor.md` D7, D23 |
 | Threads | **Own view, with the diff of what the thread changed; select anything and type to queue a comment; send queued comments together** (decided 2026-10-12, Delta's model) | `research/delta.md` §3; details in `research/threads.md` |
-| Agent writes | Through pile's editor only: undoable, logged, attributed. Where they land (your file, a per-thread copy, or a proposal) is decided in the threads plan | `research/threads.md` |
-| Agent | pile's own read-only loop (built, Ask) now; **host an existing agent over ACP** for anything that writes, runs commands or fetches (fx and pi both qualify; the default is open) | 2026-10-10 discussion; `research/agent-extensibility.md` §4 |
+| Agent writes | Any file, any format, in the thread's sandboxed workspace; what changed in your files reaches them through pile (diff in the thread, applied through the editor for text, as whole-file changes otherwise): undoable, logged, attributed. Default (proposal or live) is decided in the threads plan | `research/threads.md` §2 |
+| Agent | **Full freedom inside the sandbox:** shell, scripts in any language, package managers, web, APIs, MCP, subagents. pile hosts an existing agent over ACP for this (fx and pi both qualify; the default is open); pile's own read-only loop (built, Ask) stays for quick questions | Decided 2026-10-12 ("the agent should have the freedom it can get"); `research/agent-extensibility.md` §4 |
 | Privacy | OpenRouter pinned to zero-retention endpoints (`provider.zdr` per request, or a guardrail on the key for agents that can't send it), or a local model; key in the keychain | `PLAN-v0-ask.md` §4; [OpenRouter ZDR](https://openrouter.ai/docs/guides/features/zdr) |
-| Extensibility | Files and conventions; skills (commands are user-invocable skills); MCP; ACP agents; views (query blocks render-only, agent sections written by explicit, logged edits); triggers with guards and per-device trust. Code plugins deferred | `research/extensibility.md` §3, §5 |
+| Extensibility | Files and conventions; skills (instructions plus `scripts/`, which run in the sandbox; commands are user-invocable skills); MCP; ACP agents; views (query blocks render-only, agent sections written by explicit, logged edits); triggers with guards and per-device trust. Code plugins in pile itself deferred | `research/extensibility.md` §3, §5 |
 | Day page | **A file inside a view:** `days/YYYY-MM-DD.md` holds what you and explicit actions wrote; "Today" renders it with computed sections from one view definition | `research/extensibility.md` §1 |
 | Edit log | Write-ahead, append-only, checksummed, op-based with snapshots; fed by the editor's changes, not a diff | `PLAN-v0-edit-log.md`, `PLAN-editor.md` |
 | Saving | Autosave, atomic, lossless, on a writer thread per open file; typing never waits on the disk | `PLAN-v0-core-flows.md` §5 |
 | Window model | Typora's: a window shows one document; files outside `~/Pile` open in a window for their folder | `PLAN-v0-core-flows.md` §3 |
-| Sandbox | Seatbelt profile per spawned process, egress through an allowlist proxy, fail closed; declarations live where no sandboxed process can write | `research/sandboxing.md`, `research/extensibility/architectures.md` §6 |
+| Sandbox | Generous inside, firm at the edges: each thread's agent runs under a Seatbelt profile whose only writable folders are its workspace and scratch space; network on by default (an allowlist is a per-thread option); secrets (keychain, `~/.ssh`, cloud credentials, other apps' data) unreadable; fail closed; skill and trigger declarations live where no sandboxed process can write | `research/sandboxing.md`, `research/extensibility/architectures.md` §6 |
 | Word motion | Each platform's own segmenter (macOS `CFStringTokenizer`, ICU on Windows, ICU4X on Linux), UAX #29 by default | `PLAN-editor.md` D14 |
 | Code highlighting | A host `Highlighter` over nine classes; pile's choice measured on your fences in E5 (syntect, tree-sitter, a CPU port of gpu-lexer) | `PLAN-editor.md` D17 |
 | Caret | Steady, thin 2 px; a wide caret reserved for a possible vim mode | `PLAN-v0-core-flows.md` §4.1 |
