@@ -1,0 +1,12 @@
+[package]
+name = "probe"
+version = "0.0.0"
+edition = "2021"
+[dependencies]
+similar = { path = "~/ref/similar", features = ["unicode", "inline"] }
+dissimilar = { path = "~/ref/dissimilar" }
+imara-diff = { path = "~/ref/imara-diff" }
+unicode-segmentation = "1"
+
+# Standalone: not part of the pile workspace.
+[workspace]

@@ -68,7 +68,7 @@ that, now with reading and the agent in it.
 | **Built (first slice)** | Ask: a read-only agent in a thread beside the page (⌘L), OpenRouter pinned to zero retention, threads in `.pile/threads/`; it writes only `agent/feedback.md` | `crates/pile-agent`, `PLAN-v0-ask.md` |
 | **Built** | Perf from day one (launch marks, `pile perf`, `scripts/bench.sh`); launch to typing 224 ms p50; idle 0.5 % CPU, 41.6 MB | `SPIKES.md` |
 | **Planned, next** | **pile-editor**: the Typora-model editor as two publishable crates, `pile-markdown` (no GPUI) and `pile-editor`; tranches E0–E7 | `PLAN-editor.md` |
-| **Research, next** | **Threads**: own view, diff of a thread's changes, queued comments, where agent writes land, anchoring, attribution | `research/threads.md` (in progress) → `PLAN-threads.md` |
+| **Researched** | **Threads**: own view, diff of a thread's changes, queued comments, where agent writes land, anchoring, attribution; decisions pending | `research/threads.md` → `PLAN-threads.md` |
 | **Researched** | Views and extensibility: the day page as a file inside a view; query blocks and agent sections; triggers and their guards | `research/extensibility.md` |
 | **Not started** | Agent platform: hosting external agents over ACP, skills, MCP, sandbox | `PLAN-v0-agent-platform.md` (to be revised after threads) |
 
@@ -151,8 +151,8 @@ Each step gets its own plan, grounded in the code at that time.
 
 ## Open questions
 
-- **Threads** (answered by `research/threads.md`): where agent writes land; review granularity; how comments are
-  anchored and survive edits; attribution; how a thread is found again.
+- **Threads** (`research/threads.md` §8): where pile's own agent writes by default (proposal or live); external
+  agents in a per-thread workspace; ⌘Z for your edits only; comment mode in pages; the blame tint.
 - **Agent host:** which external agent is the default (fx, pi, or another ACP agent), and whether pile's own loop
   stays for Ask.
 - **Views and extensibility** (`research/extensibility.md` §6): where a skill's daily output goes; query syntax; the

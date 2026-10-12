@@ -28,6 +28,7 @@ Research (dated snapshots with sources; plans cite them by section):
 | `research/typora.md` | Typora 1.14 studied from its source, CSS, release notes and hands-on use: why it won, how each part works, what pile takes (details in `research/typora/`) |
 | `research/block-editor.md` | Building a Typora-model block editor in GPUI: what exists in Rust (velotype, writ, …), why so few, what GPUI gives, component plan and estimate (details in `research/block-editor/`) |
 | `research/editor-core/` | Evidence for `PLAN-editor.md`, read in source: CodeMirror 6 state and view, Zed's editor, markdown parsers (measured), ropes, segmentation vs AppKit, macOS key bindings, AccessKit; benchmark and AppKit probe sources |
+| `research/threads.md` | Threads: Delta's model read fresh, agent edit review in Zed/Cursor/VS Code/Claude Code/Codex/GitHub/Docs, agents in notes apps and authorship, ACP's file-write reality, comment anchors that survive edits; decisions (details in `research/threads/`) |
 | `research/extensibility.md` | How notes tools are extended and what people build with them (Obsidian, Logseq, Roam, Tana, org-mode, Raycast, Zed, VS Code, Claude Code, Codex; 100-case census); the daily note as a file inside a view (details in `research/extensibility/`) |
 | `research/editor-crates.md` | Rust editor building blocks by layer; engines usable in GPUI; effort for live preview |
 | `research/zorite-editor.md` | zorite-editor deep dive (Typora-style engine, for step 4) |
