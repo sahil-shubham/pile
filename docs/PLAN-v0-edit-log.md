@@ -32,7 +32,7 @@ kept forever rather than folded back in, and in being text.
 ~/Pile/.pile/
   log/<doc-id>/2026-10-08.log        one segment per document per local day
   objects/9f/2c41…                   snapshots, content-addressed by BLAKE3 (deduplicated)
-  docs.jsonl                         (planned) registry: doc id ↔ path, (dev, inode); append-only, latest line wins
+  docs.json                          where pile last saw each file it keys by path (see Doc identity)
   log/<doc-id>/2026-10-07.log.zst    (planned) closed segments, zstd-compressed at day rollover
 ```
 
@@ -40,11 +40,19 @@ kept forever rather than folded back in, and in being text.
   breaks newer ones.
 - **Doc identity**:
   - pile's own pages use the `id` in their frontmatter.
-  - Any other file gets, for now, a stable id derived from its path (`doc_id` in `crates/pile-core/src/doc.rs`).
-    *(Planned)*: an id recorded in `docs.jsonl` with its canonical path and inode, so renames inside the watched
-    tree are followed (`move` record).
-  - *(Planned)* If pile loses track (the file was moved elsewhere while pile was closed), it starts a new id. The
-    old history stays under the old id and stays findable by path.
+  - Any other file gets an id derived from its path (`doc_id` in `crates/pile-core/src/doc.rs`).
+  - **Moves** *(Built)*: when a file without history is opened, pile checks whether it's a file it knew under
+    another path. `docs.json` maps each path-keyed doc id to the path pile last saw it at and the state hash of
+    what it held there (`{"path-1f0c…":{"path":"/Users/…/plan.md","h":"3b9a0c7e51d2f6a4"}}`). It's rewritten
+    atomically after each open and save of such a file. If exactly one document was last saved holding the same
+    bytes, and nothing is at its recorded path any more (or the same file is, renamed only in case), its history
+    folder is renamed to the new path's id and a `move` record is appended. The log is checked too (latest
+    `save` hash and latest path), so a stale index can't adopt the wrong history. Code: `crates/pile-core/src/index.rs`.
+  - A move is not followed, and the file starts a new history, when: the file is empty; it changed as well as
+    moved while pile was closed; two documents match; the old path still has a file (a copy); or the index is
+    missing or damaged. The old history stays on disk under its old id. A missing or damaged index is never an
+    error; the next write replaces it.
+  - A file renamed while it's open in pile isn't followed yet (that's watching while open, core-flows §5).
 - Files outside `~/Pile` keep their history in `~/Pile/.pile/` too. pile never writes anything next to a file
   that isn't its own.
 
@@ -69,7 +77,7 @@ clocks can jump.
 | `edit` | State `s−1` → `s` | `t0` (first change of the batch), `src`, `ops`, `h` (BLAKE3 of the resulting state, 64-bit prefix) |
 | `save` | The file on disk now equals state `s` | `h`, `path`, `ino`, `mtime`, `by`: `pile` or `ext` |
 | `open` / `close` | A window started/stopped showing the document at state `s` | `h` |
-| `move` | *(Planned)* Path changed at state `s`; no `t` | `from`, `to` |
+| `move` | The file was found at a new path, holding state `s`. Its history moved with it | `from`, `to` |
 
 **`ops`** is a list of `[from, to, "text"]`: replace UTF-8 byte range `from..to` with `text`. Ops apply in order,
 each against the result of the one before. Typing is `[n, n, "a"]`, deletion is `[n, m, ""]`, and replacement is
@@ -80,7 +88,7 @@ both at once.
 - `paste`.
 - `undo` / `redo`.
 - `aid`: a writing aid (list continuation, Tab nesting).
-- `meta`: pile updating `updated` in frontmatter.
+- `meta`: pile writing a new page's frontmatter (`id`, `created`). Saving never rewrites frontmatter.
 - `ext`: a change made outside pile, folded in as a diff.
 - Later, `agent`: an accepted agent change.
 
@@ -88,9 +96,9 @@ A morning, as written:
 
 ```
 5c1e09a2 {"k":"snap","s":0,"t":"2026-10-08T09:14:03.120+05:30","obj":"b3:af1349b9…","len":0,"why":"first"}
-0b7d4e11 {"k":"edit","s":1,"t":"2026-10-08T09:14:03.410+05:30","t0":"2026-10-08T09:14:03.315+05:30","src":"meta","ops":[[0,0,"---\nid: 01J9ZK…\ncreated: …\nupdated: …\n---\n\n"]],"h":"3b9a0c7e51d2f6a4"}
-e2a9f330 {"k":"edit","s":2,"t":"2026-10-08T09:14:03.512+05:30","t0":"2026-10-08T09:14:03.420+05:30","src":"key","ops":[[96,96,"Morni"]],"h":"77c0e1d2a9b34f10"}
-91d0c6b8 {"k":"edit","s":3,"t":"2026-10-08T09:14:03.611+05:30","t0":"2026-10-08T09:14:03.530+05:30","src":"key","ops":[[101,101,"ng. "]],"h":"c41f8a02be7d9e35"}
+0b7d4e11 {"k":"edit","s":1,"t":"2026-10-08T09:14:03.410+05:30","t0":"2026-10-08T09:14:03.315+05:30","src":"meta","ops":[[0,0,"---\nid: 01J9ZK…\ncreated: …\n---\n\n"]],"h":"3b9a0c7e51d2f6a4"}
+e2a9f330 {"k":"edit","s":2,"t":"2026-10-08T09:14:03.512+05:30","t0":"2026-10-08T09:14:03.420+05:30","src":"key","ops":[[75,75,"Morni"]],"h":"77c0e1d2a9b34f10"}
+91d0c6b8 {"k":"edit","s":3,"t":"2026-10-08T09:14:03.611+05:30","t0":"2026-10-08T09:14:03.530+05:30","src":"key","ops":[[80,80,"ng. "]],"h":"c41f8a02be7d9e35"}
 4f7a2c90 {"k":"save","s":3,"t":"2026-10-08T09:14:03.920+05:30","h":"c41f8a02be7d9e35","path":"days/2026-10-08.md","ino":48211903,"mtime":"2026-10-08T09:14:03.917+05:30","by":"pile"}
 ```
 
@@ -108,7 +116,7 @@ e2a9f330 {"k":"edit","s":2,"t":"2026-10-08T09:14:03.512+05:30","t0":"2026-10-08T
   - **`F_FULLFSYNC`** of the log: after every save, every 2 s while typing (the UI sends a sync command), on open
     and on close. On macOS a plain `fsync` doesn't force the drive cache; this does. *Loss on power cut: ≤ 2 s.*
 - **Write-ahead ordering for every file save** (all on the writer thread):
-  1. The edit records reach the log (plus a `meta` edit when `updated` changes).
+  1. The edit records reach the log.
   2. The file is written atomically (temp, `F_FULLFSYNC`, rename, fsync dir).
   3. The `save` record is appended and the log synced.
 
@@ -132,6 +140,7 @@ e2a9f330 {"k":"edit","s":2,"t":"2026-10-08T09:14:03.512+05:30","t0":"2026-10-08T
 | F ≠ S, L = S | Changed outside pile while closed (git pull, another editor) | Records `ext` (diff S→F) + `save by:"ext"`, opens F |
 | F ≠ S, L ahead of S | Changed outside **and** unsaved typing | Opens F. Your unsaved typing is kept as the state at `s` = L. Banner: "Text from 14:32 wasn't saved before this file changed elsewhere · Compare" |
 | No history for this file | First time pile sees it | `snap why:"first"` |
+| No history for this path, and it's a file pile last saw at a path that's now empty | Moved while pile was closed | Renames that history to this path's id, records `move`, then as above (usually Clean) |
 
 While a document is open, an external change will go through the same `ext` path *(Planned:* watching while open,
 core-flows §5; the banner decides whether your buffer or theirs wins, and both sides are in the log either way).
@@ -196,6 +205,8 @@ In `crates/pile-core/src/log.rs` unless noted:
 | **Segment independence** and daily roll | `segments_roll_daily_and_replay_independently` |
 | **Snaps bound replay** | `periodic_snaps_bound_replay` |
 | **Writer order and failures** | `writer.rs`: `commands_run_in_order_and_saves_report_how_many_updates_they_hold`, `closing_saves_what_was_only_in_the_log`, `a_failed_save_is_reported_and_the_next_one_retries` |
+| **Moves**: history follows a file moved while pile was closed; copies, ambiguous matches and a missing or damaged index start fresh, losing nothing | `doc.rs`: `history_follows_a_file_moved_while_pile_was_closed`, `a_case_only_rename_keeps_history`, `a_copy_or_an_ambiguous_move_starts_fresh`, `without_a_usable_index_a_moved_file_opens_fresh`; `index.rs`: `a_damaged_index_reads_as_empty_and_is_replaced_on_write` |
+| **Frontmatter is never rewritten** by a save | `doc.rs`: `saving_never_rewrites_frontmatter`, `first_keystroke_creates_the_page_with_frontmatter` |
 | **Whole flows** agree on screen, file and log | `crates/pile/tests/flows.rs` (a morning of writing, quit and return, crash mid-sentence, edits made elsewhere, paste, clearing the page, lists, Tab) |
 | **Latency**: logging adds no measurable time to keystroke → frame | Measured, not a test: edit-log record p99 61 µs on the writer thread (`SPIKES.md`) |
 

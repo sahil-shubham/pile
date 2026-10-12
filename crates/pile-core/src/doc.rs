@@ -1,9 +1,12 @@
 //! One open document: the page on disk, its edit log, and the write-ahead save path.
 //!
-//! Pages pile created (day pages: `id`, `created`, `updated` frontmatter) show only their body in the
-//! editor, and saving stamps `updated` when the body changed. Every other file is shown and saved
-//! whole, frontmatter included, and pile never adds anything to it. Every change goes to the log
-//! first (`update`), then reaches the file on `save`.
+//! Pages pile created (day pages: `id` and `created` frontmatter) show only their body in the
+//! editor. Every other file is shown and saved whole, frontmatter included, and pile never adds
+//! anything to it. Saving never rewrites frontmatter; when each part changed is in the log. Every
+//! change goes to the log first (`update`), then reaches the file on `save`.
+//!
+//! Files pile didn't create are known by their path. When one is renamed or moved while pile
+//! isn't looking, opening it at the new path takes its history along (`index`).
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,7 +16,8 @@ use jiff::civil::Date;
 use ulid::Ulid;
 
 use crate::ages::Ages;
-use crate::log::{By, DocLog, Recovery, Src};
+use crate::index;
+use crate::log::{By, DocLog, Recovery, Src, state_hash};
 use crate::page::Page;
 use crate::pile::PileDir;
 use crate::save;
@@ -30,6 +34,34 @@ pub enum Opened {
     Conflict { unsaved_seq: u64 },
 }
 
+/// Reads a document's ages from its history (`Doc::ages_job`); `Send`, for a background thread.
+pub struct AgesJob {
+    dir: Option<PathBuf>,
+    /// The length of the text the log ends at; a history that replays to another length is
+    /// wrong and gives no ages.
+    logged: usize,
+    frontmatter: usize,
+    body: usize,
+}
+
+impl AgesJob {
+    pub fn run(self) -> Ages {
+        let unknown = || Ages::unknown(self.body);
+        let Some(mut ages) = self
+            .dir
+            .as_deref()
+            .and_then(|dir| crate::log::read_history(dir).ok())
+            .and_then(|records| Ages::from_history(&records))
+            .filter(|ages| ages.len() == self.logged)
+        else {
+            return unknown();
+        };
+        // The editor shows the body; a pile page's frontmatter comes before it.
+        ages.skip(self.frontmatter);
+        ages
+    }
+}
+
 pub struct Doc {
     path: PathBuf,
     private: PathBuf,
@@ -38,8 +70,8 @@ pub struct Doc {
     log: Option<DocLog>,
     /// The log is ahead of the file.
     unsaved: bool,
-    /// The body changed since the last save (so `updated` should move).
-    body_changed: bool,
+    /// The doc id, for files known by their path: saves keep the index of where they are current.
+    path_id: Option<String>,
     /// A pile page: the editor sees the body, pile keeps the frontmatter. Otherwise the whole file.
     managed: bool,
     /// Created as a pile page (with frontmatter) on its first keystroke: day pages.
@@ -69,7 +101,7 @@ impl Doc {
             page: Page::whole(""),
             log: None,
             unsaved: false,
-            body_changed: false,
+            path_id: None,
             managed: new_page,
             new_page,
         };
@@ -82,7 +114,15 @@ impl Doc {
         let parsed = Page::parse(&text);
         doc.managed = is_pile_page(&parsed);
         let id = doc_id(&parsed, &doc.path);
+        let by_path = own_id(&parsed).is_none();
+        let moved_from = by_path
+            .then(|| index::adopt(&doc.private, &id, &doc.path, &text))
+            .flatten();
         let (mut log, recovery) = DocLog::open(&doc.private, &id, &doc.path, now)?;
+        if let Some(from) = &moved_from {
+            log.moved(from, &doc.path, now)?;
+        }
+        doc.path_id = by_path.then_some(id);
         doc.page = doc.page_of(log.text());
         log.opened(now)?;
         log.sync()?;
@@ -96,6 +136,10 @@ impl Doc {
             }
             Recovery::Both { unsaved_seq } => Opened::Conflict { unsaved_seq },
         };
+        if let (Some(id), Some(log)) = (&doc.path_id, &doc.log) {
+            // The file now holds the latest state, whichever way opening went.
+            index::note(&doc.private, id, &doc.path, &state_hash(log.text()));
+        }
         Ok((doc, opened))
     }
 
@@ -119,24 +163,16 @@ impl Doc {
         self.unsaved
     }
 
-    /// When each byte of the body last changed, from the whole history. Bytes without history
-    /// (the file as pile first found it, a damaged stretch) have no age.
-    pub fn ages(&self) -> Ages {
-        let unknown = || Ages::unknown(self.body().len());
-        let Some(log) = &self.log else {
-            return unknown();
-        };
-        let Some(mut ages) = log
-            .history()
-            .ok()
-            .and_then(|records| Ages::from_history(&records))
-            .filter(|ages| ages.len() == log.text().len())
-        else {
-            return unknown();
-        };
-        // The editor shows the body; a pile page's frontmatter comes before it.
-        ages.skip(self.page.text().len() - self.body().len());
-        ages
+    /// What reading the body's ages needs, to run off the UI thread: running the job reads the
+    /// whole history. Bytes without history (the file as pile first found it, a damaged
+    /// stretch) have no age.
+    pub fn ages_job(&self) -> AgesJob {
+        AgesJob {
+            dir: self.log.as_ref().map(|log| log.dir().to_path_buf()),
+            logged: self.log.as_ref().map_or(0, |log| log.text().len()),
+            frontmatter: self.page.text().len() - self.body().len(),
+            body: self.body().len(),
+        }
     }
 
     /// Whether the page exists on disk (a day page doesn't until its first keystroke).
@@ -147,8 +183,7 @@ impl Doc {
     }
 
     /// Records the editor's body into the log. The first non-empty body of a new day page creates
-    /// the page (id, created, updated) and writes the file at once, so its id is findable after a
-    /// crash.
+    /// the page (id, created) and writes the file at once, so its id is findable after a crash.
     pub fn update(&mut self, body: &str, src: Src, t0: &Zoned, now: &Zoned) -> io::Result<()> {
         if body == self.page.body() {
             return Ok(());
@@ -163,15 +198,15 @@ impl Doc {
                 self.log.insert(log)
             }
             None => {
-                let id = doc_id(&self.page, &self.path);
+                let id = path_id(&self.path);
                 let (log, _) = DocLog::open(&self.private, &id, &self.path, now)?;
+                self.path_id = Some(id);
                 self.log.insert(log)
             }
         };
         self.page.set_body(body);
         log.record(&self.page.text(), src, t0, now)?;
         self.unsaved = true;
-        self.body_changed = true;
         if log.last_save().is_none() {
             self.save(now)?;
         }
@@ -186,14 +221,13 @@ impl Doc {
         if !self.unsaved {
             return Ok(false);
         }
-        if self.body_changed && self.page.set_updated(now) {
-            log.record(&self.page.text(), Src::Meta, now, now)?;
-        }
         let saved = save::write_atomic(&self.path, self.page.text().as_bytes())?;
         log.saved(&self.path, saved, By::Pile, now)?;
         log.sync()?;
         self.unsaved = false;
-        self.body_changed = false;
+        if let (Some(id), Some((_, h))) = (&self.path_id, log.last_save()) {
+            index::note(&self.private, id, &self.path, h);
+        }
         Ok(true)
     }
 
@@ -219,27 +253,30 @@ fn is_pile_page(page: &Page) -> bool {
     page.id().is_some_and(|id| id.parse::<Ulid>().is_ok()) && page.field("created").is_some()
 }
 
-/// The page's own id, or a stable id derived from its path for files pile didn't create.
+/// The id a page carries in its frontmatter, if it's usable as a folder name.
+fn own_id(page: &Page) -> Option<&str> {
+    page.id().filter(|id| {
+        id.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    })
+}
+
+/// The id of a file known by its path.
+fn path_id(path: &Path) -> String {
+    let hash = blake3::hash(path.as_os_str().as_encoded_bytes()).to_hex();
+    format!("path-{}", &hash[..16])
+}
+
+/// The page's own id, or a stable id derived from its path for files pile didn't create. A file
+/// that moved while pile wasn't looking has its history moved to its new path's id when opened.
 pub fn doc_id(page: &Page, path: &Path) -> String {
-    match page.id() {
-        Some(id)
-            if id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') =>
-        {
-            id.to_owned()
-        }
-        _ => {
-            let hash = blake3::hash(path.as_os_str().as_encoded_bytes()).to_hex();
-            format!("path-{}", &hash[..16])
-        }
-    }
+    own_id(page).map_or_else(|| path_id(path), str::to_owned)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::log::{Target, state_at};
+    use crate::log::{Record, Target, has_history, history, state_at};
 
     fn at(s: &str) -> Zoned {
         s.parse().unwrap()
@@ -271,26 +308,61 @@ mod tests {
         doc.update("M", Src::Key, &now, &now).unwrap();
         let on_disk = std::fs::read_to_string(pile.day_page(day)).unwrap();
         let page = Page::parse(&on_disk);
-        assert_eq!(page.body(), "M");
-        assert_eq!(page.field("created"), Some("2026-10-08T09:14:03+05:30"));
-        assert!(page.id().is_some());
+        let id = page.id().unwrap();
+        assert!(id.parse::<Ulid>().is_ok());
+        assert_eq!(
+            on_disk,
+            format!("---\nid: {id}\ncreated: 2026-10-08T09:14:03+05:30\n---\n\nM"),
+            "only id and created; when it changed is in the log"
+        );
     }
 
     #[test]
-    fn save_moves_updated_only_when_the_body_changed() {
+    fn saving_never_rewrites_frontmatter() {
         let (_dir, pile, day) = setup();
         let t1 = at("2026-10-08T09:00[Asia/Kolkata]");
         let t2 = at("2026-10-08T10:00[Asia/Kolkata]");
+        let t3 = at("2026-10-08T11:00[Asia/Kolkata]");
+
+        // A new day page, edited and saved twice.
         let (mut doc, _) = Doc::open_day(&pile, day, &t1).unwrap();
         doc.update("one", Src::Key, &t1, &t1).unwrap();
+        let front = |text: &str| text[..text.len() - Page::parse(text).body().len()].to_owned();
+        let created = front(&std::fs::read_to_string(pile.day_page(day)).unwrap());
         doc.update("one two", Src::Key, &t2, &t2).unwrap();
         assert!(doc.save(&t2).unwrap());
-        let page = Page::parse(&std::fs::read_to_string(pile.day_page(day)).unwrap());
-        assert_eq!(page.field("updated"), Some("2026-10-08T10:00:00+05:30"));
-        assert!(
-            !doc.save(&at("2026-10-08T11:00[Asia/Kolkata]")).unwrap(),
-            "nothing new to save"
+        doc.update("one two three", Src::Key, &t3, &t3).unwrap();
+        assert!(doc.save(&t3).unwrap());
+        assert!(!doc.save(&t3).unwrap(), "nothing new to save");
+        assert_eq!(
+            std::fs::read_to_string(pile.day_page(day)).unwrap(),
+            format!("{created}one two three")
         );
+        doc.close(&t3).unwrap();
+
+        // A page an earlier pile wrote with an `updated` line keeps it byte for byte.
+        let old = "---\nid: 01J9ZK3Q6V8M2T4N7R1B5C0D9E\ncreated: 2026-10-07T09:00:00+05:30\nupdated: 2026-10-07T09:00:00+05:30\n---\n\n";
+        let yesterday = pile.day_page("2026-10-07".parse().unwrap());
+        std::fs::write(&yesterday, format!("{old}one\n")).unwrap();
+        let (mut doc, _) = Doc::open(yesterday.clone(), pile.private(), &t1).unwrap();
+        assert_eq!(doc.body(), "one\n");
+        doc.update("one\ntwo\n", Src::Key, &t2, &t2).unwrap();
+        assert!(doc.save(&t2).unwrap());
+        doc.update("one\ntwo\nthree\n", Src::Key, &t3, &t3).unwrap();
+        assert!(doc.save(&t3).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&yesterday).unwrap(),
+            format!("{old}one\ntwo\nthree\n")
+        );
+        let sources: Vec<Src> = history(&pile.private(), "01J9ZK3Q6V8M2T4N7R1B5C0D9E")
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r {
+                Record::Edit { src, .. } => Some(src),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sources, [Src::Key, Src::Key], "no meta edits on save");
     }
 
     #[test]
@@ -391,11 +463,169 @@ mod tests {
         let (mut doc, _) = Doc::open_day(&pile, day, &now).unwrap();
         doc.update("morning\n", Src::Key, &now, &now).unwrap();
         doc.close(&now).unwrap();
+        let before = Page::parse(&std::fs::read_to_string(pile.day_page(day)).unwrap());
         let (mut doc, _) = Doc::open(pile.day_page(day), pile.private(), &now).unwrap();
         assert_eq!(doc.body(), "morning\n");
         doc.update("morning\nnoon\n", Src::Key, &now, &now).unwrap();
         doc.save(&at("2026-10-08T12:00[Asia/Kolkata]")).unwrap();
         let page = Page::parse(&std::fs::read_to_string(pile.day_page(day)).unwrap());
-        assert_eq!(page.field("updated"), Some("2026-10-08T12:00:00+05:30"));
+        assert_eq!(page.body(), "morning\nnoon\n");
+        assert_eq!(
+            page.text().strip_suffix(page.body()),
+            before.text().strip_suffix(before.body()),
+            "the frontmatter is as it was"
+        );
+    }
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// A plain file: written, opened, edited once at `t`, closed.
+    fn edited(pile: &PileDir, path: &Path, t: &Zoned) {
+        write(path, "first\n");
+        let (mut doc, _) = Doc::open(path.to_owned(), pile.private(), t).unwrap();
+        doc.update("first\nsecond\n", Src::Key, t, t).unwrap();
+        doc.close(t).unwrap();
+    }
+
+    fn plain_id(path: &Path) -> String {
+        doc_id(&Page::whole(""), path)
+    }
+
+    fn edits(pile: &PileDir, path: &Path) -> usize {
+        history(&pile.private(), &plain_id(path))
+            .unwrap()
+            .iter()
+            .filter(|r| matches!(r, Record::Edit { .. }))
+            .count()
+    }
+
+    #[test]
+    fn history_follows_a_file_moved_while_pile_was_closed() {
+        let (dir, pile, _) = setup();
+        let t1 = at("2026-10-08T09:00[Asia/Kolkata]");
+        let t2 = at("2026-10-09T10:00[Asia/Kolkata]");
+        let old = dir.path().join("notes/plan.md");
+        edited(&pile, &old, &t1);
+
+        let new = dir.path().join("archive/plan 2026.md");
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        std::fs::rename(&old, &new).unwrap();
+        let (mut doc, opened) = Doc::open(new.clone(), pile.private(), &t2).unwrap();
+        assert_eq!((doc.body(), opened), ("first\nsecond\n", Opened::Normal));
+        let ages = doc.ages_job().run();
+        assert_eq!(ages.latest(0..5), None, "as pile first found it");
+        assert_eq!(ages.latest(6..12).map(|c| c.at), Some(t1.timestamp()));
+        doc.update("first\nsecond\nthird\n", Src::Key, &t2, &t2)
+            .unwrap();
+        doc.close(&t2).unwrap();
+
+        // One history, now under the new path's id, recording the move.
+        assert!(!has_history(&pile.private(), &plain_id(&old)));
+        assert_eq!(edits(&pile, &new), 2);
+        let moves = |records: &[Record]| -> Vec<(String, String)> {
+            records
+                .iter()
+                .filter_map(|r| match r {
+                    Record::Move { from, to, .. } => Some((from.clone(), to.clone())),
+                    _ => None,
+                })
+                .collect()
+        };
+        let lossy = |p: &Path| p.to_string_lossy().into_owned();
+        let records = history(&pile.private(), &plain_id(&new)).unwrap();
+        assert_eq!(moves(&records), [(lossy(&old), lossy(&new))]);
+
+        // The new path finds it directly from now on, and it can move again.
+        let (doc, opened) = Doc::open(new.clone(), pile.private(), &t2).unwrap();
+        assert_eq!(
+            (doc.body(), opened),
+            ("first\nsecond\nthird\n", Opened::Normal)
+        );
+        drop(doc);
+        assert_eq!(
+            moves(&history(&pile.private(), &plain_id(&new)).unwrap()).len(),
+            1
+        );
+        let again = dir.path().join("plan.md");
+        std::fs::rename(&new, &again).unwrap();
+        let (doc, _) = Doc::open(again.clone(), pile.private(), &t2).unwrap();
+        assert_eq!(doc.body(), "first\nsecond\nthird\n");
+        assert_eq!(edits(&pile, &again), 2);
+    }
+
+    #[test]
+    fn a_case_only_rename_keeps_history() {
+        let (dir, pile, _) = setup();
+        let t1 = at("2026-10-08T09:00[Asia/Kolkata]");
+        let old = dir.path().join("plan.md");
+        edited(&pile, &old, &t1);
+        let new = dir.path().join("Plan.md");
+        std::fs::rename(&old, &new).unwrap();
+        let (doc, _) = Doc::open(new.clone(), pile.private(), &t1).unwrap();
+        assert_eq!(doc.body(), "first\nsecond\n");
+        assert_eq!(edits(&pile, &new), 1);
+    }
+
+    #[test]
+    fn a_copy_or_an_ambiguous_move_starts_fresh() {
+        let (dir, pile, _) = setup();
+        let t1 = at("2026-10-08T09:00[Asia/Kolkata]");
+        let original = dir.path().join("plan.md");
+        edited(&pile, &original, &t1);
+        let copy = dir.path().join("plan copy.md");
+        std::fs::copy(&original, &copy).unwrap();
+        let (doc, opened) = Doc::open(copy.clone(), pile.private(), &t1).unwrap();
+        assert_eq!((doc.body(), opened), ("first\nsecond\n", Opened::Normal));
+        assert_eq!(edits(&pile, &copy), 0, "the copy starts fresh");
+        let (doc, _) = Doc::open(original.clone(), pile.private(), &t1).unwrap();
+        assert_eq!(doc.body(), "first\nsecond\n");
+        assert_eq!(edits(&pile, &original), 1, "the original keeps its history");
+
+        // Two files that were left holding the same text, both moved: which is which is unknown.
+        let (a, b) = (dir.path().join("a.md"), dir.path().join("b.md"));
+        edited(&pile, &a, &t1);
+        edited(&pile, &b, &t1);
+        let (a2, b2) = (dir.path().join("x/a.md"), dir.path().join("x/b.md"));
+        std::fs::create_dir_all(a2.parent().unwrap()).unwrap();
+        std::fs::rename(&a, &a2).unwrap();
+        std::fs::rename(&b, &b2).unwrap();
+        let (doc, _) = Doc::open(a2.clone(), pile.private(), &t1).unwrap();
+        assert_eq!(doc.body(), "first\nsecond\n");
+        assert_eq!(edits(&pile, &a2), 0);
+        assert_eq!(edits(&pile, &a), 1, "nothing lost");
+    }
+
+    #[test]
+    fn without_a_usable_index_a_moved_file_opens_fresh() {
+        for damage in [None, Some("{\"path-0\": [not json")] {
+            let (dir, pile, _) = setup();
+            let t1 = at("2026-10-08T09:00[Asia/Kolkata]");
+            let old = dir.path().join("plan.md");
+            edited(&pile, &old, &t1);
+            let index = pile.private().join("docs.json");
+            match damage {
+                None => std::fs::remove_file(&index).unwrap(),
+                Some(bytes) => std::fs::write(&index, bytes).unwrap(),
+            }
+            let new = dir.path().join("moved.md");
+            std::fs::rename(&old, &new).unwrap();
+            let (mut doc, opened) = Doc::open(new.clone(), pile.private(), &t1).unwrap();
+            assert_eq!((doc.body(), opened), ("first\nsecond\n", Opened::Normal));
+            assert_eq!(edits(&pile, &new), 0, "fresh history");
+            assert_eq!(edits(&pile, &old), 1, "the old history is still there");
+
+            // Saving rewrites the index, so the next move is followed again.
+            doc.update("first\nsecond\nthird\n", Src::Key, &t1, &t1)
+                .unwrap();
+            doc.close(&t1).unwrap();
+            let again = dir.path().join("again.md");
+            std::fs::rename(&new, &again).unwrap();
+            let (doc, _) = Doc::open(again.clone(), pile.private(), &t1).unwrap();
+            assert_eq!(doc.body(), "first\nsecond\nthird\n");
+            assert_eq!(edits(&pile, &again), 1);
+        }
     }
 }

@@ -4,6 +4,7 @@
 pub mod ages;
 pub mod doc;
 pub mod files;
+mod index;
 pub mod log;
 pub mod page;
 pub mod perf;

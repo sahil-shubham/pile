@@ -91,6 +91,13 @@ pub enum Record {
         t: String,
         h: String,
     },
+    /// The file moved from `from` to `to` (found at the new path holding state `s`).
+    Move {
+        s: u64,
+        t: String,
+        from: String,
+        to: String,
+    },
 }
 
 impl Record {
@@ -100,7 +107,8 @@ impl Record {
             | Record::Edit { s, .. }
             | Record::Save { s, .. }
             | Record::Open { s, .. }
-            | Record::Close { s, .. } => *s,
+            | Record::Close { s, .. }
+            | Record::Move { s, .. } => *s,
         }
     }
 
@@ -110,7 +118,8 @@ impl Record {
             | Record::Edit { t, .. }
             | Record::Save { t, .. }
             | Record::Open { t, .. }
-            | Record::Close { t, .. } => t,
+            | Record::Close { t, .. }
+            | Record::Move { t, .. } => t,
         }
     }
 
@@ -355,7 +364,9 @@ fn replay_pass(
                 }
                 ok
             }
-            Record::Open { s, .. } | Record::Close { s, .. } => *s <= state.seq,
+            Record::Open { s, .. } | Record::Close { s, .. } | Record::Move { s, .. } => {
+                *s <= state.seq
+            }
         };
         if !ok {
             return Some((i > 0).then_some((state, i)));
@@ -561,6 +572,11 @@ impl DocLog {
         read_history(&self.dir)
     }
 
+    /// The folder holding this document's history.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     fn write(&mut self, record: &Record) -> io::Result<()> {
         let line = encode(record);
         self.file
@@ -682,6 +698,18 @@ impl DocLog {
         self.write(&record)
     }
 
+    /// Records that the file is now at `to`; pile last knew it at `from`.
+    pub fn moved(&mut self, from: &Path, to: &Path, now: &Zoned) -> io::Result<()> {
+        self.roll(now, SnapWhy::Segment)?;
+        let record = Record::Move {
+            s: self.state.seq,
+            t: stamp(now),
+            from: from.to_string_lossy().into_owned(),
+            to: to.to_string_lossy().into_owned(),
+        };
+        self.write(&record)
+    }
+
     /// Forces everything written so far to stable storage (`F_FULLFSYNC`).
     pub fn sync(&self) -> io::Result<()> {
         match &self.file {
@@ -704,12 +732,66 @@ pub fn history(private: &Path, doc_id: &str) -> io::Result<Vec<Record>> {
     read_history(&DocLog::paths(private, doc_id).0)
 }
 
-fn read_history(dir: &Path) -> io::Result<Vec<Record>> {
+pub(crate) fn read_history(dir: &Path) -> io::Result<Vec<Record>> {
     let mut out = Vec::new();
     for path in segments(dir)? {
         out.extend(scan(&fs::read(path)?).records);
     }
     Ok(out)
+}
+
+/// Whether a document has a history folder (even one holding only set-aside segments).
+pub fn has_history(private: &Path, doc_id: &str) -> bool {
+    DocLog::paths(private, doc_id)
+        .0
+        .try_exists()
+        .unwrap_or(true)
+}
+
+/// Where pile last recorded a document's file and what it held.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LastSeen {
+    /// The state hash of the latest `save`.
+    pub h: String,
+    /// The path named by the latest `save` or `move`.
+    pub path: PathBuf,
+}
+
+/// Reads segments newest first until the latest `save`. `None` if nothing was ever saved.
+pub fn last_seen(private: &Path, doc_id: &str) -> io::Result<Option<LastSeen>> {
+    let mut moved_to = None;
+    for segment in segments(&DocLog::paths(private, doc_id).0)?
+        .into_iter()
+        .rev()
+    {
+        for record in scan(&fs::read(&segment)?).records.into_iter().rev() {
+            match record {
+                Record::Move { to, .. } => {
+                    moved_to.get_or_insert(to);
+                }
+                Record::Save { h, path, .. } => {
+                    let path = PathBuf::from(moved_to.unwrap_or(path));
+                    return Ok(Some(LastSeen { h, path }));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Moves a document's whole history to another id. Fails if `to` already has history.
+pub fn rename_history(private: &Path, from: &str, to: &str) -> io::Result<()> {
+    let (from, _) = DocLog::paths(private, from);
+    let (to, _) = DocLog::paths(private, to);
+    if to.try_exists()? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} exists", to.display()),
+        ));
+    }
+    fs::rename(&from, &to)?;
+    File::open(private.join("log"))?.sync_all()
 }
 
 /// The document as it was at `target`: (sequence number, text). `None` if the target is before

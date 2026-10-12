@@ -15,12 +15,13 @@ pub struct Page {
 }
 
 impl Page {
-    /// A fresh pile page with `id`, `created` and `updated`.
+    /// A fresh pile page with `id` and `created`. When it changed later is in the edit log, so
+    /// saving never has to rewrite the frontmatter.
     pub fn new(id: Ulid, now: &Zoned) -> Self {
-        let at = stamp_seconds(now);
         Self {
             front: Some(format!(
-                "---\nid: {id}\ncreated: {at}\nupdated: {at}\n---\n\n"
+                "---\nid: {id}\ncreated: {}\n---\n\n",
+                stamp_seconds(now)
             )),
             body: String::new(),
         }
@@ -91,30 +92,6 @@ impl Page {
     pub fn id(&self) -> Option<&str> {
         self.field("id").filter(|id| !id.is_empty())
     }
-
-    /// Rewrites the `updated:` value. Pages without that line are left alone: pile never adds
-    /// metadata to a file it didn't create.
-    pub fn set_updated(&mut self, now: &Zoned) -> bool {
-        let Some(front) = self.front.as_mut() else {
-            return false;
-        };
-        let mut offset = 0;
-        for line in front.split_inclusive('\n') {
-            if let Some(rest) = line.strip_prefix("updated:") {
-                let value_start =
-                    offset + "updated:".len() + (rest.len() - rest.trim_start().len());
-                let value_end = offset + line.trim_end_matches(['\n', '\r']).len();
-                let next = stamp_seconds(now);
-                if front[value_start..value_end] == next {
-                    return false;
-                }
-                front.replace_range(value_start..value_end, &next);
-                return true;
-            }
-            offset += line.len();
-        }
-        false
-    }
 }
 
 /// Length of a leading frontmatter block: `---\n`, lines, a closing `---` line, and one optional
@@ -164,32 +141,15 @@ mod tests {
         let id = Ulid::nil();
         let mut page = Page::new(id, &now);
         page.set_body("Morning.\n");
+        assert_eq!(
+            page.text(),
+            format!("---\nid: {id}\ncreated: 2026-10-08T09:14:03+05:30\n---\n\nMorning.\n")
+        );
         let parsed = Page::parse(&page.text());
         assert_eq!(parsed, page);
         assert_eq!(parsed.body(), "Morning.\n");
         assert_eq!(parsed.id(), Some(id.to_string().as_str()));
         assert_eq!(parsed.field("created"), Some("2026-10-08T09:14:03+05:30"));
-    }
-
-    #[test]
-    fn set_updated_changes_only_the_value() {
-        let mut page = Page::parse(
-            "---\nid: x\ncreated: 1\nupdated: 2026-10-08T09:14:03+05:30\ntags: [a]\n---\n\nbody",
-        );
-        assert!(page.set_updated(&at("2026-10-08T14:32:51[Asia/Kolkata]")));
-        assert_eq!(
-            page.text(),
-            "---\nid: x\ncreated: 1\nupdated: 2026-10-08T14:32:51+05:30\ntags: [a]\n---\n\nbody"
-        );
-        assert!(!page.set_updated(&at("2026-10-08T14:32:51[Asia/Kolkata]")));
-    }
-
-    #[test]
-    fn set_updated_never_adds_metadata() {
-        let mut page = Page::parse("---\ntitle: theirs\n---\nbody");
-        assert!(!page.set_updated(&at("2026-10-08T14:32:51[Asia/Kolkata]")));
-        let mut plain = Page::parse("just text");
-        assert!(!plain.set_updated(&at("2026-10-08T14:32:51[Asia/Kolkata]")));
-        assert_eq!(plain.text(), "just text");
+        assert_eq!(parsed.field("updated"), None);
     }
 }

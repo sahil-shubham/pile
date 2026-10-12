@@ -98,7 +98,10 @@ impl Ages {
                         ages.replace(*from..*to, insert.len(), change);
                     }
                 }
-                Record::Save { .. } | Record::Open { .. } | Record::Close { .. } => {}
+                Record::Save { .. }
+                | Record::Open { .. }
+                | Record::Close { .. }
+                | Record::Move { .. } => {}
             }
         }
         ages

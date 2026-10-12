@@ -109,5 +109,6 @@ fn line(record: &Record) -> String {
         Record::Save { s, t, by, .. } => format!("{t}  s={s:<6} saved  by {by:?}"),
         Record::Open { s, t, .. } => format!("{t}  s={s:<6} opened"),
         Record::Close { s, t, .. } => format!("{t}  s={s:<6} closed"),
+        Record::Move { s, t, from, .. } => format!("{t}  s={s:<6} moved  from {from}"),
     }
 }

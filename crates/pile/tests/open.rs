@@ -327,10 +327,10 @@ fn the_sidebar_and_day_keys_move_through_the_pile(cx: &mut TestAppContext) {
     app.wait(1_000);
     let saved = Page::parse(&disk.read(&disk.pile.day_page(earlier)));
     assert_eq!(saved.body(), "Earlier day.\n More.");
-    assert_ne!(
-        saved.field("updated").unwrap(),
-        format!("{earlier}T09:00:00+05:30"),
-        "a pile page is stamped"
+    assert_eq!(
+        saved.field("updated"),
+        Some(format!("{earlier}T09:00:00+05:30").as_str()),
+        "saving leaves the frontmatter alone"
     );
     app.keys(&main, "alt-cmd-]");
     assert_eq!(app.shown(&main), Some(today()));
