@@ -16,14 +16,18 @@ impl PileDir {
         Self { root: root.into() }
     }
 
-    /// `$PILE_DIR` if set, else `~/Pile`.
+    /// `$PILE_DIR` if set, else `~/Pile`, as the file system resolves it (the pile may be behind
+    /// a symlink), so paths inside it compare the same however it was reached.
     pub fn from_env() -> io::Result<Self> {
-        if let Some(dir) = std::env::var_os("PILE_DIR") {
-            return Ok(Self::new(dir));
-        }
-        let home = std::env::var_os("HOME")
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
-        Ok(Self::new(Path::new(&home).join("Pile")))
+        let root = match std::env::var_os("PILE_DIR") {
+            Some(dir) => PathBuf::from(dir),
+            None => {
+                let home = std::env::var_os("HOME")
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
+                Path::new(&home).join("Pile")
+            }
+        };
+        Ok(Self::new(root.canonicalize().unwrap_or(root)))
     }
 
     pub fn root(&self) -> &Path {

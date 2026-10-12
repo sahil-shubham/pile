@@ -251,16 +251,30 @@ mod tests {
         log.record("first line\nsecond line\n", Src::Key, &wed, &wed)
             .unwrap();
         let wed_later = at("2026-10-07T18:30:00[Asia/Kolkata]");
-        log.record("first LINE\nsecond line\n", Src::Agent, &wed_later, &wed_later)
-            .unwrap();
+        log.record(
+            "first LINE\nsecond line\n",
+            Src::Agent,
+            &wed_later,
+            &wed_later,
+        )
+        .unwrap();
         drop(log);
 
         let ages = Ages::from_history(&history(&private, "doc").unwrap()).unwrap();
         assert_eq!(ages.len(), "first LINE\nsecond line\n".len());
-        assert_eq!(ages.latest(0..10), change("2026-10-07T18:30:00[Asia/Kolkata]", Src::Agent));
-        assert_eq!(ages.latest(11..22), change("2026-10-07T18:00:00[Asia/Kolkata]", Src::Key));
+        assert_eq!(
+            ages.latest(0..10),
+            change("2026-10-07T18:30:00[Asia/Kolkata]", Src::Agent)
+        );
+        assert_eq!(
+            ages.latest(11..22),
+            change("2026-10-07T18:00:00[Asia/Kolkata]", Src::Key)
+        );
         // "first" alone was typed on Monday and never touched again.
-        assert_eq!(ages.latest(0..5), change("2026-10-05T09:00:00[Asia/Kolkata]", Src::Key));
+        assert_eq!(
+            ages.latest(0..5),
+            change("2026-10-05T09:00:00[Asia/Kolkata]", Src::Key)
+        );
     }
 
     #[test]
@@ -275,7 +289,10 @@ mod tests {
 
         let ages = Ages::from_history(&history(&private, "doc").unwrap()).unwrap();
         assert_eq!(ages.latest(0..6), None);
-        assert_eq!(ages.latest(7..11), change("2026-10-05T09:00:00[Asia/Kolkata]", Src::Key));
+        assert_eq!(
+            ages.latest(7..11),
+            change("2026-10-05T09:00:00[Asia/Kolkata]", Src::Key)
+        );
     }
 
     #[test]
@@ -297,7 +314,14 @@ mod tests {
         let mut ages = Ages::unknown(0);
         for i in 0..100 {
             let t = jiff::Timestamp::from_second(1_000_000 + i / 10).unwrap();
-            ages.replace(i as usize..i as usize, 1, Some(Change { at: t, src: Src::Key }));
+            ages.replace(
+                i as usize..i as usize,
+                1,
+                Some(Change {
+                    at: t,
+                    src: Src::Key,
+                }),
+            );
         }
         assert_eq!(ages.runs.len(), 1);
         assert_eq!(ages.len(), 100);
@@ -308,7 +332,9 @@ mod tests {
     fn runs_agree_with_a_change_per_byte() {
         let mut seed: u64 = 0x5eed;
         let mut next = |n: usize| {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (seed >> 33) as usize % n.max(1)
         };
         let mut ages = Ages::unknown(40);
@@ -333,12 +359,12 @@ mod tests {
             assert_eq!(ages.len(), model.len(), "step {step}");
             let a = next(model.len() + 1);
             let b = a + next(model.len() - a + 1);
-            let range = if a == b { a..(a + 1).min(model.len()) } else { a..b };
-            let expected = model[range]
-                .iter()
-                .flatten()
-                .max_by_key(|c| c.at)
-                .copied();
+            let range = if a == b {
+                a..(a + 1).min(model.len())
+            } else {
+                a..b
+            };
+            let expected = model[range].iter().flatten().max_by_key(|c| c.at).copied();
             assert_eq!(ages.latest(a..b), expected, "step {step}, {a}..{b}");
         }
     }

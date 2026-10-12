@@ -77,13 +77,20 @@ pub struct Typography {
 /// `~/Library/Fonts`), then Menlo, which every Mac has. Installed fonts only; pile bundles none.
 pub const FAMILIES: [&str; 2] = ["Iosevka", "Menlo"];
 
-/// Characters per line in the writing column (xydark's measure: 100ch less 10ch padding a side).
-pub const MEASURE: f32 = 80.;
+/// The writing column by window width: (from this window width, column). Typora's steps, read off
+/// its Night theme on screen: 854 px, 964 from 1400 px windows, 1140 from 1800 (`#write`
+/// max-width 914 / 1024 / 1200 less 30 px padding a side). In Iosevka at 16 px that's 106, 120
+/// and 142 characters.
+pub const COLUMNS: [(Pixels, Pixels); 3] = [
+    (px(0.), px(854.)),
+    (px(1400.), px(964.)),
+    (px(1800.), px(1140.)),
+];
 
 #[derive(Clone, Copy, Debug)]
 pub struct Space {
-    /// The writing column's width: `MEASURE` characters of the page's font.
-    pub column: Pixels,
+    /// The width of one character of the page's font.
+    pub cell: Pixels,
     /// The narrowest the page gets before the sidebar folds away and the Ask panel takes the
     /// window.
     pub min_page: Pixels,
@@ -102,7 +109,6 @@ pub struct Space {
     /// Width of the sidebar.
     pub sidebar: Pixels,
 }
-
 
 /// The caret: steady (no blinking) and thin. Vim's Normal-mode block is sized from the text it
 /// covers (`pad::paint_block_caret`).
@@ -128,7 +134,7 @@ fn hex(value: u32) -> Hsla {
 }
 
 impl Style {
-    pub fn for_appearance(appearance: Appearance, family: SharedString, column: Pixels) -> Self {
+    pub fn for_appearance(appearance: Appearance, family: SharedString, cell: Pixels) -> Self {
         let palette = match appearance {
             Appearance::Light => Palette {
                 paper: hex(0xFBFAF7),
@@ -159,7 +165,7 @@ impl Style {
                 small_size: px(12.),
             },
             space: Space {
-                column,
+                cell,
                 min_page: px(360.),
                 top: px(28.),
                 side: px(32.),
@@ -293,20 +299,38 @@ pub fn set(appearance: Appearance, cx: &mut App) -> bool {
     if current.is_some_and(|s| s.appearance == appearance) {
         return false;
     }
-    let (family, column) = match current {
-        Some(s) => (s.type_.body_family.clone(), s.space.column),
+    let (family, cell) = match current {
+        Some(s) => (s.type_.body_family.clone(), s.space.cell),
         None => measure(cx),
     };
-    let style = Style::for_appearance(appearance, family, column);
+    let style = Style::for_appearance(appearance, family, cell);
     style.project(cx);
     cx.set_global(style);
     true
 }
 
+impl Space {
+    /// The writing column for a window `width` wide (`COLUMNS`), in whole characters, before it's
+    /// fitted to the page.
+    pub fn column(&self, width: Pixels) -> Pixels {
+        let column = COLUMNS
+            .iter()
+            .rev()
+            .find(|(from, _)| width >= *from)
+            .map_or(COLUMNS[0].1, |(_, column)| *column);
+        self.cells(column)
+    }
+
+    /// `width` rounded down to whole characters.
+    pub fn cells(&self, width: Pixels) -> Pixels {
+        self.cell * (width / self.cell).floor()
+    }
+}
+
 /// The page's size in points (xydark's).
 const BODY_SIZE: Pixels = px(16.);
 
-/// The first installed family of `FAMILIES`, and `MEASURE` characters of it.
+/// The first installed family of `FAMILIES`, and the width of one of its characters.
 fn measure(cx: &App) -> (SharedString, Pixels) {
     let text = cx.text_system();
     for family in FAMILIES {
@@ -314,11 +338,11 @@ fn measure(cx: &App) -> (SharedString, Pixels) {
         let id = text.resolve_font(&gpui_kit::font(family));
         let found = text.get_font_for_id(id).is_some_and(|f| f.family == family);
         if found && let Ok(advance) = text.ch_advance(id, BODY_SIZE) {
-            return (family.into(), advance * MEASURE);
+            return (family.into(), advance);
         }
     }
     // No font found at all (not on a Mac): the system's, at Iosevka's half-em advance.
-    (".SystemUIFont".into(), BODY_SIZE * 0.5 * MEASURE)
+    (".SystemUIFont".into(), BODY_SIZE * 0.5)
 }
 
 /// Follows the window's appearance (light/dark) as the system changes it.

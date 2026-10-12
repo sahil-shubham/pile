@@ -24,17 +24,17 @@ use gpui_kit::base::input::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, FontStyle, FontWeight, IntoElement,
-    MouseButton, Pixels, Render, SharedString, Subscription, TextAlign, TextRun, Window,
-    WindowBounds, canvas, div, font, point, px, relative,
+    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, FontStyle, FontWeight,
+    IntoElement, MouseButton, Pixels, Render, SharedString, Subscription, TextAlign, TextRun,
+    Window, WindowBounds, canvas, div, font, point, px, relative,
 };
-use jiff::{Timestamp, Zoned};
 use jiff::civil::Date;
+use jiff::{Timestamp, Zoned};
 use pile_core::ages::{Ages, Change};
+use pile_core::doc::AgesJob;
 use pile_core::pile::day_of;
 use pile_core::time::now;
 use pile_core::writer::{Event, Writer};
-use pile_core::doc::AgesJob;
 use pile_core::{Doc, Opened, PileDir, Src};
 use std::sync::mpsc;
 
@@ -666,9 +666,10 @@ impl Pad {
         }
     }
 
-    /// Where the writing column sits in a window `width` wide: `MEASURE` characters
-    /// (`Space::column`), narrowed to what the page leaves beside the sidebar and the Ask panel.
-    /// The margin balances the editor's insets so the text itself stays centred.
+    /// Where the writing column sits in a window `width` wide: wider in wider windows
+    /// (`Space::column`), narrowed to what the page leaves beside the sidebar and the Ask panel,
+    /// always a whole number of characters. The margin balances the editor's insets so the text
+    /// itself stays centred.
     pub fn column(&self, width: Pixels, cx: &App) -> Column {
         let space = Style::get(cx).space;
         let layout = self.layout(width, cx);
@@ -681,7 +682,9 @@ impl Pad {
         }
         // What the editor box holds besides the text.
         let around = EDITOR_INSET_LEFT + EDITOR_INSET_RIGHT;
-        let text = space.column.min(page - around).max(px(0.));
+        let text = space
+            .cells(space.column(width).min(page - around))
+            .max(px(0.));
         let balance = EDITOR_INSET_RIGHT - EDITOR_INSET_LEFT;
         let margin = balance.min(page - text - around).max(px(0.));
         Column {
@@ -1149,10 +1152,7 @@ impl Pad {
     fn indicator(&self, style: &Style) -> Option<impl IntoElement> {
         let (text, color) = match &self.save_state {
             SaveState::Failed(reason) => (reason.clone(), style.palette.danger),
-            _ => (
-                self.vim.as_ref()?.status()?.into(),
-                style.palette.muted,
-            ),
+            _ => (self.vim.as_ref()?.status()?.into(), style.palette.muted),
         };
         Some(div().id("save-state").text_color(color).child(text))
     }
@@ -1253,7 +1253,12 @@ impl Pad {
 
     /// Carries out what Vim asked for, through the editor, so edits are logged and undoable
     /// like typing.
-    fn apply_vim(&mut self, effects: Vec<vim::Effect>, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply_vim(
+        &mut self,
+        effects: Vec<vim::Effect>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         for effect in effects {
             match effect {
                 vim::Effect::Edit { range, text } => {
@@ -1556,7 +1561,8 @@ fn paint_block_caret(editor: Entity<EditorState>, style: &Style) -> impl IntoEle
                 .then(|| text.chars_at(at).next())
                 .flatten()
                 .filter(|c| *c != '\n');
-            let (Some(start), Some(shown)) = (editor.range_to_bounds(&(at..at)), editor.text_bounds())
+            let (Some(start), Some(shown)) =
+                (editor.range_to_bounds(&(at..at)), editor.text_bounds())
             else {
                 return;
             };
@@ -1588,7 +1594,9 @@ fn paint_block_caret(editor: Entity<EditorState>, style: &Style) -> impl IntoEle
                 underline: None,
                 strikethrough: None,
             };
-            let glyph = window.text_system().shape_line(shown_text, size, &[run], None);
+            let glyph = window
+                .text_system()
+                .shape_line(shown_text, size, &[run], None);
             // The character's width as the page laid it out (bold is wider), unless it sits at a
             // wrap point, where the next position is on the next row.
             let width = under
@@ -1603,7 +1611,14 @@ fn paint_block_caret(editor: Entity<EditorState>, style: &Style) -> impl IntoEle
             );
             window.paint_quad(gpui_kit::fill(bounds, block));
             if under.is_some() {
-                let _ = glyph.paint(start.origin, start.size.height, TextAlign::Left, None, window, cx);
+                let _ = glyph.paint(
+                    start.origin,
+                    start.size.height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
             }
         },
     )
@@ -1636,7 +1651,8 @@ fn paint_line_age(
         |_, _, _| (),
         move |page, _, window, cx| {
             let editor = editor.read(cx);
-            let (Some(at), Some(shown)) = (editor.range_to_bounds(&(end..end)), editor.text_bounds())
+            let (Some(at), Some(shown)) =
+                (editor.range_to_bounds(&(end..end)), editor.text_bounds())
             else {
                 return;
             };

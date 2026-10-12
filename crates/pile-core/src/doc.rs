@@ -113,7 +113,7 @@ impl Doc {
         };
         let parsed = Page::parse(&text);
         doc.managed = is_pile_page(&parsed);
-        let id = doc_id(&parsed, &doc.path);
+        let id = doc_id(&parsed, &doc.path, &doc.private);
         let by_path = own_id(&parsed).is_none();
         let moved_from = by_path
             .then(|| index::adopt(&doc.private, &id, &doc.path, &text))
@@ -198,7 +198,7 @@ impl Doc {
                 self.log.insert(log)
             }
             None => {
-                let id = path_id(&self.path);
+                let id = path_id(&self.path, &self.private);
                 let (log, _) = DocLog::open(&self.private, &id, &self.path, now)?;
                 self.path_id = Some(id);
                 self.log.insert(log)
@@ -261,16 +261,26 @@ fn own_id(page: &Page) -> Option<&str> {
     })
 }
 
-/// The id of a file known by its path.
-fn path_id(path: &Path) -> String {
-    let hash = blake3::hash(path.as_os_str().as_encoded_bytes()).to_hex();
+/// The id of a file known by its path: inside the pile, its path relative to the pile folder, so
+/// moving the whole pile (or reaching it through a symlink) keeps every history; elsewhere, its
+/// absolute path.
+fn path_id(path: &Path, private: &Path) -> String {
+    let inside = private
+        .parent()
+        .and_then(|root| path.strip_prefix(root).ok());
+    let key = match inside {
+        Some(rel) => [b"pile:".as_slice(), rel.as_os_str().as_encoded_bytes()].concat(),
+        None => path.as_os_str().as_encoded_bytes().to_vec(),
+    };
+    let hash = blake3::hash(&key).to_hex();
     format!("path-{}", &hash[..16])
 }
 
-/// The page's own id, or a stable id derived from its path for files pile didn't create. A file
-/// that moved while pile wasn't looking has its history moved to its new path's id when opened.
-pub fn doc_id(page: &Page, path: &Path) -> String {
-    own_id(page).map_or_else(|| path_id(path), str::to_owned)
+/// The page's own id, or a stable id derived from its path for files pile didn't create
+/// (`path_id`; `private` is the pile's `.pile` folder). A file that moved while pile wasn't
+/// looking has its history moved to its new path's id when opened.
+pub fn doc_id(page: &Page, path: &Path, private: &Path) -> String {
+    own_id(page).map_or_else(|| path_id(path, private), str::to_owned)
 }
 
 #[cfg(test)]
@@ -490,12 +500,12 @@ mod tests {
         doc.close(t).unwrap();
     }
 
-    fn plain_id(path: &Path) -> String {
-        doc_id(&Page::whole(""), path)
+    fn plain_id(pile: &PileDir, path: &Path) -> String {
+        doc_id(&Page::whole(""), path, &pile.private())
     }
 
     fn edits(pile: &PileDir, path: &Path) -> usize {
-        history(&pile.private(), &plain_id(path))
+        history(&pile.private(), &plain_id(pile, path))
             .unwrap()
             .iter()
             .filter(|r| matches!(r, Record::Edit { .. }))
@@ -523,7 +533,7 @@ mod tests {
         doc.close(&t2).unwrap();
 
         // One history, now under the new path's id, recording the move.
-        assert!(!has_history(&pile.private(), &plain_id(&old)));
+        assert!(!has_history(&pile.private(), &plain_id(&pile, &old)));
         assert_eq!(edits(&pile, &new), 2);
         let moves = |records: &[Record]| -> Vec<(String, String)> {
             records
@@ -535,7 +545,7 @@ mod tests {
                 .collect()
         };
         let lossy = |p: &Path| p.to_string_lossy().into_owned();
-        let records = history(&pile.private(), &plain_id(&new)).unwrap();
+        let records = history(&pile.private(), &plain_id(&pile, &new)).unwrap();
         assert_eq!(moves(&records), [(lossy(&old), lossy(&new))]);
 
         // The new path finds it directly from now on, and it can move again.
@@ -546,7 +556,7 @@ mod tests {
         );
         drop(doc);
         assert_eq!(
-            moves(&history(&pile.private(), &plain_id(&new)).unwrap()).len(),
+            moves(&history(&pile.private(), &plain_id(&pile, &new)).unwrap()).len(),
             1
         );
         let again = dir.path().join("plan.md");

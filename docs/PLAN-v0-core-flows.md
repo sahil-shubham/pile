@@ -171,11 +171,12 @@ hidden.)*
 bundles none): **Iosevka**, from Sahil's xydark Typora theme (installed in `~/Library/Fonts`), else **Menlo**,
 which every Mac has (`style::FAMILIES`). 16 px, 1.65 line height. Headings, bold and italic stay in the same family,
 so every character on the page is one cell wide: Vim's block caret is the same width everywhere, and soft wrap
-(which measures in the regular weight) is right for bold too. The column is xydark's measure, **80 characters**
-(its 100ch `#write` less 10ch padding a side), measured from the font at launch: 640 px in Iosevka. Centred; no
-line numbers and no fold gutter (gpui-base reserves 18 px for fold icons unless folding is off). Beside the
-sidebar or the Ask panel, or in a narrow window, the column narrows to the page (32 px each side)
-(`Pad::column`).
+(which measures in the regular weight) is right for bold too. The column uses the space there is, in Typora's
+steps: **854 px** of text, **964** in windows from 1400 px, **1140** from 1800 (its Night theme's `#write`
+max-width less padding, measured on screen), rounded down to whole characters: 106, 120 and 142 in Iosevka.
+Centred; no line numbers and no fold gutter (gpui-base reserves 18 px for fold icons unless folding is off).
+Beside the sidebar or the Ask panel, or in a narrow window, the column narrows to the page (32 px each side),
+still in whole characters (`Pad::column`).
 
 **Narrow windows** *(built)*: the page keeps at least 360 px. The sidebar folds away first (and returns when the
 window widens; focus moves to the page if it was in the sidebar), then the Ask panel takes the whole window.

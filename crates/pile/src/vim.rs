@@ -69,7 +69,10 @@ pub enum Mode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
     /// Replace `range` with `text` as one undoable edit; the caret ends after the new text.
-    Edit { range: Range<usize>, text: String },
+    Edit {
+        range: Range<usize>,
+        text: String,
+    },
     /// Put the caret at this offset.
     Cursor(usize),
     /// Select this range.
@@ -588,7 +591,11 @@ impl Vim {
                 }
                 (i, Kind::Exclusive)
             }
-            Motion::Down | Motion::Up | Motion::HalfDown | Motion::HalfUp | Motion::RowDown
+            Motion::Down
+            | Motion::Up
+            | Motion::HalfDown
+            | Motion::HalfUp
+            | Motion::RowDown
             | Motion::RowUp => {
                 let step = match motion {
                     Motion::HalfDown | Motion::HalfUp => (cx.page_lines / 2).max(1),
@@ -700,7 +707,11 @@ impl Vim {
                 let mut at = find_in_line(t, from, c, forward, till, n)?;
                 // `;` after `t` steps past the character it stopped before.
                 if till && at == from {
-                    let step = if forward { next(t, from) } else { prev(t, from) };
+                    let step = if forward {
+                        next(t, from)
+                    } else {
+                        prev(t, from)
+                    };
                     at = find_in_line(t, step, c, forward, till, n)?;
                 }
                 let kind = if forward {
@@ -830,7 +841,10 @@ impl Vim {
                 self.register = Some((lines.clone(), true));
                 self.finish(false);
                 let at = if from < start { start } else { from };
-                vec![Effect::Clipboard(lines), Effect::Cursor(clamp_normal(t, at))]
+                vec![
+                    Effect::Clipboard(lines),
+                    Effect::Cursor(clamp_normal(t, at)),
+                ]
             }
             Op::Delete => {
                 self.register = Some((lines.clone(), true));
@@ -984,7 +998,11 @@ impl Vim {
                 let op = if c == 's' { Op::Change } else { Op::Delete };
                 self.count = Some(n);
                 self.op = Some(op);
-                let motion = if c == 'X' { Motion::Left } else { Motion::Right };
+                let motion = if c == 'X' {
+                    Motion::Left
+                } else {
+                    Motion::Right
+                };
                 self.motion(motion, cx)
             }
             'D' | 'C' | 'Y' => {
@@ -1200,8 +1218,7 @@ impl Vim {
             let next_start = le + 1;
             let fnb = first_non_blank(&text, next_start);
             let next_empty = fnb == line_end(&text, next_start);
-            let this_ends_blank = le > line_start(&text, le)
-                && text[..le].ends_with([' ', '\t']);
+            let this_ends_blank = le > line_start(&text, le) && text[..le].ends_with([' ', '\t']);
             let space = if next_empty || this_ends_blank || text[fnb..].starts_with(')') {
                 ""
             } else {
@@ -1301,10 +1318,7 @@ impl Vim {
                 let after = splice(t, range.clone(), &clip);
                 let caret = prev(&after, range.start + clip.len()).max(range.start);
                 vec![
-                    Effect::Edit {
-                        range,
-                        text: clip,
-                    },
+                    Effect::Edit { range, text: clip },
                     Effect::Cursor(clamp_normal(&after, caret)),
                 ]
             }
@@ -2015,8 +2029,16 @@ mod tests {
         assert_eq!(run("  in|dented", "0"), "|  indented");
         assert_eq!(run("  in|dented", "^"), "  |indented");
         assert_eq!(run("a|bc\ndef", "$"), "ab|c\ndef");
-        assert_eq!(run("a|bc\nd", "j"), "abc\n|d", "short line: the last character");
-        assert_eq!(run("a|bc\nd\nefg", "jj"), "abc\nd\ne|fg", "the column comes back");
+        assert_eq!(
+            run("a|bc\nd", "j"),
+            "abc\n|d",
+            "short line: the last character"
+        );
+        assert_eq!(
+            run("a|bc\nd\nefg", "jj"),
+            "abc\nd\ne|fg",
+            "the column comes back"
+        );
         assert_eq!(run("one\n|two\nthree", "G"), "one\ntwo\n|three");
         assert_eq!(run("one\ntwo\nthr|ee", "gg"), "|one\ntwo\nthree");
         assert_eq!(run("one\ntwo\n|three", "2G"), "one\n|two\nthree");
@@ -2026,7 +2048,11 @@ mod tests {
         assert_eq!(run("|f(a(b)c)", "%"), "f(a(b)c|)");
         assert_eq!(run("|one\ntwo\n\nthree", "}"), "one\ntwo\n|\nthree");
         assert_eq!(run("one\n\n|two", "{"), "one\n|\ntwo");
-        assert_eq!(run("|one\n\ntwo", "w"), "one\n|\ntwo", "an empty line is a word");
+        assert_eq!(
+            run("|one\n\ntwo", "w"),
+            "one\n|\ntwo",
+            "an empty line is a word"
+        );
     }
 
     #[test]
@@ -2034,11 +2060,18 @@ mod tests {
         assert_eq!(run("|one two three", "dw"), "|two three");
         assert_eq!(run("|one two three", "d2w"), "|three");
         assert_eq!(run("|one two three", "2dw"), "|three");
-        assert_eq!(run("one |two\nnext", "dw"), "one| \nnext", "dw stops at the line's end");
+        assert_eq!(
+            run("one |two\nnext", "dw"),
+            "one| \nnext",
+            "dw stops at the line's end"
+        );
         assert_eq!(run("|one two", "cwONE<esc>"), "ON|E two", "cw is ce");
         assert_eq!(run("one t|wo three", "diw"), "one | three");
         assert_eq!(run("one t|wo three", "daw"), "one |three");
-        assert_eq!(run("say \"he|llo\" now", "ci\"bye<esc>"), "say \"by|e\" now");
+        assert_eq!(
+            run("say \"he|llo\" now", "ci\"bye<esc>"),
+            "say \"by|e\" now"
+        );
         assert_eq!(run("say \"he|llo\" now", "da\""), "say | now");
         assert_eq!(run("f(a, (b|), c)", "di("), "f(a, (|), c)");
         assert_eq!(run("f(a, (b), |c)", "ci(x<esc>"), "f(|x)");
@@ -2056,10 +2089,17 @@ mod tests {
     #[test]
     fn whole_lines() {
         assert_eq!(run("one\n|two\nthree", "dd"), "one\n|three");
-        assert_eq!(run("one\ntwo\n|three", "dd"), "one\n|two", "the last line takes its break");
+        assert_eq!(
+            run("one\ntwo\n|three", "dd"),
+            "one\n|two",
+            "the last line takes its break"
+        );
         assert_eq!(run("|one\ntwo\nthree", "2dd"), "|three");
         assert_eq!(run("one\n|two\nthree", "dj"), "|one");
-        assert_eq!(run("one\n  t|wo\nthree", "ccnew<esc>"), "one\n  ne|w\nthree");
+        assert_eq!(
+            run("one\n  t|wo\nthree", "ccnew<esc>"),
+            "one\n  ne|w\nthree"
+        );
         assert_eq!(run("|one\ntwo", "yyp"), "one\n|one\ntwo");
         assert_eq!(run("one\n|two", "yyP"), "one\n|two\ntwo");
         assert_eq!(run("one\n|two", "ddP"), "|two\none");
@@ -2085,7 +2125,11 @@ mod tests {
         assert_eq!(run("a|bc", "sx<esc>"), "a|xc");
         assert_eq!(run("one|\ntwo", "Snew<esc>"), "ne|w\ntwo");
         assert_eq!(run("  on|e", "onew<esc>"), "  one\n  ne|w");
-        assert_eq!(run("- on|e", "onew<esc>"), "- one\n- ne|w", "o continues a list");
+        assert_eq!(
+            run("- on|e", "onew<esc>"),
+            "- one\n- ne|w",
+            "o continues a list"
+        );
         assert_eq!(run("on|e", "Onew<esc>"), "ne|w\none");
     }
 
@@ -2104,7 +2148,11 @@ mod tests {
         assert_eq!(run("|one two", "veld"), "|two");
         assert_eq!(run("one |two three", "viwd"), "one | three");
         assert_eq!(run("one\n|two\nthree", "Vjd"), "|one");
-        assert_eq!(run("|one two", "veywvep"), "one on|e", "pasting over a selection");
+        assert_eq!(
+            run("|one two", "veywvep"),
+            "one on|e",
+            "pasting over a selection"
+        );
         assert_eq!(run("|ab", "vlU"), "|AB");
         assert_eq!(run("|one two", "veo"), "[one] two");
         assert_eq!(run("|one two", "ve<esc>"), "on|e two");
@@ -2123,7 +2171,11 @@ mod tests {
         assert_eq!(run("|one two one", "/one<enter>"), "one two |one");
         assert_eq!(run("|one two one", "/one<enter>n"), "|one two one", "wraps");
         assert_eq!(run("one two |one", "?two<enter>"), "one |two one");
-        assert_eq!(run("|One one", "/ONE<enter>"), "|One one", "a capital: exact case");
+        assert_eq!(
+            run("|One one", "/ONE<enter>"),
+            "|One one",
+            "a capital: exact case"
+        );
         assert_eq!(run("|one two one", "*"), "one two |one");
         assert_eq!(run("a\nb\n|c", ":1<enter>"), "|a\nb\nc");
         let mut page = Page::new("|a");

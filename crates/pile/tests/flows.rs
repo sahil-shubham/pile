@@ -138,7 +138,11 @@ impl Disk {
 
     fn records(&self) -> Vec<Record> {
         let page = self.page();
-        history(&self.pile.private(), &doc_id(&page, &self.page_path())).unwrap()
+        history(
+            &self.pile.private(),
+            &doc_id(&page, &self.page_path(), &self.pile.private()),
+        )
+        .unwrap()
     }
 
     fn sources(&self) -> Vec<Src> {
@@ -156,7 +160,7 @@ impl Disk {
     fn assert_consistent(&self, on_screen: &str) {
         let page = self.page();
         assert_eq!(page.body(), on_screen, "the file holds what's on screen");
-        let id = doc_id(&page, &self.page_path());
+        let id = doc_id(&page, &self.page_path(), &self.pile.private());
         let private = self.pile.private();
         let records = self.records();
         let last = records.iter().map(Record::seq).max().unwrap();
@@ -386,7 +390,10 @@ fn vim_keys_edit_the_page_through_the_log(cx: &mut TestAppContext) {
     app.cx.dispatch_action(app.window, pile::ToggleVim);
     app.wait(16);
     assert_eq!(mode(&mut app), Some(Mode::Normal));
-    assert!(pile::settings::Settings::load(&disk.pile).editor.vim, "remembered");
+    assert!(
+        pile::settings::Settings::load(&disk.pile).editor.vim,
+        "remembered"
+    );
 
     // In Normal mode letters are commands, not text.
     app.keys("x");
@@ -396,7 +403,11 @@ fn vim_keys_edit_the_page_through_the_log(cx: &mut TestAppContext) {
     app.keys("o n e space t w o space t h r e e escape");
     assert_eq!(app.body(), "one two three");
     assert_eq!(mode(&mut app), Some(Mode::Normal));
-    assert_eq!(app.caret(), "one two thre".len(), "on the last character typed");
+    assert_eq!(
+        app.caret(),
+        "one two thre".len(),
+        "on the last character typed"
+    );
 
     app.keys("0 d w");
     assert_eq!(app.body(), "two three");
@@ -425,7 +436,11 @@ fn vim_keys_edit_the_page_through_the_log(cx: &mut TestAppContext) {
     app.cx.dispatch_action(app.window, pile::ToggleVim);
     app.wait(16);
     app.keys("x");
-    assert_eq!(app.body(), "xone two three fo", "typed where `dd` left the caret");
+    assert_eq!(
+        app.body(),
+        "xone two three fo",
+        "typed where `dd` left the caret"
+    );
 }
 
 #[gpui_kit::test]
@@ -462,7 +477,7 @@ fn clearing_the_page_leaves_an_empty_page_not_a_missing_one(cx: &mut TestAppCont
     assert!(page.id().is_some(), "the page and its id stay");
     disk.assert_consistent("");
     // The deleted words are still in the history.
-    let id = doc_id(&page, &disk.page_path());
+    let id = doc_id(&page, &disk.page_path(), &disk.pile.private());
     let seqs: Vec<u64> = disk.records().iter().map(Record::seq).collect();
     let earlier = seqs.iter().rev().nth(3).copied().unwrap();
     let (_, then) = state_at(&disk.pile.private(), &id, Target::Seq(earlier))
