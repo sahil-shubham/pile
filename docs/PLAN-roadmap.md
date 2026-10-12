@@ -44,10 +44,11 @@ The test for anything new: is it a piece, or one person's behaviour? Pieces go i
 1. **Your files are the truth.** Your files in `~/Pile` (and any folder you open), markdown or not. Bytes change only
    through recorded edits; every edit, yours or the agent's or a trigger's, is undoable, in the edit log, and
    attributed.
-2. **The agent gets all the freedom it can use, inside a boundary.** It can run commands and scripts, call APIs, fetch
-   the web, install tools and write any file, in its own sandboxed workspace. The boundary is where its work meets
-   yours: what it changed in your files shows up as a diff in its thread and lands through pile, and it can't reach
-   your secrets (keys, SSH, other apps' data).
+2. **The agent gets all the freedom it can use, inside a boundary.** It can run commands and scripts, install tools
+   and write any file, in its own sandboxed workspace. The boundary is where its work meets yours: what it changed in
+   your files shows up as a diff in its thread and lands through pile, and it can't reach your secrets (keys, SSH,
+   other apps' data). **The network is off unless you grant it to a thread** (hosts you name, through pile's proxy):
+   it reads your notes, so the network is how they would leave.
 3. **Nothing out of sight.** Every command it runs and every file it changes is in its thread; background runs are
    threads you can read; behaviours are files you can read.
 4. **Behaviours are files, in formats other tools use** (`SKILL.md` with its `scripts/`, `mcpServers` JSON, ACP).
@@ -71,7 +72,7 @@ that, now with reading and the agent in it.
 | | What | Where |
 |---|---|---|
 | **Built** | Write, for day pages: today's page (`days/YYYY-MM-DD.md`), the write-ahead edit log and `pile history`, atomic saves on a per-page writer thread (silent; only a failure shows), each line's age from the log when the page is still, title bar, style system, steady caret, styled-source markdown with list/quote/task continuation | `crates/pile-core`, `crates/pile`; `PLAN-v0-core-flows.md`, `PLAN-v0-edit-log.md` |
-| **Built** | Open any file: Finder / Dock / `pile path[:line]` / ⌘O, a window per folder, ⌘P, sidebar (files, outline), back/forward, day stepping; files pile didn't create are edited whole and never stamped; `pile.app` bundle | `PLAN-v0-core-flows.md` §3, §6–7 |
+| **Built** | Open any file: Finder / Dock / `pile path[:line]` / ⌘O, a window per folder, ⌘P, sidebar (files, outline), back/forward, day stepping; files pile didn't create are edited whole and never given frontmatter, and their history follows them when moved while pile is closed; saving never rewrites frontmatter; `pile.app` bundle | `PLAN-v0-core-flows.md` §3, §6–7 |
 | **Built (first slice)** | Ask: a read-only agent in a thread beside the page (⌘L), OpenRouter pinned to zero retention, threads in `.pile/threads/`; it writes only `agent/feedback.md` | `crates/pile-agent`, `PLAN-v0-ask.md` |
 | **Built** | Perf from day one (launch marks, `pile perf`, `scripts/bench.sh`); launch to typing 224 ms p50; idle 0.5 % CPU, 41.6 MB | `SPIKES.md` |
 | **Planned, next** | **pile-editor**: the Typora-model editor as two publishable crates, `pile-markdown` (no GPUI) and `pile-editor`; tranches E0–E7 | `PLAN-editor.md` |
@@ -126,17 +127,17 @@ Each step gets its own plan, grounded in the code at that time.
 | Parsing | pulldown-cmark, vendored at a reviewed upstream commit, as a window parser; never crashes the editor (fuzzed, panic-free ingest, contained) | `PLAN-editor.md` D7, D23 |
 | Threads | **Own view, with the diff of what the thread changed; select anything and type to queue a comment; send queued comments together** (decided 2026-10-12, Delta's model) | `research/delta.md` §3; details in `research/threads.md` |
 | Agent writes | Any file, any format, in the thread's sandboxed workspace; what changed in your files reaches them through pile (diff in the thread, applied through the editor for text, as whole-file changes otherwise): undoable, logged, attributed. Default (proposal or live) is decided in the threads plan | `research/threads.md` §2 |
-| Agent | **Full freedom inside the sandbox:** shell, scripts in any language, package managers, web, APIs, MCP, subagents. pile hosts an existing agent over ACP for this (fx and pi both qualify; the default is open); pile's own read-only loop (built, Ask) stays for quick questions | Decided 2026-10-12 ("the agent should have the freedom it can get"); `research/agent-extensibility.md` §4 |
+| Agent | **Full freedom inside the sandbox:** shell, scripts in any language, package managers, MCP, subagents; the web and APIs only on hosts you grant the thread (network off by default, see Sandbox). pile hosts an existing agent over ACP for this (fx and pi both qualify; the default is open); pile's own read-only loop (built, Ask) stays for quick questions | Decided 2026-10-12 ("the agent should have the freedom it can get"); `research/agent-extensibility.md` §4 |
 | Privacy | OpenRouter pinned to zero-retention endpoints (`provider.zdr` per request, or a guardrail on the key for agents that can't send it), or a local model; key in the keychain | `PLAN-v0-ask.md` §4; [OpenRouter ZDR](https://openrouter.ai/docs/guides/features/zdr) |
 | Extensibility | Files and conventions; skills (instructions plus `scripts/`, which run in the sandbox; commands are user-invocable skills); MCP; ACP agents; views (query blocks render-only, agent sections written by explicit, logged edits); triggers with guards and per-device trust. Code plugins in pile itself deferred | `research/extensibility.md` §3, §5 |
 | Day page | **A file inside a view:** `days/YYYY-MM-DD.md` holds what you and explicit actions wrote; "Today" renders it with computed sections from one view definition | `research/extensibility.md` §1 |
 | Edit log | Write-ahead, append-only, checksummed, op-based with snapshots; fed by the editor's changes, not a diff | `PLAN-v0-edit-log.md`, `PLAN-editor.md` |
 | Saving | Autosave, atomic, lossless, on a writer thread per open file; typing never waits on the disk | `PLAN-v0-core-flows.md` §5 |
 | Window model | Typora's: a window shows one document; files outside `~/Pile` open in a window for their folder | `PLAN-v0-core-flows.md` §3 |
-| Sandbox | Generous inside, firm at the edges: each thread's agent runs under a Seatbelt profile whose only writable folders are its workspace and scratch space; network on by default (an allowlist is a per-thread option); secrets (keychain, `~/.ssh`, cloud credentials, other apps' data) unreadable; fail closed; skill and trigger declarations live where no sandboxed process can write | `research/sandboxing.md`, `research/extensibility/architectures.md` §6 |
+| Sandbox | Generous inside, firm at the edges: each thread's agent runs under a Seatbelt profile whose only writable folders are its workspace and scratch space; **network off by default** (decided 2026-10-12): an agent that reads your notes and can reach the network can send them anywhere, and a model provider's zero retention doesn't cover that. A thread gets network only when you grant it, per thread, as an allowlist of hosts through pile's proxy; secrets (keychain, `~/.ssh`, cloud credentials, other apps' data) unreadable; fail closed; skill and trigger declarations live where no sandboxed process can write | `research/sandboxing.md`, `research/extensibility/architectures.md` §6 |
 | Word motion | Each platform's own segmenter (macOS `CFStringTokenizer`, ICU on Windows, ICU4X on Linux), UAX #29 by default | `PLAN-editor.md` D14 |
 | Code highlighting | A host `Highlighter` over nine classes; pile's choice measured on your fences in E5 (syntect, tree-sitter, a CPU port of gpu-lexer) | `PLAN-editor.md` D17 |
-| Caret | Steady, thin 2 px; a wide caret reserved for a possible vim mode | `PLAN-v0-core-flows.md` §4.1 |
+| Caret | Steady, thin 2 px; in Vim's Normal mode a solid block pile paints over the character, styled as the page styles it | `PLAN-v0-core-flows.md` §4.3 |
 | Testing | Whole user flows through the real window, checked to fail when the behaviour breaks; fuzzing and property tests in the editor crates | `PLAN-editor.md` D20 |
 | Perf | Measured on the real input path; budgets are tripwires; baseline in `SPIKES.md` | `research/benchmarking.md` |
 | Platform | macOS arm64 first; nothing in pile-markdown is macOS-specific | |

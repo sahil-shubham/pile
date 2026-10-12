@@ -52,7 +52,6 @@ pile's version, for every page pile creates:
 ---
 id: 01J9ZK3Q6V8M2T4N7R1B5C0D9E
 created: 2026-10-08T09:14:03+05:30
-updated: 2026-10-08T14:32:51+05:30
 ---
 ```
 
@@ -62,10 +61,10 @@ updated: 2026-10-08T14:32:51+05:30
 |---|---|
 | `id` is a ULID, written once and never changed | Survives renames and moves; the agent's links (roadmap step 2) point at ids, not paths. Sorts by time |
 | ISO 8601 with UTC offset instead of epoch ms | Readable in any editor, honest about time zone. Dendron's epoch ms are still read |
-| `updated` changes only when the **body** changes, in the same atomic write | Opening, scrolling or a save without changes never touches the file (Dendron bumped on save, which made noisy diffs) |
+| No `updated`; the edit log knows when every part changed | Saving never rewrites the frontmatter, so a save makes no metadata diff and no sync conflict. Pages written before 2026-10-12 keep their `updated` line as ordinary text that pile never changes. (Dendron bumped `updated` on save, which made noisy diffs) |
 | No `title` / `desc` | Naming is the chore we're removing; the first line is the title wherever one is needed |
 | **Files pile didn't create are never given frontmatter** | A one-off `README.md`, a skill's JSON or a script stays byte-for-byte yours. Their created/updated come from the filesystem (birth time / mtime) |
-| Shown as one quiet line, not as YAML | *(Planned.)* The frontmatter block is folded and dimmed in the styled view ("Thu 8 Oct · edited 14:32"). ⌘/ shows it raw. Needs a programmatic fold in base `Editor`. *Today the editor shows only the body; pile writes the frontmatter around it* |
+| Shown as one quiet line, not as YAML | *(Planned.)* The frontmatter block is folded and dimmed in the styled view ("Thu 8 Oct · edited 14:32", the edit time from the log). ⌘/ shows it raw. Needs a programmatic fold in base `Editor`. *Today the editor shows only the body; pile writes the frontmatter around it* |
 | Hand edits respected | Change `created` yourself and pile keeps it. Invalid frontmatter is left alone and reported in the quiet line |
 
 ### 2.3 Time *within* a day: the edit log
@@ -74,7 +73,9 @@ A day page covers hours. "When did I write this paragraph?" can't come from file
 timestamps in the text breaks "pile never inserts anything". So every change is recorded in a write-ahead edit
 log in `.pile/`. It can rebuild any document at any moment and recover typing a crash would otherwise lose.
 
-The format, durability, recovery rules and reader are specified in **`PLAN-v0-edit-log.md`**.
+The format, durability, recovery rules and reader are specified in **`PLAN-v0-edit-log.md`**. Files pile didn't
+create are known by their path; one renamed or moved while pile was closed keeps its history when it's opened at
+the new path, as long as its content didn't change too (edit-log spec, Doc identity).
 
 ## 3. Window model (Typora)
 
@@ -101,8 +102,9 @@ current folder opening in their own window (`research/notes-corpus.md` §B 3.8).
   folder. A file that's already open gets its window focused instead of a duplicate.
 - **Folders** open as a window rooted at the folder, with the sidebar showing it and "⌘P to open a file here".
 - **What a document is:** a page pile created (a ULID `id` and `created` in its frontmatter: day pages) shows its
-  body, and pile stamps `updated`. Every other file, including Dendron notes and skills with their own
-  frontmatter, is edited whole and pile adds nothing to it. Markdown files are styled; other text is plain.
+  body; pile writes the frontmatter once and never changes it. Every other file, including Dendron notes and skills
+  with their own frontmatter, is edited whole and pile adds nothing to it. Markdown files are styled; other text
+  is plain.
 - Every window remembers its frame, sidebar state and last document, per folder (`.pile/windows.json`). Closing
   the main window doesn't quit; ⌘Q does, and the Dock icon brings it back on today.
 - **No system title bar.** pile draws its own *(Built)*:
@@ -156,23 +158,23 @@ hidden.)*
 - **The style system** (`crates/pile/src/style.rs`) is the only place colours, type and spacing are defined
   *(Built)*:
   - colour roles: `paper`, `ink`, `muted`, `faint`, `accent`, `selection`, `danger`;
-  - type: body and mono families, body size, line height, small size;
+  - type: one monospaced family, body size, line height, small size;
   - space: column, top margin, side margin, chrome inset, title bar height, window-button position;
-  - caret: steady (no blink), thin 2 px while writing; a wide 9 px caret is reserved for a possible vim-lite mode,
-    as its marker. The steady caret needs the vendored gpui-base patch (`vendor/README.md`).
+  - caret: steady (no blink), thin 2 px; in Vim's Normal mode a block one cell wide (§4.3). The steady caret
+    needs the vendored gpui-base patch (`vendor/README.md`).
 
   Light and dark are two sets of the same tokens. They are projected into gpui-base's theme and the editor's
   colours, and switch when the system appearance changes. Views read `Style::get(cx)` and never hard-code a value.
-  Until fonts are bundled, the body is the system font and code is Menlo.
+  The page's font comes from the installed fonts (below).
 
-**Column, type and margins** *(built)*: the column is Typora's measure, taken off its Night theme on screen in a
-1060 pt window (text from x 103 to 954): **854 px** of text, **964** in windows from 1400 px and **1140** from 1800
-px (its `#write` max-width 914 / 1024 / 1200 less 30 px padding a side). Centred, in the system font (SF Pro) at 17
-px with 1.65 line height. No line numbers, and no fold gutter (gpui-base reserves 18 px for fold icons unless
-folding is off). The editor wraps 48 px short of its right edge: it measures lines in the regular weight, so a long
-**bold** run would otherwise be clipped (the real fix, wrapping with styled runs, is a gpui-base change;
-`vendor/README.md`). A matching margin on the left keeps the text centred. Beside the sidebar or the Ask panel, or
-in a narrow window, the column narrows to the page (32 px each side) and drops the balancing margin first
+**Column, type and margins** *(built)*: one monospaced font for the whole page, from the installed fonts (pile
+bundles none): **Iosevka**, from Sahil's xydark Typora theme (installed in `~/Library/Fonts`), else **Menlo**,
+which every Mac has (`style::FAMILIES`). 16 px, 1.65 line height. Headings, bold and italic stay in the same family,
+so every character on the page is one cell wide: Vim's block caret is the same width everywhere, and soft wrap
+(which measures in the regular weight) is right for bold too. The column is xydark's measure, **80 characters**
+(its 100ch `#write` less 10ch padding a side), measured from the font at launch: 640 px in Iosevka. Centred; no
+line numbers and no fold gutter (gpui-base reserves 18 px for fold icons unless folding is off). Beside the
+sidebar or the Ask panel, or in a narrow window, the column narrows to the page (32 px each side)
 (`Pad::column`).
 
 **Narrow windows** *(built)*: the page keeps at least 360 px. The sidebar folds away first (and returns when the
@@ -209,9 +211,10 @@ pile → Vim Keys turns them on in every window; `editor.vim` in `.pile/settings
   (`o` on a list item continues the list, like Enter); `.`; `/ ? n N * #` (plain text, smartcase); `:w :q :wq :x
   :N`; `jk` within a second leaves Insert mode (your Obsidian `imap jk <Esc>`).
 - **Where things show:** in Normal mode a solid block as tall as the type and as wide as the character under the
-  caret (an `n`'s width on an empty line), with the character on top in the page's colour (pile paints it; the
-  editor's caret is a fixed width); the thin caret in Insert and Visual (where the selection shows the extent); the
-  command being typed, the `/` or `:` line, or VISUAL on the right of the title bar.
+  caret (an `n`'s width on an empty line), with the character on top in the page's colour, bold or italic as the
+  page styles it (pile paints it; the editor's caret is a fixed width); the thin caret in Insert and Visual (where
+  the selection shows the extent); the command being typed, the `/` or `:` line, or VISUAL on the right of the
+  title bar.
 - **Choices:** yanks and deletes go to the system clipboard and `p` pastes from it (`clipboard=unnamed`); a mouse
   selection is Visual mode; each page opens in Normal mode; ⌘ shortcuts are always pile's.
 - **Not yet:** registers, marks, macros, Replace mode, Visual Block, `.` after a Visual-mode change, regex search,
@@ -234,7 +237,8 @@ pile → Vim Keys turns them on in every window; `editor.vim` in `.pile/settings
 - **Atomic**: write a temp file in the same folder, `F_FULLFSYNC`, rename over the original, `fsync` the folder. A
   crash or power loss leaves the old file or the new one, never half of one.
 - **Lossless**: bytes you didn't touch are never rewritten. Line endings, trailing newline, encoding and file
-  permissions are kept. Saving a file you opened and didn't change writes nothing.
+  permissions are kept. Saving a file you opened and didn't change writes nothing. Saving never rewrites
+  frontmatter, pile's own pages included: when each part changed is in the edit log, not the file.
 - *(Planned)* **External changes while open** (git pull, another editor, Dropbox) are watched with `notify` and
   checked by (inode, size, mtime, content hash):
   - Unchanged buffer: reload silently, caret stays on its line.
@@ -250,10 +254,11 @@ pile → Vim Keys turns them on in every window; `editor.vim` in `.pile/settings
 - **The line's age** *(Built)*: when the page is still for a second (no typing, the caret and scroll at rest,
   nothing selected), the caret's line shows, faint, after its end, when it last changed and what changed it: "You,
   3 days ago", "Agent, 5 min ago", "Outside pile, yesterday". It comes from the edit log (`pile_core::ages`
-  replays the history on open and follows typing), so it covers every session. Text from before pile first opened
-  the file has no age and shows nothing.
-- Day pages: the file and its frontmatter are created on the first keystroke of the day, so an empty day leaves
-  no file.
+  replays the history on a background thread when a page opens, then follows typing; edits made before it
+  arrives are applied to it), so it covers every session. Text from before pile first opened the file has no age
+  and shows nothing.
+- Day pages: the file and its frontmatter (`id`, `created`) are created on the first keystroke of the day, so an
+  empty day leaves no file.
 - **The day starts at midnight** in your Mac's current time zone. The page you're writing in never switches under
   you. Past midnight you keep typing into the page you're on, and ⌘T (or bringing pile forward after midnight)
   takes you to the new day. A page's date is the local date of its first keystroke, so travelling across time
@@ -347,7 +352,7 @@ nothing here is a measurement of its own.
    test isn't written.
 5. **Lossless**:
    - Opening and closing every file in your Obsidian vault and Typora notes without typing writes nothing.
-   - A one-character edit changes only that byte range (plus `updated` for pile's own pages).
+   - A one-character edit changes only that byte range.
 
    *Pending* (needs Open any file).
 6. **IME and emoji**: Japanese input, emoji picker and dictation behave as in TextEdit. *Pending* (`SPIKES.md`

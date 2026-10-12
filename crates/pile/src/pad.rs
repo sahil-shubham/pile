@@ -20,13 +20,13 @@ use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::base::input::{
     Editor, EditorState, Enter, IndentInline, InputEvent, InputHighlighter, MoveDown, MoveUp,
-    OutdentInline, Paste, Redo, Undo,
+    OutdentInline, Paste, Redo, RopeExt, Undo,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, IntoElement, MouseButton, Pixels,
-    Render, SharedString, Subscription, TextAlign, TextRun, Window, WindowBounds, canvas, div,
-    font, point, px, relative,
+    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, FontStyle, FontWeight, IntoElement,
+    MouseButton, Pixels, Render, SharedString, Subscription, TextAlign, TextRun, Window,
+    WindowBounds, canvas, div, font, point, px, relative,
 };
 use jiff::{Timestamp, Zoned};
 use jiff::civil::Date;
@@ -34,11 +34,12 @@ use pile_core::ages::{Ages, Change};
 use pile_core::pile::day_of;
 use pile_core::time::now;
 use pile_core::writer::{Event, Writer};
+use pile_core::doc::AgesJob;
 use pile_core::{Doc, Opened, PileDir, Src};
 use std::sync::mpsc;
 
 use crate::ask::{About, Ask};
-use crate::markdown::{ListItem, MarkdownHighlighter, OnEnter, on_enter};
+use crate::markdown::{self, ListItem, MarkdownHighlighter, OnEnter, Role, on_enter};
 use crate::quick_open::{QuickOpen, QuickOpenEvent};
 use crate::sidebar::{Sidebar, SidebarEvent, View};
 use crate::style::{self, Style};
@@ -79,8 +80,27 @@ pub struct Layout {
     pub panel_full: bool,
 }
 
+/// The page's ages, or the edits to apply to them once they've been read.
+enum AgesState {
+    Loading {
+        /// Which load this is (`Pad::age_loads`).
+        load: u64,
+        edits: Vec<(Range<usize>, usize, Option<Change>)>,
+    },
+    Ready(Ages),
+}
+
+impl AgesState {
+    fn replace(&mut self, range: Range<usize>, inserted: usize, change: Option<Change>) {
+        match self {
+            AgesState::Loading { edits, .. } => edits.push((range, inserted, change)),
+            AgesState::Ready(ages) => ages.replace(range, inserted, change),
+        }
+    }
+}
+
 /// The writing column in the page: its text width, the editor box that holds it, and the margin
-/// left of that box which balances the headroom on its right.
+/// left of that box which balances the editor's insets.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Column {
     pub text: Pixels,
@@ -146,8 +166,11 @@ pub struct Pad {
     editor: Entity<EditorState>,
     notice: Option<SharedString>,
     save_state: SaveState,
-    /// When each byte of the body last changed, and the body those ages describe.
-    ages: Ages,
+    /// When each byte of the body last changed (`AgesState::Loading` while the history is read
+    /// off the UI thread), and the body those ages describe.
+    ages: AgesState,
+    /// Counts ages loads, so a load for an earlier document is dropped when it lands.
+    age_loads: u64,
     last_body: String,
     /// Bumped by anything that moves on the page; the page is idle once it stops for `IDLE`.
     stirs: u64,
@@ -331,7 +354,8 @@ impl Pad {
             editor,
             notice: None,
             save_state: SaveState::Empty,
-            ages: Ages::default(),
+            ages: AgesState::Ready(Ages::default()),
+            age_loads: 0,
             last_body: String::new(),
             stirs: 0,
             idle: false,
@@ -576,7 +600,7 @@ impl Pad {
             Some(doc) if doc.has_file() => SaveState::Saved,
             _ => SaveState::Empty,
         };
-        self.ages = doc.as_ref().map_or_else(Ages::default, Doc::ages);
+        self.load_ages(doc.as_ref().map(Doc::ages_job), cx);
         self.last_body = body.clone();
         self.sent = 0;
         self.save_requested = 0;
@@ -642,10 +666,9 @@ impl Pad {
         }
     }
 
-    /// Where the writing column sits in a window `width` wide. The column is Typora's for that
-    /// window width (`Space::column`), narrowed to what the page leaves beside the sidebar and the
-    /// Ask panel. The headroom for wide bold lines sits to its right and is balanced on the left
-    /// while there's room, so the text itself stays centred.
+    /// Where the writing column sits in a window `width` wide: `MEASURE` characters
+    /// (`Space::column`), narrowed to what the page leaves beside the sidebar and the Ask panel.
+    /// The margin balances the editor's insets so the text itself stays centred.
     pub fn column(&self, width: Pixels, cx: &App) -> Column {
         let space = Style::get(cx).space;
         let layout = self.layout(width, cx);
@@ -657,9 +680,9 @@ impl Pad {
             page -= space.panel;
         }
         // What the editor box holds besides the text.
-        let around = EDITOR_INSET_LEFT + EDITOR_INSET_RIGHT + space.wrap_headroom;
-        let text = space.column(width).min(page - around).max(px(0.));
-        let balance = EDITOR_INSET_RIGHT + space.wrap_headroom - EDITOR_INSET_LEFT;
+        let around = EDITOR_INSET_LEFT + EDITOR_INSET_RIGHT;
+        let text = space.column.min(page - around).max(px(0.));
+        let balance = EDITOR_INSET_RIGHT - EDITOR_INSET_LEFT;
         let margin = balance.min(page - text - around).max(px(0.));
         Column {
             text,
@@ -928,6 +951,37 @@ impl Pad {
         self.update_sidebar(cx);
     }
 
+    /// Reads the shown document's ages on a background thread; edits made meanwhile are kept
+    /// and applied when they arrive. A newer load (another document) wins.
+    fn load_ages(&mut self, job: Option<AgesJob>, cx: &mut Context<Self>) {
+        let Some(job) = job else {
+            self.ages = AgesState::Ready(Ages::default());
+            return;
+        };
+        self.age_loads += 1;
+        let load = self.age_loads;
+        self.ages = AgesState::Loading {
+            load,
+            edits: Vec::new(),
+        };
+        cx.spawn(async move |this, cx| {
+            let ages = cx.background_spawn(async move { job.run() }).await;
+            let _ = this.update(cx, |pad, cx| {
+                if let AgesState::Loading { load: now, edits } = &mut pad.ages
+                    && *now == load
+                {
+                    let mut ages = ages;
+                    for (range, inserted, change) in edits.drain(..) {
+                        ages.replace(range, inserted, change);
+                    }
+                    pad.ages = AgesState::Ready(ages);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Something moved on the page: the line's age hides, and comes back once nothing has moved
     /// for `IDLE`.
     fn stirred(&mut self, cx: &mut Context<Self>) {
@@ -960,10 +1014,13 @@ impl Pad {
             return None;
         }
         let (text, line, _) = self.caret_line(cx);
-        if text.len() != self.ages.len() {
+        let AgesState::Ready(ages) = &self.ages else {
+            return None;
+        };
+        if text.len() != ages.len() {
             return None;
         }
-        let change = self.ages.latest(line.clone())?;
+        let change = ages.latest(line.clone())?;
         Some((line.end, change.label(Timestamp::now()).into()))
     }
 
@@ -1506,16 +1563,32 @@ fn paint_block_caret(editor: Entity<EditorState>, style: &Style) -> impl IntoEle
             if start.top() < shown.top() || start.bottom() > shown.bottom() {
                 return;
             }
-            let text: SharedString = under.unwrap_or('n').to_string().into();
+            // The letter as the page styles it: bold in headings and strong text, italic in
+            // emphasis (the only styles that change its shape), from the roles of its line.
+            let mut face = font(family.clone());
+            if under.is_some() {
+                let row = text.offset_to_point(at).row;
+                let line = text.slice_line(row).to_string();
+                let roles = markdown::marks(&line);
+                if let Some(roles) = roles.get(at - text.line_start_offset(row)) {
+                    if roles.has(Role::Heading) || roles.has(Role::Strong) {
+                        face.weight = FontWeight::BOLD;
+                    }
+                    if roles.has(Role::Emphasis) {
+                        face.style = FontStyle::Italic;
+                    }
+                }
+            }
+            let shown_text: SharedString = under.unwrap_or('n').to_string().into();
             let run = TextRun {
-                len: text.len(),
-                font: font(family.clone()),
+                len: shown_text.len(),
+                font: face,
                 color: ink,
                 background_color: None,
                 underline: None,
                 strikethrough: None,
             };
-            let glyph = window.text_system().shape_line(text, size, &[run], None);
+            let glyph = window.text_system().shape_line(shown_text, size, &[run], None);
             // The character's width as the page laid it out (bold is wider), unless it sits at a
             // wrap point, where the next position is on the next row.
             let width = under

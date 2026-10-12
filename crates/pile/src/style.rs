@@ -63,23 +63,27 @@ pub struct Palette {
 
 #[derive(Clone, Debug)]
 pub struct Typography {
+    /// One monospaced family for everything on the page: every character is the same width, so
+    /// the column is a count of characters and Vim's block caret is one cell. The first of
+    /// `FAMILIES` installed.
     pub body_family: SharedString,
-    pub mono_family: SharedString,
     pub body_size: Pixels,
     /// Line height as a multiple of the font size.
     pub line_height: f32,
     pub small_size: Pixels,
 }
 
+/// The page's font, in order of preference: Iosevka (Sahil's xydark Typora theme, installed in
+/// `~/Library/Fonts`), then Menlo, which every Mac has. Installed fonts only; pile bundles none.
+pub const FAMILIES: [&str; 2] = ["Iosevka", "Menlo"];
+
+/// Characters per line in the writing column (xydark's measure: 100ch less 10ch padding a side).
+pub const MEASURE: f32 = 80.;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Space {
-    /// The writing column's width, by window width: (from this window width, column). Typora's
-    /// measure, read off its Night theme on screen: 854 px of text, 964 in windows from 1400 px,
-    /// 1140 from 1800 (`#write` max-width 914 / 1024 / 1200 less 30 px padding a side).
-    pub columns: [(Pixels, Pixels); 3],
-    /// Room past the column for wrapped lines drawn wider than they were measured (bold): the
-    /// editor is this much wider than the column and wraps this much early.
-    pub wrap_headroom: Pixels,
+    /// The writing column's width: `MEASURE` characters of the page's font.
+    pub column: Pixels,
     /// The narrowest the page gets before the sidebar folds away and the Ask panel takes the
     /// window.
     pub min_page: Pixels,
@@ -99,16 +103,6 @@ pub struct Space {
     pub sidebar: Pixels,
 }
 
-impl Space {
-    /// The column for a window `width` wide, before it's fitted to the page.
-    pub fn column(&self, width: Pixels) -> Pixels {
-        self.columns
-            .iter()
-            .rev()
-            .find(|(from, _)| width >= *from)
-            .map_or(self.columns[0].1, |(_, column)| *column)
-    }
-}
 
 /// The caret: steady (no blinking) and thin. Vim's Normal-mode block is sized from the text it
 /// covers (`pad::paint_block_caret`).
@@ -134,7 +128,7 @@ fn hex(value: u32) -> Hsla {
 }
 
 impl Style {
-    pub fn for_appearance(appearance: Appearance) -> Self {
+    pub fn for_appearance(appearance: Appearance, family: SharedString, column: Pixels) -> Self {
         let palette = match appearance {
             Appearance::Light => Palette {
                 paper: hex(0xFBFAF7),
@@ -159,19 +153,13 @@ impl Style {
             appearance,
             palette,
             type_: Typography {
-                body_family: ".SystemUIFont".into(),
-                mono_family: "Menlo".into(),
-                body_size: px(17.),
+                body_family: family,
+                body_size: BODY_SIZE,
                 line_height: 1.65,
                 small_size: px(12.),
             },
             space: Space {
-                columns: [
-                    (px(0.), px(854.)),
-                    (px(1400.), px(964.)),
-                    (px(1800.), px(1140.)),
-                ],
-                wrap_headroom: px(48.),
+                column,
                 min_page: px(360.),
                 top: px(28.),
                 side: px(32.),
@@ -197,7 +185,6 @@ impl Style {
         editor.set_editor_style(self.editor());
         editor.set_cursor_blink(self.caret.blink, cx);
         editor.set_cursor_width(self.caret.thin, cx);
-        editor.set_wrap_headroom(self.space.wrap_headroom, cx);
     }
 
     /// The editor's colours and markdown styles. Text colour, font and line height come from the
@@ -302,16 +289,36 @@ pub fn init(cx: &mut App) {
 
 /// Switches to `appearance` if it differs from the current style. Returns whether it changed.
 pub fn set(appearance: Appearance, cx: &mut App) -> bool {
-    if cx
-        .try_global::<Style>()
-        .is_some_and(|s| s.appearance == appearance)
-    {
+    let current = cx.try_global::<Style>();
+    if current.is_some_and(|s| s.appearance == appearance) {
         return false;
     }
-    let style = Style::for_appearance(appearance);
+    let (family, column) = match current {
+        Some(s) => (s.type_.body_family.clone(), s.space.column),
+        None => measure(cx),
+    };
+    let style = Style::for_appearance(appearance, family, column);
     style.project(cx);
     cx.set_global(style);
     true
+}
+
+/// The page's size in points (xydark's).
+const BODY_SIZE: Pixels = px(16.);
+
+/// The first installed family of `FAMILIES`, and `MEASURE` characters of it.
+fn measure(cx: &App) -> (SharedString, Pixels) {
+    let text = cx.text_system();
+    for family in FAMILIES {
+        // A missing family resolves to GPUI's fallback, whose family name differs.
+        let id = text.resolve_font(&gpui_kit::font(family));
+        let found = text.get_font_for_id(id).is_some_and(|f| f.family == family);
+        if found && let Ok(advance) = text.ch_advance(id, BODY_SIZE) {
+            return (family.into(), advance * MEASURE);
+        }
+    }
+    // No font found at all (not on a Mac): the system's, at Iosevka's half-em advance.
+    (".SystemUIFont".into(), BODY_SIZE * 0.5 * MEASURE)
 }
 
 /// Follows the window's appearance (light/dark) as the system changes it.

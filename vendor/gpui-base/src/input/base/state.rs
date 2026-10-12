@@ -387,9 +387,6 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) blink_cursor: Entity<BlinkCursor>,
     /// Painted width of the caret (pile patch: configurable, default `CURSOR_WIDTH`).
     pub(super) cursor_width: Pixels,
-    /// Space kept free at the right of soft-wrapped lines (pile patch). Lines are measured in the
-    /// base font; highlights that widen glyphs (bold) can run this far past the wrap point.
-    pub(super) wrap_headroom: Pixels,
     pub(super) loading: bool,
     /// The cursors and selections.
     ///
@@ -731,7 +728,6 @@ impl<M: InputModeKind> InputBaseState<M> {
             cursor_surrounding_lines: None,
             blink_cursor,
             cursor_width: CURSOR_WIDTH,
-            wrap_headroom: px(0.),
             undo_manager,
             inline_tokens: None,
             pending_token: None,
@@ -1256,16 +1252,6 @@ impl<M: InputModeKind> InputBaseState<M> {
     pub fn set_cursor_width(&mut self, width: Pixels, cx: &mut Context<Self>) {
         if self.cursor_width != width {
             self.cursor_width = width;
-            cx.notify();
-        }
-    }
-
-    /// Keeps `headroom` free at the right edge when soft-wrapping (pile patch): wrapping measures
-    /// lines in the base font, so text drawn wider (bold highlights) has room instead of being
-    /// clipped.
-    pub fn set_wrap_headroom(&mut self, headroom: Pixels, cx: &mut Context<Self>) {
-        if self.wrap_headroom != headroom {
-            self.wrap_headroom = headroom;
             cx.notify();
         }
     }
