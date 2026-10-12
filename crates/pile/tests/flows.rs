@@ -519,3 +519,37 @@ fn tab_nests_an_item_and_shift_tab_brings_it_back(cx: &mut TestAppContext) {
     assert_eq!(app.body(), "- plan\n  - detail\n- next");
     disk.assert_consistent(&app.body());
 }
+
+/// `Space /` searches the folder; Enter on a hit puts the caret on its line, counting the day
+/// page's frontmatter (which the page doesn't show) as the file does.
+#[gpui_kit::test]
+fn space_slash_finds_a_line_and_opens_the_page_at_it(cx: &mut TestAppContext) {
+    use pile::quick_open::Mode;
+    let disk = Disk::new();
+    let mut app = launch(cx, &disk.pile);
+    app.type_text("first\nsecond needle\nthird");
+    app.pause();
+    app.cx.dispatch_action(app.window, pile::ToggleVim);
+    app.wait(16);
+    app.keys("escape g g");
+    assert_eq!(app.caret(), 0);
+
+    let mode = |app: &mut App| {
+        app.cx.update(|cx| {
+            app.pad
+                .read(cx)
+                .quick_open_panel()
+                .map(|p| p.read(cx).mode())
+        })
+    };
+    app.keys("space /");
+    assert_eq!(mode(&mut app), Some(Mode::Text));
+    app.cx.simulate_input(app.window, "needle");
+    app.wait(100);
+    app.keys("enter");
+    assert_eq!(mode(&mut app), None, "closed");
+    assert_eq!(app.caret(), "first\n".len(), "on the hit's line");
+
+    app.keys("space space");
+    assert_eq!(mode(&mut app), Some(Mode::Files));
+}

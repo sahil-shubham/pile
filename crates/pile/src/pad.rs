@@ -40,15 +40,15 @@ use std::sync::mpsc;
 
 use crate::ask::{About, Ask};
 use crate::markdown::{self, ListItem, MarkdownHighlighter, OnEnter, Role, on_enter};
-use crate::quick_open::{QuickOpen, QuickOpenEvent};
+use crate::quick_open::{self, QuickOpen, QuickOpenEvent};
 use crate::sidebar::{Sidebar, SidebarEvent, View};
 use crate::style::{self, Style};
 use crate::vim::{self, Mode, Vim};
 use crate::windows::{self, WindowState};
 use crate::{
     AddToThread, AskAbout, BackToPage, CloseWindow, CopyAnswer, GoBack, GoForward, IndentItem,
-    NewLine, NextDay, OpenFile, OutdentItem, PreviousDay, QuickOpenFile, SendQuestion, ShowFiles,
-    ShowOutline, StopAnswer, Today, TogglePanel, ToggleSidebar,
+    NewLine, NextDay, OpenFile, OutdentItem, PreviousDay, QuickOpenFile, SearchText, SendQuestion,
+    ShowFiles, ShowOutline, StopAnswer, Today, TogglePanel, ToggleSidebar,
 };
 
 const TICK: Duration = Duration::from_millis(100);
@@ -515,8 +515,16 @@ impl Pad {
         }
     }
 
-    /// Puts the caret at the start of `line` (1-based) and scrolls it into view.
+    /// Puts the caret at the start of line `line` of the file (1-based; a pile page's frontmatter
+    /// counts, though it isn't shown) and scrolls it into view.
     pub fn go_to_line(&mut self, line: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // The frontmatter as the file has it now: a day page gets its frontmatter when its first
+        // keystroke creates the file.
+        let hidden = self
+            .path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map_or(0, |text| pile_core::doc::hidden_lines(&text));
+        let line = line.saturating_sub(hidden);
         let text = self.body(cx);
         let at = text
             .split_inclusive('\n')
@@ -819,8 +827,8 @@ impl Pad {
         }
     }
 
-    /// ⌘P.
-    fn quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The picker: files (⌘P, Vim `Space Space`) or text (⌘⇧F, Vim `Space /`).
+    fn quick_open(&mut self, mode: quick_open::Mode, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.path();
         let mut recent: Vec<PathBuf> = Vec::new();
         for shown in self.back.iter().rev().chain(self.forward.iter()) {
@@ -833,7 +841,7 @@ impl Pad {
             }
         }
         let (root, pile) = (self.root.clone(), self.pile.clone());
-        let panel = cx.new(|cx| QuickOpen::new(root, pile, recent, window, cx));
+        let panel = cx.new(|cx| QuickOpen::new(mode, root, pile, recent, window, cx));
         let sub = cx.subscribe_in(
             &panel,
             window,
@@ -842,16 +850,27 @@ impl Pad {
                 match event {
                     QuickOpenEvent::Open {
                         path,
+                        line,
                         new_window: false,
-                    } => this.open_here(path.clone(), window, cx),
+                    } => {
+                        this.open_here(path.clone(), window, cx);
+                        if let Some(line) = *line {
+                            this.go_to_line(line, window, cx);
+                        }
+                    }
                     QuickOpenEvent::Open {
                         path,
+                        line,
                         new_window: true,
                     } => {
-                        let (root, path) = (this.root.clone(), path.clone());
+                        let (root, path, line) = (this.root.clone(), path.clone(), *line);
                         this.back_to_page(window, cx);
                         cx.defer(move |cx| {
-                            windows::open_window(root, Some(Shown::File(path)), cx);
+                            let opened = windows::open_window(root, Some(Shown::File(path)), cx);
+                            if let Some(line) = line {
+                                opened
+                                    .update(cx, |pad, window, cx| pad.go_to_line(line, window, cx));
+                            }
                         });
                     }
                     QuickOpenEvent::Dismiss => this.back_to_page(window, cx),
@@ -1300,6 +1319,8 @@ impl Pad {
                 vim::Effect::RowUp => window.dispatch_action(Box::new(MoveUp), cx),
                 vim::Effect::Save => self.flush_and_save(cx),
                 vim::Effect::Close => window.dispatch_action(Box::new(CloseWindow), cx),
+                vim::Effect::OpenFiles => window.dispatch_action(Box::new(QuickOpenFile), cx),
+                vim::Effect::SearchText => window.dispatch_action(Box::new(SearchText), cx),
             }
         }
     }
@@ -1731,9 +1752,12 @@ impl Render for Pad {
             .on_action(cx.listener(|this, _: &StopAnswer, _, cx| {
                 this.ask.update(cx, |ask, cx| ask.stop(cx))
             }))
-            .on_action(
-                cx.listener(|this, _: &QuickOpenFile, window, cx| this.quick_open(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &QuickOpenFile, window, cx| {
+                this.quick_open(quick_open::Mode::Files, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SearchText, window, cx| {
+                this.quick_open(quick_open::Mode::Text, window, cx)
+            }))
             .on_action(cx.listener(|_, _: &OpenFile, _, cx| cx.defer(windows::prompt_open)))
             .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()))
             .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))

@@ -253,6 +253,17 @@ fn is_pile_page(page: &Page) -> bool {
     page.id().is_some_and(|id| id.parse::<Ulid>().is_ok()) && page.field("created").is_some()
 }
 
+/// How many lines of a file's `text` come before what pile shows of it: a pile page's
+/// frontmatter (other files are shown whole), so a line number in the file can be found on the
+/// page.
+pub fn hidden_lines(text: &str) -> usize {
+    let page = Page::parse(text);
+    if !is_pile_page(&page) {
+        return 0;
+    }
+    text[..text.len() - page.body().len()].matches('\n').count()
+}
+
 /// The id a page carries in its frontmatter, if it's usable as a folder name.
 fn own_id(page: &Page) -> Option<&str> {
     page.id().filter(|id| {

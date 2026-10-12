@@ -10,6 +10,7 @@ pub mod page;
 pub mod perf;
 pub mod pile;
 pub mod save;
+pub mod search;
 pub mod time;
 pub mod writer;
 

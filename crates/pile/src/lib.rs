@@ -46,8 +46,10 @@ actions!(
         BackToPage,
         /// ⌘⇧C: copy the last answer as markdown.
         CopyAnswer,
-        /// ⌘P: quick open in this window's folder.
+        /// ⌘P (Vim: Space Space): open a file in this window's folder.
         QuickOpenFile,
+        /// ⌘⇧F (Vim: Space /): search the text of every file in this window's folder.
+        SearchText,
         /// ⌘O: the system's open panel.
         OpenFile,
         /// ⌘W.
@@ -103,6 +105,8 @@ pub fn init(cx: &mut App) {
         // Also in the editor, so these win over anything gpui-base binds to the same keys there.
         KeyBinding::new("cmd-p", QuickOpenFile, None),
         KeyBinding::new("cmd-p", QuickOpenFile, Some(EDITOR)),
+        KeyBinding::new("cmd-shift-f", SearchText, None),
+        KeyBinding::new("cmd-shift-f", SearchText, Some(EDITOR)),
         KeyBinding::new("cmd-[", GoBack, None),
         KeyBinding::new("cmd-[", GoBack, Some(EDITOR)),
         KeyBinding::new("cmd-]", GoForward, None),

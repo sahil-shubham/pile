@@ -1,5 +1,5 @@
-//! What's in a folder, for quick open and the sidebar. Hidden entries (a leading `.`, which
-//! includes pile's own `.pile/`) and build folders are left out.
+//! What's in a folder, for quick open, search and the sidebar. Hidden entries (a leading `.`,
+//! which includes pile's own `.pile/`), build folders and what `.gitignore` excludes are left out.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -49,43 +49,41 @@ fn natural_key(path: &Path) -> String {
     path.to_string_lossy().to_lowercase()
 }
 
-/// Every file under `root` (not folders), relative to it, up to `limit` files. Doesn't follow
-/// symlinked folders, so a link loop can't run away.
+/// Every file under `root` (not folders), relative to it, up to `limit` files, by path. Doesn't
+/// follow symlinked folders, so a link loop can't run away.
 pub fn walk(root: &Path, limit: usize) -> Vec<Entry> {
     let mut out = Vec::new();
-    let mut stack = vec![PathBuf::new()];
-    while let Some(rel) = stack.pop() {
-        let Ok(read) = std::fs::read_dir(root.join(&rel)) else {
+    for entry in walker(root).filter_map(Result::ok) {
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let Ok(path) = entry.path().strip_prefix(root) else {
             continue;
         };
-        for entry in read.filter_map(Result::ok) {
-            let name = entry.file_name();
-            if !shown(&name.to_string_lossy()) {
-                continue;
-            }
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            let path = rel.join(&name);
-            if kind.is_dir() {
-                stack.push(path);
-            } else if let Ok(meta) = std::fs::metadata(entry.path())
-                && meta.is_file()
-            {
-                out.push(Entry {
-                    path,
-                    is_dir: false,
-                    modified: meta.modified().ok(),
-                    size: meta.len(),
-                });
-                if out.len() >= limit {
-                    return out;
-                }
-            }
+        let meta = entry.metadata().ok();
+        out.push(Entry {
+            path: path.to_path_buf(),
+            is_dir: false,
+            modified: meta.as_ref().and_then(|m| m.modified().ok()),
+            size: meta.map_or(0, |m| m.len()),
+        });
+        if out.len() >= limit {
+            break;
         }
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out
+}
+
+/// The walk quick open and search share: ripgrep's rules (hidden entries and `.gitignore`d ones
+/// skipped, symlinks not followed) plus pile's build folders. The root itself is always walked,
+/// even if its name starts with a dot.
+fn walker(root: &Path) -> ignore::Walk {
+    ignore::WalkBuilder::new(root)
+        .hidden(true)
+        .follow_links(false)
+        .filter_entry(|e| e.depth() == 0 || shown(&e.file_name().to_string_lossy()))
+        .build()
 }
 
 #[cfg(test)]
@@ -136,5 +134,22 @@ mod tests {
             ["A.md", "b.md", "days/2026-10-09.md", "notes/sub/deep.md"]
         );
         assert_eq!(walk(root, 2).len(), 2);
+    }
+
+    #[test]
+    fn gitignored_files_are_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("build")).unwrap();
+        fs::write(root.join(".gitignore"), "build/\n*.log\n").unwrap();
+        for f in ["note.md", "build/out.md", "run.log"] {
+            fs::write(root.join(f), "x").unwrap();
+        }
+        let files: Vec<String> = walk(root, 100)
+            .iter()
+            .map(|e| e.path.display().to_string())
+            .collect();
+        assert_eq!(files, ["note.md"]);
     }
 }

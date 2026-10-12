@@ -1,6 +1,7 @@
-//! ⌘P quick open, as a person uses it: the panel lists the folder, typing narrows it, arrows move
-//! the highlight, Enter / ⌘Enter open, Esc closes. Through a real (headless) window and the real
-//! key bindings, on a folder on disk.
+//! The picker, as a person uses it: files mode lists the folder and typing narrows it; text mode
+//! finds lines; ↓ goes into the list (the preview opens) and ↑ from the first row back to the
+//! input; Enter / ⌘Enter open, Esc goes back, then closes. Through a real (headless) window and
+//! the real key bindings, on a folder on disk.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -11,7 +12,7 @@ use gpui_kit::{
     AnyWindowHandle, AppContext, Context, Entity, Focusable, IntoElement, ParentElement, Render,
     Styled, TestAppContext, Window, div,
 };
-use pile::quick_open::{QuickOpen, QuickOpenEvent};
+use pile::quick_open::{Mode, QuickOpen, QuickOpenEvent};
 use pile_core::PileDir;
 
 /// The window's root view: just the panel.
@@ -32,8 +33,8 @@ struct Panel<'a> {
     events: Rc<RefCell<Vec<QuickOpenEvent>>>,
 }
 
-/// Opens quick open on `disk`'s folder, focused, and waits for the listing.
-fn open<'a>(cx: &'a mut TestAppContext, disk: &Disk, recent: &[&str]) -> Panel<'a> {
+/// Opens the picker in `mode` on `disk`'s folder, focused, and waits for the listing.
+fn open<'a>(cx: &'a mut TestAppContext, disk: &Disk, mode: Mode, recent: &[&str]) -> Panel<'a> {
     cx.update(pile::init);
     let root = disk.root().to_path_buf();
     let pile = disk.pile.clone();
@@ -41,7 +42,7 @@ fn open<'a>(cx: &'a mut TestAppContext, disk: &Disk, recent: &[&str]) -> Panel<'
     let (window, host) = cx.update(|cx| {
         let options = pile::window_options(true, cx);
         gpui_kit::open_window(options, cx, |window, cx| {
-            let quick_open = cx.new(|cx| QuickOpen::new(root, pile, recent, window, cx));
+            let quick_open = cx.new(|cx| QuickOpen::new(mode, root, pile, recent, window, cx));
             quick_open.focus_handle(cx).focus(window, cx);
             cx.new(|_| Host { quick_open })
         })
@@ -100,6 +101,14 @@ impl Panel<'_> {
 
     fn selected(&mut self) -> usize {
         self.cx.update(|cx| self.quick_open.read(cx).selected())
+    }
+
+    fn browsing(&mut self) -> bool {
+        self.cx.update(|cx| self.quick_open.read(cx).browsing())
+    }
+
+    fn previewed(&mut self) -> Option<(PathBuf, usize)> {
+        self.cx.update(|cx| self.quick_open.read(cx).previewed())
     }
 
     fn events(&self) -> Vec<QuickOpenEvent> {
@@ -168,7 +177,12 @@ impl Disk {
 #[gpui_kit::test]
 fn with_no_query_it_lists_recent_files_then_the_newest(cx: &mut TestAppContext) {
     let disk = Disk::new();
-    let mut panel = open(cx, &disk, &["reading.md", "days/2026-10-07.md"]);
+    let mut panel = open(
+        cx,
+        &disk,
+        Mode::Files,
+        &["reading.md", "days/2026-10-07.md"],
+    );
 
     assert_eq!(
         panel.labels(),
@@ -187,7 +201,7 @@ fn with_no_query_it_lists_recent_files_then_the_newest(cx: &mut TestAppContext) 
 #[gpui_kit::test]
 fn a_fuzzy_query_finds_the_note_and_enter_opens_it_here(cx: &mut TestAppContext) {
     let disk = Disk::new();
-    let mut panel = open(cx, &disk, &["reading.md"]);
+    let mut panel = open(cx, &disk, Mode::Files, &["reading.md"]);
 
     panel.type_text("gdnplan");
     assert_eq!(
@@ -200,29 +214,43 @@ fn a_fuzzy_query_finds_the_note_and_enter_opens_it_here(cx: &mut TestAppContext)
         panel.events(),
         [QuickOpenEvent::Open {
             path: disk.path("notes/garden-plans.md"),
+            line: None,
             new_window: false,
         }]
     );
 }
 
 #[gpui_kit::test]
-fn arrows_move_the_highlight_and_cmd_enter_opens_in_a_new_window(cx: &mut TestAppContext) {
+fn arrows_go_into_the_list_and_back_and_cmd_enter_opens_in_a_new_window(cx: &mut TestAppContext) {
     let disk = Disk::new();
-    let mut panel = open(cx, &disk, &[]);
+    let mut panel = open(cx, &disk, Mode::Files, &[]);
     let rows = panel.labels().len();
     assert_eq!(rows, 5);
+    assert!(!panel.browsing());
 
     panel.keys("up");
-    assert_eq!(panel.selected(), 0, "the highlight stops at the top");
-    panel.keys("down down down up");
-    assert_eq!(panel.selected(), 2);
-    panel.keys("ctrl-n ctrl-n ctrl-n ctrl-n");
+    assert_eq!(
+        (panel.selected(), panel.browsing()),
+        (0, false),
+        "nothing above the input"
+    );
+    // The first ↓ goes from the input into the list, on the first row, and opens its preview.
+    panel.keys("down");
+    assert_eq!((panel.selected(), panel.browsing()), (0, true));
+    assert_eq!(panel.previewed(), Some((panel.paths()[0].clone(), 1)));
+    panel.keys("down down up");
+    assert_eq!(panel.selected(), 1);
+    assert_eq!(
+        panel.previewed().map(|p| p.0),
+        Some(panel.paths()[1].clone())
+    );
+    panel.keys("ctrl-n ctrl-j ctrl-n ctrl-n");
     assert_eq!(
         panel.selected(),
         rows - 1,
         "the highlight stops at the bottom"
     );
-    panel.keys("ctrl-p");
+    panel.keys("ctrl-k");
     assert_eq!(panel.selected(), rows - 2);
 
     let highlighted = panel.paths()[rows - 2].clone();
@@ -231,24 +259,145 @@ fn arrows_move_the_highlight_and_cmd_enter_opens_in_a_new_window(cx: &mut TestAp
         panel.events(),
         [QuickOpenEvent::Open {
             path: highlighted,
+            line: None,
             new_window: true,
         }]
     );
 
     panel.type_text("md");
     assert_eq!(panel.selected(), 0, "typing goes back to the best match");
+    // ↑ from the first row goes back to the input; the preview folds away.
+    panel.keys("up");
+    assert_eq!((panel.selected(), panel.browsing()), (0, false));
 }
 
 #[gpui_kit::test]
 fn escape_closes_and_enter_on_no_matches_does_nothing(cx: &mut TestAppContext) {
     let disk = Disk::new();
-    let mut panel = open(cx, &disk, &[]);
+    let mut panel = open(cx, &disk, Mode::Files, &[]);
 
     panel.type_text("zzzz");
     assert!(panel.labels().is_empty());
     panel.keys("enter");
     assert!(panel.events().is_empty());
 
+    panel.keys("down");
+    assert!(!panel.browsing(), "an empty list can't be gone into");
     panel.keys("escape");
     assert_eq!(panel.events(), [QuickOpenEvent::Dismiss]);
+}
+
+#[gpui_kit::test]
+fn text_mode_finds_lines_newest_first_and_opens_at_the_line(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let mut panel = open(cx, &disk, Mode::Text, &[]);
+    assert!(panel.labels().is_empty(), "nothing until you type");
+
+    panel.type_text("the");
+    panel
+        .cx
+        .executor()
+        .advance_clock(Duration::from_millis(100));
+    panel.cx.run_until_parked();
+    // "the" is in website.md (10 min old) and the 7 Oct day page (2 days old), newest first.
+    assert_eq!(
+        panel.labels(),
+        [
+            "projects/website.md:1  Redo the about page.",
+            "days/2026-10-07.md:5  Called the plumber about the sink",
+        ]
+    );
+
+    // Into the list: the preview shows the day page from a few lines before the hit (line 5).
+    panel.keys("down down");
+    assert_eq!(
+        panel.previewed(),
+        Some((disk.path("days/2026-10-07.md"), 2))
+    );
+    panel.keys("enter");
+    assert_eq!(
+        panel.events(),
+        [QuickOpenEvent::Open {
+            path: disk.path("days/2026-10-07.md"),
+            line: Some(5),
+            new_window: false,
+        }]
+    );
+
+    // Esc goes back to the input first, then closes.
+    panel.keys("escape");
+    assert!(!panel.browsing());
+    assert_eq!(panel.events().len(), 1);
+    panel.keys("escape");
+    assert_eq!(panel.events().last(), Some(&QuickOpenEvent::Dismiss));
+}
+
+#[gpui_kit::test]
+fn text_mode_says_when_nothing_matches_and_a_capital_makes_it_exact(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let mut panel = open(cx, &disk, Mode::Text, &[]);
+    panel.type_text("Tomatoes");
+    panel
+        .cx
+        .executor()
+        .advance_clock(Duration::from_millis(100));
+    panel.cx.run_until_parked();
+    assert_eq!(
+        panel.labels(),
+        ["notes/garden-plans.md:1  Tomatoes, beans."]
+    );
+    panel.type_text("X");
+    panel
+        .cx
+        .executor()
+        .advance_clock(Duration::from_millis(100));
+    panel.cx.run_until_parked();
+    assert!(panel.labels().is_empty());
+    let note = |panel: &mut Panel| panel.cx.update(|cx| panel.quick_open.read(cx).note(cx));
+    assert_eq!(note(&mut panel), Some("No lines match"));
+
+    // Typing on past a miss: the note stays while the next search runs, not blinking off.
+    panel.cx.simulate_input(panel.window, "Y");
+    panel.cx.run_until_parked();
+    assert_eq!(note(&mut panel), Some("No lines match"));
+    panel
+        .cx
+        .executor()
+        .advance_clock(Duration::from_millis(100));
+    panel.cx.run_until_parked();
+    assert_eq!(note(&mut panel), Some("No lines match"));
+}
+
+/// Typing more keeps the last query's lines on screen until the new search has a listful (or has
+/// finished), then swaps them in one go: the list never empties between keystrokes.
+#[gpui_kit::test]
+fn text_mode_keeps_the_last_results_until_the_new_ones_are_ready(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let mut panel = open(cx, &disk, Mode::Text, &[]);
+    panel.type_text("the");
+    panel
+        .cx
+        .executor()
+        .advance_clock(Duration::from_millis(100));
+    panel.cx.run_until_parked();
+    let before = panel.labels();
+    assert_eq!(before.len(), 2);
+
+    // The next key starts a new search; until it lands, the old lines stay.
+    panel.cx.simulate_input(panel.window, " ");
+    panel.cx.run_until_parked();
+    assert_eq!(panel.labels(), before);
+    panel.cx.simulate_input(panel.window, "plumber");
+    panel.cx.run_until_parked();
+    assert_eq!(panel.labels(), before);
+
+    panel
+        .cx
+        .executor()
+        .advance_clock(Duration::from_millis(100));
+    panel.cx.run_until_parked();
+    assert_eq!(
+        panel.labels(),
+        ["days/2026-10-07.md:5  Called the plumber about the sink"]
+    );
 }

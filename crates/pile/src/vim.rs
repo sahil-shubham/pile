@@ -87,6 +87,9 @@ pub enum Effect {
     /// `:w`, `:q`.
     Save,
     Close,
+    /// `Space Space`: open a file; `Space /`: search the text of every file.
+    OpenFiles,
+    SearchText,
 }
 
 /// What the page is showing, as Vim needs it.
@@ -150,6 +153,8 @@ enum Wait {
     None,
     /// After `g`.
     G,
+    /// After `Space`, the leader.
+    Leader,
     /// After `f F t T`.
     Find { forward: bool, till: bool },
     /// After `r`.
@@ -246,7 +251,11 @@ impl Vim {
             let typed: String = self
                 .keys
                 .iter()
-                .map(|k| k.ch.map_or_else(|| format!("<{}>", k.name), String::from))
+                .map(|k| match k.ch {
+                    Some(' ') => "␣".to_owned(),
+                    Some(c) => c.to_string(),
+                    None => format!("<{}>", k.name),
+                })
                 .collect();
             return Some(typed);
         }
@@ -359,6 +368,13 @@ impl Vim {
                     _ => self.cancel(),
                 };
             }
+            Wait::Leader => {
+                return match key.ch {
+                    Some(' ') => self.finish_with(Effect::OpenFiles),
+                    Some('/') => self.finish_with(Effect::SearchText),
+                    _ => self.cancel(),
+                };
+            }
             Wait::Find { forward, till } => {
                 return match key.ch {
                     Some(c) => {
@@ -418,6 +434,11 @@ impl Vim {
         }
         if (self.op.is_some() || self.visual()) && (c == 'i' || c == 'a') {
             self.wait = Wait::Object { inner: c == 'i' };
+            return Vec::new();
+        }
+        // Space is the leader in Normal mode (`Space Space`, `Space /`), as in LazyVim.
+        if c == ' ' && self.op.is_none() && !self.visual() && self.count.is_none() {
+            self.wait = Wait::Leader;
             return Vec::new();
         }
 
@@ -490,6 +511,12 @@ impl Vim {
     fn cancel(&mut self) -> Vec<Effect> {
         self.reset();
         Vec::new()
+    }
+
+    /// Ends a command that isn't a change, with one effect.
+    fn finish_with(&mut self, effect: Effect) -> Vec<Effect> {
+        self.finish(false);
+        vec![effect]
     }
 
     fn escape(&mut self, cx: &Ctx) -> Vec<Effect> {
@@ -2192,6 +2219,33 @@ mod tests {
             page.vim.key(&Key::named("enter"), &cx),
             Some(vec![Effect::Save, Effect::Close])
         );
+    }
+
+    #[test]
+    fn space_is_the_leader() {
+        let mut page = Page::new("|abc");
+        page.keys(" ");
+        assert_eq!(page.vim.status().as_deref(), Some("␣"));
+        let clip = || None;
+        let cx = Ctx {
+            text: "abc",
+            selection: 0..0,
+            clipboard: &clip,
+            page_lines: 20,
+        };
+        assert_eq!(
+            page.vim.key(&Key::char(' '), &cx),
+            Some(vec![Effect::OpenFiles])
+        );
+        page.keys(" ");
+        assert_eq!(
+            page.vim.key(&Key::char('/'), &cx),
+            Some(vec![Effect::SearchText])
+        );
+        // Anything else after the leader does nothing, and the caret stays.
+        assert_eq!(run("a|bc", " x"), "a|bc");
+        // With an operator pending, Space is still a motion.
+        assert_eq!(run("|abc", "d "), "|bc");
     }
 
     #[test]

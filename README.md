@@ -33,8 +33,9 @@ key goes to the keychain. ⌘↩ sends, ⌘. stops, Esc goes back to the page, �
 Any markdown or text file opens in pile: Finder's Open With, a drop on the Dock icon, ⌘O, or `pile path[:line]` in a
 terminal. `pile .` opens the current folder (only that window, if pile wasn't running), and a bare `pile` brings pile
 forward; both hand off to the one running pile. Files in `~/Pile`
-open in place in the main window; anything else gets a window for its folder. ⌘P finds a file, ⌘⇧L shows the
-folder and the outline, ⌘[ / ⌘] go back and forward, ⌥⌘[ / ⌥⌘] step through days.
+open in place in the main window; anything else gets a window for its folder. ⌘P (Vim: `Space Space`) finds a file,
+⌘⇧F (Vim: `Space /`) searches the text of every file in the folder, ⌘⇧L shows the folder and the outline, ⌘[ / ⌘]
+go back and forward, ⌥⌘[ / ⌥⌘] step through days.
 
 **Vim keys**: pile → Vim Keys (saved as `editor.vim` in `.pile/settings.json`). Normal, Insert, Visual and Visual
 Line; counts, motions, `d c y > <` with motions and text objects, `.`, `/ ? n N * #`, `:w :q :N`, and `jk` to leave

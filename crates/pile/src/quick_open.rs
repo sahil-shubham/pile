@@ -1,40 +1,54 @@
-//! ⌘P: quick open. One input, a list below: every file under the window's folder, fuzzy matched
-//! on its label and path. Day pages read as "Thu 8 Oct 2026 · first line". ↑↓ move, Enter opens
-//! here, ⌘Enter in a new window, Esc closes. The folder is listed off the UI thread; the input
-//! works at once and the list fills in when the listing lands.
+//! The picker, in two modes over the window's folder:
+//! - **Files** (⌘P, Vim `Space Space`): every file, fuzzy matched on its label and path. Day pages
+//!   read as "Thu 8 Oct 2026 · first line". The folder is listed off the UI thread.
+//! - **Text** (⌘⇧F, Vim `Space /`): the lines that contain what you type, newest files first
+//!   (`pile_core::search`). Each keystroke stops the search before it; hits stream in as found
+//!   and nothing else is held.
+//!
+//! One input with the list below. ↓ (⌃N, ⌃J) goes from the input into the list and the preview of
+//! the highlighted file opens below it; ↑ (⌃P, ⌃K) from the first row goes back to the input and
+//! the preview folds away, as Sputlit's bar did. Enter opens the highlighted row (from the input,
+//! the first), at its line in text mode; ⌘Enter opens it in a new window. Esc goes back to the
+//! input, then closes.
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering as Atomic};
+use std::time::{Duration, SystemTime};
 
-use gpui_kit::base::input::{Input, InputEvent, InputState};
+use futures::StreamExt;
+use gpui_kit::base::input::{HighlightStyleResolver, Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, HighlightStyle,
-    IntoElement, KeyBinding, MouseButton, Pixels, Render, ScrollStrategy, Stateful, StyledText,
-    Subscription, Task, UniformListScrollHandle, Window, div, px, uniform_list,
+    Animation, AnimationExt, App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle,
+    Focusable, HighlightStyle, IntoElement, KeyBinding, MouseButton, Pixels, Render,
+    ScrollStrategy, SharedString, Stateful, StyledText, Subscription, Task,
+    UniformListScrollHandle, Window, div, ease_out_quint, px, uniform_list,
 };
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use pile_core::files::walk;
+use pile_core::search::{Hit, search};
 use pile_core::{Page, PileDir};
 
+use crate::markdown::{Role, Roles, marks};
 use crate::style::Style;
 
 gpui_kit::actions!(
     quick_open,
     [
-        /// ↓ / ⌃N: highlight the next row.
+        /// ↓ / ⌃N / ⌃J: into the list from the input, then the next row.
         SelectNext,
-        /// ↑ / ⌃P: highlight the previous row.
+        /// ↑ / ⌃P / ⌃K: the previous row; from the first, back to the input.
         SelectPrevious,
         /// Enter: open the highlighted file in this window.
         OpenSelected,
         /// ⌘Enter: open the highlighted file in a new window.
         OpenInNewWindow,
-        /// Esc: close quick open.
+        /// Esc: back to the input; from the input, close.
         Close,
     ]
 );
@@ -43,34 +57,67 @@ gpui_kit::actions!(
 pub const CONTEXT: &str = "QuickOpen";
 /// Its input; bindings here beat the editor's own (`enter` → newline and so on).
 const INPUT: &str = "QuickOpen > Input";
-/// The most files listed from the folder.
+/// The most files listed or searched.
 const MAX_FILES: usize = 20_000;
-/// The most rows shown.
+/// The most rows shown in files mode.
 const MAX_ROWS: usize = 50;
+/// The most lines a text search collects before it stops.
+const MAX_HITS: usize = 500;
+/// A text search that hasn't filled the list after this long says it's searching.
+const SLOW_SEARCH: Duration = Duration::from_millis(250);
 /// Rows visible before the list scrolls.
-const VISIBLE_ROWS: f32 = 10.;
+const VISIBLE_ROWS: f32 = 8.;
 /// A day page's first line is cut to this many characters in its label.
 const FIRST_LINE_CHARS: usize = 60;
-const WIDTH: Pixels = px(560.);
+/// The list's width with the preview folded.
+const WIDTH: Pixels = px(760.);
+/// The panel's widest with the preview open beside the list, and the list's narrowest then.
+const OPEN_WIDTH: Pixels = px(1280.);
+const LIST_MIN: Pixels = px(320.);
+/// Lines of the file the preview shows, and how many of them come before a hit's line.
+const PREVIEW_LINES: usize = 18;
+const PREVIEW_BEFORE: usize = 3;
+/// A text hit's line is shown from its start if its first match is within this many characters;
+/// otherwise from a little before the match, so the match is in view.
+const MATCH_WITHIN: usize = 40;
+const MATCH_LEAD: usize = 16;
+/// The input row and the panel's borders, for fitting the preview in the window.
+const INPUT_ROW: Pixels = px(56.);
+/// The most of a file read for its preview.
+const PREVIEW_BYTES: u64 = 256 * 1024;
+/// How long the preview takes to open or fold away (Sputlit's bar: 100 ms, ease-out).
+const UNFOLD: Duration = Duration::from_millis(120);
+/// Typing this quickly runs one search, not one per key.
+const SEARCH_DELAY: Duration = Duration::from_millis(30);
 
-/// Registers quick open's key bindings. Called from `crate::init`, after pile's own bindings.
+/// Registers the picker's key bindings. Called from `crate::init`, after pile's own bindings.
 pub fn init(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("down", SelectNext, Some(INPUT)),
         KeyBinding::new("ctrl-n", SelectNext, Some(INPUT)),
+        KeyBinding::new("ctrl-j", SelectNext, Some(INPUT)),
         KeyBinding::new("up", SelectPrevious, Some(INPUT)),
         KeyBinding::new("ctrl-p", SelectPrevious, Some(INPUT)),
+        KeyBinding::new("ctrl-k", SelectPrevious, Some(INPUT)),
         KeyBinding::new("enter", OpenSelected, Some(INPUT)),
         KeyBinding::new("cmd-enter", OpenInNewWindow, Some(INPUT)),
         KeyBinding::new("escape", Close, Some(INPUT)),
     ]);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Files,
+    Text,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuickOpenEvent {
-    /// Open `path` (absolute), here or in a new window.
+    /// Open `path` (absolute), at `line` (1-based, in the file) if given, here or in a new
+    /// window.
     Open {
         path: PathBuf,
+        line: Option<usize>,
         new_window: bool,
     },
     Dismiss,
@@ -90,94 +137,213 @@ struct Item {
     recent: Option<usize>,
 }
 
-/// A listed row: the item and the bytes of its label that matched the query.
+/// A listed file: the item and the bytes of its label that matched the query.
 struct Row {
     item: usize,
     hits: Vec<Range<usize>>,
 }
 
+/// A text search hit as listed: "path:line  text", with the matches in it.
+struct Found {
+    path: PathBuf,
+    line: usize,
+    label: String,
+    quiet: usize,
+    hits: Vec<Range<usize>>,
+}
+
+/// One line of a preview: its 1-based number, its text and the runs of markdown roles in it.
+struct PreviewLine {
+    number: usize,
+    text: SharedString,
+    runs: Vec<(Range<usize>, Roles)>,
+}
+
+/// The highlighted file's opening lines, or the lines around a hit.
+struct Preview {
+    path: PathBuf,
+    /// The hit's line (1-based), drawn highlighted.
+    line: Option<usize>,
+    lines: Vec<PreviewLine>,
+}
+
+/// Whether the preview is open, and if it's moving, which way (each move gets a new animation).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fold {
+    Closed,
+    Opening(u64),
+    Closing(u64),
+}
+
 pub struct QuickOpen {
+    mode: Mode,
+    root: PathBuf,
     input: Entity<InputState>,
     items: Vec<Item>,
     rows: Vec<Row>,
+    found: Vec<Found>,
+    /// A new search's hits, gathered while the last query's stay on screen, until they fill the
+    /// list or the search ends; then they replace them in one go, so the list doesn't flicker.
+    incoming: Option<Vec<Found>>,
+    /// The search has taken long enough to say so.
+    slow: bool,
+    /// The listed result is "nothing matches"; it stays up while the next search runs, so typing
+    /// on past a miss doesn't flicker it.
+    no_match: bool,
     selected: usize,
-    /// Whether the full listing has landed.
-    listed: bool,
+    /// Whether the highlight is in the list (and the preview open), rather than in the input.
+    browsing: bool,
+    fold: Fold,
+    folds: u64,
+    /// Whether the full listing has landed (files) or the search has finished (text).
+    done: bool,
     matcher: Matcher,
     scroll: UniformListScrollHandle,
-    _listing: Task<()>,
+    preview: Option<Preview>,
+    _preview_load: Task<()>,
+    /// The running search's stop flag.
+    stop: Arc<AtomicBool>,
+    _work: Task<()>,
     _input_events: Subscription,
 }
 
 impl QuickOpen {
     /// `root`: the window's folder (absolute). `pile`: to recognise and label day pages. `recent`:
-    /// absolute paths opened recently in this window, most recent first (rank higher).
+    /// absolute paths opened recently in this window, most recent first (rank higher in files
+    /// mode).
     pub fn new(
+        mode: Mode,
         root: PathBuf,
         pile: PileDir,
         recent: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Open a file…"));
+        let placeholder = match mode {
+            Mode::Files => "Open a file…",
+            Mode::Text => "Search the text of every file…",
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let input_events = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
-                this.refilter(cx);
+                this.query_changed(cx);
             }
         });
-        let listing = cx.spawn(async move |this, cx| {
-            // Recent files first, which is quick, so they're there before a big folder is walked.
-            let (r, p, rec) = (root.clone(), pile.clone(), recent.clone());
-            let first = cx
-                .background_spawn(async move { list_recent(&r, &p, &rec, &HashSet::new()) })
-                .await;
-            if this
-                .update(cx, |this, cx| this.set_items(first, false, cx))
-                .is_err()
-            {
-                return;
-            }
-            let all = cx
-                .background_spawn(async move { list_all(&root, &pile, &recent) })
-                .await;
-            let _ = this.update(cx, |this, cx| this.set_items(all, true, cx));
-        });
+        let work = match mode {
+            Mode::Files => list(root.clone(), pile, recent, cx),
+            Mode::Text => Task::ready(()),
+        };
         Self {
+            mode,
+            root,
             input,
             items: Vec::new(),
             rows: Vec::new(),
+            found: Vec::new(),
+            incoming: None,
+            slow: false,
+            no_match: false,
             selected: 0,
-            listed: false,
+            browsing: false,
+            fold: Fold::Closed,
+            folds: 0,
+            done: mode == Mode::Text,
             matcher: Matcher::new(Config::DEFAULT.match_paths()),
             scroll: UniformListScrollHandle::new(),
-            _listing: listing,
+            preview: None,
+            _preview_load: Task::ready(()),
+            stop: Arc::new(AtomicBool::new(false)),
+            _work: work,
             _input_events: input_events,
         }
     }
 
-    /// What's listed now, in display order: (absolute path, label as shown).
-    pub fn matches(&self) -> Vec<(PathBuf, String)> {
-        self.rows
-            .iter()
-            .map(|row| {
-                let item = &self.items[row.item];
-                (item.path.clone(), item.label.clone())
-            })
-            .collect()
+    pub fn mode(&self) -> Mode {
+        self.mode
     }
 
-    /// Index of the highlighted row.
+    /// What's listed now, in display order: (absolute path, label as shown).
+    pub fn matches(&self) -> Vec<(PathBuf, String)> {
+        match self.mode {
+            Mode::Files => self
+                .rows
+                .iter()
+                .map(|row| {
+                    let item = &self.items[row.item];
+                    (item.path.clone(), item.label.clone())
+                })
+                .collect(),
+            Mode::Text => self
+                .found
+                .iter()
+                .map(|f| (f.path.clone(), f.label.clone()))
+                .collect(),
+        }
+    }
+
+    /// Index of the highlighted row (the first while the highlight is in the input).
     pub fn selected(&self) -> usize {
         self.selected
     }
 
-    fn set_items(&mut self, items: Vec<Item>, listed: bool, cx: &mut Context<Self>) {
+    /// Whether the highlight is in the list, with the preview open.
+    pub fn browsing(&self) -> bool {
+        self.browsing
+    }
+
+    /// What the panel says in place of a list: nothing matches, or (only after a while)
+    /// searching.
+    pub fn note(&self, cx: &App) -> Option<&'static str> {
+        if self.len() > 0 || self.input.read(cx).value().trim().is_empty() {
+            return None;
+        }
+        match self.mode {
+            Mode::Files if self.done => Some("No files match"),
+            Mode::Text if self.no_match => Some("No lines match"),
+            Mode::Text if self.slow => Some("Searching…"),
+            _ => None,
+        }
+    }
+
+    /// The previewed file and its first shown line, once loaded.
+    pub fn previewed(&self) -> Option<(PathBuf, usize)> {
+        let preview = self.preview.as_ref()?;
+        Some((preview.path.clone(), preview.lines.first()?.number))
+    }
+
+    fn len(&self) -> usize {
+        match self.mode {
+            Mode::Files => self.rows.len(),
+            Mode::Text => self.found.len(),
+        }
+    }
+
+    /// The highlighted row's file and line.
+    fn target(&self, row: usize) -> Option<(PathBuf, Option<usize>)> {
+        match self.mode {
+            Mode::Files => self
+                .rows
+                .get(row)
+                .map(|r| (self.items[r.item].path.clone(), None)),
+            Mode::Text => self.found.get(row).map(|f| (f.path.clone(), Some(f.line))),
+        }
+    }
+
+    fn query_changed(&mut self, cx: &mut Context<Self>) {
+        match self.mode {
+            Mode::Files => self.refilter(cx),
+            Mode::Text => self.research(cx),
+        }
+        self.load_preview(cx);
+    }
+
+    fn set_items(&mut self, items: Vec<Item>, done: bool, cx: &mut Context<Self>) {
         let highlighted = self
             .rows
             .get(self.selected)
             .map(|r| self.items[r.item].path.clone());
         self.items = items;
-        self.listed = listed;
+        self.done = done;
         self.refilter(cx);
         // The highlighted file stays highlighted when the full listing lands.
         if let Some(at) = highlighted.and_then(|path| {
@@ -188,9 +354,10 @@ impl QuickOpen {
             self.selected = at;
             self.scroll.scroll_to_item(at, ScrollStrategy::Nearest);
         }
+        self.load_preview(cx);
     }
 
-    /// Recomputes the rows for the current query and highlights the first.
+    /// Recomputes the file rows for the current query and highlights the first.
     fn refilter(&mut self, cx: &mut Context<Self>) {
         let query = self.input.read(cx).value();
         let items = &self.items;
@@ -248,20 +415,221 @@ impl QuickOpen {
         cx.notify();
     }
 
-    fn select_by(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let last = self.rows.len().saturating_sub(1);
-        self.selected = self.selected.saturating_add_signed(delta).min(last);
-        self.scroll
-            .scroll_to_item(self.selected, ScrollStrategy::Nearest);
+    /// Stops the running search and starts one for the current query. The last query's hits stay
+    /// until the new ones are ready (`incoming`).
+    fn research(&mut self, cx: &mut Context<Self>) {
+        self.stop.store(true, Atomic::Relaxed);
+        let query = self.input.read(cx).value().to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.stop = stop.clone();
+        self.slow = false;
+        if query.trim().is_empty() {
+            self.incoming = None;
+            self.done = true;
+            self.found.clear();
+            self.no_match = false;
+            self.selected = 0;
+            self._work = Task::ready(());
+            cx.notify();
+            return;
+        }
+        self.incoming = Some(Vec::new());
+        self.done = false;
+        let root = self.root.clone();
+        self._work = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SEARCH_DELAY).await;
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<Hit>();
+            let searching = stop.clone();
+            cx.background_spawn(async move {
+                search(&root, &query, MAX_FILES, &searching, |hit| {
+                    tx.unbounded_send(hit).is_ok()
+                });
+            })
+            .detach();
+            // Only a slow search says it's searching; a quick one would just flash it.
+            let flag = stop.clone();
+            let weak = this.clone();
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(SLOW_SEARCH).await;
+                if !flag.load(Atomic::Relaxed) {
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.incoming.is_some() && !this.done {
+                            this.slow = true;
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+            while let Some(first) = rx.next().await {
+                let mut batch = vec![first];
+                while let Ok(hit) = rx.try_recv() {
+                    batch.push(hit);
+                }
+                let more = this
+                    .update(cx, |this, cx| this.add_hits(batch, cx))
+                    .unwrap_or(false);
+                if !more {
+                    stop.store(true, Atomic::Relaxed);
+                    break;
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.done = true;
+                this.slow = false;
+                this.show_incoming(cx);
+                cx.notify();
+            });
+        });
+    }
+
+    /// Adds streamed hits; false once there are enough.
+    fn add_hits(&mut self, hits: Vec<Hit>, cx: &mut Context<Self>) -> bool {
+        let into = self.incoming.as_mut().unwrap_or(&mut self.found);
+        for hit in hits {
+            if into.len() >= MAX_HITS {
+                break;
+            }
+            let prefix = format!("{}:{}  ", hit.rel.display(), hit.line);
+            let quiet = prefix.len();
+            let (text, matches) = in_view(&hit.text, &hit.matches);
+            into.push(Found {
+                path: hit.path,
+                line: hit.line,
+                hits: matches
+                    .iter()
+                    .map(|m| m.start + quiet..m.end + quiet)
+                    .collect(),
+                label: prefix + text.as_str(),
+                quiet,
+            });
+        }
+        let gathered = into.len();
+        if self
+            .incoming
+            .as_ref()
+            .is_some_and(|hits| hits.len() >= VISIBLE_ROWS as usize)
+        {
+            self.show_incoming(cx);
+        }
+        cx.notify();
+        gathered < MAX_HITS
+    }
+
+    /// Replaces the listed hits with the new search's, highlighting the first.
+    fn show_incoming(&mut self, cx: &mut Context<Self>) {
+        let Some(hits) = self.incoming.take() else {
+            return;
+        };
+        self.no_match = hits.is_empty();
+        self.found = hits;
+        self.selected = 0;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.load_preview(cx);
+    }
+
+    fn select_next(&mut self, cx: &mut Context<Self>) {
+        if self.len() == 0 {
+            return;
+        }
+        if self.browsing {
+            self.select(self.selected + 1, cx);
+        } else {
+            self.set_browsing(true, cx);
+        }
+    }
+
+    fn select_previous(&mut self, cx: &mut Context<Self>) {
+        if !self.browsing {
+            return;
+        }
+        if self.selected == 0 {
+            self.set_browsing(false, cx);
+        } else {
+            self.select(self.selected - 1, cx);
+        }
+    }
+
+    fn select(&mut self, row: usize, cx: &mut Context<Self>) {
+        let row = row.min(self.len().saturating_sub(1));
+        if row != self.selected {
+            self.selected = row;
+            self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+            self.load_preview(cx);
+        }
         cx.notify();
     }
 
+    /// Moves the highlight into the list (the preview opens) or back to the input (it folds).
+    fn set_browsing(&mut self, browsing: bool, cx: &mut Context<Self>) {
+        if self.browsing == browsing {
+            return;
+        }
+        self.browsing = browsing;
+        self.folds += 1;
+        let id = self.folds;
+        self.fold = if browsing {
+            Fold::Opening(id)
+        } else {
+            Fold::Closing(id)
+        };
+        if browsing {
+            self.load_preview(cx);
+        } else {
+            // Drawn until it has folded away.
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(UNFOLD).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.fold == Fold::Closing(id) {
+                        this.fold = Fold::Closed;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    /// Reads the highlighted file's preview off the UI thread: only that file, only its start.
+    fn load_preview(&mut self, cx: &mut Context<Self>) {
+        let Some((path, line)) = self.target(self.selected).filter(|_| self.browsing) else {
+            self._preview_load = Task::ready(());
+            return;
+        };
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.path == path && p.line == line)
+        {
+            return;
+        }
+        self._preview_load = cx.spawn(async move |this, cx| {
+            let preview = cx
+                .background_spawn(async move { read_preview(path, line) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.preview = preview;
+                cx.notify();
+            });
+        });
+    }
+
     fn open(&mut self, row: usize, new_window: bool, cx: &mut Context<Self>) {
-        if let Some(row) = self.rows.get(row) {
+        if let Some((path, line)) = self.target(row) {
             cx.emit(QuickOpenEvent::Open {
-                path: self.items[row.item].path.clone(),
+                path,
+                line,
                 new_window,
             });
+        }
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        if self.browsing {
+            self.set_browsing(false, cx);
+        } else {
+            cx.emit(QuickOpenEvent::Dismiss);
         }
     }
 
@@ -272,10 +640,22 @@ impl QuickOpen {
         let padding = style.space.chrome;
         range
             .filter_map(|ix| {
-                let row = self.rows.get(ix)?;
-                let item = &self.items[row.item];
-                let text = StyledText::new(item.label.clone())
-                    .with_highlights(label_highlights(item.quiet, &row.hits, p.muted, p.accent));
+                let (label, quiet, hits) = match self.mode {
+                    Mode::Files => {
+                        let row = self.rows.get(ix)?;
+                        let item = &self.items[row.item];
+                        (&item.label, item.quiet, &row.hits)
+                    }
+                    Mode::Text => {
+                        let found = self.found.get(ix)?;
+                        (&found.label, found.quiet, &found.hits)
+                    }
+                };
+                let text = StyledText::new(label.clone())
+                    .with_highlights(label_highlights(quiet, hits, p.muted, p.accent));
+                // Only a row you've moved to is highlighted; from the input, Enter still opens
+                // the first.
+                let highlighted = self.browsing && ix == self.selected;
                 Some(
                     div()
                         .id(ix)
@@ -284,7 +664,7 @@ impl QuickOpen {
                         .px(padding)
                         .flex()
                         .items_center()
-                        .when(ix == self.selected, |d| d.bg(p.selection))
+                        .when(highlighted, |d| d.bg(p.selection))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                             this.open(ix, event.modifiers().platform, cx)
@@ -294,6 +674,173 @@ impl QuickOpen {
             })
             .collect()
     }
+
+    /// The preview, beside the list: it opens to the right, widening the panel (and growing to
+    /// `tall`), and folds back the same way.
+    fn render_preview(&self, style: &Style, room: Room) -> Option<impl IntoElement> {
+        let (opening, id) = match self.fold {
+            Fold::Closed => return None,
+            Fold::Opening(id) => (true, id),
+            Fold::Closing(id) => (false, id),
+        };
+        let p = style.palette;
+        let line_height = preview_line_height(style);
+        let resolver = style.markdown();
+        let lines = self.preview.iter().flat_map(|preview| {
+            preview
+                .lines
+                .iter()
+                .map(|PreviewLine { number, text, runs }| {
+                    let styled = StyledText::new(text.clone()).with_highlights(
+                        runs.iter()
+                            .map(|(range, roles)| (range.clone(), style_of(*roles, &resolver)))
+                            .collect::<Vec<_>>(),
+                    );
+                    div()
+                        .px(style.space.chrome)
+                        .min_h(line_height)
+                        .when(Some(*number) == preview.line, |d| {
+                            d.bg(p.selection.opacity(0.5))
+                        })
+                        .child(styled)
+                })
+        });
+        // Laid out at its full width from the start, so the text doesn't rewrap as it opens.
+        let content = div()
+            .w(room.preview)
+            .flex()
+            .flex_col()
+            .py(style.space.chrome)
+            .text_size(style.type_.body_size * 0.85)
+            .line_height(line_height)
+            .children(lines);
+        Some(
+            div()
+                .flex_none()
+                .overflow_hidden()
+                .border_l_1()
+                .border_color(p.faint.opacity(0.5))
+                .child(content)
+                .with_animation(
+                    ("preview-fold", id),
+                    Animation::new(UNFOLD).with_easing(ease_out_quint()),
+                    move |el, t| {
+                        let open = if opening { t } else { 1. - t };
+                        el.w(room.preview * open)
+                            .h(room.list_height + (room.tall - room.list_height) * open)
+                    },
+                ),
+        )
+    }
+}
+
+/// Lists the folder for files mode: recent files first, which is quick, so they're there before
+/// a big folder is walked.
+fn list(
+    root: PathBuf,
+    pile: PileDir,
+    recent: Vec<PathBuf>,
+    cx: &mut Context<QuickOpen>,
+) -> Task<()> {
+    cx.spawn(async move |this, cx| {
+        let (r, p, rec) = (root.clone(), pile.clone(), recent.clone());
+        let first = cx
+            .background_spawn(async move { list_recent(&r, &p, &rec, &HashSet::new()) })
+            .await;
+        if this
+            .update(cx, |this, cx| this.set_items(first, false, cx))
+            .is_err()
+        {
+            return;
+        }
+        let all = cx
+            .background_spawn(async move { list_all(&root, &pile, &recent) })
+            .await;
+        let _ = this.update(cx, |this, cx| this.set_items(all, true, cx));
+    })
+}
+
+/// The lines to preview of `path`: from the top, or from a little before `line`.
+fn read_preview(path: PathBuf, line: Option<usize>) -> Option<Preview> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)
+        .ok()?
+        .take(PREVIEW_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    // Roles over the whole start of the file, so a code block or frontmatter above the shown
+    // lines still colours them.
+    let roles = marks(&text);
+    let first = line.map_or(1, |l| l.saturating_sub(PREVIEW_BEFORE).max(1));
+    let mut at = 0;
+    let mut lines = Vec::new();
+    for (i, raw) in text.split_inclusive('\n').enumerate() {
+        let number = i + 1;
+        let start = at;
+        at += raw.len();
+        if number < first {
+            continue;
+        }
+        if lines.len() >= PREVIEW_LINES {
+            break;
+        }
+        let shown = raw.trim_end_matches(['\n', '\r']);
+        let runs = role_runs(&roles[start..start + shown.len()]);
+        lines.push(PreviewLine {
+            number,
+            text: shown.to_owned().into(),
+            runs,
+        });
+    }
+    Some(Preview { path, line, lines })
+}
+
+/// A hit's line as listed: without its indent, and starting a little before the first match when
+/// that would otherwise be past `MATCH_WITHIN` characters, so the match shows in the row.
+fn in_view(text: &str, matches: &[Range<usize>]) -> (String, Vec<Range<usize>>) {
+    let indent = text.len() - text.trim_start().len();
+    let first = matches.first().map_or(indent, |m| m.start.max(indent));
+    let chars_before = text[indent..first].chars().count();
+    let (start, lead) = if chars_before <= MATCH_WITHIN {
+        (indent, "")
+    } else {
+        let skip = chars_before - MATCH_LEAD;
+        let at = text[indent..]
+            .char_indices()
+            .nth(skip)
+            .map_or(first, |(i, _)| indent + i);
+        (at, "…")
+    };
+    let shown = format!("{lead}{}", &text[start..]);
+    let matches = matches
+        .iter()
+        .filter(|m| m.start >= start)
+        .map(|m| m.start - start + lead.len()..m.end - start + lead.len())
+        .collect();
+    (shown, matches)
+}
+
+/// Runs of equal roles, skipping plain text.
+fn role_runs(roles: &[Roles]) -> Vec<(Range<usize>, Roles)> {
+    let mut out: Vec<(Range<usize>, Roles)> = Vec::new();
+    for (i, r) in roles.iter().enumerate() {
+        match out.last_mut() {
+            Some((range, last)) if *last == *r && range.end == i => range.end = i + 1,
+            _ if r.is_empty() => {}
+            _ => out.push((i..i + 1, *r)),
+        }
+    }
+    out
+}
+
+fn style_of(roles: Roles, resolver: &dyn HighlightStyleResolver) -> HighlightStyle {
+    Role::ALL
+        .iter()
+        .filter(|role| roles.has(**role))
+        .filter_map(|role| resolver.style(role.name()))
+        .fold(HighlightStyle::default(), HighlightStyle::highlight)
 }
 
 /// Recent files first, in recent order; then newest modified first.
@@ -431,40 +978,70 @@ fn list_all(root: &Path, pile: &PileDir, recent: &[PathBuf]) -> Vec<Item> {
     items
 }
 
+impl Drop for QuickOpen {
+    fn drop(&mut self) {
+        self.stop.store(true, Atomic::Relaxed);
+    }
+}
+
 impl EventEmitter<QuickOpenEvent> for QuickOpen {}
 
 impl Focusable for QuickOpen {
-    /// The input's: focusing quick open puts the caret in it.
+    /// The input's: focusing the picker puts the caret in it.
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.input.focus_handle(cx)
     }
 }
 
 impl Render for QuickOpen {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let style = Style::get(cx);
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let style = Style::get(cx).clone();
         let p = style.palette;
-        let height = row_height(style);
+        let height = row_height(&style);
         let chrome = style.space.chrome;
-        let empty = self.listed && self.rows.is_empty() && !self.input.read(cx).value().is_empty();
-        let list = (!self.rows.is_empty()).then(|| {
+        let rows = self.len();
+        let room = Room::new(&style, window.viewport_size(), rows);
+        let note = self.note(cx);
+        let body = (rows > 0).then(|| {
             // A uniform list has no height of its own: size it to its rows, up to a screenful, and
             // keep it from being shrunk away (it scrolls, so its minimum height is zero). The
             // padding goes outside, so it doesn't eat into the rows.
-            div().flex_none().py_1().child(
+            let list = div().flex_none().py_1().child(
                 uniform_list(
                     "quick-open-rows",
-                    self.rows.len(),
+                    rows,
                     cx.processor(|this, range, _, cx| this.render_rows(range, cx)),
                 )
                 .track_scroll(&self.scroll)
                 .w_full()
-                .h(height * (self.rows.len() as f32).min(VISIBLE_ROWS)),
-            )
+                .h(height * (rows as f32).min(VISIBLE_ROWS)),
+            );
+            // The list narrows as the preview opens beside it.
+            let list = match self.fold {
+                Fold::Closed => list.w(room.list_closed).into_any_element(),
+                Fold::Opening(id) | Fold::Closing(id) => {
+                    let opening = matches!(self.fold, Fold::Opening(_));
+                    list.with_animation(
+                        ("list-fold", id),
+                        Animation::new(UNFOLD).with_easing(ease_out_quint()),
+                        move |el, t| {
+                            let open = if opening { t } else { 1. - t };
+                            el.w(room.list_closed + (room.list_open - room.list_closed) * open)
+                        },
+                    )
+                    .into_any_element()
+                }
+            };
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .child(list)
+                .children(self.render_preview(&style, room))
         });
         div()
             .key_context(CONTEXT)
-            .w(WIDTH)
+            .min_w(room.list_closed)
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -475,35 +1052,92 @@ impl Render for QuickOpen {
             .border_color(p.faint.opacity(0.6))
             .rounded_md()
             .shadow_lg()
-            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.select_by(1, cx)))
-            .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.select_by(-1, cx)))
+            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.select_next(cx)))
+            .on_action(cx.listener(|this, _: &SelectPrevious, _, cx| this.select_previous(cx)))
             .on_action(
                 cx.listener(|this, _: &OpenSelected, _, cx| this.open(this.selected, false, cx)),
             )
             .on_action(
                 cx.listener(|this, _: &OpenInNewWindow, _, cx| this.open(this.selected, true, cx)),
             )
-            .on_action(cx.listener(|_, _: &Close, _, cx| cx.emit(QuickOpenEvent::Dismiss)))
+            .on_action(cx.listener(|this, _: &Close, _, cx| this.close(cx)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
+                    .w_full()
                     .px(chrome)
                     .py_2()
-                    .when(list.is_some() || empty, |d| {
+                    .when(body.is_some() || note.is_some(), |d| {
                         d.border_b_1().border_color(p.faint.opacity(0.5))
                     })
                     .child(Input::new(&self.input)),
             )
-            .children(list)
-            .when(empty, |d| {
-                d.child(
-                    div()
-                        .px(chrome)
-                        .py_2()
-                        .text_size(style.type_.small_size)
-                        .text_color(p.muted)
-                        .child("No files match"),
-                )
-            })
+            .children(body)
+            .children(note.map(|note| {
+                div()
+                    .px(chrome)
+                    .py_2()
+                    .text_size(style.type_.small_size)
+                    .text_color(p.muted)
+                    .child(note)
+            }))
+    }
+}
+
+/// The panel's sizes for this window: the list's width with the preview folded and open, the
+/// preview's width, and the heights of the list and of the open preview.
+#[derive(Clone, Copy)]
+struct Room {
+    list_closed: Pixels,
+    list_open: Pixels,
+    preview: Pixels,
+    list_height: Pixels,
+    tall: Pixels,
+}
+
+impl Room {
+    fn new(style: &Style, viewport: gpui_kit::Size<Pixels>, rows: usize) -> Self {
+        let total = (viewport.width - style.space.side * 2.)
+            .min(OPEN_WIDTH)
+            .max(px(0.));
+        let list_closed = WIDTH.min(total);
+        let list_open = (total * 0.42).max(LIST_MIN).min(WIDTH).min(total);
+        let list_height = row_height(style) * (rows as f32).min(VISIBLE_ROWS) + px(8.);
+        // The open preview's height: its lines, within the window (below the input, with a margin
+        // at the bottom like the ones at the sides), and never shorter than the list.
+        let below = viewport.height - style.space.titlebar - style.space.side - INPUT_ROW;
+        let tall = (preview_line_height(style) * PREVIEW_LINES as f32 + style.space.chrome * 2.)
+            .min(below)
+            .max(list_height);
+        Room {
+            list_closed,
+            list_open,
+            preview: (total - list_open).max(px(0.)),
+            list_height,
+            tall,
+        }
+    }
+}
+
+fn preview_line_height(style: &Style) -> Pixels {
+    style.type_.body_size * style.type_.line_height * 0.85
+}
+
+#[cfg(test)]
+#[allow(clippy::single_range_in_vec_init)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_listed_hit_shows_its_match() {
+        let line = format!("    {} bank account", "word ".repeat(20));
+        let start = line.find("bank").unwrap();
+        let (text, matches) = in_view(&line, &[start..start + 4]);
+        assert!(text.starts_with('…'));
+        assert_eq!(&text[matches[0].clone()], "bank");
+        assert!(text[..matches[0].start].chars().count() <= MATCH_LEAD + 1);
+
+        let (text, matches) = in_view("    near bank", &[9..13]);
+        assert_eq!((text.as_str(), matches), ("near bank", vec![5..9]));
     }
 }

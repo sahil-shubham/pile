@@ -265,17 +265,41 @@ pile → Vim Keys turns them on in every window; `editor.vim` in `.pile/settings
   takes you to the new day. A page's date is the local date of its first keystroke, so travelling across time
   zones never renames a page.
 
-## 6. ⌘P: quick open
+## 6. The picker: files and text
 
-*(Built: `crates/pile/src/quick_open.rs`. Matching is `nucleo-matcher` on the path and, for day pages, the label;
-"recent" is this window's back/forward list.)*
+*(Built: `crates/pile/src/quick_open.rs`; text search is `pile_core::search`.)*
 
-- A small panel over the document: one input, a list below. Fuzzy match (`nucleo-matcher`) on path and first line;
-  recent files rank higher.
-- It lists every file under the window's root (`~/Pile` for the main window). Day pages read as
-  "Thu 8 Oct 2026 · first line…".
-- ↑↓ move, Enter opens in this window, ⌘Enter opens in a new window, Esc closes.
-- Nothing else lives here: no commands, no threads, no search inside files (⌘⇧F full-text search is not v0).
+Two ways in, one panel, never a prefix that switches modes inside the input:
+
+| | Files | Text |
+|---|---|---|
+| Vim keys (Normal mode; Space is the leader, as in LazyVim) | `Space Space` | `Space /` |
+| Without Vim | ⌘P | ⌘⇧F |
+
+- A panel over the document: one input, a list below. Both work on the window's folder (`~/Pile` for the main
+  window), walked with ripgrep's rules: hidden entries, `node_modules`/`target` and what `.gitignore` excludes are
+  left out (`files::walk`).
+- **Files**: fuzzy match (`nucleo-matcher`) on the path and, for day pages, the label "Thu 8 Oct 2026 · first
+  line…"; recent files (this window's back/forward list) rank higher.
+- **Text**: every line that contains what you type, as plain text, case-insensitive unless the query has a
+  capital (smart case); most recently modified files first, as `path:line  the line`. ripgrep's searcher reads one
+  file at a time on a background thread and hands each hit over as it's found; nothing is indexed or held, the
+  next keystroke stops the search before it, and it stops itself at 500 hits. Binary files (images) are skipped.
+  On your journal (615 days) the first hit lands in about 5–10 ms and a full pass takes under 10 ms.
+  **No flicker:** while a new search runs, the last query's lines (or its "No lines match") stay; the new ones
+  replace them in one go once they fill the list or the search ends. "Searching…" shows only if nothing has come
+  back after 250 ms. A row's line starts a little before its first match when the match would be out of view.
+- **Moving**: the caret starts in the input, with no row highlighted (Enter opens the first row). ↓ (⌃N, ⌃J) goes
+  into the list, highlighting the first row, and the **preview** of the highlighted file opens to the right of the
+  list: the panel widens (to 1280 px at most, within the window) while the list narrows to about 40 % of it, and
+  the preview grows taller than the list if the window has room (120 ms, ease-out: Sputlit's bar). ↑ (⌃P, ⌃K)
+  from the first row goes back to the input and the preview folds back the same way. Esc goes back to the input,
+  then closes. The preview reads only that file (its first 256 KB) and shows it styled like the page, from the top
+  or from a few lines before the hit, with the hit's line marked; it's laid out at its full width from the start,
+  so the text doesn't rewrap as it opens.
+- Enter opens in this window, ⌘Enter in a new one; a text hit opens with the caret on its line (a pile page's
+  hidden frontmatter counted, as in the file).
+- No commands here yet.
 
 ## 7. Opening any file: the routes
 
@@ -292,7 +316,7 @@ without taking over; make it the default from Finder's Get Info.)*
 | `pile .` / `pile folder` | That folder's window. If pile wasn't running, only that window opens, not today's page too (the same holds for anything Finder or the Dock starts pile with); ⌘T brings today |
 | bare `pile` (the installed app's `~/.local/bin/pile` link, which `scripts/bundle.sh --install` makes) | Brings pile forward, starting it if needed; never a second pile on the same files |
 | ⌘O | System open dialog (GPUI can't start it in a given folder, so macOS shows the last one used) |
-| ⌘P / sidebar | Within the window's root |
+| ⌘P / ⌘⇧F / sidebar | Within the window's root |
 | Binary or non-UTF-8 file | A quiet card with the file's name, size and "Open in default app". Never garbled text |
 | Large file (> 10 MB) | Opens read-only with highlighting off, and says so |
 
@@ -306,7 +330,8 @@ without taking over; make it the default from Finder's Get Info.)*
 | ⌘Q | Quit | Built |
 | ⌥⌘[ / ⌥⌘] | Previous / next day with a page | Built |
 | ⌘[ / ⌘] | Back / forward | Built |
-| ⌘P | Quick open | Built |
+| ⌘P / Vim `Space Space` | Open a file (§6) | Built |
+| ⌘⇧F / Vim `Space /` | Search the text of every file (§6) | Built |
 | ⌘O | Open dialog | Built |
 | ⌘⇧L | Toggle sidebar | Built |
 | ⌃⌘1 / ⌃⌘2 | Sidebar: Files / Outline | Built |
