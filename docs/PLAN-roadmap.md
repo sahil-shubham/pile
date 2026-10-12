@@ -1,132 +1,163 @@
-# pile: a place to write, where organizing disappears
+# pile: write, read and work with an agent, on files you own
 
-Status: **rev 4 (2026-10-08): scope cut to the core.** Revisions 1–3 grew wide, so they're parked in
-`docs/archive/` as material for later steps, not commitments. Quick capture and the browser extension are
-**removed**, not parked. Rev 4.1 adds **Ask (read-only agent)** as v0's third flow. Rev 4.2 (2026-10-09) records
-what's built and the decisions made while building it.
+Status: **rev 5 (2026-10-12).** Rewritten around the vision that came out of building v0 and the research since
+(2026-10-08 → 10-12). Rev 4's scope cut ("the core before breadth") still holds; what changed is what the core *is*.
+Rev 1–3 are parked in `archive/`. The `PLAN-v0-*` documents describe what was built in v0 and stay accurate for it;
+where this roadmap supersedes them, it says so.
 
-## Status (2026-10-09)
+---
+
+## The product
+
+**pile is where you write, read, and work with an agent, on plain markdown files you own.**
+
+1. **One surface for writing and reading.** Day pages, notes, skill files, archived articles and reviews all open in
+   the same editor: Typora-grade (markers hidden except where the caret is, headings sized, tables as grids, code as
+   cards), byte-faithful (bytes you didn't touch never change), and never crashing.
+2. **The agent is how pile gets extended.** You say what you want ("carry my open tasks over", "review my month",
+   "archive these links and keep a reading board"), and the agent turns it into skills, triggers and views you own as
+   files. pile doesn't build those behaviours; it builds the pieces they're made of.
+3. **Threads are how you and the agent work together.** A thread has its own view: the conversation, and the diff of
+   everything it changed. You select any part of the diff, the transcript or a file and start typing to leave a
+   comment; comments queue up in the thread; you send them in one go (Delta's model). Whatever the agent writes lands
+   through the editor: undoable, logged, labelled with what wrote it. Runs started by a trigger appear as threads too,
+   so nothing happens out of sight.
+
+### What pile builds, and what people build with it
+
+| pile builds (the pieces) | People build with their agent (examples, not features) |
+|---|---|
+| The editor, and reading in it | Carrying open tasks into today |
+| Threads: own view, diffs, queued comments, edits through the editor | Weekly and monthly reviews over the day pages |
+| Facts with sources: queries over notes (tasks, highlights, headings, frontmatter) that the agent and views share | Archiving articles with their discussions; a reading board |
+| Views: a file plus computed sections (the day page is one) | A morning brief; a habit tracker; a project dashboard |
+| Triggers (day created, schedule, command), with guards and per-device trust | Whatever they think of next |
+| Skills, MCP, external agents over ACP, a sandbox | |
+
+The test for anything new: is it a piece, or one person's behaviour? Pieces go in pile; behaviours go in someone's
+`~/Pile/agent/`.
+
+### Principles
+
+1. **Your files are the truth.** Plain markdown in `~/Pile` (and any folder you open). Bytes change only through
+   recorded edits; every edit, yours or the agent's or a trigger's, is undoable, in the edit log, and attributed.
+2. **Nothing out of sight.** The agent writes through the editor or not at all; background runs are threads you can
+   read; behaviours are files you can read.
+3. **Behaviours are files, in formats other tools use** (`SKILL.md`, `mcpServers` JSON, ACP). Permission to run them
+   automatically is per device and bound to their content.
+4. **Calm and fast.** Measured from day one (`SPIKES.md`); the parser never crashes the editor (`PLAN-editor.md` D23).
+5. **Local and private.** No account, no telemetry; model requests go only to zero-retention endpoints or to a model
+   on your machine.
+
+### Why the core first (unchanged from rev 4)
+
+Every earlier attempt spent its attention on breadth before the core felt right: pile.quest (an agent co-editing the
+same note, readers, a Python/Node runtime), liminal (sidebar, settings and embeddings while typography stayed
+"deferred"), and this plan's rev 1–3 (everything designed before a page was written). What you actually did for years
+was write daily notes (436 in your Obsidian vault) and open loose files (`research/notes-corpus.md`). The core is still
+that, now with reading and the agent in it.
+
+---
+
+## Status (2026-10-12)
 
 | | What | Where |
 |---|---|---|
-| **Built** | Write, for day pages: today's page (`days/YYYY-MM-DD.md`, `id`/`created`/`updated` frontmatter, day starts at local midnight); the write-ahead edit log and `pile history`; atomic, lossless saves on a per-page writer thread; pile's own title bar with a quiet "Saved HH:MM"; the style system and a steady caret; styled-source markdown; list/quote/task continuation and Tab nesting | `crates/pile-core`, `crates/pile`; `PLAN-v0-core-flows.md` §4–5, `PLAN-v0-edit-log.md` |
-| **Built** | Perf from day one: launch marks, `.pile/perf.jsonl` + `pile perf`, `PILE_BENCH` launches, `scripts/bench.sh`, GPUI's histograms behind `--features profiler`; baseline in `SPIKES.md` | `crates/pile/src/perf.rs`, `scripts/`, `bench/` |
-| **Built** | Vendored, patched gpui-kit and gpui-base (precompiled shaders, steady caret) | `vendor/README.md` |
-| **In progress** | The rest of Write: launch-time work (`SPIKES.md`, "What can be done"), the 20-run launch baseline, IME/emoji check; not yet: frontmatter quiet line, ⌘/ raw view, focus/typewriter modes, find, text size, bundled fonts, `syntect`, external-change watching while open | `PLAN-v0-core-flows.md` §4, §9 |
-| **Built (first slice)** | Ask: ⌘L/⌥⌘L/⌘J/⌘↩/⌘./Esc/⌘⇧C, the thread panel with streamed markdown, read-only tools plus `note_feedback`, OpenRouter (ZDR-pinned) or any OpenAI-compatible endpoint, key in the keychain, threads in `.pile/threads/`. Not yet: OAuth login, model picker, thread list, MCP; full list in `PLAN-v0-ask.md` §8 | `crates/pile-agent`, `crates/pile/src/ask.rs` |
-| **Built** | Open any file: Finder / Dock / `pile path[:line]` / ⌘O, a window per folder, ⌘P, the sidebar (files, outline), back/forward, day stepping, cards for files that aren't text; `pile.app` bundle (`scripts/bundle.sh`) | `crates/pile/src/windows.rs`, `routes.rs`, `quick_open.rs`, `sidebar.rs`; `PLAN-v0-core-flows.md` §3, §6–7 |
-| **Planned** | pile-editor: a Typora-model markdown editor as two publishable crates, `pile-markdown` (no GPUI) and `pile-editor`; tranches E0–E7, tables and code in E5, pile switches over in E6 | `PLAN-editor.md` |
-| **Not started** | Skills, MCP, sandbox | `PLAN-v0-agent-platform.md` |
+| **Built** | Write, for day pages: today's page (`days/YYYY-MM-DD.md`), the write-ahead edit log and `pile history`, atomic saves on a per-page writer thread, title bar and "Saved HH:MM", style system, steady caret, line numbers, styled-source markdown with list/quote/task continuation | `crates/pile-core`, `crates/pile`; `PLAN-v0-core-flows.md`, `PLAN-v0-edit-log.md` |
+| **Built** | Open any file: Finder / Dock / `pile path[:line]` / ⌘O, a window per folder, ⌘P, sidebar (files, outline), back/forward, day stepping; files pile didn't create are edited whole and never stamped; `pile.app` bundle | `PLAN-v0-core-flows.md` §3, §6–7 |
+| **Built (first slice)** | Ask: a read-only agent in a thread beside the page (⌘L), OpenRouter pinned to zero retention, threads in `.pile/threads/`; it writes only `agent/feedback.md` | `crates/pile-agent`, `PLAN-v0-ask.md` |
+| **Built** | Perf from day one (launch marks, `pile perf`, `scripts/bench.sh`); launch to typing 224 ms p50; idle 0.5 % CPU, 41.6 MB | `SPIKES.md` |
+| **Planned, next** | **pile-editor**: the Typora-model editor as two publishable crates, `pile-markdown` (no GPUI) and `pile-editor`; tranches E0–E7 | `PLAN-editor.md` |
+| **Research, next** | **Threads**: own view, diff of a thread's changes, queued comments, where agent writes land, anchoring, attribution | `research/threads.md` (in progress) → `PLAN-threads.md` |
+| **Researched** | Views and extensibility: the day page as a file inside a view; query blocks and agent sections; triggers and their guards | `research/extensibility.md` |
+| **Not started** | Agent platform: hosting external agents over ACP, skills, MCP, sandbox | `PLAN-v0-agent-platform.md` (to be revised after threads) |
 
-## The product in two sentences
+---
 
-**Long term:** you write whatever you want, wherever it comes to you. Filing, naming, linking and tagging
-disappear, because an agent does that work beside your words and never inside them.
+## Order
 
-**v0:** the place to write, polished until it is the best place you've ever typed in, plus an agent you can ask
-about anything in it. Nothing else ships until both feel right.
+```mermaid
+flowchart LR
+  E0["E0–E2: pile-markdown<br/>state, parser, commands<br/>(no GPUI)"]
+  T["threads research<br/>→ PLAN-threads.md"]
+  E3["E3–E5: pile-editor<br/>element, IME, tables, code"]
+  TH["threads: view, diff,<br/>queued comments,<br/>agent edits through the editor"]
+  E6["E6: pile switches to pile-editor"]
+  P["agent platform:<br/>external agents, skills,<br/>MCP, sandbox"]
+  V["views and triggers"]
+  E0 --> E3 --> E6
+  T --> TH
+  E3 --> TH
+  TH --> P --> V
+  E6 --> V
+```
 
-## Why cut this hard
+1. **Now, in parallel:** pile-editor E0–E2 (no GPUI: text, changes, parser, decorations, commands) and the threads
+   research and plan. Neither waits on the other.
+2. **Then:** pile-editor E3–E5 (the element, IME, tables and code), and threads built on it: the thread view and its
+   diff render with pile-editor, and agent edits are pile-markdown transactions.
+3. **pile switches to pile-editor (E6)** after a week of your real use.
+4. **Agent platform:** external agents over ACP (which agent pile hosts by default is open), skills, MCP, the sandbox.
+   Revised after threads, since threads decide how any agent's writes reach your files.
+5. **Views and triggers:** view definitions, query blocks and agent sections, `day.created` / schedule / command
+   triggers with their guards. This is what makes "carry my tasks over" or "review my month" something a person sets
+   up in a sentence.
+6. **Publish** `pile-markdown` and `pile-editor` 0.1 (E7).
 
-Every previous attempt spent its attention on breadth before the core felt right:
+Each step gets its own plan, grounded in the code at that time.
 
-| Attempt | What ate it |
-|---|---|
-| pile.quest (Electrobun + Hermes) | Agent co-editing the same note (lost updates, locks, merge); PDF/epub readers; a Python/Node runtime (`research/old-pile-and-openrouter.md` §1.6) |
-| liminal (Tauri + Plate) | Sidebar, settings, embeddings and AI config arrived while fonts, focus and typography stayed "deferred" (`research/liminal.md`) |
-| This plan, rev 1–3 | Agent, providers, reminders, skills, capture tiers, tray, browser extension, all designed before a single page was written |
+---
 
-What you actually did for years: wrote in **daily notes** (436 in your Obsidian vault, with most of your tasks in
-them) and opened loose files (`research/notes-corpus.md`). v0 is exactly that, plus the smallest agent that makes
-pile agent-first.
+## Decisions
 
-## v0: three flows
-
-1. **Write**: open pile and today's page is under the caret. Type. That's the whole flow, and every detail of it
-   gets polished.
-2. **Open any file**: a one-off markdown file from Finder or the terminal, your agent's `SOUL.md`, a skill and its
-   references (markdown, JSON, scripts). Same window model, same editor, same saving.
-3. **Ask**: select text, ⌘L, ask. The answer streams into a thread beside the page. The agent can **read** your
-   pile, its `SOUL.md` and its skills, and **cannot change anything** except appending feedback you give it about
-   pile to `~/Pile/agent/feedback.md` (`PLAN-v0-ask.md` §2).
-
-Specs:
-- **`PLAN-v0-core-flows.md`**: Write and Open any file, with every key, state and acceptance criterion, marked
-  built or planned.
-- **`PLAN-v0-edit-log.md`**: the edit log's format, as built.
-- **`SPIKES.md`**: spike answers and the measured perf baseline.
-- **`PLAN-v0-ask.md`**: the Ask flow, engine, endpoints, threads.
-- **`PLAN-v0-agent-platform.md`**: compatibility (skills, MCP, a slot for external agents), the day-1 sandbox,
-  concurrent threads and workspaces.
-
-### The agent in v0: Ask, compatible and sandboxed
-
-| Built in v0 | Not in v0 |
-|---|---|
-| Ask on a selection or page, follow-ups, concurrent threads (`PLAN-v0-ask.md`) | Any agent change to your files: Delta-style changes come first after v0 |
-| Pile's own agent loop behind an ACP-shaped `ThreadBackend`, read-only built-in tools | External ACP agents (Claude Code, Codex…): the slot exists, the host comes later |
-| **Skills** by the agentskills.io rules from `~/Pile/agent/skills`, `~/.agents/skills` (+ `~/.claude/skills` opt-in) | Running skill scripts, a shell tool |
-| **MCP servers** via `rmcp`: paste or import configs from Claude/Cursor/VS Code/Zed/Codex…; stdio servers sandboxed, HTTP called by pile | MCP sampling, resources, prompts |
-| **Seatbelt sandbox for every process pile spawns**, plus a domain-allowlist proxy; fails closed | microVM backend (bhatti/krucible) |
-| OpenRouter with ZDR enforced, or any OpenAI-compatible endpoint (Ollama, LM Studio) | A second model, compaction, sub-threads |
-| Foundations for later: page `id`s, the edit log, one writer per file, the workspace design | Organization by the agent (step 2) |
-
-## Decisions for v0
-
-| Decision | Choice | Why |
+| Decision | Choice | Why / where |
 |---|---|---|
-| Stack | Rust + GPUI via `gpui-kit = { version = "=0.7.1", default-features = false }` (gpui-base), patched in `vendor/` | Native, small, fast; we own the look (`research/gpui-base.md`) |
-| Editor | **pile-editor**, a Typora-model markdown editor of our own (`PLAN-editor.md`, *Planned*). Until it replaces it (tranche E6), the gpui-base `Editor` | Nothing in Rust does live preview without rewriting the file; built as two publishable crates, `pile-markdown` (no GPUI) and `pile-editor` (`research/block-editor.md`, `PLAN-editor.md`) |
-| Rendering | **Typora model** (decided 2026-10-09): markers hidden except in the span the caret touches, headings sized, tables as grids, code as cards. *Today*: styled source, every character visible | You dropped "every character visible" after studying Typora (`research/typora.md`) |
-| Markdown parsing | `pulldown-cmark =0.13.4` as a window parser over a block tree; frontmatter scanned at byte 0 only | Fastest measured (2.5 ms at 1 MB), spec-complete, byte ranges (`PLAN-editor.md` D7) |
-| Code highlighting | A host `Highlighter` in pile-editor; pile's choice (syntect or tree-sitter) is decided with size and latency numbers (`PLAN-editor.md` open question 4). *Today*: fences are styled as one block | The editor crate shouldn't impose a grammar set on other apps |
-| Day pages | **Today's pile**: one continuous, endless page per day (`~/Pile/days/YYYY-MM-DD.md`), day starts at local midnight, no ⌘N; Dendron-style `id`/`created`/`updated` frontmatter | Time metadata without timestamps in your text (core-flows §2) |
-| Edit log | Write-ahead, append-only JSON lines with checksums, op-based with snapshots: rebuild any document at any moment, recover a crash to within 100 ms | History can't be backfilled (`PLAN-v0-edit-log.md`) |
-| Window model | **Typora**: a window shows one document and has a hidden sidebar (files + outline); files outside `~/Pile` open in a window rooted at their folder. *Built* | You pointed at Typora (`research/notes-corpus.md` §B 3.8) |
-| Saving | Autosave everything; atomic; lossless. **A writer thread per open page** owns the file and the log and runs update/save/sync/close in order; the UI decides *when* (100 ms batches, save 300 ms after typing pauses, log sync every 2 s, on blur) and reads results on its tick. Only quit and day change wait for it | There is no save, and typing never waits on the disk (`PLAN-v0-core-flows.md` §5) |
-| Vendored GPUI | `gpui-kit` and `gpui-base` 0.7.1 copied into `vendor/` with small patches: precompiled Metal shaders; a caret that can stop blinking and change width (`vendor/README.md`) | Runtime shader compilation cost first-launch time and memory; the stock caret blinked, repainting while idle (`SPIKES.md`) |
-| Build toolchain | Full Xcode with the Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`) | Needed to precompile the shaders |
-| Caret | Steady (no blink), thin 2 px; a wide 9 px caret is reserved for a possible vim-lite mode marker | Nothing moves while you're not typing; no idle repaints |
-| Formatting shortcuts | **None.** You type the syntax; Enter/Tab writing aids stay (⌘B/⌘I/⌘↩ were built and removed) | The styling shows the result; fewer keys to learn |
-| Testing | `pile-core` unit tests for the log, saving and pages; `crates/pile/tests/flows.rs` runs whole user flows through the real window and key bindings and checks screen, file and log agree. Tests are checked to fail when the behaviour they cover is broken | What has to work is the flow (type, pause, quit, crash, come back), not one keystroke in isolation |
-| Perf | Launch marks and minute samples in `.pile/perf.jsonl` (`pile perf`); `PILE_BENCH` focused launches with a keystroke probe, steady keystrokes and an idle sample (30 s watchdog); GPUI's histograms with `--features profiler`. `bench/budgets.json` are tripwires (rough ceilings), not targets; the measured baseline is `SPIKES.md` | Measure from day one, on the real input path (`research/benchmarking.md`) |
-| Navigation | ⌘P quick open over `~/Pile`; day keys; back/forward | The one navigation affordance |
-| Agent engine | Pile's own sans-IO loop + SSE client (~1,500 lines) as one implementation of an ACP-shaped `ThreadBackend` | Only an own loop can guarantee ZDR and "can't change your files"; external agents plug into the same trait later (`PLAN-v0-agent-platform.md` §1) |
-| Endpoints | OpenRouter (`zdr: true`, `data_collection: "deny"`) or any OpenAI-compatible base URL; key in keychain | Your choice of provider, local option |
-| Extensibility | Agent Skills standard + MCP (`rmcp` 3.x) + ACP event vocabulary | Compatibility lives in these standards, not in the loop (`research/agent-extensibility.md`) |
-| Sandbox | Seatbelt profile per spawned process via `/usr/bin/sandbox-exec`, generated from one typed policy; egress proxy; fail closed | What Codex, Claude Code and Gemini CLI ship; Delta has none (`research/sandboxing.md`, `research/delta-local.md`) |
-| Platform | macOS arm64 | One OS until the core is right |
+| Stack | Rust + GPUI via `gpui-kit =0.7.1` (gpui-base), patched in `vendor/` | Native, small, fast; we own the look (`research/gpui-base.md`, `vendor/README.md`) |
+| Editor | **pile-editor**, our own Typora-model editor, as `pile-markdown` (no GPUI) + `pile-editor`, MIT OR Apache-2.0, published from this repo. Until E6, the gpui-base `Editor` | Nothing in Rust does live preview without rewriting the file (`research/block-editor.md`, `PLAN-editor.md`) |
+| Rendering | Typora model: markers hidden except in the span the caret touches; headings sized; tables as grids; code as cards; frontmatter shown as a muted block | `research/typora.md`, `PLAN-editor.md` D10 |
+| The document | The file's bytes; changes only through recorded changes; untouched bytes never change | `PLAN-editor.md` I1 |
+| Parsing | pulldown-cmark, vendored at a reviewed upstream commit, as a window parser; never crashes the editor (fuzzed, panic-free ingest, contained) | `PLAN-editor.md` D7, D23 |
+| Threads | **Own view, with the diff of what the thread changed; select anything and type to queue a comment; send queued comments together** (decided 2026-10-12, Delta's model) | `research/delta.md` §3; details in `research/threads.md` |
+| Agent writes | Through pile's editor only: undoable, logged, attributed. Where they land (your file, a per-thread copy, or a proposal) is decided in the threads plan | `research/threads.md` |
+| Agent | pile's own read-only loop (built, Ask) now; **host an existing agent over ACP** for anything that writes, runs commands or fetches (fx and pi both qualify; the default is open) | 2026-10-10 discussion; `research/agent-extensibility.md` §4 |
+| Privacy | OpenRouter pinned to zero-retention endpoints (`provider.zdr` per request, or a guardrail on the key for agents that can't send it), or a local model; key in the keychain | `PLAN-v0-ask.md` §4; [OpenRouter ZDR](https://openrouter.ai/docs/guides/features/zdr) |
+| Extensibility | Files and conventions; skills (commands are user-invocable skills); MCP; ACP agents; views (query blocks render-only, agent sections written by explicit, logged edits); triggers with guards and per-device trust. Code plugins deferred | `research/extensibility.md` §3, §5 |
+| Day page | **A file inside a view:** `days/YYYY-MM-DD.md` holds what you and explicit actions wrote; "Today" renders it with computed sections from one view definition | `research/extensibility.md` §1 |
+| Edit log | Write-ahead, append-only, checksummed, op-based with snapshots; fed by the editor's changes, not a diff | `PLAN-v0-edit-log.md`, `PLAN-editor.md` |
+| Saving | Autosave, atomic, lossless, on a writer thread per open file; typing never waits on the disk | `PLAN-v0-core-flows.md` §5 |
+| Window model | Typora's: a window shows one document; files outside `~/Pile` open in a window for their folder | `PLAN-v0-core-flows.md` §3 |
+| Sandbox | Seatbelt profile per spawned process, egress through an allowlist proxy, fail closed; declarations live where no sandboxed process can write | `research/sandboxing.md`, `research/extensibility/architectures.md` §6 |
+| Word motion | Each platform's own segmenter (macOS `CFStringTokenizer`, ICU on Windows, ICU4X on Linux), UAX #29 by default | `PLAN-editor.md` D14 |
+| Code highlighting | A host `Highlighter` over nine classes; pile's choice measured on your fences in E5 (syntect, tree-sitter, a CPU port of gpu-lexer) | `PLAN-editor.md` D17 |
+| Caret | Steady, thin 2 px; a wide caret reserved for a possible vim mode | `PLAN-v0-core-flows.md` §4.1 |
+| Testing | Whole user flows through the real window, checked to fail when the behaviour breaks; fuzzing and property tests in the editor crates | `PLAN-editor.md` D20 |
+| Perf | Measured on the real input path; budgets are tripwires; baseline in `SPIKES.md` | `research/benchmarking.md` |
+| Platform | macOS arm64 first; nothing in pile-markdown is macOS-specific | |
+
+---
 
 ## Not now
 
 | Parked | Where the thinking lives | Comes back |
 |---|---|---|
-| Agent changes (per-thread APFS-clone workspaces + hunk review), comments, forks | `PLAN-v0-agent-platform.md` §6, `research/delta-local.md`, `archive/PLAN-agent-and-threads.md` | Step 1 after v0 |
-| External ACP agents (Claude Code, Codex, Gemini, goose…) | `PLAN-v0-agent-platform.md` §7, `research/agent-extensibility.md` §4 | With step 1 (they need workspaces) |
-| Provider extras: second model, usage views, OAuth branding | `archive/PLAN-providers-and-privacy.md` | When needed |
-| Live skills (`/name`, running scripts in the sandbox), reminders, routines | `archive/PLAN-skills-and-reminders.md`, `PLAN-v0-agent-platform.md` §3, §5 | Step 3. In v0 the agent reads skills; nothing runs |
-| Command bar, global summon, tray, resident mode | `archive/PLAN-shell-and-editor.md` §4.5, `research/mexit-sputlit.md` | When the agent needs it |
-| Math and diagrams in the editor | `PLAN-editor.md` (Scope: Out), `research/editor-crates.md` §1.6 | After pile-editor 0.1 |
-| Wiki links, Obsidian import, tags, full-text search | `research/notes-corpus.md` | Step 2, done by the agent |
-| Linux, release pipeline, license audit, open-sourcing | `archive/PLAN-roadmap-rev3.md` | Later |
+| Math and diagrams in the editor | `PLAN-editor.md` (Scope: Out) | After pile-editor 0.1 |
+| Code plugins (WebAssembly) | `research/extensibility.md` §3 | Only if files, skills and views can't do something real |
+| Rich paste, spell check, vim mode, multi-cursor UI | `PLAN-editor.md` (Scope: Out) | Each with its own plan |
+| Capture from other apps (append to today from the phone, the launcher, other agents) | `research/extensibility.md` §2, §4 (the inbound door) | With the agent platform, through the editor |
+| Command bar, global summon, tray | `archive/PLAN-shell-and-editor.md` §4.5 | When the agent needs it |
+| Linux, Windows, release pipeline | `archive/PLAN-roadmap-rev3.md` | After the core |
 
-**Removed:** quick capture from other apps (Services, clipboard row, `pile://`, browser extension, Accessibility
-capture).
-
-## After v0, in order
-
-1. **Agent changes and external agents.** Each thread gets its own APFS-clone workspace, which is also its sandbox
-   write root. The agent (pile's, or Claude Code/Codex over ACP) changes the clone; you review hunks and bring them
-   in through the editor (`PLAN-v0-agent-platform.md` §6–7).
-2. **Organization disappears.** The agent links pages, notices recurring topics, summarizes days and resurfaces
-   the past (liminal's Phase 4). Its output lives on its own surface, never in your pages. The `created`/`updated`
-   metadata and the edit log recorded from v0 are what it works from.
-3. **Make it mine.** `SOUL.md` and skills (with sub-skills and references) become live; reminders.
-4. **Math and diagrams** in pile-editor (RaTeX, mermaid). Hidden markers, tables, code and images are no longer a
-   later step: they are `PLAN-editor.md`, now.
-
-Each step gets its own plan when it starts, grounded in the code at that time.
+---
 
 ## Open questions
 
-Collected in `PLAN-v0-core-flows.md` §11, `PLAN-v0-edit-log.md`, `PLAN-v0-ask.md` and `PLAN-v0-agent-platform.md`.
+- **Threads** (answered by `research/threads.md`): where agent writes land; review granularity; how comments are
+  anchored and survive edits; attribution; how a thread is found again.
+- **Agent host:** which external agent is the default (fx, pi, or another ACP agent), and whether pile's own loop
+  stays for Ask.
+- **Views and extensibility** (`research/extensibility.md` §6): where a skill's daily output goes; query syntax; the
+  inbound door.
+- **Editor** (`PLAN-editor.md`, Open questions): day-page frontmatter, accessibility scope, custom key bindings,
+  block markers on the caret line.
+- **Older, still open:** the keystroke tripwire (16 ms vs "within the next frame", `SPIKES.md`); Ask's answer viewer
+  size; reporting pulldown-cmark's `:::` range bug upstream.

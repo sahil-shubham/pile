@@ -1,11 +1,12 @@
 # pile docs
 
-Start at **`PLAN-roadmap.md`** (what pile is, why the scope is cut, and what's built), then
-**`PLAN-v0-core-flows.md`** (the two flows, down to keys and acceptance criteria, each marked built or planned).
+Start at **`PLAN-roadmap.md`**: what pile is (write, read and work with an agent on files you own), what pile builds
+versus what people build with their agent, status, order and decisions. Then **`PLAN-editor.md`** (the editor, next).
+The `PLAN-v0-*` documents describe what v0 built.
 
 | Doc | What |
 |---|---|
-| `PLAN-roadmap.md` | Product, status (built / next), v0 scope (Write, Open any file, Ask), the agent in v0, decisions, what's parked, order after v0 |
+| `PLAN-roadmap.md` | The product and its principles, what pile builds vs what people build, status, order, decisions, what's parked |
 | `PLAN-v0-core-flows.md` | Write + Open any file: pile folder, page metadata, window model, editor, saving, ⌘P, open routes, keys, acceptance, build order |
 | `PLAN-v0-edit-log.md` | The write-ahead edit log as built: line format, records, writer-thread durability, recovery, any-point reads, tests |
 | `PLAN-v0-ask.md` | Ask (read-only agent): interaction, tools, engine, endpoints + privacy, threads, acceptance |

@@ -2,6 +2,11 @@
 
 Status: **Plan (2026-10-08), not started** (M4 in `PLAN-v0-core-flows.md` §10, after Ask). Child of
 `PLAN-roadmap.md`. It answers three concerns:
+
+> **To be revised after threads (roadmap rev 5, 2026-10-12).** Hosting an existing agent over ACP for anything that
+> writes or runs commands is now the direction, and how any agent's writes reach your files is decided by the
+> threads plan (`research/threads.md`), which may replace §6's per-thread workspaces. Skills, MCP and the sandbox
+> below still stand.
 1. Does an own agent loop lock people out of the tools, skills and MCP servers they already use?
 2. Sandboxing from day 1.
 3. Many threads at once, each with its own workspace, the way Delta does it.
