@@ -553,3 +553,74 @@ fn space_slash_finds_a_line_and_opens_the_page_at_it(cx: &mut TestAppContext) {
     app.keys("space space");
     assert_eq!(mode(&mut app), Some(Mode::Files));
 }
+
+/// Normal mode's block caret is drawn wherever the caret is: at the top, at the end of a page
+/// long enough to scroll, on a line found by searching in another note, and on the caret a page
+/// had when you come back to it.
+#[gpui_kit::test]
+fn the_block_caret_shows_on_scrolled_pages_and_after_switching_notes(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let long: Vec<String> = (1..=60).map(|i| format!("line {i}")).collect();
+    let other: Vec<String> = (1..=60).map(|i| format!("other {i}")).collect();
+    std::fs::create_dir_all(disk.pile.root().join("notes")).unwrap();
+    std::fs::write(
+        disk.pile.root().join("notes/other.md"),
+        format!("# Other\n\n{}\n", other.join("\n")),
+    )
+    .unwrap();
+    std::fs::write(disk.pile.root().join("notes/short.md"), "A short note.\n").unwrap();
+    let mut app = launch(cx, &disk.pile);
+    // The block is drawn only in the window you're using.
+    app.cx
+        .update_window(app.window, |_, window, _| window.activate_window())
+        .unwrap();
+    app.type_text(&long.join("\n"));
+    app.pause();
+    app.cx.dispatch_action(app.window, pile::ToggleVim);
+    app.wait(16);
+    let block = |app: &mut App| {
+        let pad = app.pad.clone();
+        app.cx
+            .update_window(app.window, |_, window, cx| {
+                pad.read(cx).block_caret_at(window, cx).is_some()
+            })
+            .unwrap()
+    };
+
+    app.keys("escape g g");
+    assert!(block(&mut app), "at the top");
+    app.keys("shift-g");
+    assert!(block(&mut app), "at the end, scrolled down");
+
+    // From a short note, search for a line far down a long one and go there: it opens scrolled
+    // to that line (the editor must measure the new note, not the short one, to scroll).
+    app.keys("space space");
+    app.cx.simulate_input(app.window, "short");
+    app.wait(100);
+    app.keys("enter");
+    assert!(block(&mut app), "on the short note");
+    app.keys("space /");
+    app.cx.simulate_input(app.window, "other 55");
+    app.wait(100);
+    app.keys("enter");
+    assert_eq!(
+        app.caret(),
+        "# Other\n\n".len() + other[..54].join("\n").len() + 1
+    );
+    assert!(block(&mut app), "on the found line, far down the note");
+    app.keys("cmd-[ cmd-[");
+    assert!(block(&mut app), "back on the day page's last line");
+
+    // Another note, from the picker, and back.
+    app.keys("space space");
+    app.cx.simulate_input(app.window, "other");
+    app.wait(100);
+    app.keys("enter");
+    assert!(block(&mut app), "on the note just opened");
+    app.keys("shift-g");
+    assert!(block(&mut app), "at its end");
+    app.keys("cmd-[");
+    assert!(block(&mut app), "back on the day page, where its caret was");
+    app.keys("cmd-]");
+    assert!(block(&mut app), "forward again, at the other note's end");
+}

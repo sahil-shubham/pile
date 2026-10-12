@@ -1350,6 +1350,19 @@ impl Pad {
             && self.editor_focused(window, cx)
     }
 
+    /// Where Normal mode's block caret is drawn this frame: the caret's place, when the block is
+    /// on and the caret is in view.
+    pub fn block_caret_at(&self, window: &Window, cx: &App) -> Option<gpui_kit::Bounds<Pixels>> {
+        if !self.block_caret(window, cx) {
+            return None;
+        }
+        let editor = self.editor.read(cx);
+        let at = editor.cursor();
+        editor
+            .range_to_bounds(&(at..at))
+            .filter(|bounds| in_view(*bounds, editor.input_bounds()))
+    }
+
     /// pile's own title bar: the title, a failed save if there is one, and room for the window
     /// buttons. Dragging it moves the window; double-clicking zooms, as the system title bar would.
     fn titlebar(&self, style: &Style) -> impl IntoElement {
@@ -1563,6 +1576,12 @@ fn render_card(card: &Card, style: &Style, cx: &mut Context<Pad>) -> impl IntoEl
         )
 }
 
+/// Whether a caret or line at `at` is inside the editor's box as it sits on screen. (The
+/// editor's `text_bounds` move with its scroll, so they can't say what's in view.)
+fn in_view(at: gpui_kit::Bounds<Pixels>, shown: gpui_kit::Bounds<Pixels>) -> bool {
+    at.top() >= shown.top() && at.bottom() <= shown.bottom()
+}
+
 /// Vim's Normal-mode caret: a solid block the width of the character under the caret, with that
 /// character drawn over it in the page's colour, as a terminal shows it. With no character (an
 /// empty line, a line's end) it's the width of an `n`, the type's average letter. As tall as the
@@ -1582,12 +1601,10 @@ fn paint_block_caret(editor: Entity<EditorState>, style: &Style) -> impl IntoEle
                 .then(|| text.chars_at(at).next())
                 .flatten()
                 .filter(|c| *c != '\n');
-            let (Some(start), Some(shown)) =
-                (editor.range_to_bounds(&(at..at)), editor.text_bounds())
-            else {
+            let Some(start) = editor.range_to_bounds(&(at..at)) else {
                 return;
             };
-            if start.top() < shown.top() || start.bottom() > shown.bottom() {
+            if !in_view(start, editor.input_bounds()) {
                 return;
             }
             // The letter as the page styles it: bold in headings and strong text, italic in
@@ -1672,12 +1689,10 @@ fn paint_line_age(
         |_, _, _| (),
         move |page, _, window, cx| {
             let editor = editor.read(cx);
-            let (Some(at), Some(shown)) =
-                (editor.range_to_bounds(&(end..end)), editor.text_bounds())
-            else {
+            let Some(at) = editor.range_to_bounds(&(end..end)) else {
                 return;
             };
-            if at.top() < shown.top() || at.bottom() > shown.bottom() {
+            if !in_view(at, editor.input_bounds()) {
                 return;
             }
             let line = window.text_system().shape_line(label, size, &[run], None);

@@ -966,6 +966,12 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.reset_selection();
         self.reset_lsp_state();
         self.reset_scroll_to_start();
+        // pile patch: the layout and scroll size measure the old text. A caret set before the
+        // next paint must not scroll by them (they clamped the scroll to the old text's height,
+        // so a caret far down a long text opened after a short one stayed out of view); the
+        // paint follows the caret with the new text's layout instead.
+        self.last_layout = None;
+        self.last_selected_range = None;
 
         self.undo_manager.clear();
         cx.notify();
