@@ -114,10 +114,10 @@ that list reorders this one.
     chunking later); old snapshots are never thinned.
 
 **Then**
-9. **Threads** (`research/threads.md`): the one-writer rule (your note is written only by you; task state and output
+11. **Threads** (`research/threads.md`): the one-writer rule (your note is written only by you; task state and output
    live outside it and render around it), host decorations in the editor for that, queued comments.
-10. **Agent platform**: ACP agents, skills, MCP, Seatbelt sandbox, network off unless granted per thread.
-11. **More than one Mac**: edit logs are per device; history of edits made elsewhere arrives as one outside change.
+12. **Agent platform**: ACP agents, skills, MCP, Seatbelt sandbox, network off unless granted per thread.
+13. **More than one Mac**: edit logs are per device; history of edits made elsewhere arrives as one outside change.
 
 **Known and accepted for now**
 - Text from before pile first opened a file has no age. Ages are per line, not per word.
