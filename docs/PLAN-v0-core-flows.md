@@ -140,6 +140,7 @@ hidden.)*
 | `` `code` `` | Tinted background; markers dimmed |
 | `[text](url)` | Text in link colour; `(url)` dimmed; ⌘-click opens *(planned)* |
 | `- item`, `1. item`, `- [ ] task` | Markers dimmed; done tasks dimmed and struck. A wrapped item continues under its text, past the marker; a guide line runs beside each nesting level, through wrapped rows, and stops where the list ends (blank lines carry only the guides shared above and below) *(built; gpui-base patches, `vendor/README.md`)* |
+| `![alt](path)`, `![[name.png\|500]]` | Its own colour, not a marker's grey: the alt text or name in violet, `![`, `](path)`, `![[`, `\|500]]` in a quieter violet, so an image line doesn't read as prose. Obsidian embeds count only for image files (`![[a note]]` is left alone) and not inside code *(built)* |
 | `> quote` | `>` dimmed; text in a quieter colour |
 | Fenced code | Fence lines dimmed; body styled as code. Highlighting by language (`syntect`) is *planned* |
 | Frontmatter | Not in the editor today (pile writes it around the body); folded to the quiet line is *planned* (§2.2) |
