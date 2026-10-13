@@ -41,6 +41,13 @@ go back and forward, ⌥⌘[ / ⌥⌘] step through days.
 Line; counts, motions, `d c y > <` with motions and text objects, `.`, `/ ? n N * #`, `:w :q :N`, and `jk` to leave
 Insert mode. Yanks go to the system clipboard. The full list is at the top of `crates/pile/src/vim.rs`.
 
+**Snapshots**: pile → Backup Folder… picks a folder (an external disk, iCloud Drive, a NAS; saved as `backup.folder`
+in `.pile/settings.json`) and pile backs up the whole pile there, `.pile/` included: 60 s after launch, every hour,
+when the day changes and on quit, or now with pile → Back Up Now. Files are stored once by content and nothing in
+the folder is ever rewritten, so sync services have nothing to conflict on. `pile snapshots` lists them,
+`pile backup [--to DIR]` takes one, and `pile restore <name|latest> --to DIR [PATH...]` restores into a new folder,
+checking every file against its hash (`--from DIR` reads another backup folder, for a pile that's gone).
+
 `pile history <file> [--at 14:00 | --seq N]` rebuilds a page as it was; `pile perf` summarises launch and running
 cost from the local perf log.
 

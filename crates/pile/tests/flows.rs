@@ -677,3 +677,130 @@ fn the_block_caret_shows_on_scrolled_pages_and_after_switching_notes(cx: &mut Te
     app.keys("cmd-]");
     assert!(block(&mut app), "forward again, at the other note's end");
 }
+
+/// A tiny real PNG, `w`×`h` pixels of one colour.
+fn png(w: u32, h: u32, red: u8) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    image::RgbaImage::from_pixel(w, h, image::Rgba([red, 0, 0, 255]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    bytes
+}
+
+impl App<'_> {
+    fn preview(&mut self) -> Option<(pile::images::Target, bool)> {
+        self.cx.update(|cx| {
+            self.pad
+                .read(cx)
+                .image_preview()
+                .map(|(target, shown)| (target.clone(), shown))
+        })
+    }
+}
+
+/// ⌘V with a screenshot on the clipboard: the image is copied into `assets/` under its content's
+/// name, the page gets a relative link on its own line, logged as a paste, and the image shows
+/// under the caret's line. Pasting the same image again stores nothing new.
+#[gpui_kit::test]
+fn a_pasted_screenshot_is_kept_in_the_pile_and_shown(cx: &mut TestAppContext) {
+    use pile::images::Target;
+    let disk = Disk::new();
+    let mut app = launch(cx, &disk.pile);
+    app.type_text("Slept badly.");
+    let shot = png(40, 20, 200);
+    app.cx
+        .write_to_clipboard(ClipboardItem::new_image(&gpui_kit::Image::from_bytes(
+            gpui_kit::ImageFormat::Png,
+            shot.clone(),
+        )));
+    app.keys("cmd-v");
+    app.wait(200);
+
+    let assets = disk.pile.root().join("assets");
+    let stored: Vec<_> = std::fs::read_dir(&assets).unwrap().flatten().collect();
+    assert_eq!(stored.len(), 1);
+    let file = stored[0].path();
+    assert_eq!(std::fs::read(&file).unwrap(), shot, "the bytes, unchanged");
+    let name = file.file_name().unwrap().to_str().unwrap().to_owned();
+    assert_eq!(
+        app.body(),
+        format!("Slept badly.\n![image](../assets/{name})"),
+        "on its own line, linked from days/ to assets/"
+    );
+    let file = file.canonicalize().unwrap();
+    assert_eq!(app.preview(), Some((Target::File(file), true)));
+
+    app.keys("enter cmd-v");
+    app.wait(200);
+    assert_eq!(
+        std::fs::read_dir(&assets).unwrap().count(),
+        1,
+        "stored once"
+    );
+    app.pause();
+    disk.assert_consistent(&app.body());
+    assert!(disk.sources().contains(&Src::Paste));
+
+    // Off the image's line, nothing is shown.
+    app.keys("up up");
+    assert_eq!(app.preview(), None);
+}
+
+/// Image files copied in Finder and pasted (the same path as dropping them): images are kept and
+/// linked; an Obsidian embed whose folder is gone is found by name; a missing image says so.
+#[gpui_kit::test]
+fn copied_files_and_old_embeds_find_their_images(cx: &mut TestAppContext) {
+    use pile::images::Target;
+    let disk = Disk::new();
+    let outside = tempfile::tempdir().unwrap();
+    let photo = outside
+        .path()
+        .join("Screenshot 2026-10-13 at 12.07.03 PM.png");
+    std::fs::write(&photo, png(10, 10, 50)).unwrap();
+    let old = disk.pile.root().join("assets/Pasted image 20240506.png");
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::write(&old, png(8, 8, 90)).unwrap();
+    let mut app = launch(cx, &disk.pile);
+
+    app.cx.write_to_clipboard(ClipboardItem {
+        entries: vec![gpui_kit::ClipboardEntry::ExternalPaths(
+            gpui_kit::ExternalPaths(vec![photo.clone(), outside.path().join("notes.pdf")].into()),
+        )],
+    });
+    app.keys("cmd-v");
+    app.wait(200);
+    let body = app.body();
+    assert!(
+        body.starts_with("![Screenshot 2026-10-13 at 12.07.03 PM](../assets/"),
+        "{body}"
+    );
+    assert!(!body.contains("pdf"), "only images are embedded");
+    std::fs::remove_file(&photo).unwrap();
+    assert!(
+        matches!(app.preview(), Some((Target::File(f), true))
+            if f.starts_with(disk.pile.root().canonicalize().unwrap())),
+        "the copy in the pile is shown, with the original gone"
+    );
+
+    // An embed from Obsidian, naming a folder that doesn't exist here.
+    app.type_text("\n![[Assets/Pasted image 20240506.png|500]]");
+    app.wait(300);
+    // The file system ignores case, so `Assets/` is the `assets/` folder.
+    let expected = old.canonicalize().unwrap().display().to_string();
+    assert!(
+        matches!(app.preview(), Some((Target::File(f), true))
+            if f.display().to_string().eq_ignore_ascii_case(&expected)),
+        "{:?}",
+        app.preview()
+    );
+
+    app.type_text("\n![gone](nowhere/lost.png)");
+    app.wait(300);
+    assert_eq!(
+        app.preview(),
+        Some((Target::Missing("nowhere/lost.png".into()), false))
+    );
+}

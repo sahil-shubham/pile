@@ -1,7 +1,9 @@
 //! `.pile/settings.json`: what pile remembers between launches that isn't writing: the editor's
-//! keys and the agent's endpoint and model (its key is in the macOS keychain, never here).
+//! keys, the agent's endpoint and model (its key is in the macOS keychain, never here) and the
+//! folder snapshots go to.
 
 use std::io;
+use std::path::PathBuf;
 
 use pile_core::PileDir;
 use serde::{Deserialize, Serialize};
@@ -12,6 +14,8 @@ pub struct Settings {
     pub editor: EditorSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<BackupSettings>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -25,6 +29,13 @@ pub struct EditorSettings {
 pub struct AgentSettings {
     pub base_url: String,
     pub model: String,
+}
+
+/// Absent: no backups.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BackupSettings {
+    /// Where snapshots of the pile go (`pile_core::backup`), chosen in pile → Backup Folder….
+    pub folder: PathBuf,
 }
 
 impl Settings {

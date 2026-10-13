@@ -1,7 +1,9 @@
 //! The pile app: today's pile in the main window, any other file or folder in a window of its own.
 
 pub mod ask;
+pub mod backup;
 pub mod history;
+pub mod images;
 pub mod markdown;
 pub mod pad;
 pub mod perf;
@@ -9,6 +11,7 @@ pub mod quick_open;
 pub mod routes;
 pub mod settings;
 pub mod sidebar;
+pub mod snapshots_cli;
 pub mod style;
 pub mod vim;
 pub mod windows;
@@ -67,6 +70,10 @@ actions!(
         ShowOutline,
         /// pile → Vim Keys: turn Vim keys in the page on or off, in every window.
         ToggleVim,
+        /// pile → Backup Folder…: choose where snapshots of the pile go.
+        ChooseBackupFolder,
+        /// pile → Back Up Now: a snapshot now, if a backup folder is set.
+        BackUpNow,
     ]
 );
 
@@ -117,6 +124,8 @@ pub fn init(cx: &mut App) {
     sidebar::init(cx);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &ToggleVim, cx| toggle_vim(cx));
+    cx.on_action(|_: &ChooseBackupFolder, cx| backup::choose_folder(cx));
+    cx.on_action(|_: &BackUpNow, cx| backup::back_up_now(cx));
 }
 
 /// Whether the page takes Vim keys (`editor.vim` in `.pile/settings.json`), for every window.
@@ -144,6 +153,9 @@ pub fn set_menus(cx: &mut App) {
     let vim = vim_keys(cx);
     cx.set_menus([Menu::new("pile").items([
         MenuItem::action("Vim Keys", ToggleVim).checked(vim),
+        MenuItem::separator(),
+        MenuItem::action("Backup Folder…", ChooseBackupFolder),
+        MenuItem::action("Back Up Now", BackUpNow),
         MenuItem::separator(),
         MenuItem::action("Quit pile", Quit),
     ])]);

@@ -226,6 +226,30 @@ pile → Vim Keys turns them on in every window; `editor.vim` in `.pile/settings
 - **Not yet:** registers, marks, macros, Replace mode, Visual Block, `.` after a Visual-mode change, regex search,
   and keys typed through an input method (Japanese, Chinese, Korean), which go to the input method first.
 
+### 4.4 Images *(built: `crates/pile/src/images.rs`)*
+
+Images live in the folder, not wherever they came from, and a note refers to them with a plain relative link.
+
+- **Dropping** image files on the page, or **pasting** a copied image (a screenshot copied with ⌃⇧⌘4, "Copy
+  Image") or image files copied in Finder, copies each into the window's folder at `assets/<16 hex of
+  BLAKE3>.<ext>` and links it at the caret, on its own line: `![Screenshot …](../assets/3943423e1547e5f1.png)`.
+  The original can then be moved, renamed or cleaned away (screenshots' temporary folder) and nothing breaks;
+  the same image twice is stored once. One undoable edit, logged as a paste. Other files dropped are left out
+  for now, with a notice. A drop lands at the caret, not under the pointer (the editor has no point-to-offset
+  lookup).
+- **Finding** an image: Markdown's `![alt](path)` and Obsidian's `![[name.png]]`, `![[folder/name.png|500]]`. Looked
+  for next to the note, then from the window's root (Obsidian's links are vault-relative), then by file name
+  anywhere in the folder (listed off the UI thread when first needed, again when an image is missing and the list
+  is over 10 s old). pile never rewrites a link to do this. Web images (`http…`) aren't loaded.
+- **Seeing** it: while the caret is on a line with an image, the image shows in a card just under the line, over
+  the text, at its own size or scaled to fit beside the column and in under half the page; above the line when
+  there's no room below. Moving off the line hides it. A missing image says "Image not found: …" there instead.
+  The editor draws every row at one height, so images can't take space between lines (that's the parked editor
+  plan).
+- **Memory:** the preview decodes its one image itself, at most 1,600 px on its long side (~6 MB), off the UI
+  thread, and frees it from the GPU when the caret moves on. GPUI's own image loader would keep every image it
+  ever showed.
+
 ## 5. Saving: there is no save
 
 *(Built for day pages, except external-change watching while open.)*
@@ -411,6 +435,52 @@ nothing here is a measurement of its own.
 | **M5 polish** | Use it daily; fix everything on the friction list; tune type, colour and spacing | Acceptance 8 | Not started |
 
 Ask comes before Open any file, by your call.
+
+## Snapshots (backup to a folder)
+
+*(Built.)* pile backs up the whole pile into a folder you choose: an external disk, iCloud Drive, a NAS. Local
+first, nothing leaves the Mac unless that folder syncs. Engine in `crates/pile-core/src/backup.rs`, schedule in
+`crates/pile/src/backup.rs`.
+
+```
+<folder>/<pile folder name>-<first 8 chars of the pile id>/
+  objects/<first 2 hex>/<blake3 of the file's bytes>    the file's raw bytes
+  snapshots/<UTC YYYYMMDDTHHMMSSZ>.json                one per snapshot; -1, -2 if two land in one second
+```
+
+- **Write-once.** Nothing in the folder is ever rewritten or deleted: an object is named by its content and written
+  only if it's missing; a manifest is written once under a new name. Both go to a temp file in the same folder,
+  are synced, and are renamed into place without replacing anything (`renamex_np(RENAME_EXCL)`). Sync services
+  only see new files appear, so there's nothing to conflict on. Objects are synced before the manifest that names
+  them, whose `F_FULLFSYNC` flushes the drive's cache: a manifest never names an object that isn't on disk.
+- **The pile id** is a ULID in `.pile/pile-id`, made by the first snapshot, so two piles with the same folder name
+  can share a backup folder.
+- **A manifest** is `{"version":1,"created","host","root","files":[{"path","hash","size","modified"}]}`, files by
+  path, paths relative with `/`.
+- **What's in it**: every regular file under the pile, hidden ones and `.pile/` included (the edit log, threads and
+  settings are history worth keeping). Left out: `.git` folders, `.DS_Store`, `.pile/perf.jsonl`,
+  `.pile/backup-cache.json`, pile's in-flight `*.pile-tmp` files, sockets and devices, symlinks (never followed),
+  and the backup folder if it's inside the pile. `.gitignore` doesn't apply.
+- **Incremental**: `.pile/backup-cache.json` keeps each file's size, modification time and hash; a file whose size
+  and time match isn't read again. When no file was added, removed or changed since the latest snapshot, nothing
+  is written. A file is read whole and its object is exactly those bytes; pile saves atomically, so a page read
+  mid-save is the old or the new one. A file that disappears during the walk is left out.
+- **When** (while the app runs and a folder is set): 60 s after launch, every hour, once when the day changes, and
+  on quit. A once-a-minute check against the wall clock decides, not a timer set for an hour or for midnight:
+  timers count only time the Mac is awake, so the check is what notices a new day or an hour gone within a minute
+  of waking. Snapshots run on the background executor, one at a time; the UI thread never waits, except on quit,
+  where the snapshot runs after every page has saved its last words (deferred past the other quit handlers) and
+  finishes before pile exits.
+- **A failure** (the disk isn't connected, the folder is unwritable) is kept in `backup::BackupStatus` for the page
+  to show until a snapshot succeeds. A missing folder is never created: that would back up onto the boot disk
+  under `/Volumes`.
+- **Menu**: pile → Backup Folder… (the system folder picker; saved as `backup.folder` in `.pile/settings.json`,
+  then a snapshot) and pile → Back Up Now.
+- **Terminal**: `pile snapshots [--from DIR]` lists them, newest first; `pile backup [--to DIR]` takes one;
+  `pile restore <name|latest> --to DIR [--from DIR] [PATH...]` restores into DIR, which must not exist or be empty
+  (restoring never overwrites anything). PATHs limit it to those files and folders. Every object is checked
+  against its hash before it's written, and a mismatch is an error naming the file. A pile that's gone has no id;
+  its backups are then found by its folder name.
 
 ## 11. To settle together
 

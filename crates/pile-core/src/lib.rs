@@ -2,6 +2,7 @@
 //! when each part of a document changed.
 
 pub mod ages;
+pub mod backup;
 pub mod doc;
 pub mod files;
 mod index;

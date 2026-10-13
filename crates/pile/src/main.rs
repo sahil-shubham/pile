@@ -10,6 +10,9 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("history") => std::process::exit(pile::history::run(&args[1..])),
+        Some(command @ ("snapshots" | "backup" | "restore")) => {
+            std::process::exit(pile::snapshots_cli::run(command, &args[1..]))
+        }
         Some("perf") => {
             let code = match PileDir::from_env() {
                 Ok(dir) => pile::perf::report(&dir.private()),
@@ -83,6 +86,7 @@ fn main() {
         // Measured launches (PILE_BENCH) behave exactly like real ones: focused, in front.
         let private = pile_dir.private();
         windows::init(pile_dir, cx);
+        pile::backup::start(cx);
         // Started to open something (`pile .`, Finder, the Dock): open just that. Otherwise, or if
         // it opened nothing, today's page.
         let mut requests: Vec<routes::Request> = request.into_iter().collect();

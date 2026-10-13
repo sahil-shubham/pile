@@ -24,9 +24,9 @@ use gpui_kit::base::input::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, ClipboardItem, Context, Entity, FocusHandle, Focusable, FontStyle, FontWeight,
-    IntoElement, MouseButton, Pixels, Render, SharedString, Subscription, TextAlign, TextRun,
-    Window, WindowBounds, canvas, div, font, point, px, relative,
+    App, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable,
+    FontStyle, FontWeight, IntoElement, MouseButton, Pixels, Render, RenderImage, SharedString,
+    Subscription, TextAlign, TextRun, Window, WindowBounds, canvas, div, font, point, px, relative,
 };
 use jiff::civil::Date;
 use jiff::{Timestamp, Zoned};
@@ -36,9 +36,10 @@ use pile_core::pile::day_of;
 use pile_core::time::now;
 use pile_core::writer::{Event, Writer};
 use pile_core::{Doc, Opened, PileDir, Src};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 
 use crate::ask::{About, Ask};
+use crate::images;
 use crate::markdown::{self, ListItem, MarkdownHighlighter, OnEnter, Role, on_enter};
 use crate::quick_open::{self, QuickOpen, QuickOpenEvent};
 use crate::sidebar::{Sidebar, SidebarEvent, View};
@@ -79,6 +80,25 @@ pub struct Layout {
     /// The Ask panel fills the window instead of sitting beside the page.
     pub panel_full: bool,
 }
+
+/// The image under the caret's line: what its line refers to, and how far showing it got.
+struct ImagePreview {
+    /// The caret's line it was made for, to tell when that changes.
+    line: String,
+    target: images::Target,
+    state: PreviewState,
+}
+
+enum PreviewState {
+    /// Being read and decoded off the UI thread.
+    Loading,
+    Shown(images::Decoded),
+    /// A line of text instead: not found, on the web, or not an image pile can decode.
+    Note(SharedString),
+}
+
+/// How old the list of image names may be before a missing image lists them again.
+const NAMES_FRESH: Duration = Duration::from_secs(10);
 
 /// The page's ages, or the edits to apply to them once they've been read.
 enum AgesState {
@@ -198,6 +218,13 @@ pub struct Pad {
     vim: Option<Vim>,
     /// When `j` was last typed in Insert mode and where the caret went, for `jk` to leave it.
     jk: Option<(Instant, usize)>,
+    /// The image the caret's line refers to, shown under the line (`images`).
+    preview: Option<ImagePreview>,
+    /// Image files under the window's folder by name, for references whose path no longer leads
+    /// anywhere: listed off the UI thread when one first needs it, again if one is missing and the
+    /// list is older than `NAMES_FRESH`.
+    image_names: Option<(images::Names, Instant)>,
+    listing_images: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -247,14 +274,15 @@ impl Pad {
                 },
             ),
             // Anything that moves on the page (typing, the caret, scrolling) hides the line's age
-            // until it's still again.
-            cx.observe(&editor, |this, editor, cx| {
+            // until it's still again, and may bring a different image under the caret's line.
+            cx.observe_in(&editor, window, |this, editor, window, cx| {
                 let editor = editor.read(cx);
                 let now = (editor.selected_range(), editor.scroll_offset());
                 if now != this.at_rest {
                     this.at_rest = now;
                     this.stirred(cx);
                 }
+                this.update_preview(false, window, cx);
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
@@ -297,6 +325,8 @@ impl Pad {
                 this.sync_caret(cx);
                 cx.notify();
             }),
+            // A backup failing or recovering changes what the title bar says.
+            cx.observe_global::<crate::backup::BackupStatus>(|_, cx| cx.notify()),
             cx.observe_global::<crate::VimKeys>(|this, cx| {
                 let on = crate::vim_keys(cx);
                 if on != this.vim.is_some() {
@@ -378,6 +408,9 @@ impl Pad {
             panel_open: false,
             vim: crate::vim_keys(cx).then(Vim::new),
             jk: None,
+            preview: None,
+            image_names: None,
+            listing_images: false,
             _subscriptions: subscriptions,
         };
         this.load(shown, window, cx);
@@ -1081,6 +1114,257 @@ impl Pad {
         Some((line.end, change.label(Timestamp::now()).into()))
     }
 
+    /// Where the image under the caret's line led, and whether it's decoded and ready to show.
+    pub fn image_preview(&self) -> Option<(&images::Target, bool)> {
+        let preview = self.preview.as_ref()?;
+        Some((
+            &preview.target,
+            matches!(preview.state, PreviewState::Shown(_)),
+        ))
+    }
+
+    /// Keeps the image preview in step with the caret's line: the first image the line refers
+    /// to, decoded off the UI thread, or a note when it can't be shown. `force` looks again even
+    /// if the line hasn't changed (the list of image names just arrived).
+    fn update_preview(&mut self, force: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let line = {
+            let editor = self.editor.read(cx);
+            let text = editor.text();
+            let row = text.offset_to_point(editor.cursor()).row;
+            text.slice_line(row).to_string()
+        };
+        if !force && self.preview.as_ref().is_some_and(|p| p.line == line) {
+            return;
+        }
+        let Some(first) = images::refs(&line).into_iter().next() else {
+            self.clear_preview(window, cx);
+            return;
+        };
+        let note_dir = self
+            .path()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| self.root.clone());
+        let names = self.image_names.as_ref().map(|(names, _)| names);
+        let target = images::resolve(&first, &note_dir, &self.root, names);
+        if let images::Target::Missing(_) = target {
+            let stale = self
+                .image_names
+                .as_ref()
+                .is_none_or(|(_, at)| at.elapsed() > NAMES_FRESH);
+            if stale {
+                self.list_images(window, cx);
+            }
+        }
+        if let Some(preview) = self.preview.as_mut()
+            && preview.target == target
+        {
+            preview.line = line;
+            return;
+        }
+        self.clear_preview(window, cx);
+        let state = match &target {
+            images::Target::File(path) => {
+                self.decode_preview(path.clone(), target.clone(), window, cx);
+                PreviewState::Loading
+            }
+            images::Target::Remote(url) => {
+                PreviewState::Note(format!("Image on the web, not loaded: {url}").into())
+            }
+            images::Target::Missing(name) => {
+                PreviewState::Note(format!("Image not found: {name}").into())
+            }
+        };
+        self.preview = Some(ImagePreview {
+            line,
+            target,
+            state,
+        });
+        cx.notify();
+    }
+
+    /// Hides the preview, freeing its image from the GPU.
+    fn clear_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(preview) = self.preview.take() {
+            if let PreviewState::Shown(decoded) = preview.state {
+                let _ = window.drop_image(decoded.image);
+            }
+            cx.notify();
+        }
+    }
+
+    fn decode_preview(
+        &mut self,
+        path: PathBuf,
+        target: images::Target,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            let decoded = cx
+                .background_spawn(async move { images::decode(&path) })
+                .await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                // The caret may have moved on; a decoded image nobody shows was never uploaded.
+                if let Some(preview) = this.preview.as_mut().filter(|p| p.target == target) {
+                    preview.state = match decoded {
+                        Ok(decoded) => PreviewState::Shown(decoded),
+                        Err(error) => {
+                            PreviewState::Note(format!("Can't show this image: {error}").into())
+                        }
+                    };
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Lists the images under the window's folder by name, off the UI thread.
+    fn list_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.listing_images {
+            return;
+        }
+        self.listing_images = true;
+        let root = self.root.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let names = cx
+                .background_spawn(async move { images::Names::scan(&root) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.image_names = Some((names, Instant::now()));
+                this.listing_images = false;
+                this.update_preview(true, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Files dropped on the page: images are copied into the folder's `assets/` and linked on
+    /// their own line(s) at the caret.
+    fn drop_files(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        let (images, others): (Vec<&PathBuf>, Vec<&PathBuf>) =
+            paths.iter().partition(|p| images::is_image(p));
+        let mut stored = Vec::new();
+        for path in images {
+            let alt = path
+                .file_stem()
+                .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+            match images::store_file(&self.root, path) {
+                Ok(file) => stored.push((file, alt)),
+                Err(error) => {
+                    self.notice = Some(format!("Couldn't copy {}: {error}", path.display()).into());
+                }
+            }
+        }
+        if stored.is_empty() && !others.is_empty() {
+            self.notice = Some("Only images can be dropped into a note for now.".into());
+            cx.notify();
+        }
+        self.insert_images(stored, window, cx);
+    }
+
+    /// ⌘V with an image on the clipboard (a screenshot copied, "Copy Image"), or image files
+    /// copied in Finder: stored and linked like a drop. Returns false when it's text to paste as
+    /// usual.
+    fn paste_images(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        let mut files = Vec::new();
+        let mut image = None;
+        let mut text = false;
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::ExternalPaths(paths) => files.extend(
+                    paths
+                        .paths()
+                        .iter()
+                        .filter(|p| images::is_image(p))
+                        .cloned(),
+                ),
+                ClipboardEntry::Image(copied) => image = Some(copied.clone()),
+                // A browser's "Copy Image" can carry the image's address along; that alone isn't
+                // text to paste.
+                ClipboardEntry::String(s) => {
+                    let t = s.text.trim();
+                    let address = !t.contains(char::is_whitespace)
+                        && (t.starts_with("http://") || t.starts_with("https://"));
+                    text |= !t.is_empty() && !address;
+                }
+            }
+        }
+        if !files.is_empty() {
+            self.drop_files(&files, window, cx);
+            return true;
+        }
+        let Some(image) = image.filter(|_| !text) else {
+            return false;
+        };
+        match images::store(&self.root, &image.bytes, image_extension(image.format)) {
+            Ok(file) => self.insert_images(vec![(file, "image".to_owned())], window, cx),
+            Err(error) => {
+                self.notice = Some(format!("Couldn't save the pasted image: {error}").into());
+                cx.notify();
+            }
+        }
+        true
+    }
+
+    /// Links `stored` images (file, alt text) at the caret: on the caret's line if it's empty,
+    /// else on new lines after it. One undoable edit, logged as a paste.
+    fn insert_images(
+        &mut self,
+        stored: Vec<(PathBuf, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if stored.is_empty() {
+            return;
+        }
+        let note_dir = self
+            .path()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| self.root.clone());
+        if let Some((names, _)) = self.image_names.as_mut() {
+            for (file, _) in &stored {
+                names.insert(file);
+            }
+        }
+        let block = stored
+            .iter()
+            .map(|(file, alt)| images::link(&note_dir, file, alt))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (text, line, caret) = self.caret_line(cx);
+        let (at, insert) = if text[line.clone()].trim().is_empty() {
+            (caret, block)
+        } else {
+            (line.end, format!("\n{block}"))
+        };
+        self.tag(Src::Paste, cx);
+        self.editor.update(cx, |editor, cx| {
+            editor.set_selected_range(at..at, cx);
+            editor.replace(insert, window, cx);
+            editor.focus(window, cx);
+        });
+    }
+
+    /// What the preview paints this frame, while the caret is in the page.
+    fn preview_paint(&self, window: &Window, cx: &App) -> Option<PreviewPaint> {
+        if self.card.is_some() || !self.editor_focused(window, cx) {
+            return None;
+        }
+        match &self.preview.as_ref()?.state {
+            PreviewState::Loading => None,
+            PreviewState::Shown(decoded) => Some(PreviewPaint::Image {
+                image: decoded.image.clone(),
+                width: decoded.width,
+                height: decoded.height,
+            }),
+            PreviewState::Note(text) => Some(PreviewPaint::Note(text.clone())),
+        }
+    }
+
     fn request_save(&mut self, cx: &mut Context<Self>) {
         let Some(writer) = &self.writer else {
             return;
@@ -1201,11 +1485,16 @@ impl Pad {
         }
     }
 
-    /// The title bar's right side: a failed save until it's resolved; otherwise, with Vim keys,
-    /// the command being typed or the Visual mode.
-    fn indicator(&self, style: &Style) -> Option<impl IntoElement> {
-        let (text, color) = match &self.save_state {
-            SaveState::Failed(reason) => (reason.clone(), style.palette.danger),
+    /// The title bar's right side: a failed save until it's resolved, then a failed backup until
+    /// one succeeds; otherwise, with Vim keys, the command being typed or the Visual mode.
+    fn indicator(&self, style: &Style, cx: &App) -> Option<impl IntoElement> {
+        let backup = crate::backup::status(cx).and_then(|s| s.error.as_ref());
+        let (text, color): (SharedString, _) = match (&self.save_state, backup) {
+            (SaveState::Failed(reason), _) => (reason.clone(), style.palette.danger),
+            (_, Some(error)) => (
+                format!("Not backed up: {error}").into(),
+                style.palette.danger,
+            ),
             _ => (self.vim.as_ref()?.status()?.into(), style.palette.muted),
         };
         Some(div().id("save-state").text_color(color).child(text))
@@ -1414,7 +1703,7 @@ impl Pad {
 
     /// pile's own title bar: the title, a failed save if there is one, and room for the window
     /// buttons. Dragging it moves the window; double-clicking zooms, as the system title bar would.
-    fn titlebar(&self, style: &Style) -> impl IntoElement {
+    fn titlebar(&self, style: &Style, cx: &App) -> impl IntoElement {
         div()
             .id("titlebar")
             .relative()
@@ -1438,7 +1727,7 @@ impl Pad {
                 div()
                     .absolute()
                     .right(style.space.chrome)
-                    .children(self.indicator(style)),
+                    .children(self.indicator(style, cx)),
             )
     }
 
@@ -1631,6 +1920,150 @@ fn in_view(at: gpui_kit::Bounds<Pixels>, shown: gpui_kit::Bounds<Pixels>) -> boo
     at.top() >= shown.top() && at.bottom() <= shown.bottom()
 }
 
+/// What `paint_image_preview` draws.
+enum PreviewPaint {
+    Image {
+        image: Arc<RenderImage>,
+        width: u32,
+        height: u32,
+    },
+    Note(SharedString),
+}
+
+/// The image (or the note about it) in a card just under the caret's line, over the text, at its
+/// own size or scaled down to fit beside the column and in under half the page's height; above
+/// the line when there's no room below. Painted after the editor, from its layout in this frame.
+fn paint_image_preview(
+    editor: Entity<EditorState>,
+    preview: PreviewPaint,
+    style: &Style,
+) -> impl IntoElement {
+    let paper = style.palette.paper;
+    let border = style.palette.faint;
+    let muted = style.palette.muted;
+    let family = style.type_.body_family.clone();
+    let small = style.type_.small_size;
+    canvas(
+        |_, _, _| (),
+        move |_, _, window, cx| {
+            let editor = editor.read(cx);
+            let text = editor.text();
+            let row = text.offset_to_point(editor.cursor()).row;
+            let start = text.line_start_offset(row);
+            let end = start + text.slice_line(row).len();
+            let shown = editor.input_bounds();
+            let (Some(first), Some(last)) = (
+                editor.range_to_bounds(&(start..start)),
+                editor.range_to_bounds(&(end..end)),
+            ) else {
+                return;
+            };
+            if !in_view(last, shown) {
+                return;
+            }
+            let pad = px(6.);
+            let gap = px(4.);
+            let left = first.left() - pad;
+            let room = (shown.right() - first.left() - pad * 2.).max(px(0.));
+            let (inner, content): (gpui_kit::Size<Pixels>, Option<_>) = match &preview {
+                PreviewPaint::Image {
+                    image,
+                    width,
+                    height,
+                } => {
+                    let scale = window.scale_factor();
+                    let natural =
+                        gpui_kit::size(px(*width as f32 / scale), px(*height as f32 / scale));
+                    let fit = (room / natural.width)
+                        .min(shown.size.height * 0.45 / natural.height)
+                        .min(1.);
+                    (
+                        gpui_kit::size(natural.width * fit, natural.height * fit),
+                        Some(image.clone()),
+                    )
+                }
+                PreviewPaint::Note(_) => (gpui_kit::size(px(0.), small * 1.6), None),
+            };
+            let note = match &preview {
+                PreviewPaint::Note(label) => {
+                    let run = TextRun {
+                        len: label.len(),
+                        font: font(family.clone()),
+                        color: muted,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    Some(
+                        window
+                            .text_system()
+                            .shape_line(label.clone(), small, &[run], None),
+                    )
+                }
+                PreviewPaint::Image { .. } => None,
+            };
+            let inner = match &note {
+                Some(line) => gpui_kit::size(line.width.min(room), inner.height),
+                None => inner,
+            };
+            let card_size = gpui_kit::size(inner.width + pad * 2., inner.height + pad * 2.);
+            let below = last.bottom() + gap;
+            let top = if below + card_size.height <= shown.bottom() {
+                below
+            } else {
+                first.top() - gap - card_size.height
+            };
+            let card = gpui_kit::Bounds::new(point(left, top), card_size);
+            window.paint_quad(
+                gpui_kit::fill(card, paper)
+                    .corner_radii(px(6.))
+                    .border_widths(px(1.))
+                    .border_color(border),
+            );
+            let inside = gpui_kit::Bounds::new(point(left + pad, top + pad), inner);
+            if let Some(image) = content {
+                let _ = window.paint_image(
+                    inside,
+                    inside,
+                    gpui_kit::Corners::all(px(3.)),
+                    image,
+                    0,
+                    false,
+                );
+            }
+            if let Some(line) = note {
+                let _ = line.paint(
+                    inside.origin,
+                    inside.size.height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+fn image_extension(format: gpui_kit::ImageFormat) -> &'static str {
+    use gpui_kit::ImageFormat::*;
+    match format {
+        Png => "png",
+        Jpeg => "jpg",
+        Webp => "webp",
+        Gif => "gif",
+        Svg => "svg",
+        Bmp => "bmp",
+        Tiff => "tiff",
+        Ico => "ico",
+        Pnm => "pnm",
+    }
+}
+
 /// Vim's Normal-mode caret: a solid block the width of the character under the caret, with that
 /// character drawn over it in the page's colour, as a terminal shows it. With no character (an
 /// empty line, a line's end) it's the width of an `n`, the type's average letter. As tall as the
@@ -1764,6 +2197,7 @@ impl Render for Pad {
         let layout = self.layout(window.viewport_size().width, cx);
         let line_age = self.line_age(window, cx);
         let block = self.block_caret(window, cx);
+        let preview = self.preview_paint(window, cx);
         let column = self.column(window.viewport_size().width, cx);
         let p = style.palette;
         let notice = self.notice.clone().map(|text| {
@@ -1789,7 +2223,13 @@ impl Render for Pad {
             .line_height(relative(style.type_.line_height))
             .capture_action(cx.listener(|this, _: &Undo, _, cx| this.tag(Src::Undo, cx)))
             .capture_action(cx.listener(|this, _: &Redo, _, cx| this.tag(Src::Redo, cx)))
-            .capture_action(cx.listener(|this, _: &Paste, _, cx| this.tag(Src::Paste, cx)))
+            .capture_action(cx.listener(|this, _: &Paste, window, cx| {
+                if this.paste_images(window, cx) {
+                    cx.stop_propagation();
+                } else {
+                    this.tag(Src::Paste, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &Today, window, cx| this.go_today(window, cx)))
             .on_action(cx.listener(|this, _: &NewLine, window, cx| this.new_line(window, cx)))
             .on_action(
@@ -1844,7 +2284,7 @@ impl Render for Pad {
                     cx.write_to_clipboard(ClipboardItem::new_string(answer.to_owned()));
                 }
             }))
-            .child(self.titlebar(&style))
+            .child(self.titlebar(&style, cx))
             .children(notice)
             .child(
                 div()
@@ -1883,6 +2323,11 @@ impl Render for Pad {
                                     .justify_center()
                                     .px(style.space.side)
                                     .pt(style.space.top)
+                                    .on_drop(cx.listener(
+                                        |this, paths: &ExternalPaths, window, cx| {
+                                            this.drop_files(paths.paths(), window, cx)
+                                        },
+                                    ))
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, window, cx| {
@@ -1902,7 +2347,10 @@ impl Render for Pad {
                                     }))
                                     .when(block, |page| {
                                         page.child(paint_block_caret(self.editor.clone(), &style))
-                                    }),
+                                    })
+                                    .children(preview.map(|preview| {
+                                        paint_image_preview(self.editor.clone(), preview, &style)
+                                    })),
                             )
                         },
                     )

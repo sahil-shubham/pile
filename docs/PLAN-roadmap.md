@@ -71,10 +71,12 @@ that, now with reading and the agent in it.
 
 | | What | Where |
 |---|---|---|
-| **Built** | Write, for day pages: today's page (`days/YYYY-MM-DD.md`), the write-ahead edit log and `pile history`, atomic saves on a per-page writer thread (silent; only a failure shows), each line's age from the log when the page is still, title bar, style system, styled-source markdown with list/quote/task continuation; one monospaced font from the installed ones (Iosevka, else Menlo) in a column that widens with the window; Vim keys (pile → Vim Keys) with a solid block caret | `crates/pile-core`, `crates/pile`; `PLAN-v0-core-flows.md` §4–5, `PLAN-v0-edit-log.md` |
+| **Built** | Write, for day pages: today's page (`days/YYYY-MM-DD.md`), the write-ahead edit log and `pile history`, atomic saves on a per-page writer thread (silent; only a failure shows), each line's age from the log when the page is still, title bar, style system, styled-source markdown with list/quote/task continuation, wrapped items hanging under their text and indent guides that end with the list; one monospaced font from the installed ones (Iosevka, else Menlo) in a column that widens with the window; Vim keys (pile → Vim Keys) with a solid block caret, leader keys and one undo per change | `crates/pile-core`, `crates/pile`; `PLAN-v0-core-flows.md` §4–5, `PLAN-v0-edit-log.md` |
+| **Built** | Images: dropped or pasted images copied into `assets/` by content and linked; `![](…)` and Obsidian `![[…]]` found next to the note, from the root, or by name; shown under the caret's line | `PLAN-v0-core-flows.md` §4.4 |
+| **Built** | Snapshots to a folder you pick (pile → Backup Folder…): content-addressed, write-once, hourly / new day / quit; `pile snapshots`, `pile backup`, `pile restore` | `PLAN-v0-core-flows.md` "Snapshots" |
 | **Built** | Open and find: Finder / Dock / `pile`, `pile .`, `pile path[:line]` / ⌘O, a window per folder, sidebar (files, outline), back/forward, day stepping; the picker: files (⌘P, `Space Space`) and text search (⌘⇧F, `Space /`) with a preview beside the list; history follows a moved file and survives moving the whole pile; saving never rewrites frontmatter; `pile.app` reinstalled after every commit | `PLAN-v0-core-flows.md` §3, §6–7 |
 | **Built (first slice)** | Ask: a read-only agent in a thread beside the page (⌘L), OpenRouter pinned to zero retention, threads in `.pile/threads/`, its character from `agent/SOUL.md`; it writes only `agent/feedback.md` | `crates/pile-agent`, `PLAN-v0-ask.md` |
-| **Built** | Perf from day one (launch marks, `pile perf`, `scripts/bench.sh`); launch to typing 224 ms p50; idle 0.5 % CPU, 41.6 MB (measured 2026-10-09, before the font, Vim and picker work) | `SPIKES.md` |
+| **Built** | Perf from day one (launch marks, `pile perf`, `scripts/bench.sh --pile/--open`); 2026-10-13 on the journal: 262 ms to typing, ~50 MB at rest, memory traced by kind | `SPIKES.md` |
 | **In use** | Your journal: 614 Obsidian days copied into `~/Projects/journal` (`~/Pile` links to it), written in daily | — |
 | **Parked** | **pile-editor**, the Typora-model editor (E0–E7): styled source in one font is good enough for daily use; comes back if hidden markers or sized headings are missed | `PLAN-editor.md` |
 | **Researched** | **Threads**: own view, diff of a thread's changes, queued comments, where agent writes land, anchoring, attribution; decisions pending | `research/threads.md` → `PLAN-threads.md` |
@@ -87,24 +89,29 @@ What's left, in the order it should go. Daily use comes first: whatever annoys y
 that list reorders this one.
 
 **Next**
-1. **Pile chooses the journal folder**: pile → Journal Folder… (the system folder picker), kept in
-   `~/Library/Application Support/pile/`, read by the app and the `pile` command; then drop the `~/Pile` link.
-   `PILE_DIR` stays for tests.
-2. **Find things without remembering keys**: a View menu (and Vim leader keys) for the sidebar, Ask, today, the
-   picker; commands in the picker. Today they're keys only: ⌘⇧L sidebar (⌃⌘1 files, ⌃⌘2 outline), ⌘L ask, ⌘J the
-   thread panel.
-3. **Backup by pile**: commits the journal on its own (on quit, when the day changes), messages from the edit log,
-   to a private remote you name once; no git by hand. `.pile/` stays out (per-device).
-4. **Re-measure perf** (`scripts/bench.sh`): launch and idle after the font, Vim and picker work.
+1. **Days navigation**: a Days view grouped by relative time that widens with age (Today, Yesterday, this week by
+   weekday, Last week, Earlier this month, months, years), each day with its first line; from the research in this
+   conversation (Dumais 2003 re-access curve, coarser recall of older dates, content as the strongest cue).
+2. **Focus and day-scoped notes** (to discuss): writing several things in one day page without all of them on show;
+   Typora-style focus mode (the current block bright, the rest dimmed) vs Roam-style linked notes for the day
+   (`[[.work]]` → that day's work note). Ties into links and names.
+3. **S3-compatible target for snapshots**: the same write-once format to R2 / B2 / MinIO / AWS, encrypted on the Mac
+   before upload (keys in the Keychain, keyed-hash object names); the cloud holds copies, links stay local.
+4. **Pile chooses the journal folder**: pile → Journal Folder…, kept in `~/Library/Application Support/pile/`, read
+   by the app and the `pile` command; then drop the `~/Pile` link. `PILE_DIR` stays for tests.
+5. **Install from the commit, not the working tree**: the post-commit hook builds whatever is in the folder, half-done
+   work included; it should build the commit it was run for.
 
 **Soon**
-5. **Links and names**: following `[[links]]` (`gd`, ⌘-click), what a note's name is, backlinks. Designed fresh, not
+6. **Links and names**: following `[[links]]` (`gd`, ⌘-click), what a note's name is, backlinks. Designed fresh, not
    Obsidian's. The 38 imported `[[Oct 01, 2024]]` links point at Obsidian's file names until then.
-6. **Vim**: `.` after Visual changes; registers and marks; `G`/`o` on a file's final line break (pile shows an empty
+7. **Vim**: `.` after Visual changes; registers and marks; `G`/`o` on a file's final line break (pile shows an empty
    last line, so `o` there leaves a blank line Vim wouldn't).
-7. **Picker**: day pages as dates in the list ("16 Jun 2025:14"); searching the whole pile from a window opened on one
+8. **Picker**: day pages as dates in the list ("16 Jun 2025:14"); searching the whole pile from a window opened on one
    file (today it searches that file's folder).
-8. **Images**: show `![[…]]` and `![](…)` (42 in the imported days, files in `assets/`).
+9. **A View menu / commands in the picker**: on hold while you try the leader keys.
+10. **Snapshots**: logs are stored whole, so a log that grew is copied again each snapshot (fine at today's size;
+    chunking later); old snapshots are never thinned.
 
 **Then**
 9. **Threads** (`research/threads.md`): the one-writer rule (your note is written only by you; task state and output

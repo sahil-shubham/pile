@@ -5148,6 +5148,7 @@ checksum = "5be167a7af36ee22fe3115051bc51f6e6c7054c9348e28deb4f49bd6f705a315"
 name = "pile"
 version = "0.0.1"
 dependencies = [
+ "blake3",
  "futures",
  "gpui-kit",
  "image",
@@ -5158,6 +5159,7 @@ dependencies = [
  "pulldown-cmark",
  "serde",
  "serde_json",
+ "smallvec",
  "tempfile",
  "ulid",
 ]

@@ -50,7 +50,7 @@ fn launch(cx: &mut TestAppContext, pile: &PileDir) -> (AnyWindowHandle, Entity<P
         pile::windows::open_main(cx)
     });
     cx.run_until_parked();
-    (main.window.into(), main.pad)
+    (main.window, main.pad)
 }
 
 /// A list item too long for one row continues under its text, past `- [ ] `, not under the dash.
