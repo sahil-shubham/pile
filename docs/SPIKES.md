@@ -83,9 +83,39 @@ after the other differed by 60 ms between batches, so only alternated runs compa
 | + the sidebar | 115 MB |
 | Back on today, 5 s later | 63 MB |
 
-The picker's +54 MB is the panel, not the files: on an empty pile it goes 37 → 91 MB when it opens and back to 41
-when it closes. [Not traced; the size suggests a window-sized GPU texture while the panel is up.] Peak in a full
-session stays under the 150 MB tripwire.
+The jumps in this table are not the picker or the note: see the next section.
+
+## Where the memory goes (2026-10-13, traced)
+
+Measured with `footprint`, `vmmap`, `heap` and `malloc_history` (a symbolised `--profile profiling` build with
+`MallocStackLogging=lite`), on a copy of the journal, in a 720×897 pt window (AeroSpace's tile).
+
+**At rest (~50 MB):**
+
+| What | Size | Scales with |
+|---|---|---|
+| Display buffers: the window's drawables (`IOSurface`) | 20 MB | window area: 41 MB at 1450×898 |
+| Live heap | 10.5 MB | barely: 11.1 MB after a session with the picker, a search and a 104 KB note |
+| — of which Rust: GPUI, pile, crates | 2.8 MB | GPUI's element arena is 2.1 MB of it, fixed per window |
+| — of which macOS frameworks (CoreFoundation, ObjC runtime, Metal, fonts, Security, ICU) | 7.6 MB | fixed |
+| GPU buffers the CPU sees (`IOAccelerator`): instance buffers, glyph atlas | 4.4 MB | what's on screen |
+| Binary and framework data (`__DATA*`, `__AUTH`), malloc metadata, page tables, stacks | ~9 MB | fixed |
+
+GPUI's own Metal allocations (`MTLDevice.currentAllocatedSize`) are 36 MiB in this window and 66 MiB at 1450×898,
+but at rest the driver marks its private textures reclaimable, so they aren't counted.
+
+**While drawing (+49 MB):** any frame (typing a line, a selection, the picker) brings ~49 MB of GPU-owned memory
+(`Owned physical footprint (unmapped) (graphics)`) into the footprint; ~5 s after the last frame it's reclaimable
+again. It is the same 49 MB at 720×897 and 1450×898, and Metal's count of GPUI's allocations doesn't change when it
+appears, so it isn't GPUI's textures. [Inferred: the GPU driver's working memory for an app that's drawing.] Ruled
+out by experiment (a patched renderer, since reverted): the path textures' 4× MSAA copy (49 MB with 4 samples and
+with 1; it's memoryless on Apple GPUs as intended), the path textures themselves (typing draws no paths; the only
+path in a session was the selection), and the drawable count (49 MB with 2 or 3).
+
+**Per window:** each window has its own display buffers (two window-sized surfaces) and element arena (~2 MB).
+
+So the earlier "picker +54 MB" was drawing, not the picker; pile's own heap is ~3 MB, and what grows with use is
+what's on screen, not what's in the journal.
 
 
 ## Where launch time goes
