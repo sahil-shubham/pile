@@ -59,6 +59,8 @@ pub struct Palette {
     pub selection: Hsla,
     /// Problems that need attention.
     pub danger: Hsla,
+    /// Image references in the page: their own colour, apart from prose, links and headings.
+    pub image: Hsla,
 }
 
 #[derive(Clone, Debug)]
@@ -144,6 +146,7 @@ impl Style {
                 accent: hex(0x2F6AA3),
                 selection: hex(0x2F6AA3).opacity(0.18),
                 danger: hex(0xB3261E),
+                image: hex(0x7A5BB0),
             },
             Appearance::Dark => Palette {
                 paper: hex(0x1B1A18),
@@ -153,6 +156,7 @@ impl Style {
                 accent: hex(0x86AEDB),
                 selection: hex(0x86AEDB).opacity(0.28),
                 danger: hex(0xF2867C),
+                image: hex(0xB7A3E0),
             },
         };
         Style {
@@ -250,6 +254,15 @@ impl Style {
             ),
             (Role::Link, HighlightStyle::color(p.accent)),
             (Role::Url, HighlightStyle::color(p.faint)),
+            // An image reference: the name in the image colour, its syntax and path the same colour,
+            // quieter. Not faint like markers, so the line reads as a picture, not a sentence. The
+            // quieter colour is mixed against the page up front: a see-through colour would be
+            // blended into the text colour instead and come out grey.
+            (Role::Image, HighlightStyle::color(p.image)),
+            (
+                Role::ImageSource,
+                HighlightStyle::color(p.paper.blend(p.image.opacity(0.55))),
+            ),
             // A quote is still reading matter: near-ink, so a long quoted paragraph stays legible.
             (Role::Quote, HighlightStyle::color(p.ink.opacity(0.78))),
             // Frontmatter is data: muted, never bold or coloured like a heading.

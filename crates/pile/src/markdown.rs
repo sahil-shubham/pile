@@ -32,12 +32,17 @@ pub enum Role {
     Done = 1 << 10,
     /// A YAML frontmatter block at the top of a file (`---` … `---`): data, not prose.
     Meta = 1 << 11,
+    /// An image reference's text: the alt text of `![alt](path)`, the name in `![[name.png]]`.
+    Image = 1 << 12,
+    /// The rest of an image reference: `![`, `](path)`, `![[`, `|500]]`. Its own colour, so an
+    /// image line doesn't read like a sentence.
+    ImageSource = 1 << 13,
 }
 
 impl Role {
     /// Every role, in the order styles are layered: later colours win, so markers come last and
     /// stay quiet even inside a heading or a link.
-    pub const ALL: [Role; 12] = [
+    pub const ALL: [Role; 14] = [
         Role::Meta,
         Role::Heading,
         Role::Strong,
@@ -49,6 +54,8 @@ impl Role {
         Role::Quote,
         Role::Done,
         Role::Url,
+        Role::Image,
+        Role::ImageSource,
         Role::Marker,
     ];
 
@@ -67,6 +74,8 @@ impl Role {
             Role::Quote => "md.quote",
             Role::Done => "md.done",
             Role::Meta => "md.meta",
+            Role::Image => "md.image",
+            Role::ImageSource => "md.image_source",
         }
     }
 }
@@ -261,6 +270,27 @@ pub fn marks(text: &str) -> Vec<Roles> {
                     _ => m.add(range.clone(), Role::Link),
                 }
             }
+            Event::Start(Tag::Image { link_type, .. }) => {
+                let span = &text[range.clone()];
+                let split = (link_type == LinkType::Inline)
+                    .then(|| span.rfind("]("))
+                    .flatten();
+                match split {
+                    Some(split) => {
+                        let mid = range.start + split;
+                        m.add(range.start..(range.start + 2).min(mid), Role::ImageSource);
+                        m.add((range.start + 2).min(mid)..mid, Role::Image);
+                        m.add(mid..range.end, Role::ImageSource);
+                    }
+                    None => {
+                        m.add(range.clone(), Role::Image);
+                        m.add(
+                            range.start..(range.start + 2).min(range.end),
+                            Role::ImageSource,
+                        );
+                    }
+                }
+            }
             Event::Start(Tag::BlockQuote(_)) => {
                 m.add(range.clone(), Role::Quote);
                 m.quote_markers(&range);
@@ -290,7 +320,40 @@ pub fn marks(text: &str) -> Vec<Roles> {
             _ => {}
         }
     }
+    wiki_images(&mut m);
     m.roles.into_iter().map(Roles).collect()
+}
+
+/// Obsidian's image embeds, `![[name.png]]` and `![[folder/name.png|500]]`, which CommonMark reads
+/// as plain text. Only images (`![[a note]]` embeds a note) and not inside code or frontmatter.
+fn wiki_images(m: &mut Marks) {
+    let text = m.text;
+    let quiet = Role::Code as u16 | Role::CodeBlock as u16 | Role::Meta as u16;
+    let mut at = 0;
+    while let Some(found) = text[at..].find("![[") {
+        let open = at + found;
+        let inner_start = open + 3;
+        let line_end = text[inner_start..]
+            .find('\n')
+            .map_or(text.len(), |n| inner_start + n);
+        let Some(close) = text[inner_start..line_end]
+            .find("]]")
+            .map(|n| inner_start + n)
+        else {
+            at = inner_start;
+            continue;
+        };
+        let inner = &text[inner_start..close];
+        let target = inner.split(['|', '#']).next().unwrap_or("").trim();
+        if m.roles[open] & quiet == 0 && crate::images::is_image(std::path::Path::new(target)) {
+            let name_start = inner_start + (inner.len() - inner.trim_start().len());
+            let name_end = name_start + target.len();
+            m.add(open..name_start, Role::ImageSource);
+            m.add(name_start..name_end, Role::Image);
+            m.add(name_end..close + 2, Role::ImageSource);
+        }
+        at = close + 2;
+    }
 }
 
 /// Feeds the editor styled runs for markdown.
@@ -506,6 +569,26 @@ mod tests {
         assert_eq!(with(text, Role::Link), "[the docs|<https://pile.quest>");
         assert_eq!(with(text, Role::Url), "https://example.com");
         assert_eq!(with(text, Role::Marker), "[|](|)|<|>");
+    }
+
+    #[test]
+    fn image_references_get_their_own_colour_not_markers() {
+        let text = "see ![a cat](../assets/cat.png) and ![[Pasted image 1.png]] here";
+        assert_eq!(with(text, Role::Image), "a cat|Pasted image 1.png");
+        assert_eq!(
+            with(text, Role::ImageSource),
+            "![|](../assets/cat.png)|![[|]]"
+        );
+        assert_eq!(with(text, Role::Marker), "", "not faint like markers");
+
+        // Obsidian's width and folder; a note embed and code are left alone.
+        let text = "![[Assets/shot.png#crop]] ![[a note]] `![[x.png]]`";
+        assert_eq!(with(text, Role::Image), "Assets/shot.png");
+        assert_eq!(with(text, Role::ImageSource), "![[|#crop]]");
+        let widths = "![[shot.png|500]]";
+        let roles = marks(widths);
+        assert!(roles[widths.find("500").unwrap()].has(Role::ImageSource));
+        assert!(roles[widths.find("shot").unwrap()].has(Role::Image));
     }
 
     #[test]
