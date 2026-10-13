@@ -25,6 +25,53 @@ pub enum WrappingIndent {
     /// Continuation lines keep the same indentation as the first line.
     #[default]
     Same,
+    /// pile patch: continuation lines hang under the text of a Markdown list item or quote, past
+    /// its marker (`- `, `1. `, `- [ ] `, `> `), so a wrapped item reads as one block.
+    Markdown,
+}
+
+/// How many leading characters of `line` continuation rows are indented by, for `indent`.
+fn wrap_indent_chars(line: &str, indent: WrappingIndent) -> usize {
+    let chars = match indent {
+        WrappingIndent::None => 0,
+        WrappingIndent::Same => line.chars().take_while(|&c| c == ' ').count(),
+        WrappingIndent::Markdown => markdown_hanging_indent(line),
+    };
+    chars.min(gpui::LineWrapper::MAX_INDENT as usize)
+}
+
+/// The leading spaces of `line`, plus any quote markers (`> `), a list marker (`- `, `* `, `+ `,
+/// `1. `, `1) `) and a task box (`[ ] `, `[x] `) after them. ASCII only, so it's both a count of
+/// characters and of bytes.
+fn markdown_hanging_indent(line: &str) -> usize {
+    let bytes = line.as_bytes();
+    let mut at = bytes.iter().take_while(|&&b| b == b' ').count();
+    let space_after = |at: usize| bytes.get(at) == Some(&b' ');
+    while bytes.get(at) == Some(&b'>') && space_after(at + 1) {
+        at += 2;
+    }
+    let marker = match bytes.get(at) {
+        Some(b'-' | b'*' | b'+') if space_after(at + 1) => Some(at + 2),
+        Some(b'0'..=b'9') => {
+            let digits = bytes[at..].iter().take_while(|b| b.is_ascii_digit()).count();
+            let end = at + digits;
+            (digits <= 9 && matches!(bytes.get(end), Some(b'.' | b')')) && space_after(end + 1))
+                .then_some(end + 2)
+        }
+        _ => None,
+    };
+    if let Some(after) = marker {
+        at = after;
+        if bytes.len() >= at + 4
+            && bytes[at] == b'['
+            && matches!(bytes[at + 1], b' ' | b'x' | b'X')
+            && bytes[at + 2] == b']'
+            && bytes[at + 3] == b' '
+        {
+            at += 4;
+        }
+    }
+    at
 }
 
 /// Choose Unicode line-break opportunities using the same shaped widths as
@@ -35,14 +82,7 @@ fn measured_wrap_boundaries(
     wrapping_indent: WrappingIndent,
     mut measure: impl FnMut(&str) -> Pixels,
 ) -> Vec<gpui::Boundary> {
-    let indent = if wrapping_indent == WrappingIndent::Same {
-        text.chars()
-            .take_while(|&c| c == ' ')
-            .count()
-            .min(gpui::LineWrapper::MAX_INDENT as usize)
-    } else {
-        0
-    };
+    let indent = wrap_indent_chars(text, wrapping_indent);
     let indent_width = measure(&text[..indent]);
     let ends: Vec<usize> = text
         .grapheme_indices(true)
@@ -552,7 +592,7 @@ impl TextWrapper {
                 // Borrowed for lines within a single rope chunk.
                 let line_str: Cow<str> = line.into();
                 match self.wrapping_indent {
-                    WrappingIndent::Same => {
+                    WrappingIndent::Same | WrappingIndent::Markdown => {
                         // Here only have wrapped line, if there is no wrap meet, the `line_wraps`
                         // result will empty.
                         for boundary in

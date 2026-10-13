@@ -117,50 +117,88 @@ impl<M: InputModeKind> TextElement<M> {
             self.measure_indent_width(text_style, state.mode.tab_size().tab_size, window);
 
         let tab_size = state.mode.tab_size();
+        let step = tab_size.tab_size.max(1);
         let line_height = last_layout.line_height;
         let mut builder = PathBuilder::stroke(px(1.));
         let mut offset_y = last_layout.visible_top;
-        let mut last_indents = vec![];
 
-        for (&buffer_line, line_layout) in last_layout
-            .visible_buffer_lines
+        let visible = &last_layout.visible_buffer_lines;
+        let indents: Vec<Option<usize>> = visible
             .iter()
-            .zip(last_layout.lines.iter())
-        {
-            let line = state.text.slice_line(buffer_line);
-            let mut current_indents = vec![];
-            if line.len() > 0 {
-                let indent_count = tab_size.indent_count(&line);
-                for offset in (0..indent_count).step_by(tab_size.tab_size) {
-                    let x = if indent_count > 0 {
-                        indent_width * offset as f32 / tab_size.tab_size as f32
-                    } else {
-                        px(0.)
-                    };
+            .map(|&row| {
+                let line = state.text.slice_line(row);
+                (!line.chars().all(char::is_whitespace)).then(|| tab_size.indent_count(&line))
+            })
+            .collect();
+        let before = visible
+            .first()
+            .map_or(0, |&row| nonblank_indent(state, (0..row).rev(), &tab_size));
+        let after = visible.last().map_or(0, |&row| {
+            nonblank_indent(state, row + 1..state.text.lines_len(), &tab_size)
+        });
+        let depths = indent_guide_depths(&indents, before, after);
 
-                    let pos = point(x + last_layout.line_number_width, offset_y);
-
-                    builder.move_to(pos);
-                    builder.line_to(point(pos.x, pos.y + line_height));
-                    current_indents.push(pos.x);
-                }
-            } else if last_indents.len() > 0 {
-                for x in &last_indents {
-                    let pos = point(*x, offset_y);
-                    builder.move_to(pos);
-                    builder.line_to(point(pos.x, pos.y + line_height));
-                }
-                current_indents = last_indents.clone();
+        for (depth, line_layout) in depths.into_iter().zip(last_layout.lines.iter()) {
+            // pile patch: a guide spans every visual row of a wrapped line, so a wrapped list item
+            // doesn't leave a gap in the line beside it.
+            let rows = line_layout.wrapped_lines.len().max(1);
+            for offset in (0..depth).step_by(step) {
+                let x = indent_width * offset as f32 / step as f32 + last_layout.line_number_width;
+                builder.move_to(point(x, offset_y));
+                builder.line_to(point(x, offset_y + line_height * rows));
             }
-
-            offset_y += line_layout.wrapped_lines.len() * line_height;
-            last_indents = current_indents;
+            offset_y += line_height * rows;
         }
 
         builder.translate(bounds.origin);
         let path = builder.build().unwrap();
         Some(path)
     }
+}
+
+/// pile patch: how far each line's indent guides reach, in spaces. A line with text has guides
+/// up to its own indent. A blank line (`None`) has only the guides that both the nearest line
+/// with text above it and the nearest below it have, so guides stop where an indented block ends
+/// instead of running through the blank lines after it (to the next heading, or the end of the
+/// text, which counts as no indent). `before` and `after` are the indents of the nearest lines with
+/// text above and below `indents`.
+pub fn indent_guide_depths(indents: &[Option<usize>], before: usize, after: usize) -> Vec<usize> {
+    let mut depths = vec![0; indents.len()];
+    let mut above = before;
+    let mut ix = 0;
+    while ix < indents.len() {
+        match indents[ix] {
+            Some(indent) => {
+                depths[ix] = indent;
+                above = indent;
+                ix += 1;
+            }
+            None => {
+                let end = indents[ix..]
+                    .iter()
+                    .position(Option::is_some)
+                    .map_or(indents.len(), |n| ix + n);
+                let below = indents.get(end).copied().flatten().unwrap_or(after);
+                depths[ix..end].fill(above.min(below));
+                ix = end;
+            }
+        }
+    }
+    depths
+}
+
+/// The indent of the first line with text among `rows` (looking at most a screenful or so away),
+/// or 0 if there's none.
+fn nonblank_indent<M: InputModeKind>(
+    state: &InputBaseState<M>,
+    rows: impl Iterator<Item = usize>,
+    tab_size: &TabSize,
+) -> usize {
+    const LOOK: usize = 200;
+    rows.take(LOOK)
+        .map(|row| state.text.slice_line(row))
+        .find(|line| !line.chars().all(char::is_whitespace))
+        .map_or(0, |line| tab_size.indent_count(&line))
 }
 
 /// Indent guides are a code-editor affordance.

@@ -139,7 +139,7 @@ hidden.)*
 | `**bold**`, `_italic_`, `~~strike~~` | Rendered bold / italic / struck; the markers dimmed |
 | `` `code` `` | Tinted background; markers dimmed |
 | `[text](url)` | Text in link colour; `(url)` dimmed; ⌘-click opens *(planned)* |
-| `- item`, `1. item`, `- [ ] task` | Markers dimmed; done tasks dimmed and struck |
+| `- item`, `1. item`, `- [ ] task` | Markers dimmed; done tasks dimmed and struck. A wrapped item continues under its text, past the marker; a guide line runs beside each nesting level, through wrapped rows, and stops where the list ends (blank lines carry only the guides shared above and below) *(built; gpui-base patches, `vendor/README.md`)* |
 | `> quote` | `>` dimmed; text in a quieter colour |
 | Fenced code | Fence lines dimmed; body styled as code. Highlighting by language (`syntect`) is *planned* |
 | Frontmatter | Not in the editor today (pile writes it around the body); folded to the quiet line is *planned* (§2.2) |
@@ -151,9 +151,8 @@ hidden.)*
   background carries it.
 - *(Planned)* **⌘/** turns the styling off (raw source); again turns it on. **Non-markdown files** get `syntect`
   highlighting, the mono font and line numbers.
-- **Fonts** *(planned)*: iA Writer Quattro for markdown, iA Writer Mono for code (SIL OFL, from IBM Plex,
-  bundled); ⌘= / ⌘- size. *Built:* a centred 680 px column, line height 1.65, a top margin under the title bar,
-  soft wrap.
+- **Fonts** *(built)*: one monospaced family from the installed fonts (Iosevka, else Menlo), column and size in
+  "Column, type and margins" below. ⌘= / ⌘- size is *planned*.
 - Light and dark follow the system; one carefully tuned theme each. No theme picker in v0.
 - **The style system** (`crates/pile/src/style.rs`) is the only place colours, type and spacing are defined
   *(Built)*:

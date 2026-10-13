@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::base::input::{
     Editor, EditorState, Enter, IndentInline, InputEvent, InputHighlighter, MoveDown, MoveUp,
-    OutdentInline, Paste, Redo, RopeExt, Undo,
+    OutdentInline, Paste, Redo, RopeExt, Undo, WrappingIndent,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -219,6 +219,8 @@ impl Pad {
             let mut editor = EditorState::new(window, cx)
                 .language(MarkdownHighlighter::LANGUAGE)
                 .soft_wrap(true)
+                // A wrapped list item or quote continues under its text, not under its marker.
+                .wrapping_indent(WrappingIndent::Markdown)
                 .line_number(false)
                 // pile folds nothing; folding would reserve an empty 18 px gutter for its icons.
                 .folding(false)
@@ -438,6 +440,12 @@ impl Pad {
     /// Whether the caret is in the page (keyboard focus within the window).
     pub fn editor_focused(&self, window: &Window, cx: &App) -> bool {
         gpui_kit::Focusable::focus_handle(&self.editor, cx).is_focused(window)
+    }
+
+    /// Where the page draws the caret position at byte `offset` of what it shows, in this frame's
+    /// layout (`None` before the first layout or when it's off screen).
+    pub fn bounds_at(&self, offset: usize, cx: &App) -> Option<gpui_kit::Bounds<Pixels>> {
+        self.editor.read(cx).range_to_bounds(&(offset..offset))
     }
 
     pub fn save_state(&self) -> &SaveState {
