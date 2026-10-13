@@ -211,6 +211,12 @@ pile → Vim Keys turns them on in every window; `editor.vim` in `.pile/settings
   aW`, quotes, brackets, `ip ap`), doubled for whole lines; `x X s S r D C Y p P J ~ u` Ctrl-R; `i a I A o O`
   (`o` on a list item continues the list, like Enter); `.`; `/ ? n N * #` (plain text, smartcase); `:w :q :wq :x
   :N`; `jk` within a second leaves Insert mode (your Obsidian `imap jk <Esc>`).
+- **Undo:** `u` and Ctrl-R take back one Vim change at a time, as Vim does: an Insert session together with the
+  command that started it (`o`, `cw`, `A`…) up to Esc, and a command that edits in several places (`3J`, `.`).
+  This holds an undo group open in the editor (a gpui-base patch, `vendor/README.md`); ⌘Z, a new page or turning
+  Vim off ends it.
+- **Leader keys** (Space, then): `Space` find a file, `/` search text, `e` the sidebar's files, `o` the outline
+  (`e` / `o` again from the page closes it), `a` the Ask panel, `t` today.
 - **Where things show:** in Normal mode a solid block as tall as the type and as wide as the character under the
   caret (an `n`'s width on an empty line), with the character on top in the page's colour, bold or italic as the
   page styles it (pile paints it; the editor's caret is a fixed width); the thin caret in Insert and Visual (where

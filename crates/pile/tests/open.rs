@@ -305,6 +305,42 @@ fn launched_on_a_folder_today_comes_when_asked(cx: &mut TestAppContext) {
     app.quit();
 }
 
+/// Started to open one note in the pile (Finder, `pile note.md`): the main window opens on that
+/// note without visiting today's page first, so there's nothing to go back to until you move.
+#[gpui_kit::test]
+fn launched_on_a_pile_note_opens_just_that_note(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let note = disk.write(
+        &disk.pile.root().join("notes/idea.md"),
+        "# Idea\n\nline two\n",
+    );
+    cx.update(pile::init);
+    let pile = disk.pile.clone();
+    cx.update(|cx| {
+        windows::init(pile, cx);
+        windows::open(&note, Some(3), cx);
+    });
+    cx.run_until_parked();
+    let mut app = App { cx };
+
+    let windows = app.windows();
+    assert_eq!(windows.len(), 1);
+    let main = app.main();
+    assert_eq!(app.shown(&main), Some(Shown::File(note.clone())));
+    app.keys(&main, "cmd-[");
+    assert_eq!(
+        app.shown(&main),
+        Some(Shown::File(note.clone())),
+        "today was never shown, so back has nowhere to go"
+    );
+
+    app.keys(&main, "cmd-t");
+    assert_eq!(app.shown(&main), Some(today()));
+    app.keys(&main, "cmd-[");
+    assert_eq!(app.shown(&main), Some(Shown::File(note)));
+    app.quit();
+}
+
 #[gpui_kit::test]
 fn the_sidebar_and_day_keys_move_through_the_pile(cx: &mut TestAppContext) {
     let disk = Disk::new();

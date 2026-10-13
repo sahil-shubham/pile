@@ -443,6 +443,59 @@ fn vim_keys_edit_the_page_through_the_log(cx: &mut TestAppContext) {
     );
 }
 
+/// `u` takes back one Vim change at a time: a whole Insert session together with the command
+/// that started it (`o`, `cw`), typed word by word with pauses, and a `3J` that joins in two
+/// places. `Space e` and `Space o` open the sidebar on files and the outline, and close it again.
+#[gpui_kit::test]
+fn vim_undo_takes_back_one_change_at_a_time(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let mut app = launch(cx, &disk.pile);
+    app.type_text("one two\nthree\nfour");
+    app.pause();
+    app.cx.dispatch_action(app.window, pile::ToggleVim);
+    app.wait(16);
+    let start = app.body();
+
+    app.keys("escape g g o");
+    app.type_text("a new line typed slowly");
+    app.keys("escape");
+    assert_eq!(app.body(), "one two\na new line typed slowly\nthree\nfour");
+    app.keys("u");
+    assert_eq!(
+        app.body(),
+        start,
+        "the line and the `o` that opened it, in one step"
+    );
+
+    app.keys("g g c w");
+    app.type_text("ONE");
+    app.keys("escape u");
+    assert_eq!(
+        app.body(),
+        start,
+        "`cw` and what replaced the word, in one step"
+    );
+
+    app.keys("g g 3 shift-j");
+    assert_eq!(app.body(), "one two three four");
+    app.keys("u");
+    assert_eq!(app.body(), start, "both joins of `3J` in one step");
+
+    app.keys("ctrl-r");
+    assert_eq!(app.body(), "one two three four");
+
+    let sidebar = |app: &mut App| {
+        app.cx
+            .update(|cx| app.pad.read(cx).sidebar().map(|s| s.read(cx).view()))
+    };
+    app.keys("space e");
+    assert_eq!(sidebar(&mut app), Some(pile::sidebar::View::Files));
+    app.keys("escape space o");
+    assert_eq!(sidebar(&mut app), Some(pile::sidebar::View::Outline));
+    app.keys("escape space o");
+    assert_eq!(sidebar(&mut app), None, "again from the page closes it");
+}
+
 #[gpui_kit::test]
 fn pasting_a_block_is_recorded_as_a_paste(cx: &mut TestAppContext) {
     let disk = Disk::new();

@@ -1253,6 +1253,16 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.notify();
     }
 
+    /// pile patch: makes every edit from now until `end_undo_group` one undo step (Vim's Insert
+    /// session, from the command that entered it to Esc). Undo, redo or a new text end it early.
+    pub fn begin_undo_group(&mut self) {
+        self.undo_manager.begin_app_group();
+    }
+
+    pub fn end_undo_group(&mut self) {
+        self.undo_manager.end_app_group();
+    }
+
     /// The caret's painted width (default 1.5 px on macOS, 2 px elsewhere). A wide caret can mark a
     /// mode, as a block cursor does.
     pub fn set_cursor_width(&mut self, width: Pixels, cx: &mut Context<Self>) {

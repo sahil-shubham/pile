@@ -71,6 +71,9 @@ pub(crate) struct UndoManager {
     pending: Option<PendingTransaction>,
     pending_intent: Option<EditIntent>,
     coalescing_boundary: bool,
+    /// pile patch: an undo group the app holds open across many edits (Vim's Insert session),
+    /// so ending it never closes a bracket someone else opened inside it.
+    app_group: bool,
 }
 
 impl UndoManager {
@@ -83,6 +86,7 @@ impl UndoManager {
             pending: None,
             pending_intent: None,
             coalescing_boundary: false,
+            app_group: false,
         }
     }
 
@@ -311,11 +315,27 @@ impl UndoManager {
 
     /// Close every open bracket, committing whatever they collected.
     fn commit_all_transactions(&mut self) {
+        self.app_group = false;
         if self.transaction_depth == 0 {
             return;
         }
         self.transaction_depth = 1;
         self.commit_transaction();
+    }
+
+    /// pile patch: start grouping every following edit into one undo entry, until
+    /// `end_app_group`. Undo, redo and a new text end it early.
+    pub(super) fn begin_app_group(&mut self) {
+        if !self.app_group {
+            self.begin_transaction();
+            self.app_group = true;
+        }
+    }
+
+    pub(super) fn end_app_group(&mut self) {
+        if std::mem::take(&mut self.app_group) {
+            self.commit_transaction();
+        }
     }
 
     pub(super) fn is_ignoring(&self) -> bool {
@@ -336,6 +356,7 @@ impl UndoManager {
         self.pending = None;
         self.pending_intent = None;
         self.coalescing_boundary = false;
+        self.app_group = false;
     }
 
     pub(super) fn undo(&mut self) -> Option<Replay> {

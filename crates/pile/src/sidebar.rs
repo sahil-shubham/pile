@@ -532,11 +532,7 @@ impl Render for Sidebar {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .child(
-                        list.size_full()
-                            .overflow_y_scroll()
-                            .pb(style.space.chrome),
-                    )
+                    .child(list.size_full().overflow_y_scroll().pb(style.space.chrome))
                     .child(
                         div()
                             .absolute()

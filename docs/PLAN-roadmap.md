@@ -100,8 +100,8 @@ that list reorders this one.
 **Soon**
 5. **Links and names**: following `[[links]]` (`gd`, ⌘-click), what a note's name is, backlinks. Designed fresh, not
    Obsidian's. The 38 imported `[[Oct 01, 2024]]` links point at Obsidian's file names until then.
-6. **Vim**: one `u` per Insert session; `.` after Visual changes; registers and marks; `G`/`o` on a file's final line
-   break (pile shows an empty last line, so `o` there leaves a blank line Vim wouldn't).
+6. **Vim**: `.` after Visual changes; registers and marks; `G`/`o` on a file's final line break (pile shows an empty
+   last line, so `o` there leaves a blank line Vim wouldn't).
 7. **Picker**: day pages as dates in the list ("16 Jun 2025:14"); searching the whole pile from a window opened on one
    file (today it searches that file's folder).
 8. **Images**: show `![[…]]` and `![](…)` (42 in the imported days, files in `assets/`).

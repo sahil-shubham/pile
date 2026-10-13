@@ -153,9 +153,14 @@ pub fn open(path: &Path, line: Option<usize>, cx: &mut App) {
         .cloned();
     let home = match home {
         Some(w) => Some(w),
+        // In the pile with no main window yet (pile started to open this note): the main window
+        // opens on the note itself, without loading today's page first.
         None if path.starts_with(&pile_root) => {
-            show_today(cx);
-            main_window(cx)
+            let w = open_window(pile_root, Some(Shown::File(path)), cx);
+            if let Some(line) = line {
+                w.update(cx, |pad, window, cx| pad.go_to_line(line, window, cx));
+            }
+            return;
         }
         None => None,
     };

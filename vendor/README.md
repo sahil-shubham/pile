@@ -9,6 +9,7 @@ shows exactly what pile changed. Every patch is meant to go upstream; when it la
 | `gpui-kit` | 0.7.1 | longbridge/gpui-kit `87d10ae` | Don't force `runtime_shaders` on `gpui_platform` | Ship precompiled Metal shaders (needs Xcode's Metal toolchain at build time) instead of compiling ~1,900 lines of shader source on first launch (~310 ms) |
 | `gpui-base` | 0.7.1 | longbridge/gpui-kit `87d10ae` (`crates/base`) | `set_cursor_blink`, `set_cursor_width` on inputs | A caret that doesn't blink (and doesn't repaint twice a second while idle), and a fat/thin caret |
 | `gpui-base` | 0.7.1 | same | `set_value` forgets the old text's layout | A caret set right after new text was scrolled to by the old text's layout and clamped to its height, so opening a long note at a line far down (from search) left the caret out of view when you came from a short note |
+| `gpui-base` | 0.7.1 | same | `begin_undo_group` / `end_undo_group` on inputs (an app-held bracket in `UndoManager`) | Vim's `u` takes back a whole Insert session, with the `o` or `cw` that started it, as one step; undo, redo and new text end the group, and ending it never closes a bracket the editor opened inside it |
 
 Upgrading gpui-kit: copy the new versions over these folders in one commit, re-apply the patches in the
 next, and check whether upstream already took them.

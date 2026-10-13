@@ -299,6 +299,7 @@ impl Pad {
                 let on = crate::vim_keys(cx);
                 if on != this.vim.is_some() {
                     this.vim = on.then(Vim::new);
+                    this.editor.update(cx, |editor, _| editor.end_undo_group());
                     this.sync_caret(cx);
                     cx.notify();
                 }
@@ -647,6 +648,7 @@ impl Pad {
         if let Some(vim) = self.vim.as_mut() {
             vim.reset_mode();
         }
+        self.editor.update(cx, |editor, _| editor.end_undo_group());
         self.jk = None;
         self.sync_caret(cx);
         self.back_to_page(window, cx);
@@ -817,6 +819,31 @@ impl Pad {
                 .as_ref()
                 .map_or(View::Files, |s| s.read(cx).view());
             self.open_sidebar(view, true, window, cx);
+        }
+    }
+
+    /// `Space e` / `Space o`: shows the sidebar on `view` with focus in it, or hides it if it's
+    /// already showing that view (LazyVim's explorer toggle).
+    fn toggle_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
+        let showing = self.sidebar().is_some_and(|s| s.read(cx).view() == view);
+        if showing {
+            self.sidebar_open = false;
+            self.back_to_page(window, cx);
+            cx.notify();
+        } else {
+            self.open_sidebar(view, true, window, cx);
+        }
+    }
+
+    /// What a Vim leader key opens.
+    fn lead(&mut self, leader: vim::Leader, window: &mut Window, cx: &mut Context<Self>) {
+        match leader {
+            vim::Leader::FindFile => window.dispatch_action(Box::new(QuickOpenFile), cx),
+            vim::Leader::SearchText => window.dispatch_action(Box::new(SearchText), cx),
+            vim::Leader::Files => self.toggle_view(View::Files, window, cx),
+            vim::Leader::Outline => self.toggle_view(View::Outline, window, cx),
+            vim::Leader::Ask => window.dispatch_action(Box::new(TogglePanel), cx),
+            vim::Leader::Today => window.dispatch_action(Box::new(Today), cx),
         }
     }
 
@@ -1225,7 +1252,8 @@ impl Pad {
         let Some(vim) = self.vim.as_mut() else {
             return false;
         };
-        let effects = if vim.mode() == Mode::Insert {
+        let was = vim.mode();
+        let effects = if was == Mode::Insert {
             // `jk` typed quickly leaves Insert mode, taking the `j` back.
             let jk = self.jk.take();
             if typed == Some('j') && selection.is_empty() {
@@ -1264,7 +1292,21 @@ impl Pad {
                 None => return false,
             }
         };
+        // One undo step per Vim change: an Insert session from the command that entered it (`o`,
+        // `cw`, `A`) to Esc, and any command that edits in several places (`.`, `J`).
+        let now_mode = self.vim.as_ref().map_or(Mode::Normal, Vim::mode);
+        let edits = effects
+            .iter()
+            .filter(|e| matches!(e, vim::Effect::Edit { .. }))
+            .count();
+        if (now_mode == Mode::Insert && was != Mode::Insert) || edits > 1 {
+            self.editor
+                .update(cx, |editor, _| editor.begin_undo_group());
+        }
         self.apply_vim(effects, window, cx);
+        if now_mode != Mode::Insert {
+            self.editor.update(cx, |editor, _| editor.end_undo_group());
+        }
         self.sync_caret(cx);
         cx.notify();
         true
@@ -1319,8 +1361,7 @@ impl Pad {
                 vim::Effect::RowUp => window.dispatch_action(Box::new(MoveUp), cx),
                 vim::Effect::Save => self.flush_and_save(cx),
                 vim::Effect::Close => window.dispatch_action(Box::new(CloseWindow), cx),
-                vim::Effect::OpenFiles => window.dispatch_action(Box::new(QuickOpenFile), cx),
-                vim::Effect::SearchText => window.dispatch_action(Box::new(SearchText), cx),
+                vim::Effect::Leader(leader) => self.lead(leader, window, cx),
             }
         }
     }

@@ -5,9 +5,10 @@
 //! What's here is the part of Vim people use for prose: Normal, Insert, Visual and Visual Line
 //! modes; counts; motions (`h j k l w b e W B E 0 ^ $ gg G { } f F t T ; , % + - gj gk`, Ctrl-D/U);
 //! the operators `d c y > <` with any motion or text object (`iw aw iW aW` quotes, brackets, `ip
-//! ap`); `x X s S r D C Y p P J ~ u` Ctrl-R; `i a I A o O`; `.`; search with `/ ? n N * #`; and a
-//! small command line (`:w`, `:q`, `:wq`, `:x`, `:N`). Yanks and deletes go to the system
-//! clipboard (as `clipboard=unnamed`), and `p` pastes whatever is on it.
+//! ap`); `x X s S r D C Y p P J ~ u` Ctrl-R; `i a I A o O`; `.`; search with `/ ? n N * #`; a
+//! small command line (`:w`, `:q`, `:wq`, `:x`, `:N`); and Space as the leader (`Leader`). Yanks
+//! and deletes go to the system clipboard (as `clipboard=unnamed`), and `p` pastes whatever is on
+//! it.
 //!
 //! Positions are byte offsets into the text, always on character boundaries. In Normal mode the
 //! caret sits on a character (never past the last one of a non-empty line).
@@ -87,9 +88,25 @@ pub enum Effect {
     /// `:w`, `:q`.
     Save,
     Close,
-    /// `Space Space`: open a file; `Space /`: search the text of every file.
-    OpenFiles,
+    /// A leader key (Space, then a key): something for the window to open.
+    Leader(Leader),
+}
+
+/// What `Space` and the next key open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leader {
+    /// `Space Space`: find a file.
+    FindFile,
+    /// `Space /`: search the text of every file.
     SearchText,
+    /// `Space e`: the sidebar's files (again to close).
+    Files,
+    /// `Space o`: the sidebar's outline (again to close).
+    Outline,
+    /// `Space a`: the Ask panel.
+    Ask,
+    /// `Space t`: today's page.
+    Today,
 }
 
 /// What the page is showing, as Vim needs it.
@@ -369,11 +386,16 @@ impl Vim {
                 };
             }
             Wait::Leader => {
-                return match key.ch {
-                    Some(' ') => self.finish_with(Effect::OpenFiles),
-                    Some('/') => self.finish_with(Effect::SearchText),
-                    _ => self.cancel(),
+                let leader = match key.ch {
+                    Some(' ') => Leader::FindFile,
+                    Some('/') => Leader::SearchText,
+                    Some('e') => Leader::Files,
+                    Some('o') => Leader::Outline,
+                    Some('a') => Leader::Ask,
+                    Some('t') => Leader::Today,
+                    _ => return self.cancel(),
                 };
+                return self.finish_with(Effect::Leader(leader));
             }
             Wait::Find { forward, till } => {
                 return match key.ch {
@@ -2233,15 +2255,23 @@ mod tests {
             clipboard: &clip,
             page_lines: 20,
         };
-        assert_eq!(
-            page.vim.key(&Key::char(' '), &cx),
-            Some(vec![Effect::OpenFiles])
-        );
-        page.keys(" ");
-        assert_eq!(
-            page.vim.key(&Key::char('/'), &cx),
-            Some(vec![Effect::SearchText])
-        );
+        let leads = [
+            (' ', Leader::FindFile),
+            ('/', Leader::SearchText),
+            ('e', Leader::Files),
+            ('o', Leader::Outline),
+            ('a', Leader::Ask),
+            ('t', Leader::Today),
+        ];
+        for (key, leader) in leads {
+            assert_eq!(
+                page.vim.key(&Key::char(key), &cx),
+                Some(vec![Effect::Leader(leader)]),
+                "Space {key}"
+            );
+            page.keys(" ");
+        }
+        page.keys("<esc>");
         // Anything else after the leader does nothing, and the caret stays.
         assert_eq!(run("a|bc", " x"), "a|bc");
         // With an operator pending, Space is still a motion.
