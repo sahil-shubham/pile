@@ -74,6 +74,71 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<Saved> {
     stat(path)
 }
 
+/// Writes `bytes` to a new file at `path`, atomically, unless something is already there. Returns
+/// `None` when the path was taken: an existing file is never replaced, even one that appears
+/// between a check and the write.
+pub fn write_new(path: &Path, bytes: &[u8]) -> io::Result<Option<Saved>> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
+    fs::create_dir_all(dir)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+    let tmp = dir.join(format!(".{}.pile-new", name.to_string_lossy()));
+    let result = (|| -> io::Result<bool> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o644)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        full_sync(&file)?;
+        drop(file);
+        let created = rename_new(&tmp, path)?;
+        if created {
+            File::open(dir)?.sync_all()?;
+        }
+        Ok(created)
+    })();
+    if !matches!(result, Ok(true)) {
+        let _ = fs::remove_file(&tmp);
+    }
+    if result? {
+        stat(path).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Renames `from` to `to` unless `to` exists; says whether it did.
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let from = CString::new(from.as_os_str().as_bytes())?;
+        let to = CString::new(to.as_os_str().as_bytes())?;
+        // SAFETY: both are valid NUL-terminated paths that outlive the call.
+        if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EEXIST) => return Ok(false),
+            // Volumes without an exclusive rename (some network and FAT ones): check, then
+            // rename, below.
+            Some(libc::ENOTSUP | libc::EINVAL) => {}
+            _ => return Err(error),
+        }
+    }
+    if fs::symlink_metadata(to).is_ok() {
+        return Ok(false);
+    }
+    fs::rename(from, to).map(|()| true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

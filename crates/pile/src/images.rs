@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use pulldown_cmark::{Event, Options, Parser, Tag};
 
@@ -134,7 +134,7 @@ pub fn resolve(r: &Ref, note_dir: &Path, root: &Path, names: Option<&Names>) -> 
     if raw.starts_with("http://") || raw.starts_with("https://") {
         return Target::Remote(raw.to_owned());
     }
-    let decoded = percent_decode(raw);
+    let decoded = crate::links::percent_decode(raw);
     let target = decoded.strip_prefix("file://").unwrap_or(&decoded);
     let path = Path::new(target);
     let candidates: Vec<PathBuf> = if path.is_absolute() {
@@ -145,7 +145,7 @@ pub fn resolve(r: &Ref, note_dir: &Path, root: &Path, names: Option<&Names>) -> 
         vec![note_dir.join(path), root.join(path)]
     };
     if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
-        return Target::File(normalize(&found));
+        return Target::File(crate::links::normalize(&found));
     }
     let by_name = path
         .file_name()
@@ -157,45 +157,6 @@ pub fn resolve(r: &Ref, note_dir: &Path, root: &Path, names: Option<&Names>) -> 
     }
 }
 
-/// `path` without `.` and `..` steps (`days/../assets/a.png` is `assets/a.png`), so the same
-/// image reached through different links is the same path. Lexical: symlinks aren't followed.
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for part in path.components() {
-        match part {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-/// `%20` and the like, as Markdown links encode spaces.
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let byte = (bytes[i] == b'%' && i + 2 < bytes.len())
-            .then(|| std::str::from_utf8(&bytes[i + 1..i + 3]).ok())
-            .flatten()
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        match byte {
-            Some(byte) => {
-                out.push(byte);
-                i += 3;
-            }
-            None => {
-                out.push(bytes[i]);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8(out).unwrap_or_else(|_| s.to_owned())
-}
 /// Copies `bytes` into `root/assets/`, named by their content, unless they're already there.
 /// Returns the stored file.
 pub fn store(root: &Path, bytes: &[u8], extension: &str) -> io::Result<PathBuf> {
@@ -224,33 +185,8 @@ pub fn store_file(root: &Path, source: &Path) -> io::Result<PathBuf> {
 /// The Markdown that embeds `image` in a note in `note_dir`: `![alt](relative/path)`, with the
 /// path in `<…>` if it has spaces.
 pub fn link(note_dir: &Path, image: &Path, alt: &str) -> String {
-    let relative = relative_path(note_dir, image);
-    let path = relative.to_string_lossy().replace('\\', "/");
     let alt: String = alt.chars().filter(|c| !matches!(c, '[' | ']')).collect();
-    if path.contains(' ') {
-        format!("![{alt}](<{path}>)")
-    } else {
-        format!("![{alt}]({path})")
-    }
-}
-
-/// `to` as seen from the folder `from`.
-fn relative_path(from: &Path, to: &Path) -> PathBuf {
-    let from: Vec<Component> = from.components().collect();
-    let to_parts: Vec<Component> = to.components().collect();
-    let common = from
-        .iter()
-        .zip(&to_parts)
-        .take_while(|(a, b)| a == b)
-        .count();
-    let mut out = PathBuf::new();
-    for _ in common..from.len() {
-        out.push("..");
-    }
-    for part in &to_parts[common..] {
-        out.push(part.as_os_str());
-    }
-    out
+    format!("![{alt}]({})", crate::links::destination(note_dir, image))
 }
 
 /// A decoded image, ready to paint: one frame in BGRA, at most `MAX_DECODED` on its long side.

@@ -1,13 +1,16 @@
 # Stems: new notes from the day, and links between notes
 
-Status: **Plan (2026-10-14).** Nothing here is built yet. Comes before the thread model (`PLAN-threads.md`), which
-builds on it.
+Status: **S2 built, S1 mostly built (2026-10-14).** Typing `[[`, the list, making a note and following links work
+(`crates/pile/src/links.rs`, `crates/pile/src/pad/link_menu.rs`, flow tests in `crates/pile/tests/links.rs`). Still
+to come in S1: ⌘⇧-click, link styling, the picker for a link that leads nowhere. Stemming a selection (S3) is on hold.
+Comes before the thread model (`PLAN-threads.md`), which builds on it.
 
 Decided with Sahil (2026-10-14):
 - **The day is the root; notes stem from it.** Keep writing in the day, or stem a note off it.
 - A note **for the day** lives next to it: `[[.work]]` in `days/2026-10-14.md` is `days/2026-10-14.work.md`.
 - A note **not tied to a day** lives in a flat `notes/`: `[[Bio-Hackathon]]` is `notes/Bio-Hackathon.md`.
-- **Stemming a selection moves the lines** into the new note and leaves a link where they were.
+- **Stemming a selection moves the lines** into the new note and leaves a link where they were. *(On hold, 2026-10-14:
+  `[[` first, built robustly.)*
 - **You type `[[.name` or `[[name`; pile writes a standard Markdown link** (`[work](2026-10-14.work.md)`), so links
   open in any Markdown app, on GitHub, anywhere.
 
@@ -27,7 +30,7 @@ rename-everywhere) broke the trust that your files are yours. pile never rewrite
 | S-I1 | **Your bytes stay yours.** pile writes a link only where you typed `[[` or stemmed; a stem changes only the moved lines and the link in the page you stemmed from, and adds to the note it stems into. No other file is ever touched. |
 | S-I2 | **Links are standard Markdown** relative links, written by pile. Wiki links already in your notes (`[[Name]]`, imported from Obsidian) are read and followed, never rewritten. |
 | S-I3 | **Structure is computed, not stored.** A note's parent, its stems and what links to it are worked out from names and links when needed. Nothing is written into a note to keep them. |
-| S-I4 | **A note exists once you write in it.** A link to a note that doesn't exist yet is fine; following it opens an empty page that becomes a file on your first keystroke, as day pages do. |
+| S-I4 | **A note exists once you choose to make it.** Choosing **New note …** in the `[[` list writes the empty note (pile's frontmatter, nothing else) and then the link, so the link always leads somewhere. pile never writes over a file: if one is there, it's linked as it is. |
 | S-I5 | **No index.** Finding what links to a note streams through the folder like text search (`pile_core::search`). |
 
 ---
@@ -57,29 +60,33 @@ rename-everywhere) broke the trust that your files are yours. pile never rewrite
 
 ## Typing a link
 
-- `[[` opens a completion list at the caret (gpui-base's completion menu, already in the editor). What you type
-  after `[[` narrows it, fuzzy (`nucleo`):
-  1. stems of this note (for `[[.`),
-  2. notes in `notes/`,
-  3. any other Markdown file in the folder, by name,
-  4. **New note "…"** / **New day note ".work"** when nothing matches exactly.
-- **Enter or Tab** replaces `[[query` (and a `]]` the editor may have paired) with the Markdown link. Typing the
-  closing `]]` yourself does the same. Esc leaves `[[text` as you typed it.
-- Choosing a name that doesn't exist writes the link only; the file appears when you first write in it (S-I4).
-- One undoable edit, logged as typing.
+- Typing `[[` opens the list under it (the editor pairs it to `[[]]`). What's between `[[` and the caret narrows it,
+  fuzzy (`nucleo`); with nothing typed, the most recently changed notes:
+  1. `[[.` — stems of this note only, from its folder;
+  2. `[[name` — any Markdown file in the folder, by name; equal matches go shorter name first, then newest;
+  3. **New note "…"** last, when nothing matches the name exactly (once the folder has been listed, so nothing is
+     made twice). A name pile can't use shows why instead, and Enter does nothing.
+- **Only typing opens it.** Moving the caret inside the name narrows it; moving out of the `[[…]]`, to another line,
+  or selecting closes it, and moving back doesn't reopen it until you type. Typing inside a wiki link already in the
+  page opens it for that link.
+- **Keys while it shows:** ↓ ⌃N ⌃J / ↑ ⌃P ⌃K move, wrapping; Enter or Tab chooses; clicking a row chooses it. Esc
+  closes it and leaves `[[text]]` as typed; it stays closed while you go on typing in that `[[`. In Vim it's for
+  Insert mode only, and Esc also leaves Insert as always.
+- **Choosing** replaces the whole `[[…]]` (the paired or typed `]]` too) with the Markdown link: one edit, one ⌘Z.
+- **Not offered** in code blocks, inline code, frontmatter, or after `!` (`![[image]]`).
 
 ## Following a link
 
-- **`gd`** (Vim), **⌘-click**, from anywhere on the link. Opens in the same window; ⌘[ comes back. ⌘⇧-click: a new
-  window.
+- **`gd`** (Vim), **⌘-click**, from anywhere on the link. Opens in the same window (a day page as that day); ⌘[ comes
+  back. ⌘⇧-click for a new window: not built yet.
 - **What's followed:** Markdown links to local files (relative to the note, `<…>` and `%20` decoded); wiki links
   `[[Name]]`, `[[Name|label]]`, `[[Name#heading]]` by name anywhere in the folder; Obsidian's day links
   (`[[Oct 01, 2024]]`) to the matching `days/` page. Web links open in the browser.
 - **When the path no longer leads anywhere** (the note was moved or renamed in Finder): found by its file name
-  anywhere in the folder (as images are); if that fails, the link shows as unresolved and following it offers the
-  picker, prefilled with its name.
-- **Looks:** the link text in the link colour; a link to a note that doesn't exist yet, dimmer; the path stays faint
-  as today.
+  anywhere in the folder (as images are). If that fails, a notice says "No note at …" (built); offering the picker
+  prefilled with its name is still to come.
+- **Looks** (not built yet): the link text in the link colour; a link to a note that doesn't exist, dimmer; the path
+  stays faint as today.
 
 ## Stemming a selection
 
@@ -112,8 +119,8 @@ rename-everywhere) broke the trust that your files are yours. pile never rewrite
 
 | Tranche | What | Acceptance |
 |---|---|---|
-| **S1 Follow** | Find links (Markdown + wiki + Obsidian dates) on the caret's line; resolve (relative → by name → unresolved); `gd`, ⌘-click, ⌘⇧-click; open-or-empty-page; link styling | Tests: resolution table above; following each kind; a missing note opens empty and is created on the first keystroke; back returns |
-| **S2 Type** | `[[` completion; name rules; Markdown link written; `]]` closes | Tests: each row of the names table produces exactly that link and no other byte changes; Esc leaves the text |
+| **S1 Follow** | Find links (Markdown + wiki + Obsidian dates) at the caret; resolve (relative → by name → Obsidian day → not found); `gd`, ⌘-click, ⌘⇧-click; link styling | Built except ⌘⇧-click, styling and the picker fallback. Tests: resolution; following each kind; a missing note's notice; back returns |
+| **S2 Type** | `[[` list; name rules; New note makes the file; Markdown link written; caret moves, Esc, Vim | Built. Tests: each row of the names table; the note made once, never over a file; caret rules; undo |
 | **S3 Stem** | `Space n` / ⌥⌘N with and without a selection; move, dedent, append to an existing note | Tests: the page changes only in the moved range; the note gets the lines; the crash order; undo brings lines back |
 | **S4 Shape** | Title bar parent, `gp`; `Space l` connections in the picker; picker labels | Tests: parent from names; links in found by search; labels |
 

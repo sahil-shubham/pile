@@ -90,6 +90,8 @@ pub enum Effect {
     Close,
     /// A leader key (Space, then a key): something for the window to open.
     Leader(Leader),
+    /// `gd`: go to the link under the caret.
+    FollowLink,
 }
 
 /// What `Space` and the next key open.
@@ -382,6 +384,9 @@ impl Vim {
                     Some('g') => self.motion(Motion::FileStart, cx),
                     Some('j') => self.motion(Motion::RowDown, cx),
                     Some('k') => self.motion(Motion::RowUp, cx),
+                    Some('d') if self.op.is_none() && !self.visual() => {
+                        self.finish_with(Effect::FollowLink)
+                    }
                     _ => self.cancel(),
                 };
             }
@@ -2213,6 +2218,28 @@ mod tests {
         assert_eq!(run("|one two", "dwu"), "|one two");
         assert_eq!(run("|one two", "yw$p"), "one twoone| ");
         assert_eq!(run("|one two", "dwP"), "one| two");
+    }
+
+    #[test]
+    fn gd_follows_the_link_under_the_caret() {
+        let mut page = Page::new("see [w|ork](x.md)");
+        page.keys("g");
+        let clip = || None;
+        let cx = Ctx {
+            text: "see [work](x.md)",
+            selection: 6..6,
+            clipboard: &clip,
+            page_lines: 20,
+        };
+        assert_eq!(
+            page.vim.key(&Key::char('d'), &cx),
+            Some(vec![Effect::FollowLink])
+        );
+        assert_eq!(
+            run("a|b", "gdx"),
+            "|a",
+            "nothing else happens: then x deletes"
+        );
     }
 
     #[test]

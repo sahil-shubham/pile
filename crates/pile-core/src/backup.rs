@@ -661,39 +661,12 @@ fn write_once(dest: &Path, bytes: &[u8], full: bool) -> io::Result<bool> {
             file.sync_all()?;
         }
         drop(file);
-        rename_new(&tmp, dest)
+        crate::save::rename_new(&tmp, dest)
     })();
     if !matches!(result, Ok(true)) {
         let _ = fs::remove_file(&tmp);
     }
     result.map_err(|e| at(e, dest))
-}
-
-/// Renames `from` to `to` unless `to` exists; says whether it did.
-fn rename_new(from: &Path, to: &Path) -> io::Result<bool> {
-    #[cfg(target_os = "macos")]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        let from = CString::new(from.as_os_str().as_bytes())?;
-        let to = CString::new(to.as_os_str().as_bytes())?;
-        // SAFETY: both are valid NUL-terminated paths that outlive the call.
-        if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {
-            return Ok(true);
-        }
-        let error = io::Error::last_os_error();
-        match error.raw_os_error() {
-            Some(libc::EEXIST) => return Ok(false),
-            // Volumes without an exclusive rename (some network and FAT ones): check, then
-            // rename, below.
-            Some(libc::ENOTSUP | libc::EINVAL) => {}
-            _ => return Err(error),
-        }
-    }
-    if fs::symlink_metadata(to).is_ok() {
-        return Ok(false);
-    }
-    fs::rename(from, to).map(|()| true)
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {

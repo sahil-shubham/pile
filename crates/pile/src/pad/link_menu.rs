@@ -1,0 +1,446 @@
+//! The page's side of links (`crate::links`): the list that comes up under a `[[` as you type, and
+//! following the link under the caret (`gd`, ⌘-click).
+//!
+//! **When the list shows.** Only typing opens it: a keystroke that leaves the caret just after a
+//! `[[` and a name being typed (`links::token_at`), outside code, with nothing selected, while the
+//! page has the caret (in Vim, in Insert mode). Moving the caret alone never opens it, so walking
+//! through a page full of links stays quiet. Once open, it follows the caret: the name is what's
+//! between the `[[` and the caret, so moving left narrows what it matches; leaving that `[[`
+//! (before it, past a `]]`, onto another line), selecting, or leaving Insert mode closes it. Esc
+//! closes it and keeps it closed while the caret is still in that `[[`, so `[[` can be typed as
+//! text; Vim's Esc also leaves Insert mode, as always.
+//!
+//! **Keys while it shows.** ↓ / ⌃N / ⌃J and ↑ / ⌃P / ⌃K move (wrapping); Enter or Tab chooses;
+//! clicking a row chooses it. Choosing a note links it; choosing **New note …** makes the note
+//! (empty, a pile page) and links it, as one undoable edit in the page.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    AnyElement, App, Context, EntityInputHandler, KeystrokeEvent, MouseButton, SharedString,
+    Window, anchored, deferred, div, point, px,
+};
+use nucleo_matcher::{Config, Matcher};
+use pile_core::Doc;
+use pile_core::time::now;
+
+use super::{NAMES_FRESH, Pad, in_view};
+use crate::links::{self, Action, Follow, Note, Suggestion, Token};
+use crate::markdown::{self, Role};
+use crate::style::Style;
+use crate::vim::Mode;
+
+/// The list under a `[[` being typed.
+pub(super) struct LinkMenu {
+    /// Where the `[[` starts.
+    anchor: usize,
+    query: String,
+    items: Vec<Suggestion>,
+    selected: usize,
+}
+
+/// The open list as tests see it.
+#[derive(Debug, PartialEq)]
+pub struct MenuShown {
+    /// What's typed after the `[[`, up to the caret.
+    pub query: String,
+    /// Each row's label and file.
+    pub rows: Vec<(String, String)>,
+    /// The highlighted row.
+    pub selected: usize,
+}
+
+/// What the page keeps for links: the open list, the `[[` Esc closed, and the folder's notes.
+pub(super) struct Links {
+    menu: Option<LinkMenu>,
+    dismissed: Option<usize>,
+    /// The folder's Markdown files, listed off the UI thread, and when.
+    notes: Option<(Arc<Vec<Note>>, Instant)>,
+    listing: bool,
+    matcher: Matcher,
+}
+
+impl Default for Links {
+    fn default() -> Self {
+        Self {
+            menu: None,
+            dismissed: None,
+            notes: None,
+            listing: false,
+            matcher: Matcher::new(Config::DEFAULT),
+        }
+    }
+}
+
+impl Pad {
+    /// Keeps the list in step with the text and the caret. `typed`: this follows an edit (only an
+    /// edit opens it).
+    pub(super) fn update_link_menu(
+        &mut self,
+        typed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let token = self.link_token(window, cx);
+        let here = token.as_ref().map(|t| t.start);
+        if self.links.dismissed.is_some() && self.links.dismissed != here {
+            self.links.dismissed = None;
+        }
+        let Some(token) = token else {
+            self.close_link_menu(cx);
+            return;
+        };
+        match &mut self.links.menu {
+            Some(menu) if menu.anchor == token.start => {
+                if menu.query != token.query {
+                    menu.query = token.query;
+                    self.refresh_link_items();
+                    cx.notify();
+                }
+            }
+            _ if typed && self.links.dismissed != Some(token.start) => {
+                self.links.menu = Some(LinkMenu {
+                    anchor: token.start,
+                    query: token.query,
+                    items: Vec::new(),
+                    selected: 0,
+                });
+                self.refresh_link_items();
+                let stale = self
+                    .links
+                    .notes
+                    .as_ref()
+                    .is_none_or(|(_, at)| at.elapsed() > NAMES_FRESH);
+                if stale {
+                    self.list_notes(None, window, cx);
+                }
+                cx.notify();
+            }
+            _ => self.close_link_menu(cx),
+        }
+    }
+
+    /// The `[[` the caret is typing a name after, when the list may show for it.
+    fn link_token(&self, window: &Window, cx: &App) -> Option<Token> {
+        let typing = self.vim.as_ref().is_none_or(|v| v.mode() == Mode::Insert);
+        if !typing || self.card.is_some() || !self.editor_focused(window, cx) {
+            return None;
+        }
+        let editor = self.editor.read(cx);
+        if !editor.selected_range().is_empty() {
+            return None;
+        }
+        let text = editor.value().to_string();
+        let token = links::token_at(&text, editor.cursor())?;
+        let roles = markdown::marks(&text);
+        let in_code = roles
+            .get(token.start)
+            .is_some_and(|r| r.has(Role::Code) || r.has(Role::CodeBlock) || r.has(Role::Meta));
+        (!in_code).then_some(token)
+    }
+
+    /// A new page on screen: nothing carries over.
+    pub(super) fn close_link_menu_for_load(&mut self) {
+        self.links.menu = None;
+        self.links.dismissed = None;
+    }
+
+    fn close_link_menu(&mut self, cx: &mut Context<Self>) {
+        if self.links.menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn refresh_link_items(&mut self) {
+        let Some(mut menu) = self.links.menu.take() else {
+            return;
+        };
+        let note = self.path();
+        let notes = self.links.notes.as_ref().map(|(n, _)| n.as_slice());
+        menu.items = links::suggest(
+            &menu.query,
+            note.as_deref(),
+            &self.root,
+            notes,
+            &mut self.links.matcher,
+        );
+        menu.selected = 0;
+        self.links.menu = Some(menu);
+    }
+
+    /// Lists the folder's notes off the UI thread; then refreshes the list, and follows `then`'s
+    /// link if a follow was waiting on them.
+    fn list_notes(
+        &mut self,
+        then: Option<links::Target>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.links.listing && then.is_none() {
+            return;
+        }
+        self.links.listing = true;
+        let root = self.root.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let notes = cx
+                .background_spawn(async move { links::list_notes(&root) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.links.notes = Some((Arc::new(notes), Instant::now()));
+                this.links.listing = false;
+                if this.links.menu.is_some() {
+                    this.refresh_link_items();
+                    cx.notify();
+                }
+                if let Some(target) = then {
+                    this.follow(target, true, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// A key while the list shows. Returns whether the list took it.
+    pub(super) fn link_key(
+        &mut self,
+        event: &KeystrokeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.links.menu.is_none() || !self.editor_focused(window, cx) {
+            return false;
+        }
+        // An input method composing (Japanese, Chinese) gets its keys.
+        let composing = self
+            .editor
+            .update(cx, |e, cx| e.marked_text_range(window, cx))
+            .is_some();
+        if composing {
+            return false;
+        }
+        let stroke = &event.keystroke;
+        let mods = stroke.modifiers;
+        if mods.platform || mods.alt || mods.function {
+            return false;
+        }
+        let step = match (stroke.key.as_str(), mods.control) {
+            ("down", false) | ("n" | "j", true) => Some(1isize),
+            ("up", false) | ("p" | "k", true) => Some(-1),
+            _ => None,
+        };
+        if let Some(step) = step {
+            if let Some(menu) = self.links.menu.as_mut()
+                && !menu.items.is_empty()
+            {
+                let n = menu.items.len() as isize;
+                menu.selected = (menu.selected as isize + step).rem_euclid(n) as usize;
+                cx.notify();
+            }
+            return true;
+        }
+        match stroke.key.as_str() {
+            "enter" | "tab" if !mods.control && !mods.shift => {
+                let selected = self.links.menu.as_ref().map_or(0, |m| m.selected);
+                self.accept_link(selected, window, cx);
+                true
+            }
+            "escape" => {
+                self.links.dismissed = self.links.menu.as_ref().map(|m| m.anchor);
+                self.close_link_menu(cx);
+                // In Vim, Esc goes on to leave Insert mode.
+                self.vim.is_none()
+            }
+            _ => false,
+        }
+    }
+
+    /// Chooses row `ix`: links the note, making it first if it's new.
+    fn accept_link(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.links.menu.as_ref() else {
+            return;
+        };
+        let Some(item) = menu.items.get(ix).cloned() else {
+            return;
+        };
+        let anchor = menu.anchor;
+        let (path, label, create) = match item.action {
+            Action::Link { path, label } => (path, label, false),
+            Action::Create { path, label } => (path, label, true),
+            Action::Invalid(_) => return,
+        };
+        let Some(token) = self.link_token(window, cx).filter(|t| t.start == anchor) else {
+            self.close_link_menu(cx);
+            return;
+        };
+        if create {
+            if let Err(error) = Doc::create_page(&path, &self.pile.private(), &now()) {
+                self.notice = Some(format!("Couldn't make {}: {error}", path.display()).into());
+                self.close_link_menu(cx);
+                return;
+            }
+            if let Some((notes, _)) = self.links.notes.as_mut() {
+                Arc::make_mut(notes).push(Note {
+                    rel: links::relative_path(&self.root, &path)
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                    path: path.clone(),
+                    modified: Some(std::time::SystemTime::now()),
+                });
+            }
+        }
+        let note_dir = self.note_dir();
+        let link = links::link(&note_dir, &path, &label);
+        self.links.menu = None;
+        self.editor.update(cx, |editor, cx| {
+            editor.set_selected_range(token.replace, cx);
+            editor.replace(link, window, cx);
+        });
+        cx.notify();
+    }
+
+    /// The folder of the note on screen (the window's folder if it has none).
+    fn note_dir(&self) -> std::path::PathBuf {
+        self.path()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| self.root.clone())
+    }
+
+    /// `gd`, ⌘-click: opens what the link under the caret leads to.
+    pub(super) fn follow_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = {
+            let editor = self.editor.read(cx);
+            links::link_at(&editor.value(), editor.cursor())
+        };
+        if let Some(target) = target {
+            self.follow(target, false, window, cx);
+        }
+    }
+
+    /// Opens what `target` leads to. A link that only its name could find waits for the notes
+    /// to be listed (once: `listed`).
+    fn follow(
+        &mut self,
+        target: links::Target,
+        listed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let notes = self.links.notes.as_ref().map(|(n, _)| n.as_slice());
+        let days = self.pile.days();
+        match links::resolve(&target, &self.note_dir(), &self.root, &days, notes) {
+            Follow::Open(path) => self.open_here(path, window, cx),
+            Follow::Url(url) => cx.open_url(&url),
+            Follow::NotFound(_) if !listed => self.list_notes(Some(target), window, cx),
+            Follow::NotFound(name) => {
+                self.notice = Some(format!("No note at {name}").into());
+                cx.notify();
+            }
+        }
+    }
+
+    /// The list, for tests.
+    pub fn link_menu(&self) -> Option<MenuShown> {
+        let menu = self.links.menu.as_ref()?;
+        Some(MenuShown {
+            query: menu.query.clone(),
+            rows: menu
+                .items
+                .iter()
+                .map(|s| (s.label.clone(), s.detail.clone()))
+                .collect(),
+            selected: menu.selected,
+        })
+    }
+
+    pub(super) fn link_menu_open(&self) -> bool {
+        self.links.menu.is_some()
+    }
+
+    /// The list, drawn under the `[[` it's for (above it when there's no room below), from the
+    /// editor's last layout.
+    pub(super) fn render_link_menu(
+        &self,
+        style: &Style,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let menu = self.links.menu.as_ref()?;
+        if menu.items.is_empty() || !self.editor_focused(window, cx) {
+            return None;
+        }
+        let editor = self.editor.read(cx);
+        let at = editor.range_to_bounds(&(menu.anchor..menu.anchor))?;
+        if !in_view(at, editor.input_bounds()) {
+            return None;
+        }
+        let p = style.palette;
+        let rows = menu.items.iter().enumerate().map(|(ix, item)| {
+            let (label_color, invalid) = match item.action {
+                Action::Link { .. } => (p.ink, false),
+                Action::Create { .. } => (p.accent, false),
+                Action::Invalid(_) => (p.muted, true),
+            };
+            div()
+                .id(("link-row", ix))
+                .flex()
+                .items_baseline()
+                .justify_between()
+                .gap_3()
+                .px_2()
+                .py(px(3.))
+                .rounded(px(4.))
+                .when(ix == menu.selected && !invalid, |row| row.bg(p.selection))
+                .when(!invalid, |row| {
+                    row.cursor_pointer().on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.accept_link(ix, window, cx);
+                        }),
+                    )
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(label_color)
+                        .child(SharedString::from(item.label.clone())),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(style.type_.small_size)
+                        .text_color(p.muted)
+                        .child(SharedString::from(item.detail.clone())),
+                )
+        });
+        let card = div()
+            .id("link-menu")
+            .min_w(px(280.))
+            .max_w(px(520.))
+            .p_1()
+            .flex()
+            .flex_col()
+            .bg(p.paper)
+            .border_1()
+            .border_color(p.faint)
+            .rounded(px(6.))
+            .shadow_md()
+            .text_size(style.type_.body_size * 0.9)
+            .font_family(style.type_.body_family.clone())
+            .children(rows);
+        Some(
+            deferred(
+                anchored()
+                    .position(point(at.left() - px(8.), at.bottom() + px(2.)))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(card),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
+    }
+}

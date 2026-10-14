@@ -4,6 +4,7 @@ pub mod ask;
 pub mod backup;
 pub mod history;
 pub mod images;
+pub mod links;
 pub mod markdown;
 pub mod pad;
 pub mod perf;

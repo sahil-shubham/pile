@@ -77,6 +77,7 @@ that, now with reading and the agent in it.
 | **Built** | Open and find: Finder / Dock / `pile`, `pile .`, `pile path[:line]` / ⌘O, a window per folder, sidebar (files, outline), back/forward, day stepping; the picker: files (⌘P, `Space Space`) and text search (⌘⇧F, `Space /`) with a preview beside the list; history follows a moved file and survives moving the whole pile; saving never rewrites frontmatter; `pile.app` reinstalled after every commit | `PLAN-v0-core-flows.md` §3, §6–7 |
 | **Built (first slice)** | Ask: a read-only agent in a thread beside the page (⌘L), OpenRouter pinned to zero retention, threads in `.pile/threads/`, its character from `agent/SOUL.md`; it writes only `agent/feedback.md` | `crates/pile-agent`, `PLAN-v0-ask.md` |
 | **Built** | Perf from day one (launch marks, `pile perf`, `scripts/bench.sh --pile/--open`); 2026-10-13 on the journal: 262 ms to typing, ~50 MB at rest, memory traced by kind | `SPIKES.md` |
+| **Built** | Links: `[[` lists notes as you type (`[[.work` stems of this page, `[[Name` any note) and offers **New note …**, which makes the page and writes a Markdown link; `gd` / ⌘-click follow Markdown, wiki and Obsidian day links | `PLAN-stems.md` S1–S2 |
 | **In use** | Your journal: 614 Obsidian days copied into `~/Projects/journal` (`~/Pile` links to it), written in daily | — |
 | **Parked** | **pile-editor**, the Typora-model editor (E0–E7): styled source in one font is good enough for daily use; comes back if hidden markers or sized headings are missed | `PLAN-editor.md` |
 | **Researched** | **Threads**: own view, diff of a thread's changes, queued comments, where agent writes land, anchoring, attribution; decisions pending | `research/threads.md` → `PLAN-threads.md` |
@@ -89,8 +90,8 @@ What's left, in the order it should go. Daily use comes first: whatever annoys y
 that list reorders this one.
 
 **Next**
-1. **Stems** (`PLAN-stems.md`): `[[.work]]` → `days/2026-10-14.work.md`, `[[Name]]` → `notes/Name.md`, written as
-   Markdown links; following links (`gd`, ⌘-click), stemming a selection, the note's connections computed.
+1. **Stems** (`PLAN-stems.md`): typing and following links built (S2, most of S1). Left: ⌘⇧-click, link styling,
+   the picker for a link that leads nowhere, the note's connections (S4). Stemming a selection is on hold.
 2. **Threads** (`PLAN-threads.md`): conversations anchored on a span or the caret's spot, floating cards instead of
    the Ask panel, threads as notes, results as diffs you choose from. The Ask feedback (copy, close, old threads,
    ⌘L) is answered by this.

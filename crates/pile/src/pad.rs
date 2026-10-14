@@ -25,8 +25,9 @@ use gpui_kit::base::input::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable,
-    FontStyle, FontWeight, IntoElement, MouseButton, Pixels, Render, RenderImage, SharedString,
-    Subscription, TextAlign, TextRun, Window, WindowBounds, canvas, div, font, point, px, relative,
+    FontStyle, FontWeight, IntoElement, MouseButton, MouseDownEvent, Pixels, Render, RenderImage,
+    SharedString, Subscription, TextAlign, TextRun, Window, WindowBounds, canvas, div, font, point,
+    px, relative,
 };
 use jiff::civil::Date;
 use jiff::{Timestamp, Zoned};
@@ -51,6 +52,10 @@ use crate::{
     NewLine, NextDay, OpenFile, OutdentItem, PreviousDay, QuickOpenFile, SearchText, SendQuestion,
     ShowFiles, ShowOutline, StopAnswer, Today, TogglePanel, ToggleSidebar,
 };
+
+mod link_menu;
+
+pub use link_menu::MenuShown;
 
 const TICK: Duration = Duration::from_millis(100);
 const SAVE_AFTER: Duration = Duration::from_millis(300);
@@ -220,6 +225,8 @@ pub struct Pad {
     jk: Option<(Instant, usize)>,
     /// The image the caret's line refers to, shown under the line (`images`).
     preview: Option<ImagePreview>,
+    /// The `[[` list and what following links needs (`link_menu`).
+    links: link_menu::Links,
     /// Image files under the window's folder by name, for references whose path no longer leads
     /// anywhere: listed off the UI thread when one first needs it, again if one is missing and the
     /// list is older than `NAMES_FRESH`.
@@ -267,8 +274,11 @@ impl Pad {
             cx.subscribe_in(
                 &editor,
                 window,
-                |this, _, event: &InputEvent, _, cx| match event {
-                    InputEvent::Change => this.changed(cx),
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::Change => {
+                        this.changed(cx);
+                        this.update_link_menu(true, window, cx);
+                    }
                     InputEvent::Blur => this.flush_and_save(cx),
                     _ => {}
                 },
@@ -283,6 +293,7 @@ impl Pad {
                     this.stirred(cx);
                 }
                 this.update_preview(false, window, cx);
+                this.update_link_menu(false, window, cx);
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
@@ -354,7 +365,10 @@ impl Pad {
             let Some(pad) = weak.upgrade() else {
                 return;
             };
-            if pad.update(cx, |pad, cx| pad.vim_key(event, window, cx)) {
+            let taken = pad.update(cx, |pad, cx| {
+                pad.link_key(event, window, cx) || pad.vim_key(event, window, cx)
+            });
+            if taken {
                 cx.stop_propagation();
             }
         }));
@@ -409,6 +423,7 @@ impl Pad {
             vim: crate::vim_keys(cx).then(Vim::new),
             jk: None,
             preview: None,
+            links: Default::default(),
             image_names: None,
             listing_images: false,
             _subscriptions: subscriptions,
@@ -690,6 +705,7 @@ impl Pad {
             vim.reset_mode();
         }
         self.editor.update(cx, |editor, _| editor.end_undo_group());
+        self.close_link_menu_for_load();
         self.jk = None;
         self.sync_caret(cx);
         self.back_to_page(window, cx);
@@ -1351,7 +1367,7 @@ impl Pad {
 
     /// What the preview paints this frame, while the caret is in the page.
     fn preview_paint(&self, window: &Window, cx: &App) -> Option<PreviewPaint> {
-        if self.card.is_some() || !self.editor_focused(window, cx) {
+        if self.card.is_some() || self.link_menu_open() || !self.editor_focused(window, cx) {
             return None;
         }
         match &self.preview.as_ref()?.state {
@@ -1605,6 +1621,7 @@ impl Pad {
             self.editor.update(cx, |editor, _| editor.end_undo_group());
         }
         self.sync_caret(cx);
+        self.update_link_menu(false, window, cx);
         cx.notify();
         true
     }
@@ -1659,6 +1676,7 @@ impl Pad {
                 vim::Effect::Save => self.flush_and_save(cx),
                 vim::Effect::Close => window.dispatch_action(Box::new(CloseWindow), cx),
                 vim::Effect::Leader(leader) => self.lead(leader, window, cx),
+                vim::Effect::FollowLink => self.follow_link(window, cx),
             }
         }
     }
@@ -2198,6 +2216,7 @@ impl Render for Pad {
         let line_age = self.line_age(window, cx);
         let block = self.block_caret(window, cx);
         let preview = self.preview_paint(window, cx);
+        let link_menu = self.render_link_menu(&style, window, cx);
         let column = self.column(window.viewport_size().width, cx);
         let p = style.palette;
         let notice = self.notice.clone().map(|text| {
@@ -2330,8 +2349,15 @@ impl Render for Pad {
                                     ))
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.editor.update(cx, |e, cx| e.focus(window, cx))
+                                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                            this.editor.update(cx, |e, cx| e.focus(window, cx));
+                                            // ⌘-click follows a link: once the editor (which
+                                            // handles the press first) has put the caret there.
+                                            if event.modifiers.platform && event.click_count == 1 {
+                                                cx.defer_in(window, |this, window, cx| {
+                                                    this.follow_link(window, cx)
+                                                });
+                                            }
                                         }),
                                     )
                                     .child(
@@ -2350,7 +2376,8 @@ impl Render for Pad {
                                     })
                                     .children(preview.map(|preview| {
                                         paint_image_preview(self.editor.clone(), preview, &style)
-                                    })),
+                                    }))
+                                    .children(link_menu),
                             )
                         },
                     )
