@@ -204,6 +204,8 @@ pub struct Pad {
     at_rest: (Range<usize>, gpui_kit::Point<Pixels>),
     batch: Option<Batch>,
     next_src: Src,
+    /// Change events still to come for text inserted from elsewhere (`insert_from_agent`).
+    elsewhere_events: usize,
     /// Updates sent to the writer, and how many of them the last save request covered.
     sent: u64,
     save_requested: u64,
@@ -277,7 +279,12 @@ impl Pad {
                 |this, _, event: &InputEvent, window, cx| match event {
                     InputEvent::Change => {
                         this.changed(cx);
-                        this.update_link_menu(true, window, cx);
+                        // Text from the agent isn't typing: it opens no `[[` list.
+                        if this.elsewhere_events > 0 {
+                            this.elsewhere_events -= 1;
+                        } else {
+                            this.update_link_menu(true, window, cx);
+                        }
                     }
                     InputEvent::Blur => this.flush_and_save(cx),
                     _ => {}
@@ -409,6 +416,7 @@ impl Pad {
             at_rest: (0..0, gpui_kit::Point::default()),
             batch: None,
             next_src: Src::Key,
+            elsewhere_events: 0,
             sent: 0,
             save_requested: 0,
             last_change: at,
@@ -508,6 +516,11 @@ impl Pad {
     /// The caret's byte offset in the body.
     pub fn caret(&self, cx: &App) -> usize {
         self.editor.read(cx).cursor()
+    }
+
+    /// The page's editor, for tests that act as the platform does (an input method's marked text).
+    pub fn editor(&self) -> &Entity<EditorState> {
+        &self.editor
     }
 
     /// Blocks until everything sent to the disk so far is done and takes in its results. Tests and
@@ -1043,13 +1056,14 @@ impl Pad {
             return;
         };
         let body = self.editor.read(cx).value().to_string();
-        if let Some((from, to, inserted)) = pile_core::log::diff(&self.last_body, &body) {
-            let change = Change {
-                at: Timestamp::now(),
-                src: batch.src,
-            };
-            self.ages.replace(from..to, inserted.len(), Some(change));
-        }
+        let Some((from, to, inserted)) = pile_core::log::diff(&self.last_body, &body) else {
+            return;
+        };
+        let change = Change {
+            at: Timestamp::now(),
+            src: batch.src,
+        };
+        self.ages.replace(from..to, inserted.len(), Some(change));
         writer.update(body.clone(), batch.src, batch.t0);
         self.last_body = body;
         self.sent += 1;
@@ -1414,6 +1428,31 @@ impl Pad {
     fn tag(&mut self, src: Src, cx: &mut Context<Self>) {
         self.flush(cx);
         self.next_src = src;
+    }
+
+    /// Text from the agent (an answer streaming into a thread note) at byte `offset` of the body.
+    /// It's logged as `agent` on its own, never in a batch with typing, and it moves no caret and
+    /// is no undo step (`PLAN-threads.md` T-I3).
+    pub fn insert_from_agent(
+        &mut self,
+        offset: usize,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.writer.is_none() || text.is_empty() {
+            return;
+        }
+        self.flush(cx);
+        self.editor.update(cx, |editor, cx| {
+            editor.insert_from_elsewhere(offset, text, window, cx)
+        });
+        self.elsewhere_events += 1;
+        self.batch = Some(Batch {
+            t0: now(),
+            src: Src::Agent,
+        });
+        self.flush(cx);
     }
 
     // ---- writing aids: each is one ordinary, undoable edit, logged as `aid` ---------------

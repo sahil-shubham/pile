@@ -107,6 +107,19 @@ impl CursorSelection {
     pub(super) fn is_collapsed(&self) -> bool {
         self.is_empty()
     }
+
+    /// pile patch: this selection once `len` bytes were inserted at `at` by someone else. A caret
+    /// at `at` stays before them; a selection never grows at its edges (a start at `at` moves past
+    /// them, an end at `at` stays).
+    pub(super) fn after_insert(mut self, at: usize, len: usize) -> Self {
+        if self.start > at || (self.start == at && !self.is_empty()) {
+            self.start += len;
+        }
+        if self.end > at {
+            self.end += len;
+        }
+        self
+    }
 }
 
 impl From<Range<usize>> for CursorSelection {

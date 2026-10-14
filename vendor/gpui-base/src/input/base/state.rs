@@ -1263,6 +1263,48 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.undo_manager.end_app_group();
     }
 
+    /// pile patch: inserts `text` at byte `offset` as text from elsewhere (an agent's answer
+    /// streaming into a note). The carets, selections, an input-method composition and the
+    /// scroll stay on the text they were on (a caret exactly at `offset` stays before the new
+    /// text; a selection never grows at its edges), and it is no undo step: the history is moved
+    /// past it, so undo and redo replay only the edits made here, and leave it in place. Emits
+    /// `InputEvent::Change` like any edit.
+    pub fn insert_from_elsewhere(
+        &mut self,
+        offset: usize,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.normalize_input(text).into_owned();
+        if text.is_empty() {
+            return;
+        }
+        let offset = self.text.clip_offset(offset.min(self.text.len()), Bias::Left);
+        let len = text.len();
+        let map = |selection: CursorSelection| selection.after_insert(offset, len);
+        let selections: Vec<CursorSelection> = self.selections.iter().copied().map(map).collect();
+        let marked = self.ime_marked_range.map(map);
+        let last_selected = self.last_selected_range.map(map);
+
+        let intent = self.undo_manager.take_pending_intent();
+        self.undo_manager.set_suspended(true);
+        self.with_edits_allowed(|this| {
+            this.replace_text_in_ranges(&[(offset..offset, text)], window, cx)
+        });
+        self.undo_manager.set_suspended(false);
+        if let Some(intent) = intent {
+            self.undo_manager.set_pending_intent(intent);
+        }
+        self.undo_manager.map_insert(offset, len);
+
+        self.selections.replace_all(selections);
+        self.ime_marked_range = marked;
+        // The caret only moved with the text: nothing to scroll into view.
+        self.last_selected_range = last_selected;
+        cx.notify();
+    }
+
     /// The caret's painted width (default 1.5 px on macOS, 2 px elsewhere). A wide caret can mark a
     /// mode, as a block cursor does.
     pub fn set_cursor_width(&mut self, width: Pixels, cx: &mut Context<Self>) {
