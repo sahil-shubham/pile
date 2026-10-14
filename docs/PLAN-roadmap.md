@@ -89,12 +89,12 @@ What's left, in the order it should go. Daily use comes first: whatever annoys y
 that list reorders this one.
 
 **Next**
-1. **Days navigation**: a Days view grouped by relative time that widens with age (Today, Yesterday, this week by
-   weekday, Last week, Earlier this month, months, years), each day with its first line; from the research in this
-   conversation (Dumais 2003 re-access curve, coarser recall of older dates, content as the strongest cue).
-2. **Focus and day-scoped notes** (to discuss): writing several things in one day page without all of them on show;
-   Typora-style focus mode (the current block bright, the rest dimmed) vs Roam-style linked notes for the day
-   (`[[.work]]` → that day's work note). Ties into links and names.
+1. **Stems** (`PLAN-stems.md`): `[[.work]]` → `days/2026-10-14.work.md`, `[[Name]]` → `notes/Name.md`, written as
+   Markdown links; following links (`gd`, ⌘-click), stemming a selection, the note's connections computed.
+2. **Threads** (`PLAN-threads.md`): conversations anchored on a span or the caret's spot, floating cards instead of
+   the Ask panel, threads as notes, results as diffs you choose from. The Ask feedback (copy, close, old threads,
+   ⌘L) is answered by this.
+   Focus mode: day stems cover writing apart (open the `.work` note); Typora-style dimming is a later option.
 3. **S3-compatible target for snapshots**: the same write-once format to R2 / B2 / MinIO / AWS, encrypted on the Mac
    before upload (keys in the Keychain, keyed-hash object names); the cloud holds copies, links stay local.
 4. **Pile chooses the journal folder**: pile → Journal Folder…, kept in `~/Library/Application Support/pile/`, read
@@ -103,8 +103,8 @@ that list reorders this one.
    work included; it should build the commit it was run for.
 
 **Soon**
-6. **Links and names**: following `[[links]]` (`gd`, ⌘-click), what a note's name is, backlinks. Designed fresh, not
-   Obsidian's. The 38 imported `[[Oct 01, 2024]]` links point at Obsidian's file names until then.
+6. **Days navigation**: a Days view grouped by relative time that widens with age (Today, Yesterday, this week by
+   weekday, Last week, Earlier this month, months, years), each day with its first line and its stems.
 7. **Vim**: `.` after Visual changes; registers and marks; `G`/`o` on a file's final line break (pile shows an empty
    last line, so `o` there leaves a blank line Vim wouldn't).
 8. **Picker**: day pages as dates in the list ("16 Jun 2025:14"); searching the whole pile from a window opened on one
@@ -114,8 +114,8 @@ that list reorders this one.
     chunking later); old snapshots are never thinned.
 
 **Then**
-11. **Threads** (`research/threads.md`): the one-writer rule (your note is written only by you; task state and output
-   live outside it and render around it), host decorations in the editor for that, queued comments.
+11. **Agent beyond threads**: proposals, queued comments, skills and memory learned as proposals, sharing
+   (`PLAN-threads.md` "Later").
 12. **Agent platform**: ACP agents, skills, MCP, Seatbelt sandbox, network off unless granted per thread.
 13. **More than one Mac**: edit logs are per device; history of edits made elsewhere arrives as one outside change.
 
