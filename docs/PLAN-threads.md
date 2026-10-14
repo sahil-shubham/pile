@@ -1,18 +1,35 @@
 # Threads: conversations with the agent, anchored in your notes
 
-Status: **Decisions so far (2026-10-14); full plan after stems.** Builds on `PLAN-stems.md` (threads are notes, and
-the agent's work arrives as stems and proposals). Research: `research/threads.md`, `research/threads/delta.md`.
+Status: **Plan (2026-10-14); building T1.** Builds on `PLAN-stems.md` (threads are notes; links are followed with
+`gd`). Replaces the Ask panel of `PLAN-v0-ask.md`, whose engine, tools, privacy rules and setup stay. Research:
+`research/threads.md`, `research/threads/delta.md`.
+
+## Invariants
+
+| # | Invariant |
+|---|---|
+| T-I1 | **One writer per file.** The agent writes only into its own thread note, only by inserting, through pile's editor and logged as `agent`. Your pages change only by your hand (proposals come later, and you apply them). |
+| T-I2 | **Nothing is parsed back.** Who wrote what comes from the edit log; where a thread sits comes from `.pile/`. The note's text is never read for structure. |
+| T-I3 | **Your caret, selection, composition and undo are yours.** Text arriving from the agent never moves them, and ⌘Z never takes it back. |
+| T-I4 | **Nothing on the UI thread waits** for the disk or the network, while typing or while an answer streams. |
+| T-I5 | **Privacy as in Ask:** one request builder, zero retention on OpenRouter, raw traffic private in `.pile/threads/`. |
 
 ## Decided with Sahil (2026-10-14)
 
 - **No Ask panel.** A conversation lives where it's about: on a span of a note, or on the spot where the caret was.
 - **Floating cards**, as Plate does comments: a card under the text, with the conversation and a reply box, open
-  while the caret is on its text, closed when it moves away or on Esc.
+  while the caret is on its text, closed when it moves away or on Esc. It opens the way an image preview does: under
+  the line, over the text below (the editor can't open space between lines).
 - **Start anywhere:** select text and start a thread, or start one with nothing selected; it attaches to the caret's
   spot (a margin dot, no tint) and moves with edits like any anchor. If that line is deleted, it stays as a thread
   about the page.
 - **Threads are notes** (`threads/…md`): searchable, copyable, backed up, listed under their day. The raw model
   traffic stays private in `.pile/`, once per message, not once per turn.
+- **The note is the conversation** (2026-10-14): you and the agent write into the note itself; the card is an
+  editor on it, you reply at its end, and on ⌘↩ the agent reads the note as it is now, your edits included. Its
+  answer is written into the note. Copying is ordinary selection. Format below.
+- **A Threads tab in the sidebar** (beside Files and Outline): this page's threads, newest first, including those
+  whose text was deleted.
 - **One level only.** No threads within threads (Slack doesn't either); revisit later.
 - **No modes.** No ask/do: one way in, and pile decides how a result arrives (an answer in the thread, a stem the
   agent owns, or a proposal).
@@ -36,6 +53,79 @@ and caught up when a note opens.
 When the text changed after you commented, the card and the agent see both: what you commented on, and what's
 there now. Known gap: one logged batch that touches two distant places looks like one replacement; the quote finds
 the thread again.
+
+## The thread note
+
+**pile never parses it.** The only thing pile knows beyond the text is who wrote each part, and that comes from the
+edit log (each change's source: your typing, or `agent`), never from markers in the text.
+
+```markdown
+About [Wednesday, 14 October](../days/2026-10-14.md)
+
+> the text selected when the thread started
+
+what should go first this week?
+
+**pile** · 15:02
+
+Start with the Bio-Hackathon writeup, because …
+```
+
+- **Decoration, for reading only:** the "About" link, the quote and the `**pile** · 15:02` lines. pile writes them so
+  the note reads well in pile or Obsidian and never reads them back; delete them and nothing breaks.
+- **What the agent gets:** the note's current text, with the parts it wrote marked from the log. The marks exist only
+  in the request.
+- **`.pile/` keeps only what isn't the note:** where the thread sits in the page, tool calls, raw model traffic.
+- Edits made outside pile count as yours. A renamed or moved note keeps its thread by its frontmatter `id`.
+
+## Streaming into the note while you type
+
+Nothing waits on the disk: the agent runs on its own thread; its text arrives over a channel the UI reads once a
+frame, goes into the note's editor as one edit per frame (logged as `agent`), and reaches the log and file through
+the note's writer thread like typing. But the editor (gpui-base) treats every edit as the user's, so today a streamed
+chunk would:
+
+| Problem | Where |
+|---|---|
+| Move your caret (and drop your selection) to the end of the chunk | `replace_text_in_ranges`, `vendor/gpui-base/src/input/base/state.rs` (one cursor per edit, at its end) |
+| Enter your undo history, so ⌘Z takes back the answer piece by piece, mixed with your typing (and joins an open Vim Insert group) | same function, `undo_manager` |
+| End an input-method composition in progress (Japanese, dictation) | same function, `ime_marked_range.take()` |
+
+So the first step is an **edit from elsewhere** in the editor (a vendored patch, `vendor/README.md`): text inserted
+at a place without touching the caret, selections, composition or scroll; kept out of the undo history, which is
+shifted past it so ⌘Z still undoes exactly your edits. Agent text in a thread note is only ever inserted (it never
+deletes yours), which keeps the shifting simple. Undoing an answer is the thread's job, not ⌘Z's. The same edit
+serves later for changes made outside pile while a page is open, and for proposals you accept while typing.
+
+## Using it
+
+| Moment | What happens |
+|---|---|
+| ⌘L (Vim `Space a`) with a selection | A new thread on that text: the card opens under it with the caret at the end of the new note, after the quote |
+| ⌘L with no selection | A new thread on the caret's spot |
+| ⌘L with the caret on a thread's text or dot | Opens that thread's card, caret at its end (the feedback: ⌘L should go to the thread, not start another) |
+| Typing in the card | Ordinary writing in the thread note: same styling, Vim, `[[`, undo |
+| ⌘↩ in the card | Sends the note. A `**pile** · 15:02` line and the answer stream in after what you wrote; you can keep typing |
+| ⌘. | Stops the answer and keeps what arrived |
+| Esc in the card | Back to the page (in Vim: from Normal mode). The card closes; the thread stays |
+| Caret onto a thread's text in the page | Its card opens, the caret stays in the page; Esc or moving away closes it |
+
+- **Files:** `threads/2026-10-14 1502.md` in the pile (the day and time it started; no dots, which would make it a
+  stem), made on the first keystroke as day pages are. ⌘P finds thread notes; the picker labels them by their first
+  line you wrote.
+- **The first ⌘L without a model set up** shows the setup (OpenRouter key, model) in the card, as the panel does now.
+- The card is as wide as the column and at most half the page tall, scrolling inside; above the line when there's
+  no room below.
+
+## Build order
+
+| Tranche | What | Acceptance |
+|---|---|---|
+| **T1 Edit from elsewhere** | gpui-base patch: insert text at a place without moving the caret, selections, composition or scroll; out of the undo history, which is shifted past it (Vim's open undo group too) | Headless tests: type while 500 chunks stream in before, at and after the caret, and the caret and selection stay on the same text; ⌘Z and `u` undo only your edits, in order, and redo them; a composition survives a chunk |
+| **T2 The thread note** | The page's document (editor, writer, batching, ages) split out of `Pad` so a second one can live in the card; the note made in `threads/`; ⌘L, the card, ⌘↩ sends the note with the agent's parts marked from the log, the answer streamed in as `agent`; ⌘., Esc; setup in the card | Flow tests against the fake model: ask, answer in the file and log as `agent`, type during the stream, second turn sees an edit you made to the first answer; reopen after restart |
+| **T3 Anchors and the tab** | The thread's place in `.pile/`, mapped through edits (table above), re-found by quote; tint on its text, dot for a spot; the card opens when the caret enters; the Threads tab; the Ask panel, ⌘J, ⌥⌘L and ⌘⇧C removed | Tests per row of the anchor table; the tab lists removed-text threads; nothing of the panel remains |
+
+No testing in Sahil's running pile without asking; each tranche is proven through the real window, headless.
 
 ## Later (in order)
 1. Proposals: the agent's changes to your notes as diffs, accepted or rejected per hunk, in the card; inline in the
