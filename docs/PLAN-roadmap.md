@@ -75,7 +75,7 @@ that, now with reading and the agent in it.
 | **Built** | Images: dropped or pasted images copied into `assets/` by content and linked; `![](…)` and Obsidian `![[…]]` found next to the note, from the root, or by name; shown under the caret's line | `PLAN-v0-core-flows.md` §4.4 |
 | **Built** | Snapshots to a folder you pick (pile → Backup Folder…): content-addressed, write-once, hourly / new day / quit; `pile snapshots`, `pile backup`, `pile restore` | `PLAN-v0-core-flows.md` "Snapshots" |
 | **Built** | Open and find: Finder / Dock / `pile`, `pile .`, `pile path[:line]` / ⌘O, a window per folder, sidebar (files, outline), back/forward, day stepping; the picker: files (⌘P, `Space Space`) and text search (⌘⇧F, `Space /`) with a preview beside the list; history follows a moved file and survives moving the whole pile; saving never rewrites frontmatter; `pile.app` reinstalled after every commit | `PLAN-v0-core-flows.md` §3, §6–7 |
-| **Built** | Threads (T1–T2): ⌘L opens a card under the line with a thread note in `threads/`; the note is the conversation, ⌘↩ sends it, the answer streams into it as the agent's (your caret and undo untouched); read-only agent, OpenRouter pinned to zero retention, raw traffic in `.pile/threads/`, its character from `agent/SOUL.md`; it writes only its answers and `agent/feedback.md`. The Ask panel is gone | `crates/pile-agent`, `PLAN-threads.md` |
+| **Built** | Threads (T1–T3): ⌘L opens a card under the line with a thread note in `threads/`; the note is the conversation, ⌘↩ sends it, the answer streams into it as the agent's (your caret and undo untouched); threads sit on their text (tint, or a dot for a spot), follow your edits, open as the caret comes to them, and are listed in the sidebar's Threads tab; bars show who wrote each line. Read-only agent, OpenRouter pinned to zero retention, raw traffic in `.pile/threads/`, its character from `agent/SOUL.md`; it writes only its answers and `agent/feedback.md`. The Ask panel is gone | `crates/pile-agent`, `PLAN-threads.md` |
 | **Built** | Perf from day one (launch marks, `pile perf`, `scripts/bench.sh --pile/--open`); 2026-10-13 on the journal: 262 ms to typing, ~50 MB at rest, memory traced by kind | `SPIKES.md` |
 | **Built** | Links: `[[` lists notes as you type (`[[.work` stems of this page, `[[Name` any note) and offers **New note …**, which makes the page and writes a Markdown link; `gd` / ⌘-click follow Markdown, wiki and Obsidian day links | `PLAN-stems.md` S1–S2 |
 | **In use** | Your journal: 614 Obsidian days copied into `~/Projects/journal` (`~/Pile` links to it), written in daily | — |
@@ -92,9 +92,8 @@ that list reorders this one.
 **Next**
 1. **Stems** (`PLAN-stems.md`): typing and following links built (S2, most of S1). Left: ⌘⇧-click, missing links
    dimmer, the picker for a link that leads nowhere, the note's connections (S4). Stemming a selection is on hold.
-2. **Threads** (`PLAN-threads.md`): T1 (text from elsewhere) and T2 (the thread note in a card) built. Left: T3,
-   the thread's place in the page (tint, dot, mapped through edits) and the Threads tab; then proposals as diffs
-   you choose from.
+2. **Threads** (`PLAN-threads.md`): T1–T3 built; in daily use, and what's rough reorders the rest. Then proposals
+   as diffs you choose from.
    Focus mode: day stems cover writing apart (open the `.work` note); Typora-style dimming is a later option.
 3. **S3-compatible target for snapshots**: the same write-once format to R2 / B2 / MinIO / AWS, encrypted on the Mac
    before upload (keys in the Keychain, keyed-hash object names); the cloud holds copies, links stay local.

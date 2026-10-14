@@ -100,6 +100,26 @@ impl App<'_> {
     fn path(&mut self, pad: &Entity<Pad>) -> PathBuf {
         self.cx.update(|cx| pad.read(cx).path().unwrap())
     }
+
+    /// Puts the page's selection on `range`, as a click or drag would.
+    fn select(&mut self, range: std::ops::Range<usize>) {
+        let pad = self.pad.clone();
+        self.cx
+            .update_window(self.window, |_, window, cx| {
+                pad.update(cx, |pad, cx| {
+                    pad.editor().update(cx, |e, cx| {
+                        e.set_selected_range(range, cx);
+                        e.focus(window, cx);
+                    })
+                })
+            })
+            .unwrap();
+        self.wait(16);
+    }
+
+    fn places(&mut self) -> Vec<Option<std::ops::Range<usize>>> {
+        self.cx.update(|cx| self.pad.read(cx).thread_places())
+    }
 }
 
 struct Disk {
@@ -190,9 +210,7 @@ fn a_thread_about_a_passage_answers_into_its_note(cx: &mut TestAppContext) {
     assert!(app.focused(&note));
     let path = app.path(&note);
     assert_eq!(path.parent().unwrap(), disk.pile.root().join("threads"));
-    let date = day_of(&now());
-    let title = date.strftime("%A, %-d %B").to_string();
-    let opening = format!("About [{title}](../days/{date}.md)\n\n> apples\n\n");
+    let opening = "> apples\n\n".to_owned();
     assert_eq!(app.body(&note), opening);
 
     // Writing in it is writing in a note: Enter is a new line.
@@ -460,8 +478,15 @@ fn in_vim_esc_leaves_insert_then_closes_the_card(cx: &mut TestAppContext) {
     app.wait(16);
     app.keys("i");
     app.type_text("a line");
-    app.keys("escape cmd-l");
-    let note = app.note();
+    // Space a on a Visual line selection: a thread about that line.
+    app.keys("escape V space a");
+    let note = app.card().expect("Space a starts a thread");
+    assert!(app.focused(&note));
+    assert!(
+        app.body(&note).starts_with("> a line\n"),
+        "{:?}",
+        app.body(&note)
+    );
     app.keys("i");
     app.type_text("question");
     app.keys("escape");
@@ -513,4 +538,113 @@ fn a_long_answer_keeps_the_end_in_view(cx: &mut TestAppContext) {
         at.top() >= view.top() && at.bottom() <= view.bottom(),
         "the caret is in view: {at:?} in {view:?}"
     );
+}
+
+#[gpui_kit::test]
+fn a_thread_sits_on_its_text_and_opens_as_the_caret_comes_to_it(cx: &mut TestAppContext) {
+    let disk = Disk::empty();
+    let mut app = launch(cx, &disk.pile);
+    let page = app.pad.clone();
+    app.type_text("Market: pears, then apples. Later, figs.");
+    let body = app.body(&page);
+    let apples = body.find("apples").unwrap()..body.find("apples").unwrap() + 6;
+    app.select(apples.clone());
+    app.keys("cmd-l");
+    app.type_text("which apples?");
+    app.keys("escape");
+    assert!(app.card().is_none());
+    assert_eq!(app.places(), [Some(apples.clone())]);
+
+    // The caret onto its text: the card opens, and the caret stays in the page.
+    app.select(0..0);
+    assert!(app.card().is_none());
+    app.select(apples.start + 2..apples.start + 2);
+    assert!(app.card().is_some(), "on its text, the card shows");
+    assert!(app.focused(&page));
+    // Typing inside its text: the thread grows with it.
+    app.type_text("p");
+    app.wait(150);
+    assert_eq!(app.places(), [Some(apples.start..apples.end + 1)]);
+    // Esc closes it; it stays closed while the caret is on that text; ⌘L opens it, focused.
+    app.keys("cmd-l");
+    let note = app.note();
+    assert!(app.focused(&note));
+    app.keys("escape right");
+    assert!(app.card().is_none());
+    // Off its text: closed. Edits before it move it.
+    app.select(0..0);
+    app.type_text("Note. ");
+    app.wait(150);
+    assert_eq!(app.places(), [Some(apples.start + 6..apples.end + 7)]);
+
+    // A thread on a spot: a dot on its line; the caret anywhere on that line opens it.
+    app.keys("cmd-down");
+    app.type_text("\nPlan the week");
+    app.keys("cmd-l");
+    app.type_text("what first?");
+    app.keys("escape");
+    let end = app.body(&page).len();
+    assert_eq!(app.places()[0], Some(end..end), "the newest first");
+    app.select(0..0);
+    assert!(app.card().is_none());
+    app.select(end - 4..end - 4);
+    let spot = app.card().expect("on the spot's line, its card shows");
+    let spot_note = app.path(&spot);
+    assert_ne!(spot.entity_id(), note.entity_id());
+
+    // Saved with the page and found again when it's shown again, after a change made elsewhere.
+    app.select(0..0);
+    app.wait(1_000);
+    let today = disk.pile.root().join(disk.page_rel());
+    let elsewhere = disk.pile.root().join("notes/elsewhere.md");
+    std::fs::create_dir_all(elsewhere.parent().unwrap()).unwrap();
+    std::fs::write(&elsewhere, "another note").unwrap();
+    app.cx
+        .update_window(app.window, |_, window, cx| {
+            page.update(cx, |pad, cx| {
+                pad.show(Shown::File(elsewhere.clone()), window, cx)
+            })
+        })
+        .unwrap();
+    app.wait(100);
+    let text = std::fs::read_to_string(&today).unwrap();
+    std::fs::write(
+        &today,
+        text.replace("Note. ", "Note. Edited in another app. "),
+    )
+    .unwrap();
+    app.keys("cmd-[");
+    let body = app.body(&page);
+    assert!(
+        body.starts_with("Note. Edited in another app. Market"),
+        "{body}"
+    );
+    let apples = body.find("appples").unwrap();
+    assert_eq!(app.places()[1], Some(apples..apples + 7));
+    let end = body.len();
+    assert_eq!(app.places()[0], Some(end..end));
+
+    // Its text deleted: the thread is off the page, kept with "text removed".
+    app.select(apples..apples + 7);
+    app.keys("backspace");
+    app.wait(150);
+    assert_eq!(app.places()[1], None);
+
+    // The Threads tab lists both, newest first, the removed one too; Enter opens a thread's card.
+    app.keys("ctrl-cmd-3");
+    let sidebar = app
+        .cx
+        .update(|cx| page.read(cx).sidebar().cloned())
+        .unwrap();
+    let rows = app.cx.update(|cx| sidebar.read(cx).rows());
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows[0].starts_with("A spot on line 2 · "), "{rows:?}");
+    assert!(
+        rows[1].starts_with("appples · ") && rows[1].ends_with(" · text removed"),
+        "{rows:?}"
+    );
+    app.keys("enter");
+    let card = app.card().expect("Enter opens the thread");
+    assert!(app.focused(&card));
+    assert_eq!(app.path(&card), spot_note);
 }

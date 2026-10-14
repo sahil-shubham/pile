@@ -463,8 +463,9 @@ impl Vim {
             self.wait = Wait::Object { inner: c == 'i' };
             return Vec::new();
         }
-        // Space is the leader in Normal mode (`Space Space`, `Space /`), as in LazyVim.
-        if c == ' ' && self.op.is_none() && !self.visual() && self.count.is_none() {
+        // Space is the leader in Normal and Visual mode (`Space Space`, `Space /`, `Space a` on
+        // a selection), as in LazyVim.
+        if c == ' ' && self.op.is_none() && self.count.is_none() {
             self.wait = Wait::Leader;
             return Vec::new();
         }

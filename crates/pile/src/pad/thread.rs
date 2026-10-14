@@ -7,22 +7,26 @@
 //! The agent's events arrive over a channel taken in once a frame while an answer streams, and not
 //! at all otherwise (as `ask` did).
 
-use std::path::Path;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use gpui_kit::base::input::Editor;
+use gpui_kit::base::input::{
+    Editor, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, RopeExt,
+};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Entity, EventEmitter, MouseButton, SharedString, Subscription, Window,
-    anchored, deferred, div, point, px,
+    AnyElement, App, Context, Entity, EventEmitter, MouseButton, SharedString, Subscription,
+    Window, anchored, canvas, deferred, div, point, px,
 };
 use pile_agent::{Config, Event, Question, Session};
 use pile_core::time::now;
 use pile_core::{Doc, Page, Src};
 
-use super::{AgesState, Pad, Shown, day_title, file_name, in_view, paint_block_caret};
+use super::{AgesState, Pad, in_view, paint_block_caret};
 use crate::agent::{self, Setup, SetupEvent};
+use crate::sidebar::ThreadItem;
 use crate::style::Style;
 use crate::thread::{self, Meta};
 use crate::vim;
@@ -55,12 +59,32 @@ pub(super) struct NoteThread {
     setup: Option<(Entity<Setup>, Subscription)>,
 }
 
+/// A thread about the page shown, and where it sits now.
+struct PageThread {
+    id: String,
+    meta: Meta,
+    /// Its text, or an empty range for a spot; `None` once that text is gone from the page.
+    place: Option<Range<usize>>,
+}
+
+/// The threads about the page shown.
+#[derive(Default)]
+pub(super) struct PageThreads {
+    list: Vec<PageThread>,
+    /// Places moved since they were last saved.
+    dirty: bool,
+    /// The tint on their text.
+    marks: Option<RangeDecorationCollection>,
+}
+
 /// The card under a line of the page, with a thread note in it.
 pub(super) struct ThreadCard {
     pad: Entity<Pad>,
-    /// Where in the page it hangs from: the end of the selection, or the caret.
-    anchor: usize,
+    /// The thread it shows.
+    id: String,
     open: bool,
+    /// Closed with Esc while the caret is on its text: it stays closed until the caret leaves.
+    dismissed: bool,
     _events: Subscription,
 }
 
@@ -94,6 +118,12 @@ impl Pad {
             });
     }
 
+    /// The page a thread note is about.
+    pub(super) fn thread_about(&self) -> Option<PathBuf> {
+        let about = self.thread.as_ref()?.meta.about.as_ref()?;
+        Some(self.pile.root().join(about))
+    }
+
     /// Where the shown thread's answer stands; `None` when this isn't a thread note.
     pub fn thread_status(&self) -> Option<&ThreadStatus> {
         self.thread.as_ref().map(|t| &t.status)
@@ -105,6 +135,64 @@ impl Pad {
             .as_ref()
             .filter(|card| card.open)
             .map(|card| &card.pad)
+    }
+
+    /// Where each thread about the page sits now, newest first.
+    pub fn thread_places(&self) -> Vec<Option<Range<usize>>> {
+        self.page_threads
+            .list
+            .iter()
+            .map(|t| t.place.clone())
+            .collect()
+    }
+
+    /// The threads about the page shown, newest first, as the Threads tab lists them: what each
+    /// is about and when it started.
+    pub fn thread_items(&self, cx: &App) -> Vec<ThreadItem> {
+        let today = now().date();
+        let body = self.editor.read(cx).text();
+        self.page_threads
+            .list
+            .iter()
+            .map(|t| {
+                let quote = t
+                    .meta
+                    .quote
+                    .as_ref()
+                    .map(|q| q.exact.trim())
+                    .filter(|q| !q.is_empty());
+                let label = match (quote, &t.place) {
+                    (Some(q), _) => q.lines().next().unwrap_or(q).chars().take(80).collect(),
+                    (None, Some(place)) => {
+                        format!(
+                            "A spot on line {}",
+                            body.offset_to_point(place.start).row + 1
+                        )
+                    }
+                    (None, None) => "A spot".to_owned(),
+                };
+                let when = t
+                    .meta
+                    .started
+                    .as_deref()
+                    .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+                    .map(|at| at.to_zoned(jiff::tz::TimeZone::system()))
+                    .map(|at| {
+                        if at.date() == today {
+                            at.strftime("%H:%M").to_string()
+                        } else {
+                            at.strftime("%-d %b").to_string()
+                        }
+                    })
+                    .unwrap_or_default();
+                ThreadItem {
+                    id: t.id.clone(),
+                    label: label.into(),
+                    when: when.into(),
+                    removed: t.place.is_none(),
+                }
+            })
+            .collect()
     }
 
     /// The model setup, while it's asked for.
@@ -122,37 +210,197 @@ impl Pad {
         }
     }
 
-    /// ⌘L: a new thread about the selection, or the caret's spot, in a card under that line.
-    /// With a card open, back into it; with one closed where the caret is, open again.
+    /// The shown page, relative to the pile, when threads can be about it.
+    fn page_rel(&self) -> Option<String> {
+        if self.embedded {
+            return None;
+        }
+        let path = self.path()?;
+        let rel = path.strip_prefix(self.pile.root()).unwrap_or(&path);
+        Some(rel.display().to_string())
+    }
+
+    /// The threads about the page just loaded, found again in its text.
+    pub(super) fn load_page_threads(&mut self, cx: &mut Context<Self>) {
+        let body = self.body(cx);
+        let list = self
+            .page_rel()
+            .map(|page| thread::about(&self.pile.private(), &page))
+            .unwrap_or_default();
+        let mut dirty = false;
+        let list = list
+            .into_iter()
+            .map(|(id, meta)| {
+                let saved = meta.range.map(|[s, e]| s..e);
+                let place = match (&saved, &meta.quote) {
+                    (Some(range), Some(quote)) if !meta.removed => {
+                        thread::refind(&body, range, quote)
+                    }
+                    _ => None,
+                };
+                dirty |= place != saved || (place.is_none() && !meta.removed);
+                PageThread { id, meta, place }
+            })
+            .collect();
+        self.page_threads.list = list;
+        self.page_threads.dirty = dirty;
+        self.refresh_thread_marks(cx);
+    }
+
+    /// Moves every thread's place through an edit of the page.
+    pub(super) fn map_page_threads(
+        &mut self,
+        from: usize,
+        to: usize,
+        inserted: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let mut moved = false;
+        let mut gone = false;
+        for t in &mut self.page_threads.list {
+            if let Some(place) = &t.place {
+                let next = thread::map_place(place, from, to, inserted);
+                gone |= next.is_none();
+                moved |= next.as_ref() != Some(place);
+                t.place = next;
+            }
+        }
+        if moved {
+            self.page_threads.dirty = true;
+        }
+        if gone {
+            self.refresh_thread_marks(cx);
+            self.update_sidebar(cx);
+        }
+    }
+
+    /// Writes where the threads sit now, with their text and a little around it.
+    pub(super) fn save_page_threads(&mut self, cx: &mut Context<Self>) {
+        if !self.page_threads.dirty {
+            return;
+        }
+        self.page_threads.dirty = false;
+        let body = self.body(cx);
+        let private = self.pile.private();
+        for t in &mut self.page_threads.list {
+            match &t.place {
+                Some(place) if place.end <= body.len() => {
+                    t.meta.range = Some([place.start, place.end]);
+                    t.meta.quote = Some(thread::quote_at(&body, place));
+                    t.meta.removed = false;
+                }
+                _ => t.meta.removed = true,
+            }
+            let _ = thread::save_meta(&private, &t.id, &t.meta);
+        }
+    }
+
+    /// The tint on each thread's text.
+    fn refresh_thread_marks(&mut self, cx: &mut Context<Self>) {
+        let tint = Style::get(cx).palette.accent.opacity(0.12);
+        let marks: Vec<RangeDecoration> = self
+            .page_threads
+            .list
+            .iter()
+            .filter_map(|t| t.place.clone().filter(|p| !p.is_empty()))
+            .map(|place| {
+                RangeDecoration::new(place)
+                    .with_style(RangeDecorationStyle::Fill)
+                    .with_color(tint)
+            })
+            .collect();
+        match &self.page_threads.marks {
+            Some(collection) => collection.set(marks, cx),
+            None => {
+                let collection = self
+                    .editor
+                    .update(cx, |e, cx| e.create_range_decorations_collection(marks, cx));
+                self.page_threads.marks = Some(collection);
+            }
+        }
+    }
+
+    /// The thread the caret is on: inside (or at either end of) its text, or on its spot's line;
+    /// a selection, only when it's exactly a thread's text. The narrowest wins.
+    fn thread_at(&self, cx: &Context<Self>) -> Option<String> {
+        let editor = self.editor.read(cx);
+        let selection = editor.selected_range();
+        if !selection.is_empty() {
+            return self
+                .page_threads
+                .list
+                .iter()
+                .find(|t| t.place.as_ref() == Some(&selection))
+                .map(|t| t.id.clone());
+        }
+        let caret = selection.start;
+        let line = editor.text().offset_to_point(caret).row;
+        self.page_threads
+            .list
+            .iter()
+            .filter_map(|t| {
+                let place = t.place.as_ref()?;
+                let on = if place.is_empty() {
+                    editor.text().offset_to_point(place.start).row == line
+                } else {
+                    place.start <= caret && caret <= place.end
+                };
+                on.then_some((place.len(), &t.id))
+            })
+            .min_by_key(|(len, _)| *len)
+            .map(|(_, id)| id.clone())
+    }
+
+    /// The caret onto a thread's text opens its card, the caret staying in the page; off it, the
+    /// card closes. A card closed with Esc stays closed until the caret leaves its thread.
+    pub(super) fn follow_caret_into_threads(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.embedded || !self.editor_focused(window, cx) {
+            return;
+        }
+        let at = self.thread_at(cx);
+        if let Some(card) = self.thread_card.as_mut() {
+            if at.as_deref() == Some(card.id.as_str()) {
+                if !card.open && !card.dismissed {
+                    card.open = true;
+                    cx.notify();
+                }
+                return;
+            }
+            card.dismissed = false;
+            if card.open {
+                card.open = false;
+                cx.notify();
+            }
+        }
+        if let Some(id) = at {
+            self.open_card(&id, false, window, cx);
+        }
+    }
+
+    /// ⌘L: into the thread the caret is on, or a new thread about the selection (or the caret's
+    /// spot) in a card under that line.
     pub(super) fn start_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.embedded {
             return;
         }
-        let selection = self.editor.read(cx).selected_range();
-        if let Some(card) = self
-            .thread_card
-            .as_mut()
-            .filter(|c| c.open || c.anchor == selection.end)
-        {
-            card.open = true;
-            let pad = card.pad.clone();
-            pad.update(cx, |pad, cx| pad.focus_editor(window, cx));
-            cx.notify();
-            return;
+        if let Some(id) = self.thread_at(cx) {
+            return self.open_card(&id, true, window, cx);
         }
-        let (Some(page), Some(shown)) = (self.path(), self.shown.clone()) else {
+        let Some(page) = self.page_rel() else {
             return;
         };
-        let quote = self.editor.read(cx).selected_text().to_string();
+        let body = self.body(cx);
+        let selection = self.editor.read(cx).selected_range();
+        let quote = body[selection.clone()].to_owned();
         let at = now();
         let note = thread::new_note_path(self.pile.root(), &at);
-        let title = match &shown {
-            Shown::Day(date) => day_title(*date),
-            Shown::File(path) => file_name(path),
-        };
-        let opening = thread::opening(&note, Some((&page, &title)), Some(&quote));
-        let made = std::fs::create_dir_all(note.parent().expect("in threads/"))
-            .and_then(|()| Doc::create_page(&note, &self.pile.private(), &opening, &at));
+        let made = std::fs::create_dir_all(note.parent().expect("in threads/")).and_then(|()| {
+            Doc::create_page(&note, &self.pile.private(), &thread::opening(&quote), &at)
+        });
         let id = match made {
             Ok(Some(id)) => id,
             Ok(None) => return,
@@ -162,39 +410,90 @@ impl Pad {
                 return;
             }
         };
-        let about = page
-            .strip_prefix(self.pile.root())
-            .unwrap_or(&page)
-            .display()
-            .to_string();
-        let _ = thread::save_meta(&self.pile.private(), &id, &Meta { about: Some(about) });
+        let meta = Meta {
+            about: Some(page),
+            note: note
+                .strip_prefix(self.pile.root())
+                .ok()
+                .map(|rel| rel.display().to_string()),
+            started: Some(at.timestamp().to_string()),
+            range: Some([selection.start, selection.end]),
+            quote: Some(thread::quote_at(&body, &selection)),
+            removed: false,
+        };
+        let _ = thread::save_meta(&self.pile.private(), &id, &meta);
+        self.page_threads.list.insert(
+            0,
+            PageThread {
+                id: id.clone(),
+                meta,
+                place: Some(selection),
+            },
+        );
+        self.refresh_thread_marks(cx);
+        self.update_sidebar(cx);
+        self.open_card(&id, true, window, cx);
+    }
 
-        let pile = self.pile.clone();
-        let pad = cx.new(|cx| Pad::embedded(pile, note, window, cx));
-        let events = cx.subscribe_in(&pad, window, |this, pad, event, window, cx| match event {
-            PadEvent::CloseCard => this.close_card(window, cx),
-            PadEvent::AnswerEnded => {
-                // A card closed while its answer came in is let go once the answer is in.
-                if this
-                    .background
-                    .iter()
-                    .any(|p| p.entity_id() == pad.entity_id())
-                {
-                    pad.update(cx, |pad, cx| pad.close(cx));
-                    this.background.retain(|p| p.entity_id() != pad.entity_id());
-                }
+    /// Shows thread `id`'s card, with the caret in it when `focus`.
+    pub(super) fn open_card(
+        &mut self,
+        id: &str,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.thread_card.as_ref().is_none_or(|card| card.id != id) {
+            let Some(t) = self.page_threads.list.iter().find(|t| t.id == id) else {
+                return;
+            };
+            let Some(note) = t.meta.note.as_ref().map(|n| self.pile.root().join(n)) else {
+                return;
+            };
+            if !note.exists() {
+                self.notice =
+                    Some(format!("The thread's note isn't there: {}", note.display()).into());
+                cx.notify();
+                return;
             }
-        });
-        pad.update(cx, |pad, cx| pad.focus_editor(window, cx));
-        if let Some(old) = self.thread_card.take() {
-            self.let_go(old.pad, cx);
+            let pile = self.pile.clone();
+            let pad = cx.new(|cx| Pad::embedded(pile, note, window, cx));
+            let events =
+                cx.subscribe_in(&pad, window, |this, pad, event, window, cx| match event {
+                    PadEvent::CloseCard => this.close_card(window, cx),
+                    PadEvent::AnswerEnded => {
+                        // A card let go while its answer came in is closed once the answer is in.
+                        if this
+                            .background
+                            .iter()
+                            .any(|p| p.entity_id() == pad.entity_id())
+                        {
+                            pad.update(cx, |pad, cx| pad.close(cx));
+                            this.background.retain(|p| p.entity_id() != pad.entity_id());
+                        }
+                    }
+                });
+            self.release_card(cx);
+            self.thread_card = Some(ThreadCard {
+                pad,
+                id: id.to_owned(),
+                open: true,
+                dismissed: false,
+                _events: events,
+            });
+            // Creating the card's page focused it; the caret stays where it belongs.
+            if !focus {
+                self.editor.update(cx, |e, cx| e.focus(window, cx));
+            }
         }
-        self.thread_card = Some(ThreadCard {
-            pad,
-            anchor: selection.end,
-            open: true,
-            _events: events,
-        });
+        if let Some(card) = self.thread_card.as_mut() {
+            card.open = true;
+            card.dismissed = false;
+            if focus {
+                let pad = card.pad.clone();
+                pad.update(cx, |pad, cx| pad.focus_editor(window, cx));
+            }
+        }
         cx.notify();
     }
 
@@ -212,7 +511,7 @@ impl Pad {
         }
     }
 
-    /// The page's card goes (another page is shown here).
+    /// The page's card goes (another page or thread is shown here).
     pub(super) fn release_card(&mut self, cx: &mut Context<Self>) {
         if let Some(card) = self.thread_card.take() {
             self.let_go(card.pad, cx);
@@ -230,11 +529,12 @@ impl Pad {
         }
     }
 
-    /// Esc in the card: it closes and the caret is back in the page. ⌘L where it hung opens it
-    /// again.
+    /// Esc in the card, or a click in the page: it closes and the caret is in the page. It stays
+    /// closed while the caret is on its thread; ⌘L there opens it again.
     pub(super) fn close_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(card) = self.thread_card.as_mut() {
             card.open = false;
+            card.dismissed = true;
             card.pad.update(cx, |pad, cx| pad.flush_and_save(cx));
         }
         self.focus_editor(window, cx);
@@ -559,6 +859,7 @@ impl Pad {
                     .px(style.space.chrome)
                     .pt_2()
                     .child(Editor::new(&self.editor))
+                    .children(self.paint_authors(&style, cx))
                     .when(block, |d| {
                         d.child(paint_block_caret(self.editor.clone(), &style))
                     })
@@ -568,8 +869,130 @@ impl Pad {
             .into_any_element()
     }
 
-    /// The open card, under the line it hangs from (over the text below it; above when there's
-    /// no room below), as wide as the column.
+    /// Who wrote each line of a thread note, from the edit log, as a bar left of it: the agent's
+    /// in the accent colour, yours grey, pile's own (the quote, reply headings) faint. Blank lines
+    /// have none, so the bars group by paragraph. Nothing is read from the text.
+    pub(super) fn paint_authors(&self, style: &Style, cx: &App) -> Option<AnyElement> {
+        self.thread.as_ref()?;
+        let AgesState::Ready(ages) = &self.ages else {
+            return None;
+        };
+        let agent = ages.written_by(Src::Agent);
+        let meta = ages.written_by(Src::Meta);
+        let p = style.palette;
+        let body = self.editor.read(cx).text().to_string();
+        let mut lines: Vec<(Range<usize>, gpui_kit::Hsla)> = Vec::new();
+        let mut start = 0;
+        for line in body.split_inclusive('\n') {
+            let end = start + line.trim_end_matches('\n').len();
+            let range = start..end;
+            start += line.len();
+            if line.trim().is_empty() {
+                continue;
+            }
+            let overlaps = |ranges: &[Range<usize>]| {
+                ranges
+                    .iter()
+                    .any(|r| r.start < range.end && range.start < r.end)
+            };
+            let covered = |ranges: &[Range<usize>]| {
+                ranges
+                    .iter()
+                    .any(|r| r.start <= range.start && range.end <= r.end)
+            };
+            let color = if overlaps(&agent) {
+                p.accent.opacity(0.7)
+            } else if covered(&meta) {
+                p.faint
+            } else {
+                p.muted.opacity(0.6)
+            };
+            lines.push((range, color));
+        }
+        let editor = self.editor.clone();
+        Some(
+            canvas(
+                |_, _, _| (),
+                move |_, _, window, cx| {
+                    let editor = editor.read(cx);
+                    let view = editor.input_bounds();
+                    for (range, color) in &lines {
+                        let (Some(top), Some(bottom)) = (
+                            editor.range_to_bounds(&(range.start..range.start)),
+                            editor.range_to_bounds(&(range.end..range.end)),
+                        ) else {
+                            continue;
+                        };
+                        let top = top.top().max(view.top());
+                        let bottom = bottom.bottom().min(view.bottom());
+                        if bottom <= top {
+                            continue;
+                        }
+                        let bar = gpui_kit::Bounds {
+                            origin: point(view.left() - px(9.), top + px(2.)),
+                            size: gpui_kit::size(px(2.), bottom - top - px(4.)),
+                        };
+                        window.paint_quad(gpui_kit::fill(bar, *color));
+                    }
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .into_any_element(),
+        )
+    }
+
+    /// A dot left of each line a thread on a spot hangs from.
+    pub(super) fn paint_thread_dots(&self, style: &Style) -> Option<AnyElement> {
+        let spots: Vec<usize> = self
+            .page_threads
+            .list
+            .iter()
+            .filter_map(|t| t.place.as_ref().filter(|p| p.is_empty()).map(|p| p.start))
+            .collect();
+        if spots.is_empty() {
+            return None;
+        }
+        let color = style.palette.accent.opacity(0.8);
+        let editor = self.editor.clone();
+        Some(
+            canvas(
+                |_, _, _| (),
+                move |_, _, window, cx| {
+                    let editor = editor.read(cx);
+                    let view = editor.input_bounds();
+                    for at in &spots {
+                        let Some(line) = editor.range_to_bounds(&(*at..*at)) else {
+                            continue;
+                        };
+                        if !in_view(line, view) {
+                            continue;
+                        }
+                        let d = px(6.);
+                        let dot = gpui_kit::Bounds {
+                            origin: point(
+                                view.left() - px(16.),
+                                line.top() + (line.size.height - d) / 2.,
+                            ),
+                            size: gpui_kit::size(d, d),
+                        };
+                        window.paint_quad(gpui_kit::fill(dot, color).corner_radii(d / 2.));
+                    }
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .into_any_element(),
+        )
+    }
+
+    /// The open card, under the line its thread hangs from (over the text below it; moved up when
+    /// there's no room below), as wide as the column and as tall as its note, up to 45 % of the
+    /// window.
     pub(super) fn render_thread_card(
         &self,
         width: gpui_kit::Pixels,
@@ -578,7 +1001,16 @@ impl Pad {
     ) -> Option<AnyElement> {
         let card = self.thread_card.as_ref().filter(|c| c.open)?;
         let editor = self.editor.read(cx);
-        let anchor = card.anchor.min(editor.text().len());
+        let place = self
+            .page_threads
+            .list
+            .iter()
+            .find(|t| t.id == card.id)
+            .and_then(|t| t.place.clone());
+        // A thread whose text is gone hangs from the caret.
+        let anchor = place
+            .map_or(editor.cursor(), |p| p.end)
+            .min(editor.text().len());
         let at = editor.range_to_bounds(&(anchor..anchor))?;
         if !in_view(at, editor.input_bounds()) {
             return None;
@@ -586,7 +1018,19 @@ impl Pad {
         let left = editor.input_bounds().left();
         let style = Style::get(cx);
         let p = style.palette;
-        let height = (window.viewport_size().height * 0.45).max(px(220.));
+        let most = (window.viewport_size().height * 0.45).max(px(220.));
+        let line = style.type_.body_size * style.type_.line_height;
+        // The note's height as last laid out, else a line per line of text; the footer and the
+        // padding besides.
+        let note = card.pad.read(cx).editor.read(cx);
+        let end = note.text().len();
+        let laid_out = note
+            .range_to_bounds(&(0..0))
+            .zip(note.range_to_bounds(&(end..end)))
+            .map(|(first, last)| last.bottom() - first.top());
+        let lines = note.text().to_string().lines().count().max(1) as f32;
+        let content = laid_out.unwrap_or(line * lines).max(line * lines);
+        let height = (content + px(56.)).min(most);
         let card = div()
             .id("thread-card")
             .w(width)

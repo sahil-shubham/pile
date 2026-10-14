@@ -86,9 +86,10 @@ current folder opening in their own window (`research/notes-corpus.md` §B 3.8).
 `pad.rs`; flows are tested in `crates/pile/tests/open.rs`.
 
 - **The main window is your pile.** It shows one document. The sidebar is hidden by default; ⌘⇧L toggles it.
-- **Sidebar**: two views, switched with ⌃⌘1 / ⌃⌘2 (Typora's keys):
+- **Sidebar**: three views, switched with ⌃⌘1 / ⌃⌘2 / ⌃⌘3 (Typora's keys, and one more):
   - **Files**: the folder tree, with `days/` newest first.
   - **Outline**: the headings of the current document; Enter jumps.
+  - **Threads**: the threads about the current page (`PLAN-threads.md`); Enter opens one.
   - The sidebar is fully keyboard-driven: ↑↓ move, Enter opens, Esc returns focus to the page.
 - **On launch** the main window shows **today's pile** with the caret at the end: you're always adding to the pile.
   On a new day, that's an empty page. *(Built; keeping the caret in the upper third is planned.)*
@@ -364,7 +365,7 @@ without taking over; make it the default from Finder's Get Info.)*
 | ⌘⇧F / Vim `Space /` | Search the text of every file (§6) | Built |
 | ⌘O | Open dialog | Built |
 | ⌘⇧L | Toggle sidebar | Built |
-| ⌃⌘1 / ⌃⌘2 | Sidebar: Files / Outline | Built |
+| ⌃⌘1 / ⌃⌘2 / ⌃⌘3 | Sidebar: Files / Outline / Threads | Built |
 | ⌘/ | Styled ↔ raw | Planned |
 | F8 / F9 | Focus / typewriter | Planned |
 | ⌘F / ⌥⌘F | Find / replace | Planned |

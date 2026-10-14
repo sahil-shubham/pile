@@ -231,6 +231,7 @@ pub fn open_window(root: PathBuf, shown: Option<Shown>, cx: &mut App) -> PadWind
     let is_main = root == pile.root();
     let sidebar = match remembered.sidebar.as_deref() {
         Some("outline") => Some(View::Outline),
+        Some("threads") => Some(View::Threads),
         Some(_) => Some(View::Files),
         None => (!is_main && shown.is_none()).then_some(View::Files),
     };

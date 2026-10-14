@@ -59,9 +59,10 @@ actions!(
         NextDay,
         /// ⌘⇧L: show or hide the sidebar.
         ToggleSidebar,
-        /// ⌃⌘1 / ⌃⌘2: the sidebar's files or outline.
+        /// ⌃⌘1 / ⌃⌘2 / ⌃⌘3: the sidebar's files, outline or threads.
         ShowFiles,
         ShowOutline,
+        ShowThreads,
         /// pile → Vim Keys: turn Vim keys in the page on or off, in every window.
         ToggleVim,
         /// pile → Backup Folder…: choose where snapshots of the pile go.
@@ -96,6 +97,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-shift-l", ToggleSidebar, None),
         KeyBinding::new("ctrl-cmd-1", ShowFiles, None),
         KeyBinding::new("ctrl-cmd-2", ShowOutline, None),
+        KeyBinding::new("ctrl-cmd-3", ShowThreads, None),
         KeyBinding::new("alt-cmd-[", PreviousDay, None),
         KeyBinding::new("alt-cmd-]", NextDay, None),
         // Also in the editor, so these win over anything gpui-base binds to the same keys there.

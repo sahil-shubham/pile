@@ -48,7 +48,8 @@ use crate::vim::{self, Mode, Vim};
 use crate::windows::{self, WindowState};
 use crate::{
     AskAbout, CloseWindow, GoBack, GoForward, IndentItem, NewLine, NextDay, OpenFile, OutdentItem,
-    PreviousDay, QuickOpenFile, SearchText, ShowFiles, ShowOutline, Today, ToggleSidebar,
+    PreviousDay, QuickOpenFile, SearchText, ShowFiles, ShowOutline, ShowThreads, Today,
+    ToggleSidebar,
 };
 
 mod link_menu;
@@ -221,6 +222,8 @@ pub struct Pad {
     thread: Option<thread::NoteThread>,
     /// The card under a line of the page, with a thread note in it.
     thread_card: Option<thread::ThreadCard>,
+    /// The threads about the page shown: where each sits, as the page is edited.
+    page_threads: thread::PageThreads,
     /// Cards closed while their answer comes in, let go once it's in.
     background: Vec<Entity<Pad>>,
     /// Vim keys in the page, when they're on (`crate::VimKeys`).
@@ -284,7 +287,7 @@ impl Pad {
                 .line_number(false)
                 // pile folds nothing; folding would reserve an empty 18 px gutter for its icons.
                 .folding(false)
-                .scroll_beyond_last_line(Some(12));
+                .scroll_beyond_last_line((!embedded).then_some(12));
             editor.set_highlighter_factory(
                 Rc::new(|language| {
                     (language == MarkdownHighlighter::LANGUAGE)
@@ -325,6 +328,7 @@ impl Pad {
                 }
                 this.update_preview(false, window, cx);
                 this.update_link_menu(false, window, cx);
+                this.follow_caret_into_threads(window, cx);
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
@@ -458,6 +462,7 @@ impl Pad {
             embedded,
             thread: None,
             thread_card: None,
+            page_threads: Default::default(),
             background: Vec::new(),
             vim: crate::vim_keys(cx).then(Vim::new),
             jk: None,
@@ -508,6 +513,7 @@ impl Pad {
             self.sidebar_open
                 .then(|| match self.sidebar.as_ref().map(|s| s.read(cx).view()) {
                     Some(View::Outline) => "outline".to_owned(),
+                    Some(View::Threads) => "threads".to_owned(),
                     _ => "files".to_owned(),
                 });
         let last = match &self.shown {
@@ -767,6 +773,7 @@ impl Pad {
         if !self.embedded {
             window.set_window_title(&self.title());
         }
+        self.load_page_threads(cx);
         self.update_sidebar(cx);
         cx.notify();
     }
@@ -805,12 +812,24 @@ impl Pad {
         }
     }
 
-    /// The title bar's text: the day, the file's name, or the folder's.
+    /// The title bar's text: the day, the file's name, or the folder's. A thread note says what
+    /// it's about.
     pub fn title(&self) -> String {
         match &self.shown {
             Some(Shown::Day(date)) => day_title(*date),
-            Some(Shown::File(path)) => file_name(path),
+            Some(Shown::File(path)) => match self.thread_about() {
+                Some(about) => format!("Thread on {}", self.page_title(&about)),
+                None => file_name(path),
+            },
             None => file_name(&self.root),
+        }
+    }
+
+    /// How a page is named: a day page by its day, any other by its file name.
+    fn page_title(&self, path: &Path) -> String {
+        match self.pile.day_of(path) {
+            Some(date) => day_title(date),
+            None => file_name(path),
         }
     }
 
@@ -887,6 +906,7 @@ impl Pad {
                                 e.focus(window, cx);
                             });
                         }
+                        SidebarEvent::Thread(id) => this.open_card(id, true, window, cx),
                         SidebarEvent::Dismiss => this.back_to_page(window, cx),
                     },
                 );
@@ -951,7 +971,11 @@ impl Pad {
     fn update_sidebar(&self, cx: &mut Context<Self>) {
         if let Some(sidebar) = self.sidebar.clone().filter(|_| self.sidebar_open) {
             let (path, text) = (self.path(), self.body(cx));
-            sidebar.update(cx, |s, cx| s.set_current(path, &text, cx));
+            let threads = self.thread_items(cx);
+            sidebar.update(cx, |s, cx| {
+                s.set_current(path, &text, cx);
+                s.set_threads(threads, cx);
+            });
         }
     }
 
@@ -1099,6 +1123,7 @@ impl Pad {
         if !matches!(batch.src, Src::Agent | Src::Meta) {
             self.map_answer_place(from, to, inserted.len());
         }
+        self.map_page_threads(from, to, inserted.len(), cx);
         if let Some(writer) = &self.writer {
             writer.update(body.clone(), batch.src, batch.t0);
         }
@@ -1433,6 +1458,7 @@ impl Pad {
     }
 
     fn request_save(&mut self, cx: &mut Context<Self>) {
+        self.save_page_threads(cx);
         let Some(writer) = &self.writer else {
             return;
         };
@@ -1455,6 +1481,7 @@ impl Pad {
     /// quitting and when the day changes; nothing else waits on the disk.
     fn close_doc(&mut self, cx: &mut Context<Self>) {
         self.flush(cx);
+        self.save_page_threads(cx);
         if let Some(writer) = self.writer.take() {
             writer.close();
         }
@@ -2328,6 +2355,9 @@ impl Render for Pad {
             .on_action(cx.listener(|this, _: &ShowOutline, window, cx| {
                 this.open_sidebar(View::Outline, true, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &ShowThreads, window, cx| {
+                this.open_sidebar(View::Threads, true, window, cx)
+            }))
             .child(self.titlebar(&style, cx))
             .children(notice)
             .child(
@@ -2398,6 +2428,8 @@ impl Render for Pad {
                                     paint_image_preview(self.editor.clone(), preview, &style)
                                 }))
                                 .children(link_menu)
+                                .children(self.paint_thread_dots(&style))
+                                .children(self.paint_authors(&style, cx))
                                 .children(thread_card)
                                 .children(footer.map(|footer| {
                                     div()

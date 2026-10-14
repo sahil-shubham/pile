@@ -54,6 +54,7 @@ pub fn init(cx: &mut App) {
 pub enum View {
     Files,
     Outline,
+    Threads,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,8 +63,22 @@ pub enum SidebarEvent {
     Open(PathBuf),
     /// Move to this byte offset in the text given to `set_current`.
     Jump(usize),
+    /// Open this thread's card.
+    Thread(String),
     /// Escape: give focus back to the page.
     Dismiss,
+}
+
+/// A thread about the page shown, as the Threads tab lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreadItem {
+    pub id: String,
+    /// What it's about: the first line of its text, or "A spot".
+    pub label: SharedString,
+    /// When it started: a time today, a date before.
+    pub when: SharedString,
+    /// Its text is gone from the page.
+    pub removed: bool,
 }
 
 /// One entry of a listed folder.
@@ -103,9 +118,12 @@ pub struct Sidebar {
     current: Option<PathBuf>,
     headings: Vec<Heading>,
     outline_sel: usize,
+    threads: Vec<ThreadItem>,
+    thread_sel: usize,
     focus: FocusHandle,
     files_scroll: ScrollHandle,
     outline_scroll: ScrollHandle,
+    threads_scroll: ScrollHandle,
 }
 
 impl Sidebar {
@@ -122,9 +140,12 @@ impl Sidebar {
             current: None,
             headings: Vec::new(),
             outline_sel: 0,
+            threads: Vec::new(),
+            thread_sel: 0,
             focus: cx.focus_handle(),
             files_scroll: ScrollHandle::new(),
             outline_scroll: ScrollHandle::new(),
+            threads_scroll: ScrollHandle::new(),
         };
         let root = this.root.clone();
         this.list(&root);
@@ -176,6 +197,15 @@ impl Sidebar {
         cx.notify();
     }
 
+    /// The threads about the page shown, newest first.
+    pub fn set_threads(&mut self, threads: Vec<ThreadItem>, cx: &mut Context<Self>) {
+        if self.threads != threads {
+            self.threads = threads;
+            self.thread_sel = self.thread_sel.min(self.threads.len().saturating_sub(1));
+            cx.notify();
+        }
+    }
+
     /// Visible rows of the active view as shown, for tests: Files rows are
     /// `"  ".repeat(depth) + name` with a trailing `/` for folders; Outline rows are
     /// `"  ".repeat(level - 1) + heading text`.
@@ -194,6 +224,14 @@ impl Sidebar {
                 .iter()
                 .map(|h| format!("{}{}", "  ".repeat(h.level - 1), h.text))
                 .collect(),
+            View::Threads => self
+                .threads
+                .iter()
+                .map(|t| {
+                    let removed = if t.removed { " · text removed" } else { "" };
+                    format!("{} · {}{removed}", t.label, t.when)
+                })
+                .collect(),
         }
     }
 
@@ -202,6 +240,7 @@ impl Sidebar {
         match self.view {
             View::Files => self.file_sel,
             View::Outline => self.outline_sel,
+            View::Threads => self.thread_sel,
         }
     }
 
@@ -209,6 +248,7 @@ impl Sidebar {
         match self.view {
             View::Files => self.files.len(),
             View::Outline => self.headings.len(),
+            View::Threads => self.threads.len(),
         }
     }
 
@@ -217,6 +257,7 @@ impl Sidebar {
         match self.view {
             View::Files => self.file_sel = ix,
             View::Outline => self.outline_sel = ix,
+            View::Threads => self.thread_sel = ix,
         }
         self.reveal_selected();
         cx.notify();
@@ -226,6 +267,7 @@ impl Sidebar {
         match self.view {
             View::Files => self.files_scroll.scroll_to_item(self.file_sel),
             View::Outline => self.outline_scroll.scroll_to_item(self.outline_sel),
+            View::Threads => self.threads_scroll.scroll_to_item(self.thread_sel),
         }
     }
 
@@ -360,6 +402,11 @@ impl Sidebar {
                     cx.emit(SidebarEvent::Jump(h.offset));
                 }
             }
+            View::Threads => {
+                if let Some(t) = self.threads.get(self.thread_sel) {
+                    cx.emit(SidebarEvent::Thread(t.id.clone()));
+                }
+            }
         }
     }
 
@@ -488,6 +535,36 @@ impl Render for Sidebar {
                             this.confirm(&Confirm, window, cx);
                         }))
                 })),
+            View::Threads if self.threads.is_empty() => div()
+                .id("threads")
+                .track_scroll(&self.threads_scroll)
+                .child(
+                    div()
+                        .px(style.space.chrome)
+                        .py(px(2.))
+                        .text_color(p.muted)
+                        .child("No threads on this page · ⌘L starts one"),
+                ),
+            View::Threads => div()
+                .id("threads")
+                .track_scroll(&self.threads_scroll)
+                .children(self.threads.iter().enumerate().map(|(ix, t)| {
+                    row(ix, 0, ix == self.thread_sel)
+                        .flex()
+                        .justify_between()
+                        .gap_2()
+                        .text_color(if t.removed { p.muted } else { p.ink })
+                        .child(div().min_w_0().truncate().child(t.label.clone()))
+                        .child(div().flex_none().text_color(p.faint).child(if t.removed {
+                            SharedString::from(format!("{} · removed", t.when))
+                        } else {
+                            t.when.clone()
+                        }))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select(ix, cx);
+                            this.confirm(&Confirm, window, cx);
+                        }))
+                })),
         };
         div()
             .id("sidebar")
@@ -520,13 +597,16 @@ impl Render for Sidebar {
                     .py(px(6.))
                     .child(self.render_tab(View::Files, "Files", &style, cx))
                     .child(div().text_color(p.faint).child("·"))
-                    .child(self.render_tab(View::Outline, "Outline", &style, cx)),
+                    .child(self.render_tab(View::Outline, "Outline", &style, cx))
+                    .child(div().text_color(p.faint).child("·"))
+                    .child(self.render_tab(View::Threads, "Threads", &style, cx)),
             )
             .child({
                 // The scrollbar is a sibling over the list, so it stays put while the rows scroll.
                 let scroll = match self.view {
                     View::Files => self.files_scroll.clone(),
                     View::Outline => self.outline_scroll.clone(),
+                    View::Threads => self.threads_scroll.clone(),
                 };
                 div()
                     .relative()

@@ -1,6 +1,6 @@
 # Threads: conversations with the agent, anchored in your notes
 
-Status: **T1 and T2 built (2026-10-14); T3 next.** Builds on `PLAN-stems.md` (threads are notes; links are followed
+Status: **T1, T2 and T3 built (2026-10-14); in daily use next.** Builds on `PLAN-stems.md` (threads are notes; links are followed
 with `gd`). Replaced the Ask panel of `PLAN-v0-ask.md`; its engine, tools, privacy rules and setup stay. Code:
 `crates/pile/src/pad/thread.rs`, `crates/pile/src/thread.rs`, `crates/pile/src/agent.rs`; tests
 `crates/pile/tests/threads.rs`, `crates/pile/tests/elsewhere.rs`. Research: `research/threads.md`,
@@ -40,8 +40,11 @@ with `gd`). Replaced the Ask panel of `PLAN-v0-ask.md`; its engine, tools, priva
 
 ## How an anchor follows the text
 
-Kept in `.pile/` with the quoted text and a little context either side; mapped through the edit log on every edit,
-and caught up when a note opens.
+Kept in `.pile/threads/<note id>.json` with the quoted text and a little context either side. While the page is open,
+every edit maps it (table below) and it's saved with the page. When a page opens, each thread is found again by its
+quote: where it was if its text is still there, else the nearest place that text is, else "text removed". (Edits made
+elsewhere are caught by the quote, not by replaying the log, so a quote that appears twice may land on the other one;
+the plan's exact log replay is for later if that bites.)
 
 | You do this | The thread covers |
 |---|---|
@@ -105,13 +108,20 @@ serves later for changes made outside pile while a page is open, and for proposa
 |---|---|
 | ⌘L (Vim `Space a`) with a selection | A new thread on that text: the card opens under it with the caret at the end of the new note, after the quote |
 | ⌘L with no selection | A new thread on the caret's spot |
-| ⌘L where the closed card hung | Opens it again, caret at its end (the feedback: ⌘L should go to the thread, not start another). T2: only while the caret is where it was; T3: anywhere on the thread's text or dot |
+| ⌘L with the caret on a thread's text, its spot's line, or a selection exactly its text | Opens that thread's card, caret at its end (the feedback: ⌘L should go to the thread, not start another) |
 | Typing in the card | Ordinary writing in the thread note: same styling, Vim, `[[`, undo |
 | ⌘↩ in a thread note, in the card or opened as a page | Sends the note. A `**pile** · 15:02` line and the answer stream in after what you wrote, with a blank line after it where the caret goes; you can keep typing. While the caret is in view, the view follows it |
 | ⌘. | Stops the answer and keeps what arrived |
 | Esc in the card | Back to the page (in Vim: from Normal mode, nothing pending). The card closes; the thread stays, and an answer still coming in keeps coming in |
 | A click in the page | The card closes |
-| Caret onto a thread's text in the page (T3) | Its card opens, the caret stays in the page; Esc or moving away closes it |
+| The caret onto a thread's text, or its spot's line | Its card opens, the caret stays in the page; moving off closes it. After Esc it stays closed until the caret leaves that thread |
+| ⌃⌘3, or the Threads tab | The page's threads, newest first: what each is about and when; ones whose text is gone say "text removed". Enter or a click opens its card |
+
+- **In the page:** a thread's text has a faint accent tint; a thread on a spot has a dot left of its line.
+- **In a thread note:** a bar left of each line says who wrote it, from the edit log: the agent's in the accent colour,
+  yours grey, pile's own (the quote, reply headings) faint. The title bar of a note opened as a page says "Thread on
+  Wednesday, 14 October".
+- **A new note** opens with the selection quoted, nothing else; what it's about lives in `.pile/`.
 
 - **Files:** `threads/2026-10-14 1502.md` in the pile (the day and time it started; no dots, which would make it a
   stem), made by ⌘L with its opening. ⌘P finds thread notes.
@@ -126,7 +136,7 @@ serves later for changes made outside pile while a page is open, and for proposa
 |---|---|---|
 | **T1 Edit from elsewhere** | gpui-base patch: insert text at a place without moving the caret, selections, composition or scroll; out of the undo history, which is shifted past it (Vim's open undo group too) | Headless tests: type while 500 chunks stream in before, at and after the caret, and the caret and selection stay on the same text; ⌘Z and `u` undo only your edits, in order, and redo them; a composition survives a chunk |
 | **T2 The thread note** | Built. An embedded `Pad` in the card holds the note (everything the page does, without the window around it); the note made in `threads/`; ⌘L, the card, ⌘↩ sends the note with the agent's parts marked from the log, the answer streamed in as `agent`, its heading as `meta`; ⌘., Esc; setup under the note. The Ask panel, ⌘J, ⌥⌘L and ⌘⇧C removed (the session no longer keeps history between questions) | Flow tests against the fake model: answer in the file and log as `agent`, page untouched; the next question sends the note with your edit to the answer marked as yours, from the note opened as a page; typing during the stream, ⌘., ⌘Z; setup; feedback; Vim Esc; a long answer keeps the caret in view |
-| **T3 Anchors and the tab** | The thread's place in `.pile/`, mapped through edits (table above), re-found by quote; tint on its text, dot for a spot; the card opens when the caret enters; the Threads tab | Tests per row of the anchor table; the tab lists removed-text threads |
+| **T3 Anchors and the tab** | Built. The thread's place in `.pile/`, mapped through edits, found again by quote; tint (gpui-base range decorations) and spot dots; the card opens as the caret comes onto a thread, closes as it leaves; ⌘L into the thread under the caret; the Threads tab (⌃⌘3); author bars; the card fits its note; Vim `Space a` on a Visual selection | Unit tests per row of the anchor table and for finding a quote again; a flow test: caret in and out, typing inside and before, a spot, a change made in another app while the page was away, deleted text, the tab and Enter |
 
 No testing in Sahil's running pile without asking; each tranche is proven through the real window, headless.
 
