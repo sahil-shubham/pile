@@ -55,6 +55,8 @@ pub(super) struct NoteThread {
     status: ThreadStatus,
     polling: bool,
     setup: Option<(Entity<Setup>, Subscription)>,
+    /// The muted colour on pile's own text (the quote), so your words stand apart from it.
+    quote_marks: Option<TextDecorationCollection>,
 }
 
 /// A thread about the page shown, and where it sits now.
@@ -110,6 +112,7 @@ impl Pad {
                     status: ThreadStatus::Idle,
                     polling: false,
                     setup: None,
+                    quote_marks: None,
                 }
             });
     }
@@ -828,9 +831,42 @@ impl Pad {
             .into_any_element()
     }
 
+    /// Colours pile's own text in a thread note (the quote it opens with) muted, from the log:
+    /// your words and the agent's stand apart from what was quoted.
+    pub(super) fn refresh_quote_marks(&mut self, cx: &mut Context<Self>) {
+        let Some(thread) = self.thread.as_ref() else {
+            return;
+        };
+        let AgesState::Ready(ages) = &self.ages else {
+            return;
+        };
+        // Faded rather than recoloured: a colour is blended with the Markdown styling's, a fade
+        // quiets whatever colour the text has.
+        let muted = gpui_kit::HighlightStyle {
+            fade_out: Some(0.45),
+            ..Default::default()
+        };
+        let marks: Vec<TextDecoration> = ages
+            .written_by(Src::Meta)
+            .into_iter()
+            .map(|range| TextDecoration::new(range, muted))
+            .collect();
+        match &thread.quote_marks {
+            Some(collection) => collection.set(marks, cx),
+            None => {
+                let collection = self
+                    .editor
+                    .update(cx, |e, cx| e.create_decorations_collection(marks, cx));
+                if let Some(thread) = self.thread.as_mut() {
+                    thread.quote_marks = Some(collection);
+                }
+            }
+        }
+    }
+
     /// Who wrote each line of a thread note, from the edit log, as a bar left of it: the agent's
-    /// in the accent colour, yours grey, pile's own (the quote, reply headings) faint. Blank lines
-    /// have none, so the bars group by paragraph. Nothing is read from the text.
+    /// in the accent colour, yours grey, pile's own (the quote) faint. Lines in a row by the same
+    /// hand share one unbroken bar; a blank line ends it. Nothing is read from the text.
     pub(super) fn paint_authors(&self, style: &Style, cx: &App) -> Option<AnyElement> {
         self.thread.as_ref()?;
         let AgesState::Ready(ages) = &self.ages else {
@@ -840,13 +876,19 @@ impl Pad {
         let meta = ages.written_by(Src::Meta);
         let p = style.palette;
         let body = self.editor.read(cx).text().to_string();
-        let mut lines: Vec<(Range<usize>, gpui_kit::Hsla)> = Vec::new();
+        // Each line with its colour and whether it starts or ends its run.
+        let mut lines: Vec<(Range<usize>, gpui_kit::Hsla, bool, bool)> = Vec::new();
         let mut start = 0;
+        let mut after_blank = true;
         for line in body.split_inclusive('\n') {
             let end = start + line.trim_end_matches('\n').len();
             let range = start..end;
             start += line.len();
             if line.trim().is_empty() {
+                if let Some(last) = lines.last_mut() {
+                    last.3 = true;
+                }
+                after_blank = true;
                 continue;
             }
             let overlaps = |ranges: &[Range<usize>]| {
@@ -866,7 +908,15 @@ impl Pad {
             } else {
                 p.muted.opacity(0.6)
             };
-            lines.push((range, color));
+            let first = after_blank || lines.last().is_none_or(|last| last.1 != color);
+            if first && let Some(last) = lines.last_mut() {
+                last.3 = true;
+            }
+            lines.push((range, color, first, false));
+            after_blank = false;
+        }
+        if let Some(last) = lines.last_mut() {
+            last.3 = true;
         }
         let editor = self.editor.clone();
         Some(
@@ -875,21 +925,22 @@ impl Pad {
                 move |_, _, window, cx| {
                     let editor = editor.read(cx);
                     let view = editor.input_bounds();
-                    for (range, color) in &lines {
+                    for (range, color, first, last) in &lines {
                         let (Some(top), Some(bottom)) = (
                             editor.range_to_bounds(&(range.start..range.start)),
                             editor.range_to_bounds(&(range.end..range.end)),
                         ) else {
                             continue;
                         };
-                        let top = top.top().max(view.top());
-                        let bottom = bottom.bottom().min(view.bottom());
+                        let inset = |end: bool| if end { px(2.) } else { px(0.) };
+                        let top = (top.top() + inset(*first)).max(view.top());
+                        let bottom = (bottom.bottom() - inset(*last)).min(view.bottom());
                         if bottom <= top {
                             continue;
                         }
                         let bar = gpui_kit::Bounds {
-                            origin: point(view.left() - px(9.), top + px(2.)),
-                            size: gpui_kit::size(px(2.), bottom - top - px(4.)),
+                            origin: point(view.left() - px(9.), top),
+                            size: gpui_kit::size(px(2.), bottom - top),
                         };
                         window.paint_quad(gpui_kit::fill(bar, *color));
                     }

@@ -1123,6 +1123,7 @@ impl Pad {
             self.map_answer_place(from, to, inserted.len());
         }
         self.map_page_threads(from, to, inserted.len(), cx);
+        self.refresh_quote_marks(cx);
         if let Some(writer) = &self.writer {
             writer.update(body.clone(), batch.src, batch.t0);
         }
@@ -1156,6 +1157,7 @@ impl Pad {
                         ages.replace(range, inserted, change);
                     }
                     pad.ages = AgesState::Ready(ages);
+                    pad.refresh_quote_marks(cx);
                     cx.notify();
                 }
             });
