@@ -114,10 +114,11 @@ serves later for changes made outside pile while a page is open, and for proposa
 | ⌘. | Stops the answer and keeps what arrived |
 | Esc in the card | Back to the page (in Vim: from Normal mode, nothing pending). The card closes; the thread stays, and an answer still coming in keeps coming in |
 | A click in the page | The card closes |
-| The caret onto a thread's text, or its spot's line | Its card opens, the caret stays in the page; moving off closes it. After Esc it stays closed until the caret leaves that thread |
+| The caret onto a thread's text, or its spot's line | Nothing opens by itself (tried 2026-10-14: a card appearing as you move reads as noise); ⌘L there opens it |
 | ⌃⌘3, or the Threads tab | The page's threads, newest first: what each is about and when; ones whose text is gone say "text removed". Enter or a click opens its card |
 
-- **In the page:** a thread's text has a faint accent tint; a thread on a spot has a dot left of its line.
+- **In the page:** a thread's text has a thin accent underline (a fill read as a selection), and the line each
+  thread starts on has a dot left of it.
 - **In a thread note:** a bar left of each line says who wrote it, from the edit log: the agent's in the accent colour,
   yours grey, pile's own (the quote, reply headings) faint. The title bar of a note opened as a page says "Thread on
   Wednesday, 14 October".
@@ -136,7 +137,7 @@ serves later for changes made outside pile while a page is open, and for proposa
 |---|---|---|
 | **T1 Edit from elsewhere** | gpui-base patch: insert text at a place without moving the caret, selections, composition or scroll; out of the undo history, which is shifted past it (Vim's open undo group too) | Headless tests: type while 500 chunks stream in before, at and after the caret, and the caret and selection stay on the same text; ⌘Z and `u` undo only your edits, in order, and redo them; a composition survives a chunk |
 | **T2 The thread note** | Built. An embedded `Pad` in the card holds the note (everything the page does, without the window around it); the note made in `threads/`; ⌘L, the card, ⌘↩ sends the note with the agent's parts marked from the log, the answer streamed in as `agent`, its heading as `meta`; ⌘., Esc; setup under the note. The Ask panel, ⌘J, ⌥⌘L and ⌘⇧C removed (the session no longer keeps history between questions) | Flow tests against the fake model: answer in the file and log as `agent`, page untouched; the next question sends the note with your edit to the answer marked as yours, from the note opened as a page; typing during the stream, ⌘., ⌘Z; setup; feedback; Vim Esc; a long answer keeps the caret in view |
-| **T3 Anchors and the tab** | Built. The thread's place in `.pile/`, mapped through edits, found again by quote; tint (gpui-base range decorations) and spot dots; the card opens as the caret comes onto a thread, closes as it leaves; ⌘L into the thread under the caret; the Threads tab (⌃⌘3); author bars; the card fits its note; Vim `Space a` on a Visual selection | Unit tests per row of the anchor table and for finding a quote again; a flow test: caret in and out, typing inside and before, a spot, a change made in another app while the page was away, deleted text, the tab and Enter |
+| **T3 Anchors and the tab** | Built. The thread's place in `.pile/`, mapped through edits, found again by quote; an underline (gpui-base text decorations) and a dot per thread; ⌘L into the thread under the caret; the Threads tab (⌃⌘3); author bars; the card fits its note; Vim `Space a` on a Visual selection | Unit tests per row of the anchor table and for finding a quote again; a flow test: the caret onto a thread opens nothing, ⌘L there does, typing inside and before, a spot, a change made in another app while the page was away, deleted text, the tab and Enter |
 
 No testing in Sahil's running pile without asking; each tranche is proven through the real window, headless.
 

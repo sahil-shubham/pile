@@ -555,29 +555,30 @@ fn a_thread_sits_on_its_text_and_opens_as_the_caret_comes_to_it(cx: &mut TestApp
     assert!(app.card().is_none());
     assert_eq!(app.places(), [Some(apples.clone())]);
 
-    // The caret onto its text: the card opens, and the caret stays in the page.
-    app.select(0..0);
-    assert!(app.card().is_none());
+    // The caret onto its text opens nothing by itself; ⌘L there opens it, with the caret in it.
     app.select(apples.start + 2..apples.start + 2);
-    assert!(app.card().is_some(), "on its text, the card shows");
-    assert!(app.focused(&page));
+    assert!(app.card().is_none(), "only asking opens a thread");
     // Typing inside its text: the thread grows with it.
     app.type_text("p");
     app.wait(150);
     assert_eq!(app.places(), [Some(apples.start..apples.end + 1)]);
-    // Esc closes it; it stays closed while the caret is on that text; ⌘L opens it, focused.
     app.keys("cmd-l");
     let note = app.note();
     assert!(app.focused(&note));
-    app.keys("escape right");
+    assert!(
+        app.body(&note).ends_with("which apples?"),
+        "the same thread"
+    );
+    app.keys("escape");
     assert!(app.card().is_none());
-    // Off its text: closed. Edits before it move it.
+    assert!(app.focused(&page));
+    // Edits before it move it.
     app.select(0..0);
     app.type_text("Note. ");
     app.wait(150);
     assert_eq!(app.places(), [Some(apples.start + 6..apples.end + 7)]);
 
-    // A thread on a spot: a dot on its line; the caret anywhere on that line opens it.
+    // A thread on a spot: ⌘L anywhere on its line opens it.
     app.keys("cmd-down");
     app.type_text("\nPlan the week");
     app.keys("cmd-l");
@@ -585,12 +586,14 @@ fn a_thread_sits_on_its_text_and_opens_as_the_caret_comes_to_it(cx: &mut TestApp
     app.keys("escape");
     let end = app.body(&page).len();
     assert_eq!(app.places()[0], Some(end..end), "the newest first");
-    app.select(0..0);
-    assert!(app.card().is_none());
     app.select(end - 4..end - 4);
-    let spot = app.card().expect("on the spot's line, its card shows");
+    assert!(app.card().is_none());
+    app.keys("cmd-l");
+    let spot = app.note();
     let spot_note = app.path(&spot);
-    assert_ne!(spot.entity_id(), note.entity_id());
+    assert!(app.body(&spot).ends_with("what first?"));
+    assert_ne!(spot_note, app.path(&note));
+    app.keys("escape");
 
     // Saved with the page and found again when it's shown again, after a change made elsewhere.
     app.select(0..0);

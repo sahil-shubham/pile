@@ -12,9 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use gpui_kit::base::input::{
-    Editor, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, RopeExt,
-};
+use gpui_kit::base::input::{Editor, RopeExt, TextDecoration, TextDecorationCollection};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, Entity, EventEmitter, MouseButton, SharedString, Subscription,
@@ -73,8 +71,8 @@ pub(super) struct PageThreads {
     list: Vec<PageThread>,
     /// Places moved since they were last saved.
     dirty: bool,
-    /// The tint on their text.
-    marks: Option<RangeDecorationCollection>,
+    /// The underline on their text.
+    marks: Option<TextDecorationCollection>,
 }
 
 /// The card under a line of the page, with a thread note in it.
@@ -83,8 +81,6 @@ pub(super) struct ThreadCard {
     /// The thread it shows.
     id: String,
     open: bool,
-    /// Closed with Esc while the caret is on its text: it stays closed until the caret leaves.
-    dismissed: bool,
     _events: Subscription,
 }
 
@@ -295,18 +291,27 @@ impl Pad {
         }
     }
 
-    /// The tint on each thread's text.
+    /// A thin underline on each thread's text: marked, not highlighted, so it never reads as a
+    /// selection.
     fn refresh_thread_marks(&mut self, cx: &mut Context<Self>) {
-        let tint = Style::get(cx).palette.accent.opacity(0.12);
-        let marks: Vec<RangeDecoration> = self
+        let underline = gpui_kit::UnderlineStyle {
+            thickness: px(1.),
+            color: Some(Style::get(cx).palette.accent.opacity(0.7)),
+            wavy: false,
+        };
+        let marks: Vec<TextDecoration> = self
             .page_threads
             .list
             .iter()
             .filter_map(|t| t.place.clone().filter(|p| !p.is_empty()))
             .map(|place| {
-                RangeDecoration::new(place)
-                    .with_style(RangeDecorationStyle::Fill)
-                    .with_color(tint)
+                TextDecoration::new(
+                    place,
+                    gpui_kit::HighlightStyle {
+                        underline: Some(underline),
+                        ..Default::default()
+                    },
+                )
             })
             .collect();
         match &self.page_threads.marks {
@@ -314,7 +319,7 @@ impl Pad {
             None => {
                 let collection = self
                     .editor
-                    .update(cx, |e, cx| e.create_range_decorations_collection(marks, cx));
+                    .update(cx, |e, cx| e.create_decorations_collection(marks, cx));
                 self.page_threads.marks = Some(collection);
             }
         }
@@ -351,36 +356,6 @@ impl Pad {
             .map(|(_, id)| id.clone())
     }
 
-    /// The caret onto a thread's text opens its card, the caret staying in the page; off it, the
-    /// card closes. A card closed with Esc stays closed until the caret leaves its thread.
-    pub(super) fn follow_caret_into_threads(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.embedded || !self.editor_focused(window, cx) {
-            return;
-        }
-        let at = self.thread_at(cx);
-        if let Some(card) = self.thread_card.as_mut() {
-            if at.as_deref() == Some(card.id.as_str()) {
-                if !card.open && !card.dismissed {
-                    card.open = true;
-                    cx.notify();
-                }
-                return;
-            }
-            card.dismissed = false;
-            if card.open {
-                card.open = false;
-                cx.notify();
-            }
-        }
-        if let Some(id) = at {
-            self.open_card(&id, false, window, cx);
-        }
-    }
-
     /// ⌘L: into the thread the caret is on, or a new thread about the selection (or the caret's
     /// spot) in a card under that line.
     pub(super) fn start_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -388,7 +363,7 @@ impl Pad {
             return;
         }
         if let Some(id) = self.thread_at(cx) {
-            return self.open_card(&id, true, window, cx);
+            return self.open_card(&id, window, cx);
         }
         let Some(page) = self.page_rel() else {
             return;
@@ -432,17 +407,11 @@ impl Pad {
         );
         self.refresh_thread_marks(cx);
         self.update_sidebar(cx);
-        self.open_card(&id, true, window, cx);
+        self.open_card(&id, window, cx);
     }
 
-    /// Shows thread `id`'s card, with the caret in it when `focus`.
-    pub(super) fn open_card(
-        &mut self,
-        id: &str,
-        focus: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Shows thread `id`'s card with the caret in it.
+    pub(super) fn open_card(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.thread_card.as_ref().is_none_or(|card| card.id != id) {
             let Some(t) = self.page_threads.list.iter().find(|t| t.id == id) else {
                 return;
@@ -478,21 +447,13 @@ impl Pad {
                 pad,
                 id: id.to_owned(),
                 open: true,
-                dismissed: false,
                 _events: events,
             });
-            // Creating the card's page focused it; the caret stays where it belongs.
-            if !focus {
-                self.editor.update(cx, |e, cx| e.focus(window, cx));
-            }
         }
         if let Some(card) = self.thread_card.as_mut() {
             card.open = true;
-            card.dismissed = false;
-            if focus {
-                let pad = card.pad.clone();
-                pad.update(cx, |pad, cx| pad.focus_editor(window, cx));
-            }
+            let pad = card.pad.clone();
+            pad.update(cx, |pad, cx| pad.focus_editor(window, cx));
         }
         cx.notify();
     }
@@ -529,12 +490,11 @@ impl Pad {
         }
     }
 
-    /// Esc in the card, or a click in the page: it closes and the caret is in the page. It stays
-    /// closed while the caret is on its thread; ⌘L there opens it again.
+    /// Esc in the card, or a click in the page: it closes and the caret is in the page. ⌘L on
+    /// the thread opens it again.
     pub(super) fn close_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(card) = self.thread_card.as_mut() {
             card.open = false;
-            card.dismissed = true;
             card.pad.update(cx, |pad, cx| pad.flush_and_save(cx));
         }
         self.focus_editor(window, cx);
@@ -944,13 +904,13 @@ impl Pad {
         )
     }
 
-    /// A dot left of each line a thread on a spot hangs from.
+    /// A dot left of the line each thread starts on: its text's first line, or its spot's.
     pub(super) fn paint_thread_dots(&self, style: &Style) -> Option<AnyElement> {
         let spots: Vec<usize> = self
             .page_threads
             .list
             .iter()
-            .filter_map(|t| t.place.as_ref().filter(|p| p.is_empty()).map(|p| p.start))
+            .filter_map(|t| t.place.as_ref().map(|p| p.start))
             .collect();
         if spots.is_empty() {
             return None;

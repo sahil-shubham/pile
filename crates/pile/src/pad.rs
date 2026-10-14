@@ -328,7 +328,6 @@ impl Pad {
                 }
                 this.update_preview(false, window, cx);
                 this.update_link_menu(false, window, cx);
-                this.follow_caret_into_threads(window, cx);
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
@@ -906,7 +905,7 @@ impl Pad {
                                 e.focus(window, cx);
                             });
                         }
-                        SidebarEvent::Thread(id) => this.open_card(id, true, window, cx),
+                        SidebarEvent::Thread(id) => this.open_card(id, window, cx),
                         SidebarEvent::Dismiss => this.back_to_page(window, cx),
                     },
                 );
