@@ -90,8 +90,8 @@ What's left, in the order it should go. Daily use comes first: whatever annoys y
 that list reorders this one.
 
 **Next**
-1. **Stems** (`PLAN-stems.md`): typing and following links built (S2, most of S1). Left: ⌘⇧-click, link styling,
-   the picker for a link that leads nowhere, the note's connections (S4). Stemming a selection is on hold.
+1. **Stems** (`PLAN-stems.md`): typing and following links built (S2, most of S1). Left: ⌘⇧-click, missing links
+   dimmer, the picker for a link that leads nowhere, the note's connections (S4). Stemming a selection is on hold.
 2. **Threads** (`PLAN-threads.md`): conversations anchored on a span or the caret's spot, floating cards instead of
    the Ask panel, threads as notes, results as diffs you choose from. The Ask feedback (copy, close, old threads,
    ⌘L) is answered by this.

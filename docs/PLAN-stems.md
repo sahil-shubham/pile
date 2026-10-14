@@ -2,7 +2,8 @@
 
 Status: **S2 built, S1 mostly built (2026-10-14).** Typing `[[`, the list, making a note and following links work
 (`crates/pile/src/links.rs`, `crates/pile/src/pad/link_menu.rs`, flow tests in `crates/pile/tests/links.rs`). Still
-to come in S1: ⌘⇧-click, link styling, the picker for a link that leads nowhere. Stemming a selection (S3) is on hold.
+to come in S1: ⌘⇧-click, a dimmer look for links to missing notes, the picker for a link that leads nowhere.
+Stemming a selection (S3) is on hold.
 Comes before the thread model (`PLAN-threads.md`), which builds on it.
 
 Decided with Sahil (2026-10-14):
@@ -85,8 +86,8 @@ rename-everywhere) broke the trust that your files are yours. pile never rewrite
 - **When the path no longer leads anywhere** (the note was moved or renamed in Finder): found by its file name
   anywhere in the folder (as images are). If that fails, a notice says "No note at …" (built); offering the picker
   prefilled with its name is still to come.
-- **Looks** (not built yet): the link text in the link colour; a link to a note that doesn't exist, dimmer; the path
-  stays faint as today.
+- **Looks:** Markdown link text in the accent colour, the path faint (built, as for every link). Still to come: a
+  link to a note that doesn't exist, dimmer.
 
 ## Stemming a selection
 
@@ -119,7 +120,7 @@ rename-everywhere) broke the trust that your files are yours. pile never rewrite
 
 | Tranche | What | Acceptance |
 |---|---|---|
-| **S1 Follow** | Find links (Markdown + wiki + Obsidian dates) at the caret; resolve (relative → by name → Obsidian day → not found); `gd`, ⌘-click, ⌘⇧-click; link styling | Built except ⌘⇧-click, styling and the picker fallback. Tests: resolution; following each kind; a missing note's notice; back returns |
+| **S1 Follow** | Find links (Markdown + wiki + Obsidian dates) at the caret; resolve (relative → by name → Obsidian day → not found); `gd`, ⌘-click, ⌘⇧-click; missing links dimmer | Built except ⌘⇧-click, the dimmer missing links and the picker fallback. Tests: resolution; following each kind; a missing note's notice; back returns |
 | **S2 Type** | `[[` list; name rules; New note makes the file; Markdown link written; caret moves, Esc, Vim | Built. Tests: each row of the names table; the note made once, never over a file; caret rules; undo |
 | **S3 Stem** | `Space n` / ⌥⌘N with and without a selection; move, dedent, append to an existing note | Tests: the page changes only in the moved range; the note gets the lines; the crash order; undo brings lines back |
 | **S4 Shape** | Title bar parent, `gp`; `Space l` connections in the picker; picker labels | Tests: parent from names; links in found by search; labels |
