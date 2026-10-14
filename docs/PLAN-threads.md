@@ -65,19 +65,17 @@ the thread again.
 edit log (each change's source: your typing, or `agent`), never from markers in the text.
 
 ```markdown
-About [Wednesday, 14 October](../days/2026-10-14.md)
-
 > the text selected when the thread started
 
 what should go first this week?
 
-**pile** · 15:02
-
 Start with the Bio-Hackathon writeup, because …
 ```
 
-- **Decoration, for reading only:** the "About" link, the quote and the `**pile** · 15:02` lines. pile writes them so
-  the note reads well in pile or Obsidian and never reads them back; delete them and nothing breaks.
+- **No markers in the text.** In pile a bar left of each line shows who wrote it (from the log). The quote is the
+  only decoration pile writes, and it's never read back; delete it and nothing breaks. (A `**pile** · 15:02` line
+  before each reply was tried and dropped, 2026-10-14: the bars already say it. In another app the turns read as
+  plain paragraphs.)
 - **What the agent gets:** the note's current text, with the parts it wrote marked from the log. The marks exist only
   in the request.
 - **`.pile/` keeps only what isn't the note:** where the thread sits in the page, tool calls, raw model traffic.
@@ -110,7 +108,7 @@ serves later for changes made outside pile while a page is open, and for proposa
 | ⌘L with no selection | A new thread on the caret's spot |
 | ⌘L with the caret on a thread's text, its spot's line, or a selection exactly its text | Opens that thread's card, caret at its end (the feedback: ⌘L should go to the thread, not start another) |
 | Typing in the card | Ordinary writing in the thread note: same styling, Vim, `[[`, undo |
-| ⌘↩ in a thread note, in the card or opened as a page | Sends the note. A `**pile** · 15:02` line and the answer stream in after what you wrote, with a blank line after it where the caret goes; you can keep typing. While the caret is in view, the view follows it |
+| ⌘↩ in a thread note, in the card or opened as a page | Sends the note. The answer streams in after a blank line, with a blank line after it where the caret goes; you can keep typing. While the caret is in view, the view follows it |
 | ⌘. | Stops the answer and keeps what arrived |
 | Esc in the card | Back to the page (in Vim: from Normal mode, nothing pending). The card closes; the thread stays, and an answer still coming in keeps coming in |
 | A click in the page | The card closes |
@@ -120,7 +118,7 @@ serves later for changes made outside pile while a page is open, and for proposa
 - **In the page:** a thread's text has a thin accent underline (a fill read as a selection), and the line each
   thread starts on has a dot left of it.
 - **In a thread note:** a bar left of each line says who wrote it, from the edit log: the agent's in the accent colour,
-  yours grey, pile's own (the quote, reply headings) faint. The title bar of a note opened as a page says "Thread on
+  yours grey, pile's own (the quote) faint. The title bar of a note opened as a page says "Thread on
   Wednesday, 14 October".
 - **A new note** opens with the selection quoted, nothing else; what it's about lives in `.pile/`.
 

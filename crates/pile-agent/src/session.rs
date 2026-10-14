@@ -400,7 +400,7 @@ fn user_message(q: &Question) -> String {
     message.push_str(&format!(
         "The thread, {note}, as it is now. Your earlier replies are between {AGENT_OPEN} and \
          {AGENT_CLOSE} (the person may have edited them); everything else is theirs. Reply to what \
-         they wrote last; pile adds a heading line before your reply.\n<note>\n{text}\n</note>",
+         they wrote last.\n<note>\n{text}\n</note>",
         note = q.note,
         text = mark(&q.note_text, &q.agent),
     ));

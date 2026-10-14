@@ -49,11 +49,6 @@ pub fn opening(quote: &str) -> String {
     text
 }
 
-/// The line before each reply: who, and when. For reading only.
-pub fn reply_heading(now: &Zoned) -> String {
-    format!("**pile** · {}", now.strftime("%H:%M"))
-}
-
 /// What pile keeps about a thread beside its note.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Meta {
@@ -238,7 +233,6 @@ mod tests {
 
         assert_eq!(opening("one\n\ntwo\n"), "> one\n>\n> two\n\n");
         assert_eq!(opening(""), "");
-        assert_eq!(reply_heading(&now), "**pile** · 15:02");
     }
 
     #[test]

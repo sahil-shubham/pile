@@ -98,8 +98,8 @@ fn a_question_reads_the_page_and_answers_and_the_next_sends_the_note_again() {
         "The thread is about days/2026-10-09.md. That page, as it is on screen:\n<page>\non screen, \
          not saved yet\n\n</page>\n\nThe thread, threads/2026-10-09 0900.md, as it is now. Your \
          earlier replies are between <pile-agent> and </pile-agent> (the person may have edited \
-         them); everything else is theirs. Reply to what they wrote last; pile adds a heading line \
-         before your reply.\n<note>\n> a line\n> another\n\nwhat does it say?\n</note>"
+         them); everything else is theirs. Reply to what they wrote last.\n<note>\n> a line\n> \
+         another\n\nwhat does it say?\n</note>"
     );
     // The tool read the page as it is on screen, not the disk.
     let second = requests[1]["messages"].as_array().unwrap();
@@ -133,7 +133,7 @@ fn a_question_reads_the_page_and_answers_and_the_next_sends_the_note_again() {
 
     // The next question is the note as it is then, the agent's reply (edited) marked; nothing of
     // the first request is carried over.
-    let note = "what does it say?\n\n**pile** · 09:00\n\nIt says \"on screen\", mostly.\n\nand?";
+    let note = "what does it say?\n\nIt says \"on screen\", mostly.\n\nand?";
     let reply = note.find("It says").unwrap()..note.find(", mostly").unwrap();
     s.session.ask(question(note, vec![reply]));
     s.session.settle();
@@ -142,8 +142,8 @@ fn a_question_reads_the_page_and_answers_and_the_next_sends_the_note_again() {
     let content = third[1]["content"].as_str().unwrap();
     assert!(
         content.ends_with(
-            "<note>\nwhat does it say?\n\n**pile** · 09:00\n\n<pile-agent>It says \"on screen\"\
-             </pile-agent>, mostly.\n\nand?\n</note>"
+            "<note>\nwhat does it say?\n\n<pile-agent>It says \"on screen\"</pile-agent>, \
+             mostly.\n\nand?\n</note>"
         ),
         "{content}"
     );

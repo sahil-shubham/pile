@@ -560,16 +560,15 @@ impl Pad {
             page: about,
         };
 
-        // The reply's place: a heading, the answer after it, and a blank line at the end where
-        // the caret goes for what you write next.
+        // The reply's place: after a blank line, with another blank line after it where the caret
+        // goes for what you write next. Who wrote what is shown from the log, not by a heading.
         let separator = match () {
             _ if body.ends_with("\n\n") => "",
             _ if body.ends_with('\n') => "\n",
             _ => "\n\n",
         };
-        let heading = format!("{separator}{}\n\n", thread::reply_heading(&now()));
         let end = body.len();
-        let answer_at = end + self.insert_elsewhere(end, &heading, Src::Meta, window, cx);
+        let answer_at = end + self.insert_elsewhere(end, separator, Src::Meta, window, cx);
         let after = self.insert_elsewhere(answer_at, "\n\n", Src::Meta, window, cx);
         let caret = answer_at + after;
         self.editor

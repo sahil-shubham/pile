@@ -176,20 +176,6 @@ impl Disk {
     }
 }
 
-/// The reply heading's time is whenever the test runs.
-fn without_time(text: &str) -> String {
-    let mut out = String::new();
-    for line in text.split_inclusive('\n') {
-        match line.strip_prefix("**pile** · ") {
-            Some(rest) if rest.len() >= 5 => {
-                out.push_str(&format!("**pile** · HH:MM{}", &rest[5..]))
-            }
-            _ => out.push_str(line),
-        }
-    }
-    out
-}
-
 #[gpui_kit::test]
 fn a_thread_about_a_passage_answers_into_its_note(cx: &mut TestAppContext) {
     let model = FakeModel::start(vec![
@@ -217,10 +203,8 @@ fn a_thread_about_a_passage_answers_into_its_note(cx: &mut TestAppContext) {
     app.type_text("what did I buy?\nonly fruit");
     app.keys("cmd-enter");
     app.settle_answer(&note);
-    let answered = format!(
-        "{opening}what did I buy?\nonly fruit\n\n**pile** · HH:MM\n\nYou bought **apples**.\n\n"
-    );
-    assert_eq!(without_time(&app.body(&note)), answered);
+    let answered = format!("{opening}what did I buy?\nonly fruit\n\nYou bought **apples**.\n\n");
+    assert_eq!(app.body(&note), answered);
     assert_eq!(app.status(&note), Some(ThreadStatus::Idle));
     // The caret is at the end, where the next message goes.
     let caret = app.cx.update(|cx| note.read(cx).caret(cx));
@@ -251,7 +235,8 @@ fn a_thread_about_a_passage_answers_into_its_note(cx: &mut TestAppContext) {
     // On disk, and the log says who wrote what.
     app.wait(1_000);
     assert_eq!(
-        without_time(&std::fs::read_to_string(&path).unwrap())
+        std::fs::read_to_string(&path)
+            .unwrap()
             .split_once("---\n\n")
             .unwrap()
             .1,
@@ -344,16 +329,16 @@ fn the_next_question_sends_the_note_as_it_is_and_works_from_the_note_as_a_page(
     let sent = messages[1]["content"].as_str().unwrap();
     let note_sent = sent.split_once("<note>\n").unwrap().1;
     assert_eq!(
-        without_time(note_sent),
+        note_sent,
         format!(
-            "{}what's ripe?\n\n**pile** · HH:MM\n\n<pile-agent>Pears are </pile-agent>sweet\
+            "{}what's ripe?\n\n<pile-agent>Pears are </pile-agent>sweet\
              <pile-agent>.</pile-agent>\n\nand plums?\n</note>",
             note_sent.split_once("what's").unwrap().0
         )
     );
     assert!(
-        without_time(&app.body(&page))
-            .ends_with("and plums?\n\n**pile** · HH:MM\n\nThen buy them.\n\n")
+        app.body(&page)
+            .ends_with("and plums?\n\nThen buy them.\n\n")
     );
 }
 
@@ -375,9 +360,9 @@ fn writing_while_the_answer_streams_and_stopping_it(cx: &mut TestAppContext) {
         app.wait(16);
     }
     app.type_text("and then");
-    let body = without_time(&app.body(&note));
+    let body = app.body(&note);
     assert!(
-        body.ends_with("tell me everything\n\n**pile** · HH:MM\n\nHalf an\n\nand then"),
+        body.ends_with("tell me everything\n\nHalf an\n\nand then"),
         "{body:?}"
     );
     assert!(matches!(
@@ -394,7 +379,10 @@ fn writing_while_the_answer_streams_and_stopping_it(cx: &mut TestAppContext) {
 
     // ⌘Z takes back what you wrote, not the answer.
     app.keys("cmd-z");
-    assert!(without_time(&app.body(&note)).ends_with("**pile** · HH:MM\n\nHalf an\n\n"));
+    assert!(
+        app.body(&note)
+            .ends_with("tell me everything\n\nHalf an\n\n")
+    );
 }
 
 #[gpui_kit::test]
