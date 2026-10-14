@@ -639,3 +639,62 @@ fn a_thread_sits_on_its_text_and_opens_as_the_caret_comes_to_it(cx: &mut TestApp
     assert!(app.focused(&card));
     assert_eq!(app.path(&card), spot_note);
 }
+
+#[gpui_kit::test]
+fn command_backspace_in_the_card_deletes_the_thread(cx: &mut TestAppContext) {
+    let disk = Disk::empty();
+    let trash = tempfile::tempdir().unwrap();
+    cx.update(|cx| cx.set_global(pile::thread::TrashDir(trash.path().to_path_buf())));
+    let mut app = launch(cx, &disk.pile);
+    let page = app.pad.clone();
+    app.type_text("keep this, ask about that");
+    let body = app.body(&page);
+    let that = body.find("that").unwrap();
+    app.select(that..that + 4);
+    app.keys("cmd-l");
+    app.type_text("why?");
+    let note = app.note();
+    let path = app.path(&note);
+    app.keys("escape");
+    // Another thread, which stays.
+    app.select(0..4);
+    app.keys("cmd-l");
+    app.type_text("and this?");
+    app.keys("escape");
+    assert_eq!(app.places().len(), 2);
+
+    // Back into the first, ⌘⌫: its note goes to the Trash, its place and record go.
+    app.select(that + 1..that + 1);
+    app.keys("cmd-l");
+    app.keys("cmd-backspace");
+    assert!(app.card().is_none());
+    assert!(app.focused(&page));
+    assert!(!path.exists());
+    let trashed = trash.path().join(path.file_name().unwrap());
+    assert!(std::fs::read_to_string(&trashed).unwrap().ends_with("why?"));
+    assert_eq!(app.places(), [Some(0..4)]);
+    assert_eq!(
+        app.body(&page),
+        "keep this, ask about that",
+        "the page is untouched"
+    );
+    let metas = std::fs::read_dir(disk.pile.private().join("threads"))
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|x| x == "json")
+        })
+        .count();
+    assert_eq!(metas, 1);
+    // And it stays gone when the page is shown again.
+    app.cx
+        .update_window(app.window, |_, window, cx| {
+            page.update(cx, |pad, cx| pad.go_today(window, cx))
+        })
+        .unwrap();
+    app.wait(50);
+    assert_eq!(app.places(), [Some(0..4)]);
+}

@@ -111,6 +111,7 @@ serves later for changes made outside pile while a page is open, and for proposa
 | ⌘↩ in a thread note, in the card or opened as a page | Sends the note. The answer streams in after a blank line, with a blank line after it where the caret goes; you can keep typing. While the caret is in view, the view follows it |
 | ⌘. | Stops the answer and keeps what arrived |
 | Esc in the card | Back to the page (in Vim: from Normal mode, nothing pending). The card closes; the thread stays, and an answer still coming in keeps coming in |
+| ⌘⌫ in the card | Deletes the thread: its note goes to the Trash (it can be put back from there), its place and record in `.pile/` go, the underline and dot go, and the caret is back in the page. The page's text is untouched. (In the card this replaces the editor's ⌘⌫, delete to the line's start) |
 | A click in the page | The card closes |
 | The caret onto a thread's text, or its spot's line | Nothing opens by itself (tried 2026-10-14: a card appearing as you move reads as noise); ⌘L there opens it |
 | ⌃⌘3, or the Threads tab | The page's threads, newest first: what each is about and when; ones whose text is gone say "text removed". Enter or a click opens its card |

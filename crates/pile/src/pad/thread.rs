@@ -90,6 +90,8 @@ pub(super) struct ThreadCard {
 pub enum PadEvent {
     /// Esc: back to the page.
     CloseCard,
+    /// ⌘⌫: this thread goes.
+    DeleteThread,
     /// An answer finished (or stopped, or failed).
     AnswerEnded,
 }
@@ -433,6 +435,7 @@ impl Pad {
             let events =
                 cx.subscribe_in(&pad, window, |this, pad, event, window, cx| match event {
                     PadEvent::CloseCard => this.close_card(window, cx),
+                    PadEvent::DeleteThread => this.delete_thread(window, cx),
                     PadEvent::AnswerEnded => {
                         // A card let go while its answer came in is closed once the answer is in.
                         if this
@@ -718,7 +721,8 @@ impl Pad {
         }
     }
 
-    /// Esc in a card's page: closes the card, unless Vim (or the `[[` list) has a use for it.
+    /// In a card's page, Esc closes the card (unless Vim or the `[[` list has a use for it) and
+    /// ⌘⌫ deletes the thread.
     pub(super) fn card_key(
         &mut self,
         event: &gpui_kit::KeystrokeEvent,
@@ -726,11 +730,15 @@ impl Pad {
         cx: &mut Context<Self>,
     ) -> bool {
         let stroke = &event.keystroke;
-        if !self.embedded
-            || stroke.key != "escape"
-            || stroke.modifiers.modified()
-            || !self.editor_focused(window, cx)
-        {
+        if !self.embedded || !self.editor_focused(window, cx) {
+            return false;
+        }
+        let mods = stroke.modifiers;
+        if stroke.key == "backspace" && mods.platform && !mods.shift && !mods.alt && !mods.control {
+            cx.emit(PadEvent::DeleteThread);
+            return true;
+        }
+        if stroke.key != "escape" || mods.modified() {
             return false;
         }
         if let Some(vim) = &self.vim
@@ -740,6 +748,35 @@ impl Pad {
         }
         cx.emit(PadEvent::CloseCard);
         true
+    }
+
+    /// ⌘⌫ in the card: the thread goes. Its note is moved to the Trash (so it can be put back),
+    /// its place and record in `.pile/` are dropped, and the caret is back in the page.
+    pub(super) fn delete_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(card) = self.thread_card.take() else {
+            return;
+        };
+        let note = card.pad.read(cx).path();
+        // Everything to the disk and the writer closed before the file moves.
+        card.pad.update(cx, |pad, cx| pad.close(cx));
+        let trashed = match (note, thread::trash_dir(cx)) {
+            (Some(note), Some(bin)) => thread::trash(&note, &bin).map(|_| ()),
+            _ => Err(std::io::Error::other("no Trash folder")),
+        };
+        if let Err(error) = trashed {
+            self.notice =
+                Some(format!("Couldn't move the thread's note to the Trash: {error}").into());
+            self.focus_editor(window, cx);
+            cx.notify();
+            return;
+        }
+        let _ = thread::remove_meta(&self.pile.private(), &card.id);
+        self.page_threads.list.retain(|t| t.id != card.id);
+        self.refresh_thread_marks(cx);
+        self.update_sidebar(cx);
+        self.notice = Some("Thread deleted; its note is in the Trash".into());
+        self.focus_editor(window, cx);
+        cx.notify();
     }
 
     /// What a thread note shows under it: the setup, or how the answer stands, or the keys.
@@ -756,7 +793,9 @@ impl Pad {
             ThreadStatus::Answering { tool: None } => ("Answering… · ⌘. to stop".into(), p.muted),
             ThreadStatus::Stopped => ("Stopped · ⌘↩ to send".into(), p.muted),
             ThreadStatus::Failed(error) => (error.clone().into(), p.danger),
-            ThreadStatus::Idle if self.embedded => ("⌘↩ to send · Esc to go back".into(), p.faint),
+            ThreadStatus::Idle if self.embedded => {
+                ("⌘↩ to send · Esc to go back · ⌘⌫ to delete".into(), p.faint)
+            }
             ThreadStatus::Idle => ("⌘↩ to send".into(), p.faint),
         };
         Some(

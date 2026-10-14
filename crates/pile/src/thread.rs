@@ -121,6 +121,44 @@ pub fn about(private: &Path, page: &str) -> Vec<(String, Meta)> {
     threads
 }
 
+/// Forgets a thread: its place and what it's about. Its note is the caller's to keep or trash.
+pub fn remove_meta(private: &Path, id: &str) -> io::Result<()> {
+    match std::fs::remove_file(meta_path(private, id)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Where deleted thread notes go: Finder's Trash (`~/.Trash`) unless set otherwise (tests).
+pub struct TrashDir(pub PathBuf);
+impl gpui_kit::Global for TrashDir {}
+
+pub fn trash_dir(cx: &gpui_kit::App) -> Option<PathBuf> {
+    match cx.try_global::<TrashDir>() {
+        Some(dir) => Some(dir.0.clone()),
+        None => std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".Trash")),
+    }
+}
+
+/// Moves `path` into the Trash folder `bin`, under a free name, so it can be put back. Returns
+/// where it went; nothing moves if it can't be done in one rename.
+pub fn trash(path: &Path, bin: &Path) -> io::Result<PathBuf> {
+    std::fs::create_dir_all(bin)?;
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| io::Error::other("no file name"))?;
+    let to = (1..)
+        .map(|n| match n {
+            1 => bin.join(format!("{name}.md")),
+            n => bin.join(format!("{name} {n}.md")),
+        })
+        .find(|p| std::fs::symlink_metadata(p).is_err())
+        .expect("some name is free");
+    std::fs::rename(path, &to)?;
+    Ok(to)
+}
+
 /// The text at `range` of `body` and up to `CONTEXT` bytes either side.
 pub fn quote_at(body: &str, range: &Range<usize>) -> Quote {
     let mut start = range.start.saturating_sub(CONTEXT);
