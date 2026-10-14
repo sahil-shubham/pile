@@ -1,7 +1,8 @@
 # pile v0: Ask, the third flow (read-only agent)
 
-Status: **Plan (2026-10-08); first slice built 2026-10-09** (`PLAN-v0-core-flows.md` §10, M3). What's built and
-what isn't yet is in §8. Child of `PLAN-roadmap.md` rev 4. This is the
+Status: **The panel is replaced by threads (2026-10-14, `PLAN-threads.md`).** The engine, tools, privacy rules,
+feedback file and setup described here still hold; the panel, its keys (⌘J, ⌥⌘L, ⌘⇧C) and its follow-up history
+don't. First slice built 2026-10-09 (`PLAN-v0-core-flows.md` §10, M3). Child of `PLAN-roadmap.md` rev 4. This is the
 smallest agent that makes pile agent-first. It reuses decisions from the parked plans
 (`archive/PLAN-agent-and-threads.md` §4, `archive/PLAN-providers-and-privacy.md`) and cuts them to what this flow
 needs.

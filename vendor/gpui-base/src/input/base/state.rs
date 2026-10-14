@@ -1264,11 +1264,11 @@ impl<M: InputModeKind> InputBaseState<M> {
     }
 
     /// pile patch: inserts `text` at byte `offset` as text from elsewhere (an agent's answer
-    /// streaming into a note). The carets, selections, an input-method composition and the
-    /// scroll stay on the text they were on (a caret exactly at `offset` stays before the new
-    /// text; a selection never grows at its edges), and it is no undo step: the history is moved
-    /// past it, so undo and redo replay only the edits made here, and leave it in place. Emits
-    /// `InputEvent::Change` like any edit.
+    /// streaming into a note). The carets, selections and an input-method composition stay on the
+    /// text they were on (a caret exactly at `offset` stays before the new text; a selection never
+    /// grows at its edges); the view follows the caret only if it was in view. It is no undo step:
+    /// the history is moved past it, so undo and redo replay only the edits made here, and leave
+    /// it in place. Emits `InputEvent::Change` like any edit.
     pub fn insert_from_elsewhere(
         &mut self,
         offset: usize,
@@ -1282,10 +1282,24 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
         let offset = self.text.clip_offset(offset.min(self.text.len()), Bias::Left);
         let len = text.len();
+        // A caret you could see stays in view as the text pushes it on (an answer growing above
+        // where you write); one you'd scrolled away from is left where it is. Judged where the
+        // caret was last laid out: several inserts can come before the next layout.
+        let laid_out = self
+            .last_selected_range
+            .map_or(self.cursor(), |s| s.cursor_offset());
+        let view = self.input_bounds();
+        let caret_in_view = self
+            .range_to_bounds(&(laid_out..laid_out))
+            .is_some_and(|at| at.top() >= view.top() && at.bottom() <= view.bottom());
         let map = |selection: CursorSelection| selection.after_insert(offset, len);
         let selections: Vec<CursorSelection> = self.selections.iter().copied().map(map).collect();
         let marked = self.ime_marked_range.map(map);
-        let last_selected = self.last_selected_range.map(map);
+        let last_selected = if caret_in_view {
+            self.last_selected_range
+        } else {
+            self.last_selected_range.map(map)
+        };
 
         let intent = self.undo_manager.take_pending_intent();
         self.undo_manager.set_suspended(true);
@@ -1300,7 +1314,6 @@ impl<M: InputModeKind> InputBaseState<M> {
 
         self.selections.replace_all(selections);
         self.ime_marked_range = marked;
-        // The caret only moved with the text: nothing to scroll into view.
         self.last_selected_range = last_selected;
         cx.notify();
     }

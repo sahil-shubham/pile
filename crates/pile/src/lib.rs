@@ -1,6 +1,6 @@
 //! The pile app: today's pile in the main window, any other file or folder in a window of its own.
 
-pub mod ask;
+pub mod agent;
 pub mod backup;
 pub mod history;
 pub mod images;
@@ -14,6 +14,7 @@ pub mod settings;
 pub mod sidebar;
 pub mod snapshots_cli;
 pub mod style;
+pub mod thread;
 pub mod vim;
 pub mod windows;
 
@@ -36,20 +37,12 @@ actions!(
         IndentItem,
         /// Shift-Tab on a list item: un-nest it.
         OutdentItem,
-        /// ⌘L: a new thread about the selection, or the page.
+        /// ⌘L (Vim: Space a): a thread about the selection, or the caret's spot, in a card.
         AskAbout,
-        /// ⌥⌘L: add the selection to the current thread.
-        AddToThread,
-        /// ⌘J: show or hide the thread panel.
-        TogglePanel,
-        /// ⌘↩ in the composer.
+        /// ⌘↩ in a thread note: send it.
         SendQuestion,
         /// ⌘.: stop the answer.
         StopAnswer,
-        /// Esc in the panel: back to the page.
-        BackToPage,
-        /// ⌘⇧C: copy the last answer as markdown.
-        CopyAnswer,
         /// ⌘P (Vim: Space Space): open a file in this window's folder.
         QuickOpenFile,
         /// ⌘⇧F (Vim: Space /): search the text of every file in this window's folder.
@@ -80,8 +73,6 @@ actions!(
 
 /// The editor's key context in gpui-base.
 const EDITOR: &str = "Input";
-/// A text field inside the Ask panel.
-const ASK_INPUT: &str = "AskPanel > Input";
 
 /// Registers base behaviour, the style and pile's key bindings. The menu bar is separate
 /// (`set_menus`): building it costs ~10 ms, so the app does it after the first frame.
@@ -96,13 +87,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("tab", IndentItem, Some(EDITOR)),
         KeyBinding::new("shift-tab", OutdentItem, Some(EDITOR)),
         KeyBinding::new("cmd-l", AskAbout, None),
-        KeyBinding::new("alt-cmd-l", AddToThread, None),
-        KeyBinding::new("cmd-j", TogglePanel, None),
-        KeyBinding::new("cmd-shift-c", CopyAnswer, None),
         // In the editor too: gpui-base binds ⌘. there.
         KeyBinding::new("cmd-.", StopAnswer, None),
         KeyBinding::new("cmd-.", StopAnswer, Some(EDITOR)),
-        KeyBinding::new("cmd-enter", SendQuestion, Some(ASK_INPUT)),
+        KeyBinding::new("cmd-enter", SendQuestion, Some(EDITOR)),
         KeyBinding::new("cmd-o", OpenFile, None),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-shift-l", ToggleSidebar, None),
@@ -119,7 +107,6 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-[", GoBack, Some(EDITOR)),
         KeyBinding::new("cmd-]", GoForward, None),
         KeyBinding::new("cmd-]", GoForward, Some(EDITOR)),
-        KeyBinding::new("escape", BackToPage, Some(ASK_INPUT)),
     ]);
     quick_open::init(cx);
     sidebar::init(cx);

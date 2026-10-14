@@ -67,6 +67,7 @@ pub fn init(pile: PileDir, cx: &mut App) {
     cx.set_global(crate::VimKeys(
         crate::settings::Settings::load(&pile).editor.vim,
     ));
+    crate::agent::init(&pile, cx);
     cx.set_global(Windows {
         pile,
         open: Vec::new(),

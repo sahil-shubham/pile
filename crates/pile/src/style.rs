@@ -93,8 +93,7 @@ pub const COLUMNS: [(Pixels, Pixels); 3] = [
 pub struct Space {
     /// The width of one character of the page's font.
     pub cell: Pixels,
-    /// The narrowest the page gets before the sidebar folds away and the Ask panel takes the
-    /// window.
+    /// The narrowest the page gets before the sidebar folds away.
     pub min_page: Pixels,
     /// Space between the title bar and the first line.
     pub top: Pixels,
@@ -106,8 +105,6 @@ pub struct Space {
     pub titlebar: Pixels,
     /// Where the window buttons sit, from the window's top-left corner.
     pub window_buttons: Point<Pixels>,
-    /// Width of the Ask panel beside the page.
-    pub panel: Pixels,
     /// Width of the sidebar.
     pub sidebar: Pixels,
 }
@@ -176,7 +173,6 @@ impl Style {
                 chrome: px(14.),
                 titlebar: px(40.),
                 window_buttons: point(px(16.), px(14.)),
-                panel: px(400.),
                 sidebar: px(240.),
             },
             caret: Caret {

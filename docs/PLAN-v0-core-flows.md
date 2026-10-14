@@ -370,10 +370,8 @@ without taking over; make it the default from Finder's Get Info.)*
 | ⌘F / ⌥⌘F | Find / replace | Planned |
 | ⌘= / ⌘- / ⌘0 | Text size / reset | Planned |
 | ⌘W | Close window | Built |
-| ⌘L / ⌥⌘L | Ask about selection or page (new thread) / add selection to current thread (`PLAN-v0-ask.md`) | Built |
-| ⌘J | Show/hide thread panel; move focus page ↔ panel | Built |
-| ⌘↩ / ⌘. / Esc | Send / stop / back to page (in the Ask composer only) | Built |
-| ⌘⇧C | Copy last answer as markdown | Built |
+| ⌘L / Vim `Space a` | A thread about the selection or the caret's spot, in a card under the line; again where it hung reopens it (`PLAN-threads.md`) | Built |
+| ⌘↩ / ⌘. / Esc | In a thread note: send it / stop the answer / back to the page (Esc in the card) | Built |
 | `[[` | List of notes to link; Enter/Tab links one or makes **New note …** (`PLAN-stems.md`) | Built |
 | ⌘-click / Vim `gd` | Follow the link under the pointer / caret | Built |
 

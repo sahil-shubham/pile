@@ -1,8 +1,10 @@
 # Threads: conversations with the agent, anchored in your notes
 
-Status: **Plan (2026-10-14); building T1.** Builds on `PLAN-stems.md` (threads are notes; links are followed with
-`gd`). Replaces the Ask panel of `PLAN-v0-ask.md`, whose engine, tools, privacy rules and setup stay. Research:
-`research/threads.md`, `research/threads/delta.md`.
+Status: **T1 and T2 built (2026-10-14); T3 next.** Builds on `PLAN-stems.md` (threads are notes; links are followed
+with `gd`). Replaced the Ask panel of `PLAN-v0-ask.md`; its engine, tools, privacy rules and setup stay. Code:
+`crates/pile/src/pad/thread.rs`, `crates/pile/src/thread.rs`, `crates/pile/src/agent.rs`; tests
+`crates/pile/tests/threads.rs`, `crates/pile/tests/elsewhere.rs`. Research: `research/threads.md`,
+`research/threads/delta.md`.
 
 ## Invariants
 
@@ -103,27 +105,28 @@ serves later for changes made outside pile while a page is open, and for proposa
 |---|---|
 | ⌘L (Vim `Space a`) with a selection | A new thread on that text: the card opens under it with the caret at the end of the new note, after the quote |
 | ⌘L with no selection | A new thread on the caret's spot |
-| ⌘L with the caret on a thread's text or dot | Opens that thread's card, caret at its end (the feedback: ⌘L should go to the thread, not start another) |
+| ⌘L where the closed card hung | Opens it again, caret at its end (the feedback: ⌘L should go to the thread, not start another). T2: only while the caret is where it was; T3: anywhere on the thread's text or dot |
 | Typing in the card | Ordinary writing in the thread note: same styling, Vim, `[[`, undo |
-| ⌘↩ in the card | Sends the note. A `**pile** · 15:02` line and the answer stream in after what you wrote; you can keep typing |
+| ⌘↩ in a thread note, in the card or opened as a page | Sends the note. A `**pile** · 15:02` line and the answer stream in after what you wrote, with a blank line after it where the caret goes; you can keep typing. While the caret is in view, the view follows it |
 | ⌘. | Stops the answer and keeps what arrived |
-| Esc in the card | Back to the page (in Vim: from Normal mode). The card closes; the thread stays |
-| Caret onto a thread's text in the page | Its card opens, the caret stays in the page; Esc or moving away closes it |
+| Esc in the card | Back to the page (in Vim: from Normal mode, nothing pending). The card closes; the thread stays, and an answer still coming in keeps coming in |
+| A click in the page | The card closes |
+| Caret onto a thread's text in the page (T3) | Its card opens, the caret stays in the page; Esc or moving away closes it |
 
 - **Files:** `threads/2026-10-14 1502.md` in the pile (the day and time it started; no dots, which would make it a
-  stem), made on the first keystroke as day pages are. ⌘P finds thread notes; the picker labels them by their first
-  line you wrote.
-- **The first ⌘L without a model set up** shows the setup (OpenRouter key, model) in the card, as the panel does now.
-- The card is as wide as the column and at most half the page tall, scrolling inside; above the line when there's
-  no room below.
+  stem), made by ⌘L with its opening. ⌘P finds thread notes.
+- **The first ⌘↩ without a model set up** shows the setup (OpenRouter key, model) under the note. Enter connects and
+  puts the caret back in the note; ⌘↩ then sends.
+- The card is as wide as the column and 45 % of the window tall, scrolling inside; moved up when there's no room
+  below.
 
 ## Build order
 
 | Tranche | What | Acceptance |
 |---|---|---|
 | **T1 Edit from elsewhere** | gpui-base patch: insert text at a place without moving the caret, selections, composition or scroll; out of the undo history, which is shifted past it (Vim's open undo group too) | Headless tests: type while 500 chunks stream in before, at and after the caret, and the caret and selection stay on the same text; ⌘Z and `u` undo only your edits, in order, and redo them; a composition survives a chunk |
-| **T2 The thread note** | The page's document (editor, writer, batching, ages) split out of `Pad` so a second one can live in the card; the note made in `threads/`; ⌘L, the card, ⌘↩ sends the note with the agent's parts marked from the log, the answer streamed in as `agent`; ⌘., Esc; setup in the card | Flow tests against the fake model: ask, answer in the file and log as `agent`, type during the stream, second turn sees an edit you made to the first answer; reopen after restart |
-| **T3 Anchors and the tab** | The thread's place in `.pile/`, mapped through edits (table above), re-found by quote; tint on its text, dot for a spot; the card opens when the caret enters; the Threads tab; the Ask panel, ⌘J, ⌥⌘L and ⌘⇧C removed | Tests per row of the anchor table; the tab lists removed-text threads; nothing of the panel remains |
+| **T2 The thread note** | Built. An embedded `Pad` in the card holds the note (everything the page does, without the window around it); the note made in `threads/`; ⌘L, the card, ⌘↩ sends the note with the agent's parts marked from the log, the answer streamed in as `agent`, its heading as `meta`; ⌘., Esc; setup under the note. The Ask panel, ⌘J, ⌥⌘L and ⌘⇧C removed (the session no longer keeps history between questions) | Flow tests against the fake model: answer in the file and log as `agent`, page untouched; the next question sends the note with your edit to the answer marked as yours, from the note opened as a page; typing during the stream, ⌘., ⌘Z; setup; feedback; Vim Esc; a long answer keeps the caret in view |
+| **T3 Anchors and the tab** | The thread's place in `.pile/`, mapped through edits (table above), re-found by quote; tint on its text, dot for a spot; the card opens when the caret enters; the Threads tab | Tests per row of the anchor table; the tab lists removed-text threads |
 
 No testing in Sahil's running pile without asking; each tranche is proven through the real window, headless.
 

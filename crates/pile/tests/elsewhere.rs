@@ -53,7 +53,9 @@ impl App<'_> {
         let pad = self.pad.clone();
         self.cx
             .update_window(self.window, |_, window, cx| {
-                pad.update(cx, |pad, cx| pad.insert_from_agent(at, text, window, cx))
+                pad.update(cx, |pad, cx| {
+                    pad.insert_elsewhere(at, text, Src::Agent, window, cx);
+                })
             })
             .unwrap();
         self.cx.run_until_parked();

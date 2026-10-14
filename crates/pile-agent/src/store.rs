@@ -15,7 +15,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 pub struct ThreadFile {
     path: PathBuf,
@@ -56,23 +56,17 @@ pub fn read(path: &Path) -> io::Result<Vec<Value>> {
         .collect())
 }
 
-pub fn quote(page: &str, text: &str) -> Value {
-    json!({ "page": page, "text": text })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn records_append_and_a_torn_line_is_skipped() {
         let dir = tempfile::tempdir().unwrap();
         let mut thread = ThreadFile::create(dir.path()).unwrap();
         thread
-            .append(
-                "user",
-                json!({"text": "hi", "quote": quote("days/x.md", "q")}),
-            )
+            .append("user", json!({"note": "threads/x.md"}))
             .unwrap();
         thread
             .append("assistant", json!({"text": "hello"}))
@@ -89,7 +83,7 @@ mod tests {
             .map(|r| r["kind"].as_str().unwrap())
             .collect();
         assert_eq!(kinds, ["user", "assistant"]);
-        assert_eq!(records[0]["quote"]["page"], "days/x.md");
+        assert_eq!(records[0]["note"], "threads/x.md");
         assert!(records[0]["at"].as_str().unwrap().starts_with("20"));
     }
 }

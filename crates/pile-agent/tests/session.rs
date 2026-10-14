@@ -39,11 +39,13 @@ fn setup(model: &FakeModel) -> Setup {
     }
 }
 
-fn question(text: &str, quote: Option<&str>) -> Question {
+/// The thread note as it stands, with the ranges the agent wrote.
+fn question(note_text: &str, agent: Vec<std::ops::Range<usize>>) -> Question {
     Question {
-        text: text.into(),
+        note: "threads/2026-10-09 0900.md".into(),
+        note_text: note_text.into(),
+        agent,
         page: Some("days/2026-10-09.md".into()),
-        quote: quote.map(Into::into),
         page_text: Some("on screen, not saved yet\n".into()),
     }
 }
@@ -60,7 +62,7 @@ fn thread_records(dir: &std::path::Path) -> Vec<serde_json::Value> {
 }
 
 #[test]
-fn a_question_about_a_selection_reads_the_page_and_answers() {
+fn a_question_reads_the_page_and_answers_and_the_next_sends_the_note_again() {
     let model = FakeModel::start(vec![
         Reply::Tool {
             name: "read_file",
@@ -69,8 +71,8 @@ fn a_question_about_a_selection_reads_the_page_and_answers() {
         Reply::Text(vec!["It says ", "\"on screen\"."]),
     ]);
     let s = setup(&model);
-    s.session
-        .ask(question("what does it say?", Some("a line\nanother")));
+    let note = "> a line\n> another\n\nwhat does it say?";
+    s.session.ask(question(note, vec![]));
     s.session.settle();
     let events: Vec<Event> = s.events.try_iter().collect();
     assert_eq!(
@@ -89,10 +91,15 @@ fn a_question_about_a_selection_reads_the_page_and_answers() {
     let requests = model.requests();
     assert_eq!(requests.len(), 2);
     let first = &requests[0]["messages"];
+    assert_eq!(first.as_array().unwrap().len(), 2);
     assert_eq!(first[0]["role"], "system");
     assert_eq!(
         first[1]["content"],
-        "From days/2026-10-09.md:\n> a line\n> another\n\nwhat does it say?"
+        "The thread is about days/2026-10-09.md. That page, as it is on screen:\n<page>\non screen, \
+         not saved yet\n\n</page>\n\nThe thread, threads/2026-10-09 0900.md, as it is now. Your \
+         earlier replies are between <pile-agent> and </pile-agent> (the person may have edited \
+         them); everything else is theirs. Reply to what they wrote last; pile adds a heading line \
+         before your reply.\n<note>\n> a line\n> another\n\nwhat does it say?\n</note>"
     );
     // The tool read the page as it is on screen, not the disk.
     let second = requests[1]["messages"].as_array().unwrap();
@@ -124,16 +131,21 @@ fn a_question_about_a_selection_reads_the_page_and_answers() {
         ]
     );
 
-    // A follow-up continues the same thread.
-    s.session.ask(question("and?", None));
+    // The next question is the note as it is then, the agent's reply (edited) marked; nothing of
+    // the first request is carried over.
+    let note = "what does it say?\n\n**pile** · 09:00\n\nIt says \"on screen\", mostly.\n\nand?";
+    let reply = note.find("It says").unwrap()..note.find(", mostly").unwrap();
+    s.session.ask(question(note, vec![reply]));
     s.session.settle();
     let third = &model.requests()[2]["messages"];
-    assert_eq!(third.as_array().unwrap().len(), 6);
+    assert_eq!(third.as_array().unwrap().len(), 2);
+    let content = third[1]["content"].as_str().unwrap();
     assert!(
-        third[5]["content"]
-            .as_str()
-            .unwrap()
-            .starts_with("The page days/2026-10-09.md, as it is on screen:")
+        content.ends_with(
+            "<note>\nwhat does it say?\n\n**pile** · 09:00\n\n<pile-agent>It says \"on screen\"\
+             </pile-agent>, mostly.\n\nand?\n</note>"
+        ),
+        "{content}"
     );
 }
 
@@ -147,7 +159,7 @@ fn feedback_about_pile_is_written_down() {
         Reply::Text(vec!["Noted in feedback.md."]),
     ]);
     let s = setup(&model);
-    s.session.ask(question("the caret is too thin", None));
+    s.session.ask(question("the caret is too thin", vec![]));
     s.session.settle();
     let feedback = fs::read_to_string(s.dir.path().join("agent/feedback.md")).unwrap();
     assert!(
@@ -158,10 +170,11 @@ fn feedback_about_pile_is_written_down() {
 }
 
 #[test]
+#[allow(clippy::single_range_in_vec_init)]
 fn stopping_keeps_what_arrived_and_the_thread_goes_on() {
     let model = FakeModel::start(vec![Reply::Hang("Half an"), Reply::Text(vec!["Next."])]);
     let s = setup(&model);
-    s.session.ask(question("long answer please", None));
+    s.session.ask(question("long answer please", vec![]));
     assert_eq!(
         s.events.recv_timeout(Duration::from_secs(5)).unwrap(),
         Event::Text("Half an".into())
@@ -171,12 +184,22 @@ fn stopping_keeps_what_arrived_and_the_thread_goes_on() {
     s.session.settle();
     assert_eq!(s.events.try_iter().collect::<Vec<_>>(), [Event::Stopped]);
 
-    s.session.ask(question("go on", None));
+    s.session.ask(question(
+        "long answer please\n\nHalf an\n\ngo on",
+        vec![20..27],
+    ));
     s.session.settle();
-    let messages = &model.requests()[1]["messages"];
+    let messages = model.requests()[1]["messages"].as_array().unwrap().clone();
     assert_eq!(
-        messages[2],
-        json!({"role": "assistant", "content": "Half an"})
+        messages.len(),
+        2,
+        "what arrived is in the note, nothing is carried over"
+    );
+    assert!(
+        messages[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("<pile-agent>Half an</pile-agent>")
     );
     assert_eq!(s.events.try_iter().last(), Some(Event::Done));
     assert!(
@@ -196,8 +219,8 @@ fn errors_say_what_happened() {
         Reply::Status(401, r#"{"error":{"message":"User not found."}}"#),
     ]);
     let s = setup(&model);
-    s.session.ask(question("hi", None));
-    s.session.ask(question("hi", None));
+    s.session.ask(question("hi", vec![]));
+    s.session.ask(question("hi", vec![]));
     s.session.settle();
     let events: Vec<Event> = s.events.try_iter().collect();
     assert_eq!(
@@ -228,7 +251,7 @@ fn errors_say_what_happened() {
             let _ = tx.send(e);
         },
     );
-    session.ask(question("hi", None));
+    session.ask(question("hi", vec![]));
     session.settle();
     assert!(
         matches!(rx.try_recv(), Ok(Event::Failed(e)) if e.starts_with("Can't reach 127.0.0.1:9"))

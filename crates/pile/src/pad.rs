@@ -1,7 +1,7 @@
 //! A window: one document in one editor, saved through the edit log. The main window is rooted at
 //! the pile and opens on today's page; other windows are rooted at a folder (`crate::windows`).
 //! Each window keeps its own back/forward history and remembers the caret in every document it
-//! showed.
+//! showed. A thread's card holds a second, embedded `Pad` with the thread note in it (`thread`).
 //!
 //! There is no save command. Every editor change is batched for up to 100 ms and handed to the
 //! page's writer thread, which appends it to the log (write-ahead); the file follows 300 ms after
@@ -39,7 +39,6 @@ use pile_core::writer::{Event, Writer};
 use pile_core::{Doc, Opened, PileDir, Src};
 use std::sync::{Arc, mpsc};
 
-use crate::ask::{About, Ask};
 use crate::images;
 use crate::markdown::{self, ListItem, MarkdownHighlighter, OnEnter, Role, on_enter};
 use crate::quick_open::{self, QuickOpen, QuickOpenEvent};
@@ -48,14 +47,15 @@ use crate::style::{self, Style};
 use crate::vim::{self, Mode, Vim};
 use crate::windows::{self, WindowState};
 use crate::{
-    AddToThread, AskAbout, BackToPage, CloseWindow, CopyAnswer, GoBack, GoForward, IndentItem,
-    NewLine, NextDay, OpenFile, OutdentItem, PreviousDay, QuickOpenFile, SearchText, SendQuestion,
-    ShowFiles, ShowOutline, StopAnswer, Today, TogglePanel, ToggleSidebar,
+    AskAbout, CloseWindow, GoBack, GoForward, IndentItem, NewLine, NextDay, OpenFile, OutdentItem,
+    PreviousDay, QuickOpenFile, SearchText, ShowFiles, ShowOutline, Today, ToggleSidebar,
 };
 
 mod link_menu;
+mod thread;
 
 pub use link_menu::MenuShown;
+pub use thread::{PadEvent, ThreadStatus};
 
 const TICK: Duration = Duration::from_millis(100);
 const SAVE_AFTER: Duration = Duration::from_millis(300);
@@ -81,9 +81,6 @@ pub enum Shown {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
     pub sidebar: bool,
-    pub page: bool,
-    /// The Ask panel fills the window instead of sitting beside the page.
-    pub panel_full: bool,
 }
 
 /// The image under the caret's line: what its line refers to, and how far showing it got.
@@ -204,7 +201,7 @@ pub struct Pad {
     at_rest: (Range<usize>, gpui_kit::Point<Pixels>),
     batch: Option<Batch>,
     next_src: Src,
-    /// Change events still to come for text inserted from elsewhere (`insert_from_agent`).
+    /// Change events still to come for text inserted from elsewhere (`insert_elsewhere`).
     elsewhere_events: usize,
     /// Updates sent to the writer, and how many of them the last save request covered.
     sent: u64,
@@ -218,9 +215,14 @@ pub struct Pad {
     /// A save was requested and its result hasn't come back yet.
     awaiting: bool,
     paint_probe: Rc<RefCell<PaintProbe>>,
-    /// The Ask panel beside the page, and whether it's shown.
-    ask: Entity<Ask>,
-    panel_open: bool,
+    /// A thread's card: this page holds no document of its own window, only a thread note.
+    embedded: bool,
+    /// The thread, when the note shown is a thread note (`thread`).
+    thread: Option<thread::NoteThread>,
+    /// The card under a line of the page, with a thread note in it.
+    thread_card: Option<thread::ThreadCard>,
+    /// Cards closed while their answer comes in, let go once it's in.
+    background: Vec<Entity<Pad>>,
     /// Vim keys in the page, when they're on (`crate::VimKeys`).
     vim: Option<Vim>,
     /// When `j` was last typed in Insert mode and where the caret went, for `jk` to leave it.
@@ -248,6 +250,28 @@ impl Pad {
         pile: PileDir,
         root: PathBuf,
         shown: Option<Shown>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_in(pile, root, shown, false, window, cx)
+    }
+
+    /// A card's page: the thread note at `path`, inside another page of the same window.
+    pub fn embedded(
+        pile: PileDir,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let root = pile.root().to_path_buf();
+        Self::new_in(pile, root, Some(Shown::File(path)), true, window, cx)
+    }
+
+    fn new_in(
+        pile: PileDir,
+        root: PathBuf,
+        shown: Option<Shown>,
+        embedded: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -373,22 +397,27 @@ impl Pad {
                 return;
             };
             let taken = pad.update(cx, |pad, cx| {
-                pad.link_key(event, window, cx) || pad.vim_key(event, window, cx)
+                pad.link_key(event, window, cx)
+                    || pad.card_key(event, window, cx)
+                    || pad.vim_key(event, window, cx)
             });
             if taken {
                 cx.stop_propagation();
             }
         }));
-        window.on_window_should_close(cx, move |_, cx| {
-            pad.update(cx, |pad, cx| {
-                pad.remember(cx);
-                pad.flush_and_save(cx);
+        // The window's own page answers for the window; a card's page goes with its card.
+        if !embedded {
+            window.on_window_should_close(cx, move |_, cx| {
+                pad.update(cx, |pad, cx| {
+                    pad.remember(cx);
+                    pad.flush_and_save(cx);
+                    pad.close_cards(cx);
+                });
+                true
             });
-            true
-        });
+        }
 
         let at = cx.background_executor().now();
-        let ask = cx.new(|cx| Ask::new(pile.clone(), window, cx));
         let mut this = Self {
             pile,
             root,
@@ -426,8 +455,10 @@ impl Pad {
             disk_events: None,
             awaiting: false,
             paint_probe: Rc::default(),
-            ask,
-            panel_open: false,
+            embedded,
+            thread: None,
+            thread_card: None,
+            background: Vec::new(),
             vim: crate::vim_keys(cx).then(Vim::new),
             jk: None,
             preview: None,
@@ -468,8 +499,11 @@ impl Pad {
         self.root == self.pile.root()
     }
 
-    /// What a window on this folder should come back as.
+    /// What a window on this folder should come back as. A card's page is no window.
     fn remember(&self, cx: &App) {
+        if self.embedded {
+            return;
+        }
         let sidebar =
             self.sidebar_open
                 .then(|| match self.sidebar.as_ref().map(|s| s.read(cx).view()) {
@@ -613,6 +647,8 @@ impl Pad {
             self.carets.insert(current, selection);
         }
         self.close_doc(cx);
+        // A card hangs from this page's text; another page lets it go.
+        self.release_card(cx);
         let at = now();
         self.card = None;
         let mut readonly = false;
@@ -694,11 +730,17 @@ impl Pad {
             None => (None, None),
         };
         self.follows_today = shown == Some(Shown::Day(day_of(&now())));
+        let path = match &shown {
+            Some(Shown::File(path)) => Some(path.clone()),
+            _ => None,
+        };
+        self.load_thread(path.as_deref());
         let caret = shown
             .as_ref()
             .and_then(|s| self.carets.get(s).cloned())
             .unwrap_or(match &shown {
-                Some(Shown::File(_)) => 0..0,
+                // A thread note is written at its end.
+                Some(Shown::File(_)) if self.thread.is_none() => 0..0,
                 _ => body.len()..body.len(),
             });
         self.shown = shown;
@@ -722,43 +764,32 @@ impl Pad {
         self.jk = None;
         self.sync_caret(cx);
         self.back_to_page(window, cx);
-        window.set_window_title(&self.title());
+        if !self.embedded {
+            window.set_window_title(&self.title());
+        }
         self.update_sidebar(cx);
         cx.notify();
     }
 
     /// What fits in a window `width` wide. The page keeps at least `min_page`: the sidebar folds
-    /// away first (it comes back when the window widens), then the Ask panel takes the window.
+    /// away when there isn't room for both (it comes back when the window widens).
     pub fn layout(&self, width: Pixels, cx: &App) -> Layout {
         let space = Style::get(cx).space;
-        let panel_full = self.panel_open && width < space.panel + space.min_page;
-        let beside = if self.panel_open && !panel_full {
-            space.panel
-        } else {
-            px(0.)
-        };
-        let sidebar =
-            self.sidebar_open && !panel_full && width >= space.sidebar + space.min_page + beside;
         Layout {
-            sidebar,
-            page: !panel_full,
-            panel_full,
+            sidebar: self.sidebar_open && width >= space.sidebar + space.min_page,
         }
     }
 
     /// Where the writing column sits in a window `width` wide: wider in wider windows
-    /// (`Space::column`), narrowed to what the page leaves beside the sidebar and the Ask panel,
-    /// always a whole number of characters. The margin balances the editor's insets so the text
-    /// itself stays centred.
+    /// (`Space::column`), narrowed to what the page leaves beside the sidebar, always a whole
+    /// number of characters. The margin balances the editor's insets so the text itself stays
+    /// centred.
     pub fn column(&self, width: Pixels, cx: &App) -> Column {
         let space = Style::get(cx).space;
         let layout = self.layout(width, cx);
         let mut page = width - space.side * 2.;
         if layout.sidebar {
             page -= space.sidebar;
-        }
-        if self.panel_open && !layout.panel_full {
-            page -= space.panel;
         }
         // What the editor box holds besides the text.
         let around = EDITOR_INSET_LEFT + EDITOR_INSET_RIGHT;
@@ -912,7 +943,7 @@ impl Pad {
             vim::Leader::SearchText => window.dispatch_action(Box::new(SearchText), cx),
             vim::Leader::Files => self.toggle_view(View::Files, window, cx),
             vim::Leader::Outline => self.toggle_view(View::Outline, window, cx),
-            vim::Leader::Ask => window.dispatch_action(Box::new(TogglePanel), cx),
+            vim::Leader::Ask => window.dispatch_action(Box::new(AskAbout), cx),
             vim::Leader::Today => window.dispatch_action(Box::new(Today), cx),
         }
     }
@@ -1052,9 +1083,9 @@ impl Pad {
         let Some(batch) = self.batch.take() else {
             return;
         };
-        let Some(writer) = &self.writer else {
+        if self.writer.is_none() {
             return;
-        };
+        }
         let body = self.editor.read(cx).value().to_string();
         let Some((from, to, inserted)) = pile_core::log::diff(&self.last_body, &body) else {
             return;
@@ -1064,7 +1095,13 @@ impl Pad {
             src: batch.src,
         };
         self.ages.replace(from..to, inserted.len(), Some(change));
-        writer.update(body.clone(), batch.src, batch.t0);
+        // Text from elsewhere is placed by whoever put it there; your edits move the answer's place.
+        if !matches!(batch.src, Src::Agent | Src::Meta) {
+            self.map_answer_place(from, to, inserted.len());
+        }
+        if let Some(writer) = &self.writer {
+            writer.update(body.clone(), batch.src, batch.t0);
+        }
         self.last_body = body;
         self.sent += 1;
         self.unsynced = true;
@@ -1430,29 +1467,33 @@ impl Pad {
         self.next_src = src;
     }
 
-    /// Text from the agent (an answer streaming into a thread note) at byte `offset` of the body.
-    /// It's logged as `agent` on its own, never in a batch with typing, and it moves no caret and
-    /// is no undo step (`PLAN-threads.md` T-I3).
-    pub fn insert_from_agent(
+    /// Text from elsewhere at byte `offset` of the body: an answer streaming into a thread note
+    /// (`agent`), or pile's own lines around it (`meta`). It's logged with `src` on its own, never
+    /// in a batch with typing, and it moves no caret and is no undo step (`PLAN-threads.md` T-I3).
+    /// Returns how many bytes went in.
+    pub fn insert_elsewhere(
         &mut self,
         offset: usize,
         text: &str,
+        src: Src,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> usize {
         if self.writer.is_none() || text.is_empty() {
-            return;
+            return 0;
         }
         self.flush(cx);
+        let before = self.editor.read(cx).text().len();
         self.editor.update(cx, |editor, cx| {
             editor.insert_from_elsewhere(offset, text, window, cx)
         });
-        self.elsewhere_events += 1;
-        self.batch = Some(Batch {
-            t0: now(),
-            src: Src::Agent,
-        });
-        self.flush(cx);
+        let added = self.editor.read(cx).text().len() - before;
+        if added > 0 {
+            self.elsewhere_events += 1;
+            self.batch = Some(Batch { t0: now(), src });
+            self.flush(cx);
+        }
+        added
     }
 
     // ---- writing aids: each is one ordinary, undoable edit, logged as `aid` ---------------
@@ -1786,57 +1827,6 @@ impl Pad {
                     .right(style.space.chrome)
                     .children(self.indicator(style, cx)),
             )
-    }
-
-    pub fn ask(&self) -> &Entity<Ask> {
-        &self.ask
-    }
-
-    pub fn panel_open(&self) -> bool {
-        self.panel_open
-    }
-
-    /// What a question asked now would be about: this page, the selection, the text on screen.
-    fn about(&self, cx: &App) -> About {
-        let page = self.path().map_or(String::new(), |path| {
-            path.strip_prefix(self.pile.root())
-                .unwrap_or(&path)
-                .display()
-                .to_string()
-        });
-        let editor = self.editor.read(cx);
-        let quote = editor.selected_text().to_string();
-        About {
-            page,
-            quote: Some(quote).filter(|q| !q.trim().is_empty()),
-            page_text: editor.value().to_string(),
-        }
-    }
-
-    /// ⌘L starts a thread; ⌥⌘L adds the selection to the current one.
-    fn ask_about(&mut self, add: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let about = self.about(cx);
-        self.panel_open = true;
-        self.ask.update(cx, |ask, cx| {
-            if add {
-                ask.add_quote(about, window, cx)
-            } else {
-                ask.start(about, window, cx)
-            }
-        });
-        cx.notify();
-    }
-
-    /// ⌘J: hidden → shown with focus in it; focus in the panel → hidden; focus in the page → panel.
-    fn toggle_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.panel_open && self.ask.read(cx).contains_focus(window, cx) {
-            self.panel_open = false;
-            self.back_to_page(window, cx);
-        } else {
-            self.panel_open = true;
-            self.ask.update(cx, |ask, cx| ask.focus_in(window, cx));
-        }
-        cx.notify();
     }
 
     /// Focus back on the document; without one (a folder window, a card), on the sidebar or the
@@ -2248,15 +2238,38 @@ fn paint_line_age(
     .size_full()
 }
 
+impl Pad {
+    /// What every page records about edits it didn't type: undo, redo and paste are logged as such.
+    fn edit_actions<E: InteractiveElement>(&self, element: E, cx: &mut Context<Self>) -> E {
+        element
+            .capture_action(cx.listener(|this, _: &Undo, _, cx| this.tag(Src::Undo, cx)))
+            .capture_action(cx.listener(|this, _: &Redo, _, cx| this.tag(Src::Redo, cx)))
+            .capture_action(cx.listener(|this, _: &Paste, window, cx| {
+                if this.paste_images(window, cx) {
+                    cx.stop_propagation();
+                } else {
+                    this.tag(Src::Paste, cx);
+                }
+            }))
+    }
+}
+
 impl Render for Pad {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.embedded {
+            return self.render_embedded(window, cx);
+        }
         let style = Style::get(cx).clone();
         let layout = self.layout(window.viewport_size().width, cx);
+        let column = self.column(window.viewport_size().width, cx);
         let line_age = self.line_age(window, cx);
         let block = self.block_caret(window, cx);
-        let preview = self.preview_paint(window, cx);
+        let thread_card = self.render_thread_card(column.editor, window, cx);
+        let preview = self
+            .preview_paint(window, cx)
+            .filter(|_| thread_card.is_none());
         let link_menu = self.render_link_menu(&style, window, cx);
-        let column = self.column(window.viewport_size().width, cx);
+        let footer = self.thread_footer(&style);
         let p = style.palette;
         let notice = self.notice.clone().map(|text| {
             div()
@@ -2267,27 +2280,22 @@ impl Render for Pad {
                 .text_color(p.muted)
                 .child(text)
         });
-        div()
-            .id("pad")
-            .track_focus(&self.focus)
-            .relative()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(p.paper)
-            .text_color(p.ink)
-            .font_family(style.type_.body_family.clone())
-            .text_size(style.type_.body_size)
-            .line_height(relative(style.type_.line_height))
-            .capture_action(cx.listener(|this, _: &Undo, _, cx| this.tag(Src::Undo, cx)))
-            .capture_action(cx.listener(|this, _: &Redo, _, cx| this.tag(Src::Redo, cx)))
-            .capture_action(cx.listener(|this, _: &Paste, window, cx| {
-                if this.paste_images(window, cx) {
-                    cx.stop_propagation();
-                } else {
-                    this.tag(Src::Paste, cx);
-                }
-            }))
+        let pad = self.edit_actions(
+            div()
+                .id("pad")
+                .track_focus(&self.focus)
+                .relative()
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(p.paper)
+                .text_color(p.ink)
+                .font_family(style.type_.body_family.clone())
+                .text_size(style.type_.body_size)
+                .line_height(relative(style.type_.line_height)),
+            cx,
+        );
+        self.thread_actions(pad, cx)
             .on_action(cx.listener(|this, _: &Today, window, cx| this.go_today(window, cx)))
             .on_action(cx.listener(|this, _: &NewLine, window, cx| this.new_line(window, cx)))
             .on_action(
@@ -2296,24 +2304,7 @@ impl Render for Pad {
             .on_action(
                 cx.listener(|this, _: &OutdentItem, window, cx| this.indent_item(true, window, cx)),
             )
-            .on_action(
-                cx.listener(|this, _: &AskAbout, window, cx| this.ask_about(false, window, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &AddToThread, window, cx| this.ask_about(true, window, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &TogglePanel, window, cx| this.toggle_panel(window, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &BackToPage, window, cx| this.back_to_page(window, cx)),
-            )
-            .on_action(cx.listener(|this, _: &SendQuestion, window, cx| {
-                this.ask.update(cx, |ask, cx| ask.send(window, cx))
-            }))
-            .on_action(cx.listener(|this, _: &StopAnswer, _, cx| {
-                this.ask.update(cx, |ask, cx| ask.stop(cx))
-            }))
+            .on_action(cx.listener(|this, _: &AskAbout, window, cx| this.start_thread(window, cx)))
             .on_action(cx.listener(|this, _: &QuickOpenFile, window, cx| {
                 this.quick_open(quick_open::Mode::Files, window, cx)
             }))
@@ -2337,11 +2328,6 @@ impl Render for Pad {
             .on_action(cx.listener(|this, _: &ShowOutline, window, cx| {
                 this.open_sidebar(View::Outline, true, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &CopyAnswer, _, cx| {
-                if let Some(answer) = this.ask.read(cx).last_answer() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(answer.to_owned()));
-                }
-            }))
             .child(self.titlebar(&style, cx))
             .children(notice)
             .child(
@@ -2350,83 +2336,81 @@ impl Render for Pad {
                     .min_h_0()
                     .flex()
                     .children(self.sidebar().cloned().filter(|_| layout.sidebar))
-                    .when(layout.page, |row| {
-                        row.children(self.card.as_ref().map(|card| render_card(card, &style, cx)))
+                    .children(self.card.as_ref().map(|card| render_card(card, &style, cx)))
+                    .when(self.card.is_none() && self.shown.is_none(), |row| {
+                        row.child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .justify_center()
+                                .pt(style.space.top)
+                                .text_color(p.muted)
+                                .child("⌘P to open a file here"),
+                        )
                     })
-                    .when(
-                        layout.page && self.card.is_none() && self.shown.is_none(),
-                        |row| {
-                            row.child(
-                                div()
-                                    .flex_1()
-                                    .flex()
-                                    .justify_center()
-                                    .pt(style.space.top)
-                                    .text_color(p.muted)
-                                    .child("⌘P to open a file here"),
-                            )
-                        },
-                    )
-                    .when(
-                        layout.page && self.card.is_none() && self.shown.is_some(),
-                        |row| {
-                            row.child(
-                                div()
-                                    .id("page")
-                                    .relative()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h_full()
-                                    .flex()
-                                    .justify_center()
-                                    .px(style.space.side)
-                                    .pt(style.space.top)
-                                    .on_drop(cx.listener(
-                                        |this, paths: &ExternalPaths, window, cx| {
-                                            this.drop_files(paths.paths(), window, cx)
-                                        },
-                                    ))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                            this.editor.update(cx, |e, cx| e.focus(window, cx));
-                                            // ⌘-click follows a link: once the editor (which
-                                            // handles the press first) has put the caret there.
-                                            if event.modifiers.platform && event.click_count == 1 {
-                                                cx.defer_in(window, |this, window, cx| {
-                                                    this.follow_link(window, cx)
-                                                });
-                                            }
-                                        }),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .ml(column.margin)
-                                            .w(column.editor)
-                                            .h_full()
-                                            .child(Editor::new(&self.editor)),
-                                    )
-                                    .children(line_age.map(|(end, label)| {
-                                        paint_line_age(self.editor.clone(), end, label, &style)
-                                    }))
-                                    .when(block, |page| {
-                                        page.child(paint_block_caret(self.editor.clone(), &style))
-                                    })
-                                    .children(preview.map(|preview| {
-                                        paint_image_preview(self.editor.clone(), preview, &style)
-                                    }))
-                                    .children(link_menu),
-                            )
-                        },
-                    )
-                    .when(self.panel_open, |row| {
-                        let panel = div().h_full().child(self.ask.clone());
-                        row.child(if layout.panel_full {
-                            panel.flex_1().min_w_0()
-                        } else {
-                            panel.flex_none().w(style.space.panel)
-                        })
+                    .when(self.card.is_none() && self.shown.is_some(), |row| {
+                        row.child(
+                            div()
+                                .id("page")
+                                .relative()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .flex()
+                                .justify_center()
+                                .px(style.space.side)
+                                .pt(style.space.top)
+                                .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                                    this.drop_files(paths.paths(), window, cx)
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                        // A click in the page closes an open card.
+                                        if this.thread_card().is_some() {
+                                            this.close_card(window, cx);
+                                        }
+                                        this.editor.update(cx, |e, cx| e.focus(window, cx));
+                                        // ⌘-click follows a link: once the editor (which
+                                        // handles the press first) has put the caret there.
+                                        if event.modifiers.platform && event.click_count == 1 {
+                                            cx.defer_in(window, |this, window, cx| {
+                                                this.follow_link(window, cx)
+                                            });
+                                        }
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .ml(column.margin)
+                                        .w(column.editor)
+                                        .h_full()
+                                        .child(Editor::new(&self.editor)),
+                                )
+                                .children(line_age.map(|(end, label)| {
+                                    paint_line_age(self.editor.clone(), end, label, &style)
+                                }))
+                                .when(block, |page| {
+                                    page.child(paint_block_caret(self.editor.clone(), &style))
+                                })
+                                .children(preview.map(|preview| {
+                                    paint_image_preview(self.editor.clone(), preview, &style)
+                                }))
+                                .children(link_menu)
+                                .children(thread_card)
+                                .children(footer.map(|footer| {
+                                    div()
+                                        .absolute()
+                                        .bottom_0()
+                                        .left_0()
+                                        .right_0()
+                                        .flex()
+                                        .justify_center()
+                                        .bg(p.paper)
+                                        .child(footer)
+                                })),
+                        )
                     }),
             )
             .children(self.quick_open.clone().map(|panel| {
@@ -2447,5 +2431,6 @@ impl Render for Pad {
                     .absolute()
                     .size_0()
             }))
+            .into_any_element()
     }
 }

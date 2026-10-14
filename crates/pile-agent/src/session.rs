@@ -20,19 +20,42 @@ use crate::endpoint::Endpoint;
 use crate::message::{Message, ToolCall};
 use crate::run::{Next, Run};
 use crate::sse::{self, Delta};
-use crate::store::{self, ThreadFile};
+use crate::store::ThreadFile;
 use crate::tools::{self, Tools};
 
-/// What the person asked, and what it's about.
+/// Where the agent's earlier replies start and end in the note it's sent: pile knows who wrote
+/// what from its edit log, never from the note's text, and these marks exist only in the request.
+const AGENT_OPEN: &str = "<pile-agent>";
+const AGENT_CLOSE: &str = "</pile-agent>";
+
+/// A thread, sent as it is now: the note is the conversation.
 #[derive(Clone, Debug)]
 pub struct Question {
-    pub text: String,
-    /// The page the question was asked from, relative to the pile (e.g. `days/2026-10-09.md`).
+    /// The thread note, relative to the pile (e.g. `threads/2026-10-14 1502.md`).
+    pub note: String,
+    /// The note's text, as on screen.
+    pub note_text: String,
+    /// The byte ranges of `note_text` the agent wrote (from pile's edit log), in order.
+    pub agent: Vec<std::ops::Range<usize>>,
+    /// The page the thread is about, relative to the pile.
     pub page: Option<String>,
-    /// The selection it was asked about. Without one, the whole page is attached.
-    pub quote: Option<String>,
-    /// The page as it is on screen (it can be ahead of the disk by up to a save).
+    /// That page as it is on screen (it can be ahead of the disk by up to a save).
     pub page_text: Option<String>,
+}
+
+/// `text` with the byte ranges the agent wrote (in order, not overlapping) marked.
+fn mark(text: &str, agent: &[std::ops::Range<usize>]) -> String {
+    let mut out = String::with_capacity(text.len() + agent.len() * 27);
+    let mut at = 0;
+    for range in agent {
+        out.push_str(&text[at..range.start]);
+        out.push_str(AGENT_OPEN);
+        out.push_str(&text[range.clone()]);
+        out.push_str(AGENT_CLOSE);
+        at = range.end;
+    }
+    out.push_str(&text[at..]);
+    out
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -119,7 +142,6 @@ struct Worker<F> {
     stop: Arc<AtomicBool>,
     events: F,
     http: ureq::Agent,
-    history: Vec<Message>,
     file: Option<ThreadFile>,
 }
 
@@ -141,7 +163,6 @@ impl<F: FnMut(Event)> Worker<F> {
             stop,
             events,
             http,
-            history: Vec::new(),
             file: None,
         }
     }
@@ -170,26 +191,27 @@ impl<F: FnMut(Event)> Worker<F> {
         }
     }
 
+    /// One answer. Nothing is carried over from earlier ones: what the agent knows of the thread
+    /// is the note it's sent.
     fn answer(&mut self, question: Question) {
-        if self.history.is_empty() {
-            self.history
-                .push(Message::system(system_prompt(&self.config.root)));
-        }
-        let quote = match (&question.page, &question.quote) {
-            (Some(page), Some(text)) => store::quote(page, text),
-            _ => serde_json::Value::Null,
-        };
         self.record(
             "user",
-            json!({ "text": question.text, "page": question.page, "quote": quote }),
+            json!({ "note": question.note, "page": question.page }),
         );
-        self.history.push(Message::user(user_message(&question)));
+        let messages = vec![
+            Message::system(system_prompt(&self.config.root)),
+            Message::user(user_message(&question)),
+        ];
 
-        let mut tools = Tools::new(&self.config.root);
+        // The page last: feedback says where it was said from.
+        let mut tools = Tools::new(&self.config.root).with_open(
+            &self.config.root.join(&question.note),
+            question.note_text.clone(),
+        );
         if let (Some(page), Some(text)) = (&question.page, &question.page_text) {
             tools = tools.with_open(&self.config.root.join(page), text.clone());
         }
-        let mut run = Run::new(std::mem::take(&mut self.history));
+        let mut run = Run::new(messages);
         let end = loop {
             if self.stopped() {
                 run.stop();
@@ -214,7 +236,6 @@ impl<F: FnMut(Event)> Worker<F> {
             Event::Failed(error) => self.record("error", json!({ "text": error })),
             _ => {}
         }
-        self.history = run.messages().to_vec();
         (self.events)(end);
     }
 
@@ -346,8 +367,9 @@ pub fn system_prompt(root: &std::path::Path) -> String {
     let mut prompt = format!(
         "You are the agent in pile, a calm place where one person writes a page a day (days/YYYY-MM-DD.md) \
          and keeps notes in markdown. It is now {today}.\n\
-         You can read their pile with your tools, but you cannot change it: your answers go into a thread \
-         beside the page, and they copy what they want. Paths are relative to the pile folder.\n\
+         You talk with them in a thread: a markdown note in threads/ that they write in, and your \
+         replies are added to it. You can read their pile with your tools, but you cannot change it; \
+         they copy what they want. Paths are relative to the pile folder.\n\
          When they tell you something about pile itself (how it looks, feels, works or fails), call \
          note_feedback with it, then say briefly that you noted it.\n\
          Be brief and concrete. Write in markdown."
@@ -369,16 +391,32 @@ pub fn system_prompt(root: &std::path::Path) -> String {
 }
 
 fn user_message(q: &Question) -> String {
-    let page = q.page.as_deref().unwrap_or("the page");
-    match (&q.quote, &q.page_text) {
-        (Some(quote), _) => {
-            let quoted: Vec<String> = quote.lines().map(|l| format!("> {l}")).collect();
-            format!("From {page}:\n{}\n\n{}", quoted.join("\n"), q.text)
-        }
-        (None, Some(text)) => format!(
-            "The page {page}, as it is on screen:\n<page>\n{text}\n</page>\n\n{}",
-            q.text
-        ),
-        (None, None) => q.text.clone(),
+    let mut message = String::new();
+    if let (Some(page), Some(text)) = (&q.page, &q.page_text) {
+        message.push_str(&format!(
+            "The thread is about {page}. That page, as it is on screen:\n<page>\n{text}\n</page>\n\n"
+        ));
+    }
+    message.push_str(&format!(
+        "The thread, {note}, as it is now. Your earlier replies are between {AGENT_OPEN} and \
+         {AGENT_CLOSE} (the person may have edited them); everything else is theirs. Reply to what \
+         they wrote last; pile adds a heading line before your reply.\n<note>\n{text}\n</note>",
+        note = q.note,
+        text = mark(&q.note_text, &q.agent),
+    ));
+    message
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_agents_parts_are_marked() {
+        assert_eq!(mark("abcdef", &[]), "abcdef");
+        assert_eq!(
+            mark("ask; answer; more", &[5..12, 17..17]),
+            "ask; <pile-agent>answer;</pile-agent> more<pile-agent></pile-agent>"
+        );
     }
 }

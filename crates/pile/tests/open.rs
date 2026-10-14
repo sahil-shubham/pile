@@ -428,7 +428,7 @@ fn files_that_are_not_text_or_not_pile_pages(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_narrow_window_folds_the_sidebar_and_gives_ask_the_window(cx: &mut TestAppContext) {
+fn a_narrow_window_folds_the_sidebar(cx: &mut TestAppContext) {
     let disk = Disk::new();
     let mut app = launch(cx, &disk.pile);
     let main = app.main();
@@ -451,36 +451,17 @@ fn a_narrow_window_folds_the_sidebar_and_gives_ask_the_window(cx: &mut TestAppCo
     assert!(layout(&mut app).sidebar);
     // Narrow: the sidebar folds away and the caret goes back to the page, where typing works.
     resize(&mut app, 520.);
-    assert_eq!(
-        layout(&mut app),
-        pile::pad::Layout {
-            sidebar: false,
-            page: true,
-            panel_full: false
-        }
-    );
+    assert_eq!(layout(&mut app), pile::pad::Layout { sidebar: false });
     app.type_text(&main, "narrow");
     assert_eq!(app.body(&main), "narrow");
     // Wide again: it comes back as it was.
     resize(&mut app, 1100.);
     assert!(layout(&mut app).sidebar);
-
-    // Ask in a narrow window takes the whole window rather than squeezing the page to nothing.
-    resize(&mut app, 520.);
-    app.keys(&main, "cmd-l");
-    assert_eq!(
-        layout(&mut app),
-        pile::pad::Layout {
-            sidebar: false,
-            page: false,
-            panel_full: true
-        }
-    );
     app.quit();
 }
 
-/// The writing column never runs under the sidebar or the Ask panel or off the window, and a
-/// wider window never gets a narrower one.
+/// The writing column never runs under the sidebar or off the window, and a wider window never
+/// gets a narrower one.
 #[gpui_kit::test]
 fn the_column_fits_the_page_at_every_width(cx: &mut TestAppContext) {
     let disk = Disk::new();
@@ -501,37 +482,25 @@ fn the_column_fits_the_page_at_every_width(cx: &mut TestAppContext) {
     };
     let style = app.cx.update(|cx| pile::style::Style::get(cx).space);
     let widths = [480., 700., 900., 1060., 1300., 1400., 1700., 1800., 2400.];
-    for (sidebar, panel) in [(false, false), (true, false), (true, true)] {
+    for sidebar in [false, true] {
         if sidebar {
             app.keys(&main, "cmd-shift-l");
-        }
-        if panel {
-            app.keys(&main, "cmd-l");
         }
         let mut last = px(0.);
         for w in widths {
             let (layout, column) = measure(&mut app, w);
-            if !layout.page {
-                continue;
-            }
             let mut page = px(w) - style.side * 2.;
             if layout.sidebar {
                 page -= style.sidebar;
             }
-            if panel && !layout.panel_full {
-                page -= style.panel;
-            }
             assert!(
                 column.margin + column.editor <= page,
-                "{w} pt, sidebar {sidebar}, panel {panel}: {column:?} in {page:?}"
+                "{w} pt, sidebar {sidebar}: {column:?} in {page:?}"
             );
-            if !sidebar && !panel {
+            if !sidebar {
                 assert!(column.text >= last, "{w} pt narrowed the column");
                 last = column.text;
             }
-        }
-        if panel {
-            app.keys(&main, "cmd-j");
         }
         if sidebar {
             app.keys(&main, "cmd-shift-l");

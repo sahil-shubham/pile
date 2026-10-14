@@ -164,6 +164,22 @@ impl Ages {
         latest
     }
 
+    /// The byte ranges whose last change came from `src`, in order, neighbours joined.
+    pub fn written_by(&self, src: Src) -> Vec<Range<usize>> {
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        let mut at = 0;
+        for (len, change) in &self.runs {
+            if change.is_some_and(|c| c.src == src) {
+                match ranges.last_mut() {
+                    Some(last) if last.end == at => last.end += len,
+                    _ => ranges.push(at..at + len),
+                }
+            }
+            at += len;
+        }
+        ranges
+    }
+
     /// Makes byte `at` the start of a run (splitting the run that straddles it) and returns that
     /// run's index (`runs.len()` at the end). Searches from the nearer end: typing happens mostly
     /// near the end of a document.
@@ -236,6 +252,20 @@ mod tests {
             at: at(t).timestamp(),
             src,
         })
+    }
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn what_the_agent_wrote_is_found_even_after_edits_inside_it() {
+        let mut ages = Ages::unknown(0);
+        ages.replace(0..0, 4, change("2026-10-14T09:00:00[UTC]", Src::Key)); // "ask "
+        ages.replace(4..4, 6, change("2026-10-14T09:00:01[UTC]", Src::Agent)); // "answer"
+        ages.replace(10..10, 6, change("2026-10-14T09:00:02[UTC]", Src::Agent)); // " more."
+        assert_eq!(ages.written_by(Src::Agent), [4..16]);
+        // You change a word in the middle of the answer: the answer is now in two parts.
+        ages.replace(6..8, 3, change("2026-10-14T09:01:00[UTC]", Src::Key));
+        assert_eq!(ages.written_by(Src::Agent), [4..6, 9..17]);
+        assert_eq!(ages.written_by(Src::Key), [0..4, 6..9]);
     }
 
     #[test]

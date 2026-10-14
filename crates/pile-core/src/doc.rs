@@ -89,28 +89,34 @@ impl Doc {
         Self::open_as(path, private, false, now)
     }
 
-    /// Makes a new, empty pile page at `path` (`id` and `created`, no body), written at once, so a
-    /// link to it leads somewhere before anything is typed in it. Says whether it made one: a file
-    /// already there is left exactly as it is.
-    pub fn create_page(path: &Path, private: &Path, now: &Zoned) -> io::Result<bool> {
+    /// Makes a new pile page at `path` (`id`, `created`, then `body`), written at once, so a link to
+    /// it leads somewhere before anything is typed in it; all of it is logged as pile's (`meta`).
+    /// Returns its id, or `None` when a file is already there: that file is left exactly as it is.
+    pub fn create_page(
+        path: &Path,
+        private: &Path,
+        body: &str,
+        now: &Zoned,
+    ) -> io::Result<Option<String>> {
         if std::fs::symlink_metadata(path).is_ok() {
-            return Ok(false);
+            return Ok(None);
         }
-        let id = Ulid::generate();
-        let page = Page::new(id, now);
-        let text = page.text();
+        let ulid = Ulid::generate();
+        let id = ulid.to_string();
+        let page = Page::new(ulid, now);
+        let text = page.text() + body;
         // The log first, as for a day page's first keystroke: its history starts empty and the
         // frontmatter is pile's first edit.
-        let (mut log, _) = DocLog::open(private, &id.to_string(), path, now)?;
+        let (mut log, _) = DocLog::open(private, &id, path, now)?;
         log.record(&text, Src::Meta, now, now)?;
         // Written without replacing anything, even a file that appeared since the check (its
         // history, under a fresh id, is then simply never used).
         let Some(saved) = save::write_new(path, text.as_bytes())? else {
-            return Ok(false);
+            return Ok(None);
         };
         log.saved(path, saved, By::Pile, now)?;
         log.sync()?;
-        Ok(true)
+        Ok(Some(id))
     }
 
     fn open_as(
@@ -367,7 +373,7 @@ mod tests {
         let (_dir, pile, _) = setup();
         let t = at("2026-10-14T09:00[Asia/Kolkata]");
         let path = pile.root().join("days/2026-10-14.work.md");
-        assert!(Doc::create_page(&path, &pile.private(), &t).unwrap());
+        let made_id = Doc::create_page(&path, &pile.private(), "", &t).unwrap();
         let made = std::fs::read_to_string(&path).unwrap();
         assert!(
             made.starts_with("---\nid: ") && made.ends_with("---\n\n"),
@@ -377,6 +383,7 @@ mod tests {
         let (doc, _) = Doc::open(path.clone(), pile.private(), &t).unwrap();
         assert_eq!(doc.body(), "");
         let id = doc_id(&Page::parse(&made), &path, &pile.private());
+        assert_eq!(made_id.as_ref(), Some(&id));
         let records = history(&pile.private(), &id).unwrap();
         assert!(
             records
@@ -385,12 +392,18 @@ mod tests {
         );
 
         // Asked again, or over a file someone else wrote: nothing changes.
-        assert!(!Doc::create_page(&path, &pile.private(), &t).unwrap());
+        assert_eq!(
+            Doc::create_page(&path, &pile.private(), "", &t).unwrap(),
+            None
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), made);
         let theirs = pile.root().join("notes/Mine.md");
         std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
         std::fs::write(&theirs, "my words").unwrap();
-        assert!(!Doc::create_page(&theirs, &pile.private(), &t).unwrap());
+        assert_eq!(
+            Doc::create_page(&theirs, &pile.private(), "", &t).unwrap(),
+            None
+        );
         assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "my words");
         // No temporary files left behind.
         let left: Vec<_> = std::fs::read_dir(pile.root().join("notes"))

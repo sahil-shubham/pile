@@ -276,7 +276,7 @@ impl Pad {
             return;
         };
         if create {
-            if let Err(error) = Doc::create_page(&path, &self.pile.private(), &now()) {
+            if let Err(error) = Doc::create_page(&path, &self.pile.private(), "", &now()) {
                 self.notice = Some(format!("Couldn't make {}: {error}", path.display()).into());
                 self.close_link_menu(cx);
                 return;

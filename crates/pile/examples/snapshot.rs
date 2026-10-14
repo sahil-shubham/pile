@@ -3,9 +3,9 @@
 //!
 //! cargo run -p pile --example snapshot -- out.png [text to type]
 //!
-//! Uses a throwaway pile folder unless PILE_DIR is set. `PILE_SNAPSHOT_ASK="question"` also asks
-//! that question (⌘L, type, ⌘↩) of a fake model and shows the thread panel. `PILE_SNAPSHOT_KEYS="cmd-p
-//! g u i"` presses keys (space-separated, gpui syntax) before the screenshot.
+//! Uses a throwaway pile folder unless PILE_DIR is set. `PILE_SNAPSHOT_ASK="question"` also starts a
+//! thread (⌘L, type, ⌘↩) with a fake model and shows its card. `PILE_SNAPSHOT_KEYS="cmd-p g u i"`
+//! presses keys (space-separated, gpui syntax) before the screenshot.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -117,7 +117,7 @@ fn main() {
         cx.update(|cx| pad.update(cx, |pad, cx| pad.wait_for_disk(cx)));
     }
     if let Some(question) = &question {
-        // One step at a time: focus moves to the composer between them.
+        // One step at a time: focus moves into the card between them.
         type Step<'a> = &'a dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App);
         let steps: [Step; 3] = [
             &|window, cx| window.dispatch_action(Box::new(pile::AskAbout), cx),
@@ -129,8 +129,9 @@ fn main() {
                 .unwrap();
             cx.run_until_parked();
         }
-        let ask = cx.update(|cx| pad.read(cx).ask().clone());
-        cx.update(|cx| ask.read(cx).settle());
+        if let Some(note) = cx.update(|cx| pad.read(cx).thread_card().cloned()) {
+            cx.update(|cx| note.read(cx).settle_thread());
+        }
         for _ in 0..4 {
             cx.advance_clock(std::time::Duration::from_millis(50));
             cx.run_until_parked();
