@@ -2,6 +2,7 @@
 # Builds pile for iOS and runs it: on a simulator, or on an iPhone paired with this Mac.
 #
 #   scripts/ios.sh sim [--release] [--screenshot out.png]
+#   scripts/ios.sh test                     # XCUITest on the simulator: tap, keyboard, typing reach the page
 #   scripts/ios.sh device [--debug]         # release by default: a debug GPUI is slow on a phone
 #
 # The Rust library is crates/pile-ios; the app around it is generated from
@@ -12,7 +13,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
-where=${1:?usage: scripts/ios.sh sim|device [--release|--debug] [--screenshot out.png]}
+where=${1:?usage: scripts/ios.sh sim|test|device [--release|--debug] [--screenshot out.png]}
 shift
 profile=debug
 [[ $where == device ]] && profile=release
@@ -28,9 +29,9 @@ while (($#)); do
 done
 
 case $where in
-  sim) triple=aarch64-apple-ios-sim sdk=iphonesimulator ;;
+  sim | test) triple=aarch64-apple-ios-sim sdk=iphonesimulator ;;
   device) triple=aarch64-apple-ios sdk=iphoneos ;;
-  *) echo "sim or device, not $where" >&2; exit 2 ;;
+  *) echo "sim, test or device, not $where" >&2; exit 2 ;;
 esac
 configuration=Debug
 cargo_profile=()
@@ -42,16 +43,18 @@ fi
 cargo build -p pile-ios --target "$triple" "${cargo_profile[@]}"
 lib=$PWD/target/$triple/$profile/libpile_ios.a
 
-
 xcodegen generate --quiet --spec crates/pile-ios/ios/project.yml
-build() {
+xcode() {
+  local action=$1
+  shift
   xcodebuild -quiet -project crates/pile-ios/ios/pile.xcodeproj -scheme pile -configuration "$configuration" \
     -sdk "$sdk" -derivedDataPath target/ios/build -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
-    PILE_RUST_LIB="$lib" "$@" build
+    PILE_RUST_LIB="$lib" "$@" "$action"
 }
+build() { xcode build "$@"; }
 app=target/ios/build/Build/Products/$configuration-$sdk/pile.app
 
-if [[ $where == sim ]]; then
+if [[ $where == sim || $where == test ]]; then
   # The newest iOS runtime's iPhone 17, made once and reused.
   runtime=$(xcrun simctl list runtimes -j | python3 -c \
     'import json,sys; r=[x for x in json.load(sys.stdin)["runtimes"] if x["platform"]=="iOS" and x["isAvailable"]]; print(r[-1]["identifier"] if r else "")')
@@ -59,6 +62,20 @@ if [[ $where == sim ]]; then
   udid=$(xcrun simctl list devices -j | python3 -c \
     "import json,sys; d=json.load(sys.stdin)['devices'].get('$runtime',[]); print(next((x['udid'] for x in d if x['name']=='pile iPhone 17'),''))")
   [[ -n $udid ]] || udid=$(xcrun simctl create "pile iPhone 17" com.apple.CoreSimulator.SimDeviceType.iPhone-17 "$runtime")
+  if [[ $where == test ]]; then
+    # The on-screen keyboard only shows with the simulator's hardware keyboard disconnected, and
+    # that is read when the simulator boots.
+    if [[ $(defaults read com.apple.iphonesimulator ConnectHardwareKeyboard 2>/dev/null) != 0 ]]; then
+      defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false
+      xcrun simctl shutdown "$udid" 2>/dev/null || true
+    fi
+    xcrun simctl boot "$udid" 2>/dev/null || true
+    xcode test -destination "id=$udid" -resultBundlePath "target/ios/test-$(date +%s).xcresult"
+    page=$(xcrun simctl get_app_container "$udid" quest.pile data)/Documents/Pile/days/$(date +%F).md
+    echo "== today's page in the simulator ($page)"
+    cat "$page"
+    exit 0
+  fi
   xcrun simctl boot "$udid" 2>/dev/null || true
   build -destination "id=$udid"
   xcrun simctl install "$udid" "$app"

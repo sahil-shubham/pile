@@ -26,7 +26,13 @@ static void PileResumeFrames(void *context) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = UIColor.systemBackgroundColor;
+    // pile's paper (style.rs), light and dark: the strips around GPUI's view (under the status
+    // bar) read as the page.
+    self.view.backgroundColor = [UIColor colorWithDynamicProvider:^(UITraitCollection *traits) {
+        return traits.userInterfaceStyle == UIUserInterfaceStyleDark
+                   ? [UIColor colorWithRed:0x1B / 255.0 green:0x1A / 255.0 blue:0x18 / 255.0 alpha:1]
+                   : [UIColor colorWithRed:0xFB / 255.0 green:0xFA / 255.0 blue:0xF7 / 255.0 alpha:1];
+    }];
     pile_ios_register();
     gpui_ios_set_embedded();
     gpui_ios_run_demo();
@@ -42,6 +48,9 @@ static void PileResumeFrames(void *context) {
     self.frameView.translatesAutoresizingMaskIntoConstraints = NO;
     self.frameView.clipsToBounds = YES;
     [self.view addSubview:self.frameView];
+    // Under the status bar, then down to the keyboard's top, or to the screen's bottom edge (behind
+    // the home indicator) while there's no keyboard.
+    self.view.keyboardLayoutGuide.usesBottomSafeArea = NO;
     [NSLayoutConstraint activateConstraints:@[
         [self.frameView.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor],
         [self.frameView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],

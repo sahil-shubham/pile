@@ -2532,6 +2532,11 @@ impl<M: InputModeKind> InputBaseState<M> {
             return;
         }
         self.dismiss_touch_selection(cx);
+        // pile patch: a finger on an editable input asks for the on-screen keyboard, as a tap in
+        // a text field does in any app. Mouse presses don't, and the platform may decline.
+        if self.is_editable() && crate::GlobalState::is_touch_press(cx) {
+            window.request_virtual_keyboard();
+        }
 
         // If there have IME marked range and is empty (Means pressed Esc to abort IME typing)
         // Clear the marked range.

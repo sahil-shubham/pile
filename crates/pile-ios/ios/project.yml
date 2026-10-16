@@ -54,3 +54,28 @@ targets:
           - "-framework Security"
           - "-framework SystemConfiguration"
           - "-framework UniformTypeIdentifiers"
+
+  # `scripts/ios.sh test`: the app driven on a simulator by XCUITest.
+  pileUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: UITests
+    dependencies:
+      - target: pile
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: quest.pile.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_VERSION: "5.0"
+        TEST_TARGET_NAME: pile
+        CODE_SIGN_STYLE: Automatic
+
+schemes:
+  pile:
+    build:
+      targets:
+        pile: all
+    test:
+      targets:
+        - pileUITests

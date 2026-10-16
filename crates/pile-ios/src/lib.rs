@@ -17,6 +17,7 @@ use pile_core::PileDir;
 #[unsafe(no_mangle)]
 pub extern "C" fn pile_ios_register() {
     std::panic::set_hook(Box::new(|info| nslog(&format!("pile panicked: {info}"))));
+    let _ = log::set_logger(&NsLog).map(|()| log::set_max_level(log::LevelFilter::Info));
     gpui_mobile::ios::ffi::set_app_callback(Box::new(|cx: &mut App| {
         let pile = PileDir::new(documents().join("Pile"));
         if let Err(error) = pile.ensure() {
@@ -29,6 +30,23 @@ pub extern "C" fn pile_ios_register() {
         pile::windows::init(pile, cx);
         pile::windows::open_main(cx);
     }));
+}
+
+/// `log` records to the device log: gpui-mobile reports the keyboard, lifecycle and frames there.
+struct NsLog;
+
+impl log::Log for NsLog {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::Level::Warn || metadata.target().starts_with("gpui_mobile")
+    }
+
+    fn log(&self, record: &log::Record) {
+        if self.enabled(record.metadata()) {
+            nslog(&format!("[{}] {}", record.level(), record.args()));
+        }
+    }
+
+    fn flush(&self) {}
 }
 
 /// The app's Documents folder: `$HOME/Documents` inside its container.

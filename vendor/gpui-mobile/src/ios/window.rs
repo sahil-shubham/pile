@@ -19,8 +19,9 @@ use gpui::{
     point, px, size, AnyWindowHandle, AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile,
     Bounds, Capslock, DevicePixels, DispatchEventResult, GpuSpecs, Modifiers, Pixels,
     PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, TileId, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowParams, WindowVisibility,
+    PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, TextInputStateChange, TileId,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowParams,
+    WindowVisibility,
 };
 use gpui_wgpu::{GpuContext, WgpuContext, WgpuRenderer, WgpuSurfaceConfig};
 use objc2::encode::{Encode, Encoding, RefEncode};
@@ -1327,6 +1328,23 @@ impl HasDisplayHandle for IosWindow {
 impl PlatformWindow for IosWindow {
     fn bounds(&self) -> Bounds<Pixels> {
         self.bounds.get()
+    }
+
+    // pile patch: GPUI's own keyboard requests reach UIKit. `Window::request_virtual_keyboard`
+    // (an input tapped) shows the keyboard, and losing the last focused text input hides it, so
+    // apps don't have to call `gpui_mobile::show_keyboard` themselves.
+    fn show_soft_keyboard(&self) {
+        self.show_keyboard_with_type(crate::KeyboardType::Default);
+    }
+
+    fn hide_soft_keyboard(&self) {
+        self.hide_keyboard();
+    }
+
+    fn text_input_state_changed(&self, change: TextInputStateChange) {
+        if matches!(change, TextInputStateChange::FocusLost) {
+            self.hide_keyboard();
+        }
     }
 
     fn is_maximized(&self) -> bool {

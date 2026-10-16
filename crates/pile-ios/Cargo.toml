@@ -19,3 +19,4 @@ gpui-kit.workspace = true
 # which its iOS views refer to unconditionally (it doesn't build without them at this commit).
 gpui-mobile = { package = "gpui-pre-mobile", git = "https://github.com/longbridge/gpui-mobile", rev = "c24a1308e1dcb47ce94d9ef8d8d05ca4d77d2aa7", default-features = false, features = ["camera", "video_player"] }
 objc2 = "0.6"
+log = "0.4"

@@ -22,6 +22,9 @@ gpui-kit = { version = "=0.7.3", default-features = false }
 gpui-kit = { path = "vendor/gpui-kit" }
 gpui-base = { path = "vendor/gpui-base" }
 
+[patch."https://github.com/longbridge/gpui-mobile"]
+gpui-pre-mobile = { path = "vendor/gpui-mobile" }
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
