@@ -15,7 +15,7 @@ pile-core = { path = "crates/pile-core" }
 pile-agent = { path = "crates/pile-agent" }
 # Exact pin: gpui-kit minors break APIs and each release moves the gpui-pre snapshot.
 # default-features = false keeps gpui-component, its theme and assets out (base only).
-gpui-kit = { version = "=0.7.1", default-features = false }
+gpui-kit = { version = "=0.7.3", default-features = false }
 
 # pile's patches to these crates: see vendor/README.md.
 [patch.crates-io]

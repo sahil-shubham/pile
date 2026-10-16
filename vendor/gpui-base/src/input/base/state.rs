@@ -439,6 +439,8 @@ pub struct InputBaseState<M: InputModeKind> {
     pub(super) scroll_beyond_last_line: Option<usize>,
     pub(super) cursor_surrounding_lines: Option<usize>,
     pub(super) blink_cursor: Entity<BlinkCursor>,
+    /// Painted width of the caret (pile patch: configurable, default `CURSOR_WIDTH`).
+    pub(super) cursor_width: Pixels,
     pub(super) loading: bool,
     /// The cursors and selections.
     ///
@@ -814,6 +816,7 @@ impl<M: InputModeKind> InputBaseState<M> {
             scroll_beyond_last_line: None,
             cursor_surrounding_lines: None,
             blink_cursor,
+            cursor_width: CURSOR_WIDTH,
             undo_manager,
             inline_tokens: None,
             pending_token: None,
@@ -1015,7 +1018,13 @@ impl<M: InputModeKind> InputBaseState<M> {
         let mut y_offset = last_layout.visible_top;
         for (vi, line) in last_layout.lines.iter().enumerate() {
             let prev_lines_offset = last_layout.visible_line_byte_offsets[vi];
-            let local_offset = offset.saturating_sub(prev_lines_offset);
+            // pile patch: an offset before the first laid-out line is not on screen. Clamping it
+            // to that line (as `saturating_sub` did) put marks for text scrolled off the top on
+            // whichever line was first visible.
+            if offset < prev_lines_offset {
+                break;
+            }
+            let local_offset = offset - prev_lines_offset;
             if let Some(pos) = line.position_for_index(local_offset, last_layout, false) {
                 let sub_line_index = (pos.y / line_height) as usize;
                 let adjusted_pos = point(pos.x + last_layout.line_number_width, pos.y + y_offset);
@@ -1053,6 +1062,12 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.reset_selection();
         self.reset_lsp_state();
         self.reset_scroll_to_start();
+        // pile patch: the layout and scroll size measure the old text. A caret set before the
+        // next paint must not scroll by them (they clamped the scroll to the old text's height,
+        // so a caret far down a long text opened after a short one stayed out of view); the
+        // paint follows the caret with the new text's layout instead.
+        self.last_layout = None;
+        self.last_selected_range = None;
 
         self.undo_manager.clear();
         cx.notify();
@@ -1325,6 +1340,87 @@ impl<M: InputModeKind> InputBaseState<M> {
         }
         self.cursor_surrounding_lines = lines;
         cx.notify();
+    }
+
+    /// Whether the caret blinks (default: yes). A steady caret doesn't repaint the view while idle.
+    pub fn set_cursor_blink(&mut self, blink: bool, cx: &mut Context<Self>) {
+        self.blink_cursor
+            .update(cx, |cursor, cx| cursor.set_blinking(blink, cx));
+        cx.notify();
+    }
+
+    /// pile patch: makes every edit from now until `end_undo_group` one undo step (Vim's Insert
+    /// session, from the command that entered it to Esc). Undo, redo or a new text end it early.
+    pub fn begin_undo_group(&mut self) {
+        self.undo_manager.begin_app_group();
+    }
+
+    pub fn end_undo_group(&mut self) {
+        self.undo_manager.end_app_group();
+    }
+
+    /// pile patch: inserts `text` at byte `offset` as text from elsewhere (an agent's answer
+    /// streaming into a note). The carets, selections and an input-method composition stay on the
+    /// text they were on (a caret exactly at `offset` stays before the new text; a selection never
+    /// grows at its edges); the view follows the caret only if it was in view. It is no undo step:
+    /// the history is moved past it, so undo and redo replay only the edits made here, and leave
+    /// it in place. Emits `InputEvent::Change` like any edit.
+    pub fn insert_from_elsewhere(
+        &mut self,
+        offset: usize,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.normalize_input(text).into_owned();
+        if text.is_empty() {
+            return;
+        }
+        let offset = self.text.clip_offset(offset.min(self.text.len()), Bias::Left);
+        let len = text.len();
+        // A caret you could see stays in view as the text pushes it on (an answer growing above
+        // where you write); one you'd scrolled away from is left where it is. Judged where the
+        // caret was last laid out: several inserts can come before the next layout.
+        let laid_out = self
+            .last_selected_range
+            .map_or(self.cursor(), |s| s.cursor_offset());
+        let view = self.input_bounds();
+        let caret_in_view = self
+            .range_to_bounds(&(laid_out..laid_out))
+            .is_some_and(|at| at.top() >= view.top() && at.bottom() <= view.bottom());
+        let map = |selection: CursorSelection| selection.after_insert(offset, len);
+        let selections: Vec<CursorSelection> = self.selections.iter().copied().map(map).collect();
+        let marked = self.ime_marked_range.map(map);
+        let last_selected = if caret_in_view {
+            self.last_selected_range
+        } else {
+            self.last_selected_range.map(map)
+        };
+
+        let intent = self.undo_manager.take_pending_intent();
+        self.undo_manager.set_suspended(true);
+        self.with_edits_allowed(|this| {
+            this.replace_text_in_ranges(&[(offset..offset, text)], window, cx)
+        });
+        self.undo_manager.set_suspended(false);
+        if let Some(intent) = intent {
+            self.undo_manager.set_pending_intent(intent);
+        }
+        self.undo_manager.map_insert(offset, len);
+
+        self.selections.replace_all(selections);
+        self.ime_marked_range = marked;
+        self.last_selected_range = last_selected;
+        cx.notify();
+    }
+
+    /// The caret's painted width (default 1.5 px on macOS, 2 px elsewhere). A wide caret can mark a
+    /// mode, as a block cursor does.
+    pub fn set_cursor_width(&mut self, width: Pixels, cx: &mut Context<Self>) {
+        if self.cursor_width != width {
+            self.cursor_width = width;
+            cx.notify();
+        }
     }
 
     /// Set the default value of the input field.
@@ -3123,6 +3219,21 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// Laid-out line height; `None` before first layout.
     pub fn line_height(&self) -> Option<gpui::Pixels> {
         self.last_layout.as_ref().map(|l| l.line_height)
+    }
+
+    /// Display rows the text takes, wrapped at the width it was last laid out at (pile patch).
+    /// Up to date as soon as the text changes, so a container sized by it is as tall as its text
+    /// on the frame the text changed, not one frame later.
+    pub fn display_row_count(&self) -> usize {
+        self.display_map.display_row_count()
+    }
+
+    /// The byte range of the text laid out in the last frame (pile patch); `None` before the
+    /// first layout.
+    pub fn visible_byte_range(&self) -> Option<std::ops::Range<usize>> {
+        self.last_layout
+            .as_ref()
+            .map(|l| l.visible_range_offset.clone())
     }
 
     /// Returns the active selection as a byte range into the text.
@@ -6320,6 +6431,40 @@ mod tests {
                     deferred.y,
                     safe_y_min,
                 );
+            });
+        });
+    }
+
+    /// pile patch: text scrolled off the top has no bounds. It used to report the first visible
+    /// line's, so a mark for it (pile's thread dot) sat on whichever line was at the top.
+    #[gpui::test]
+    fn test_range_to_bounds_is_none_above_the_view(cx: &mut TestAppContext) {
+        let input_view = InputView::new(cx);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                let text: String = (1..=200)
+                    .map(|i| format!("line {i}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                state.set_value(text, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            input.update(cx, |state, cx| {
+                let line_height = state.last_layout.as_ref().unwrap().line_height;
+                state.set_scroll_offset(point(px(0.), -line_height * 80.), cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            input.read_with(cx, |state, _| {
+                let shown = state.visible_byte_range().expect("laid out");
+                assert!(shown.start > 0, "the view is scrolled down: {shown:?}");
+                assert_eq!(state.range_to_bounds(&(0..0)), None);
+                assert!(state.range_to_bounds(&(shown.start..shown.start)).is_some());
             });
         });
     }

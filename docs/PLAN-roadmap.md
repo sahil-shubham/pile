@@ -140,8 +140,8 @@ a paid Apple developer account.
   and updated only when you say, unshared by deleting it; links to notes you haven't shared become plain text.
 
 **iOS** (decided 2026-10-16): GPUI on `longbridge/gpui-mobile` (`gpui-pre-mobile`, iOS through wgpu/Metal, which
-pins `gpui-pre =0.3.9`), so gpui-kit moves from 0.7.1 to the release on that snapshot (0.7.3 by the research; confirm
-at the bump) with the vendored patches re-applied. Zed's own
+pins `gpui-pre =0.3.9`). gpui-kit is on 0.7.3, the release on that snapshot (moved from 0.7.1 on 2026-10-16, every
+vendored patch re-applied). Zed's own
 `gpui_ios` (merged 2026-10-14) is the likely later home; only the iOS app crate names the backend. The app splits
 into `pile-ui` (the page, sidebar, picker, Vim, styling, threads, settings), `pile-mac` (windows, routes, menus,
 CLI) and `pile-ios`; `pile-core`'s macOS-only sync and rename paths widen to iOS. First the pile lives in the app's
@@ -205,7 +205,7 @@ Each step gets its own plan, grounded in the code at that time.
 
 | Decision | Choice | Why / where |
 |---|---|---|
-| Stack | Rust + GPUI via `gpui-kit =0.7.1` (gpui-base), patched in `vendor/` | Native, small, fast; we own the look (`research/gpui-base.md`, `vendor/README.md`) |
+| Stack | Rust + GPUI via `gpui-kit =0.7.3` (gpui-base), patched in `vendor/` | Native, small, fast; we own the look (`research/gpui-base.md`, `vendor/README.md`) |
 | Editor | **pile-editor**, our own Typora-model editor, as `pile-markdown` (no GPUI) + `pile-editor`, MIT OR Apache-2.0, published from this repo. Until E6, the gpui-base `Editor` | Nothing in Rust does live preview without rewriting the file (`research/block-editor.md`, `PLAN-editor.md`) |
 | Rendering | Typora model: markers hidden except in the span the caret touches; headings sized; tables as grids; code as cards; frontmatter shown as a muted block | `research/typora.md`, `PLAN-editor.md` D10 |
 | The document | The file's bytes; changes only through recorded changes; untouched bytes never change | `PLAN-editor.md` I1 |

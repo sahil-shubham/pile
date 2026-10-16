@@ -20,6 +20,8 @@ pub(crate) struct BlinkCursor {
     visible: bool,
     paused: bool,
     epoch: usize,
+    /// Don't blink: visible whenever started.
+    steady: bool,
 
     _task: Task<()>,
 }
@@ -30,6 +32,7 @@ impl BlinkCursor {
             visible: false,
             paused: false,
             epoch: 0,
+            steady: false,
             _task: Task::ready(()),
         }
     }
@@ -65,6 +68,18 @@ impl BlinkCursor {
             return;
         }
 
+        if self.steady {
+            // Mark as started (a non-zero epoch) and show it, once; no timer.
+            if self.epoch == 0 {
+                self.next_epoch();
+            }
+            if !self.visible {
+                self.visible = true;
+                cx.notify();
+            }
+            return;
+        }
+
         self.visible = !self.visible;
         cx.notify();
 
@@ -83,6 +98,23 @@ impl BlinkCursor {
         self.paused || self.visible
     }
 
+    /// Whether the cursor blinks. A steady cursor stays visible while focused and never repaints
+    /// the view on its own.
+    pub(crate) fn set_blinking(&mut self, blinking: bool, cx: &mut Context<Self>) {
+        if self.steady == !blinking {
+            return;
+        }
+        self.steady = !blinking;
+        self._task = Task::ready(());
+        self.paused = false;
+        if self.epoch != 0 {
+            // Focused: show it now (steady), or restart the blink loop.
+            self.visible = self.steady;
+            let epoch = self.next_epoch();
+            self.blink(epoch, cx);
+        }
+    }
+
     /// Show the cursor immediately and restart the idle delay before blinking resumes.
     ///
     /// This is a no-op on a cursor that is not blinking. `epoch` is zero only
@@ -91,7 +123,7 @@ impl BlinkCursor {
     /// to keep visible. Pausing it anyway would start a blink loop that no blur
     /// is left to stop, and every blink repaints the view that the input is in.
     pub(crate) fn pause(&mut self, cx: &mut Context<Self>) {
-        if self.epoch == 0 {
+        if self.epoch == 0 || self.steady {
             return;
         }
 
@@ -242,5 +274,29 @@ mod tests {
 
         assert!(!cursor.read_with(cx, |cursor, _| cursor.visible()));
         assert_eq!(notifications.get(), 0, "a stopped cursor kept blinking");
+    }
+
+    #[gpui::test]
+    fn a_steady_cursor_stays_visible_and_never_repaints_on_its_own(cx: &mut TestAppContext) {
+        let cursor = cx.new(|_| BlinkCursor::new());
+        cursor.update(cx, |cursor, cx| cursor.set_blinking(false, cx));
+        cursor.update(cx, |cursor, cx| cursor.start(cx));
+        cx.run_until_parked();
+        assert!(cursor.read_with(cx, |cursor, _| cursor.visible()));
+
+        let notifications = Rc::new(Cell::new(0usize));
+        let count = notifications.clone();
+        let _observer = cx.update(|cx| cx.observe(&cursor, move |_, _| count.set(count.get() + 1)));
+        cursor.update(cx, |cursor, cx| cursor.pause(cx));
+        cx.executor().advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
+
+        assert!(cursor.read_with(cx, |cursor, _| cursor.visible()));
+        assert_eq!(notifications.get(), 0, "a steady cursor repainted while idle");
+
+        cursor.update(cx, |cursor, cx| cursor.stop(cx));
+        assert!(!cursor.read_with(cx, |cursor, _| cursor.visible()), "blurred: no cursor");
+        cursor.update(cx, |cursor, cx| cursor.start(cx));
+        assert!(cursor.read_with(cx, |cursor, _| cursor.visible()), "focused again: shown");
     }
 }

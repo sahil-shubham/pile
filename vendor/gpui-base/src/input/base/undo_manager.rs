@@ -71,6 +71,12 @@ pub(crate) struct UndoManager {
     pending: Option<PendingTransaction>,
     pending_intent: Option<EditIntent>,
     coalescing_boundary: bool,
+    /// pile patch: an undo group the app holds open across many edits (Vim's Insert session),
+    /// so ending it never closes a bracket someone else opened inside it.
+    app_group: bool,
+    /// pile patch: records nothing while set, without closing any open bracket (text inserted
+    /// from elsewhere, which `map_insert` then shifts the history past).
+    suspended: bool,
 }
 
 impl UndoManager {
@@ -83,6 +89,8 @@ impl UndoManager {
             pending: None,
             pending_intent: None,
             coalescing_boundary: false,
+            app_group: false,
+            suspended: false,
         }
     }
 
@@ -98,7 +106,7 @@ impl UndoManager {
     }
 
     pub(super) fn record_transaction(&mut self, change: Change, intent: EditIntent) -> bool {
-        if self.ignoring {
+        if self.is_ignoring() {
             return false;
         }
         if change.token_delta.is_none()
@@ -245,7 +253,7 @@ impl UndoManager {
         before: Vec<CursorSelection>,
         after: Vec<CursorSelection>,
     ) {
-        if self.ignoring {
+        if self.is_ignoring() {
             return;
         }
         self.record_selections_before(before);
@@ -257,7 +265,7 @@ impl UndoManager {
         before: AutoClosedPairs,
         after: AutoClosedPairs,
     ) {
-        if self.ignoring {
+        if self.is_ignoring() {
             return;
         }
         if let Some(pending) = self.pending.as_mut() {
@@ -269,7 +277,7 @@ impl UndoManager {
     }
 
     pub(super) fn record_auto_closed_pairs_after(&mut self, after: AutoClosedPairs) {
-        if self.ignoring {
+        if self.is_ignoring() {
             return;
         }
         if let Some(pending) = self.pending.as_mut() {
@@ -311,6 +319,7 @@ impl UndoManager {
 
     /// Close every open bracket, committing whatever they collected.
     fn commit_all_transactions(&mut self) {
+        self.app_group = false;
         if self.transaction_depth == 0 {
             return;
         }
@@ -318,8 +327,81 @@ impl UndoManager {
         self.commit_transaction();
     }
 
+    /// pile patch: start grouping every following edit into one undo entry, until
+    /// `end_app_group`. Undo, redo and a new text end it early.
+    pub(super) fn begin_app_group(&mut self) {
+        if !self.app_group {
+            self.begin_transaction();
+            self.app_group = true;
+        }
+    }
+
+    pub(super) fn end_app_group(&mut self) {
+        if std::mem::take(&mut self.app_group) {
+            self.commit_transaction();
+        }
+    }
+
     pub(super) fn is_ignoring(&self) -> bool {
-        self.ignoring
+        self.ignoring || self.suspended
+    }
+
+    /// pile patch: stop or resume recording, leaving open brackets (an IME composition, Vim's
+    /// Insert session) open.
+    pub(super) fn set_suspended(&mut self, suspended: bool) {
+        self.suspended = suspended;
+    }
+
+    /// pile patch: `len` bytes were inserted at `at` without being recorded (text from
+    /// elsewhere). Every change and cursor snapshot in the history is moved past them, so undo
+    /// and redo replay exactly the recorded edits and leave the inserted text where it is.
+    ///
+    /// A position exactly at `at` stays before the inserted text. A recorded insertion that the
+    /// text landed inside is split in two around it. A redo that would replace text around it
+    /// can't be kept and the redo history is dropped.
+    pub(super) fn map_insert(&mut self, at: usize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        // Back through what's done, newest first: the open bracket, then the undo stack. `at`
+        // follows along, as where the text would sit in the document of that moment.
+        let mut at = at;
+        if let Some(pending) = self.pending.as_mut() {
+            map_selections(pending.selections_after.as_mut(), at, len);
+            map_pairs(pending.auto_closed_pairs_after.as_mut(), at, len);
+            at = map_changes_back(&mut pending.changes, at, len);
+            map_selections(pending.selections_before.as_mut(), at, len);
+            map_pairs(pending.auto_closed_pairs_before.as_mut(), at, len);
+        }
+        let current = at;
+        for transaction in self.undo_transactions.iter_mut().rev() {
+            map_selections(transaction.selections_after.as_mut(), at, len);
+            map_pairs(transaction.auto_closed_pairs_after.as_mut(), at, len);
+            let before = transaction.changes.len();
+            at = map_changes_back(&mut transaction.changes, at, len);
+            // A split adds a change; the next keystroke may still coalesce with the second half.
+            if transaction.changes.len() != before {
+                transaction.last_batch_len = 1;
+            }
+            map_selections(transaction.selections_before.as_mut(), at, len);
+            map_pairs(transaction.auto_closed_pairs_before.as_mut(), at, len);
+        }
+
+        // Forward through what's undone, the next redo first.
+        let mut at = current;
+        for transaction in self.redo_transactions.iter_mut().rev() {
+            map_selections(transaction.selections_before.as_mut(), at, len);
+            map_pairs(transaction.auto_closed_pairs_before.as_mut(), at, len);
+            match map_changes_forward(&mut transaction.changes, at, len) {
+                Some(after) => at = after,
+                None => {
+                    self.redo_transactions.clear();
+                    return;
+                }
+            }
+            map_selections(transaction.selections_after.as_mut(), at, len);
+            map_pairs(transaction.auto_closed_pairs_after.as_mut(), at, len);
+        }
     }
 
     pub(super) fn set_ignoring(&mut self, ignoring: bool) {
@@ -336,6 +418,7 @@ impl UndoManager {
         self.pending = None;
         self.pending_intent = None;
         self.coalescing_boundary = false;
+        self.app_group = false;
     }
 
     pub(super) fn undo(&mut self) -> Option<Replay> {
@@ -381,6 +464,68 @@ impl UndoTransaction {
     fn trailing_batch(&self) -> &[Change] {
         &self.changes[self.changes.len() - self.last_batch_len..]
     }
+}
+
+fn map_selections(selections: Option<&mut Vec<CursorSelection>>, at: usize, len: usize) {
+    for selection in selections.into_iter().flatten() {
+        *selection = selection.after_insert(at, len);
+    }
+}
+
+fn map_pairs(pairs: Option<&mut AutoClosedPairs>, at: usize, len: usize) {
+    if let Some(pairs) = pairs {
+        pairs.adjust(&(at..at), len);
+    }
+}
+
+/// Moves `changes` (applied in order, ending in the document where `len` bytes go in at `at`)
+/// past the insertion, and says where the insertion sits in the document before them.
+fn map_changes_back(changes: &mut Vec<Change>, mut at: usize, len: usize) -> usize {
+    let mut i = changes.len();
+    while i > 0 {
+        i -= 1;
+        let change = &changes[i];
+        let (new, old) = (change.new_range, change.old_range);
+        if at <= new.start {
+            // Before what the change wrote (or where it deleted): it moves along.
+            changes[i] = change.shifted(len as isize);
+        } else if at >= new.end {
+            at = at - new.len() + old.len();
+        } else {
+            // Inside what the change wrote: undo must take out its text on both sides and not
+            // the inserted text, so it becomes two changes, the second a plain insertion after
+            // the inserted text.
+            let split = at - new.start;
+            let first = Change::new(old, &change.old_text, new.start..at, &change.new_text[..split]);
+            let second_at = at + len;
+            let second = Change::new(
+                second_at..second_at,
+                "",
+                second_at..second_at + (new.end - at),
+                &change.new_text[split..],
+            );
+            changes.splice(i..=i, [first, second]);
+            at = old.end;
+        }
+    }
+    at
+}
+
+/// Moves `changes` (applied in order, starting from the document where `len` bytes went in at
+/// `at`) past the insertion, and says where it sits after them. `None` when a change replaces
+/// text on both sides of it.
+fn map_changes_forward(changes: &mut [Change], mut at: usize, len: usize) -> Option<usize> {
+    for change in changes.iter_mut() {
+        let (old, new) = (change.old_range, change.new_range);
+        if at <= old.start {
+            *change = change.shifted(len as isize);
+        } else if at >= old.end {
+            at = at + new.len() - old.len();
+        } else {
+            return None;
+        }
+    }
+    Some(at)
 }
 
 /// True when a chain of changes that each rewrite the region the previous one
