@@ -148,6 +148,7 @@ hidden.)*
 | `**bold**`, `_italic_`, `~~strike~~` | Rendered bold / italic / struck; the markers dimmed |
 | `` `code` `` | Tinted background; markers dimmed |
 | `[text](url)` | Text in link colour; `(url)` dimmed; ⌘-click (or Vim `gd`) follows it *(following built, `PLAN-stems.md`)* |
+| `https://…`, `<https://…>` | In link colour, ⌘-click (or Vim `gd`) opens it in the browser. A bare address ends as GitHub ends it: trailing punctuation and an unmatched `)` aren't part of it; not inside code *(built)* |
 | `- item`, `1. item`, `- [ ] task` | Markers dimmed; done tasks dimmed and struck. A wrapped item continues under its text, past the marker; a guide line runs beside each nesting level, through wrapped rows, and stops where the list ends (blank lines carry only the guides shared above and below) *(built; gpui-base patches, `vendor/README.md`)* |
 | `![alt](path)`, `![[name.png\|500]]` | Its own colour, not a marker's grey: the alt text or name in violet, `![`, `](path)`, `![[`, `\|500]]` in a quieter violet, so an image line doesn't read as prose. Obsidian embeds count only for image files (`![[a note]]` is left alone) and not inside code *(built)* |
 | `> quote` | `>` dimmed; text in a quieter colour |

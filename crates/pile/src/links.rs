@@ -7,8 +7,9 @@
 //! `notes/`. Choosing a name no note has yet makes that note, empty, so the link leads somewhere.
 //!
 //! Following (`gd`, ⌘-click) works on the Markdown links pile writes, on any other relative link to
-//! a file, and on the wiki links already in notes (`[[Name]]`, `[[Oct 01, 2024]]` from Obsidian),
-//! which are read, never rewritten. Nothing here keeps an index: notes are listed when needed.
+//! a file, on the wiki links already in notes (`[[Name]]`, `[[Oct 01, 2024]]` from Obsidian),
+//! which are read, never rewritten, and on web addresses pasted bare (`https://…`), which open in
+//! the browser. Nothing here keeps an index: notes are listed when needed.
 //!
 //! Everything in this module works on plain text and paths; the page wires it to the editor.
 
@@ -19,6 +20,8 @@ use std::time::SystemTime;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Matcher, Utf32Str};
 use pulldown_cmark::{Event, Options, Parser, Tag};
+
+use crate::markdown::Role;
 
 /// Where lasting notes (a name without a leading dot) live, under the window's folder.
 pub const NOTES: &str = "notes";
@@ -374,8 +377,9 @@ pub enum Target {
     Url(String),
 }
 
-/// The link at byte `offset` of `text`, on its line: a Markdown link (not an image) or a wiki link
-/// (not an embed), when `offset` is anywhere from its opening bracket to its closing one.
+/// The link at byte `offset` of `text`, on its line: a Markdown link (not an image), a wiki link
+/// (not an embed), when `offset` is anywhere from its opening bracket to its closing one, or a
+/// bare web address (not in code or frontmatter).
 pub fn link_at(text: &str, offset: usize) -> Option<Target> {
     let offset = offset.min(text.len());
     let line_start = text[..offset].rfind('\n').map_or(0, |i| i + 1);
@@ -414,6 +418,87 @@ pub fn link_at(text: &str, offset: usize) -> Option<Target> {
                 Target::Path(dest)
             });
         }
+    }
+
+    // A bare address: found on the line, then checked against the whole text's code and
+    // frontmatter, which only a full parse knows.
+    let on_line = |taken: &dyn Fn(usize) -> bool| {
+        let mut from = 0;
+        while let Some(url) = bare_url(line, from, taken) {
+            if url.contains(&at) {
+                return Some(url);
+            }
+            from = url.end;
+        }
+        None
+    };
+    on_line(&|_| false)?;
+    let roles = crate::markdown::marks(text);
+    let quiet = |i: usize| {
+        let r = roles[line_start + i];
+        r.has(Role::Code) || r.has(Role::CodeBlock) || r.has(Role::Meta)
+    };
+    on_line(&quiet).map(|url| Target::Url(line[url].to_owned()))
+}
+
+/// The first bare web address (`https://…`, `http://…`, `mailto:…@…`) in `text` at or after
+/// `from`, as GitHub reads them: it starts a line or follows a space or `*_~(`, and runs to a
+/// space or `<`, less trailing punctuation and an unmatched closing `)` or `]`. `taken(i)` is
+/// true where byte `i` is already something else (code, a Markdown link): an address can't start
+/// there and ends before it.
+pub fn bare_url(text: &str, from: usize, taken: impl Fn(usize) -> bool) -> Option<Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut at = from;
+    while let Some(colon) = text[at..].find(':').map(|n| at + n) {
+        at = colon + 1;
+        let before = &text[..colon];
+        let Some(scheme) = ["https", "http", "mailto"]
+            .into_iter()
+            .find(|s| before.ends_with(s))
+        else {
+            continue;
+        };
+        let start = colon - scheme.len();
+        let boundary = start == 0
+            || matches!(
+                bytes[start - 1],
+                b' ' | b'\t' | b'\n' | b'\r' | b'*' | b'_' | b'~' | b'('
+            );
+        if start < from || !boundary || taken(start) {
+            continue;
+        }
+        let rest = if scheme == "mailto" {
+            colon + 1
+        } else if text[colon..].starts_with("://") {
+            colon + 3
+        } else {
+            continue;
+        };
+        let mut end = rest;
+        for (i, c) in text[rest..].char_indices() {
+            if c.is_whitespace() || c == '<' || taken(rest + i) {
+                break;
+            }
+            end = rest + i + c.len_utf8();
+        }
+        while let Some(last) = text[rest..end].chars().next_back() {
+            let url = &text[start..end];
+            let unmatched = |open, close| url.matches(open).count() < url.matches(close).count();
+            let trim = match last {
+                '.' | ',' | ':' | ';' | '!' | '?' | '"' | '\'' | '*' | '_' | '~' => true,
+                ')' => unmatched('(', ')'),
+                ']' => unmatched('[', ']'),
+                _ => false,
+            };
+            if !trim {
+                break;
+            }
+            end -= last.len_utf8();
+        }
+        if end == rest || (scheme == "mailto" && !text[rest..end].contains('@')) {
+            continue;
+        }
+        return Some(start..end);
     }
     None
 }
@@ -749,6 +834,75 @@ mod tests {
         assert_eq!(
             link_at("[a b](<../notes/a b.md>)", 1),
             Some(Target::Path("../notes/a b.md".into()))
+        );
+    }
+
+    /// Every bare address in `text`, as written.
+    fn bare(text: &str) -> Vec<&str> {
+        let mut found = Vec::new();
+        let mut from = 0;
+        while let Some(url) = bare_url(text, from, |_| false) {
+            from = url.end;
+            found.push(&text[url]);
+        }
+        found
+    }
+
+    #[test]
+    fn bare_addresses_end_where_github_ends_them() {
+        assert_eq!(
+            bare("- [ ] review PR -- https://github.com/example/repo/pull/6811"),
+            ["https://github.com/example/repo/pull/6811"],
+            "at the line's end"
+        );
+        assert_eq!(
+            bare("see https://x.y/a. Then http://x.y/b, or https://x.y/c?\"!"),
+            ["https://x.y/a", "http://x.y/b", "https://x.y/c"],
+            "trailing punctuation isn't the address's"
+        );
+        assert_eq!(
+            bare("(see https://x.y/a_(b)) and [https://x.y/c] (https://x.y/d)"),
+            ["https://x.y/a_(b)", "https://x.y/d"],
+            "a matched paren is, an unmatched one isn't"
+        );
+        assert_eq!(
+            bare("a https://x.y/<b> c\nhttps://x.y/d"),
+            ["https://x.y/", "https://x.y/d"]
+        );
+        assert_eq!(bare("mailto:me@x.y, mailto:nobody"), ["mailto:me@x.y"]);
+        assert_eq!(
+            bare("xhttps://x.y https:// https://. ftp://x.y"),
+            Vec::<&str>::new(),
+            "not mid-word, not an empty address"
+        );
+        assert_eq!(
+            bare("ünïcode https://x.y/é…"),
+            ["https://x.y/é…"],
+            "ends on a character"
+        );
+    }
+
+    #[test]
+    fn bare_addresses_are_followed_but_not_in_code() {
+        let text = "---\nurl: https://meta.x\n---\nhttps://a.x/1 and https://b.x/2.\n\
+                    `see https://code.x` [t](https://dest.x)\n```\nhttps://fence.x\n```\n";
+        let at = |s: &str| text.find(s).unwrap();
+        let url = |s: &str| Some(Target::Url(s.into()));
+        assert_eq!(link_at(text, at("a.x/1")), url("https://a.x/1"));
+        assert_eq!(link_at(text, at("https://b")), url("https://b.x/2"));
+        assert_eq!(
+            link_at(text, at("x/2.") + 3),
+            None,
+            "the full stop isn't the address's"
+        );
+        assert_eq!(link_at(text, at(" and")), None);
+        assert_eq!(link_at(text, at("code.x")), None, "inline code");
+        assert_eq!(link_at(text, at("fence.x")), None, "a code block");
+        assert_eq!(link_at(text, at("meta.x")), None, "frontmatter");
+        assert_eq!(
+            link_at(text, at("dest.x")),
+            url("https://dest.x"),
+            "a Markdown link stays the Markdown link"
         );
     }
 

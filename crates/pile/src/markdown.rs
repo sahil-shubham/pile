@@ -321,6 +321,7 @@ pub fn marks(text: &str) -> Vec<Roles> {
         }
     }
     wiki_images(&mut m);
+    bare_urls(&mut m);
     m.roles.into_iter().map(Roles).collect()
 }
 
@@ -353,6 +354,23 @@ fn wiki_images(m: &mut Marks) {
             m.add(name_end..close + 2, Role::ImageSource);
         }
         at = close + 2;
+    }
+}
+
+/// Web addresses pasted bare (`https://…`), which CommonMark reads as plain text, styled as links.
+/// Not inside code, frontmatter, or a link or image already written.
+fn bare_urls(m: &mut Marks) {
+    let taken = Role::Code as u16
+        | Role::CodeBlock as u16
+        | Role::Meta as u16
+        | Role::Link as u16
+        | Role::Url as u16
+        | Role::Image as u16
+        | Role::ImageSource as u16;
+    let mut from = 0;
+    while let Some(url) = crate::links::bare_url(m.text, from, |i| m.roles[i] & taken != 0) {
+        from = url.end;
+        m.add(url, Role::Link);
     }
 }
 
@@ -569,6 +587,19 @@ mod tests {
         assert_eq!(with(text, Role::Link), "[the docs|<https://pile.quest>");
         assert_eq!(with(text, Role::Url), "https://example.com");
         assert_eq!(with(text, Role::Marker), "[|](|)|<|>");
+    }
+
+    #[test]
+    fn bare_addresses_are_links_outside_code_and_links() {
+        let text = "---\nsee: https://meta.x\n---\n- [ ] PR -- https://a.x/6811\n\
+                    (https://b.x/a_(b)), **https://c.x**. `in https://code.x`\n\
+                    [t](https://dest.x) <https://auto.x> ![i](https://img.x/i.png)\n\
+                    ```\nhttps://fence.x\n```\n";
+        assert_eq!(
+            with(text, Role::Link),
+            "https://a.x/6811|https://b.x/a_(b)|https://c.x|[t|<https://auto.x>"
+        );
+        assert_eq!(with(text, Role::Url), "https://dest.x", "not doubled up");
     }
 
     #[test]

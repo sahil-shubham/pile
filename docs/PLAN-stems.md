@@ -84,7 +84,8 @@ rename-everywhere) broke the trust that your files are yours. pile never rewrite
   already shows gets that window brought forward instead.
 - **What's followed:** Markdown links to local files (relative to the note, `<…>` and `%20` decoded); wiki links
   `[[Name]]`, `[[Name|label]]`, `[[Name#heading]]` by name anywhere in the folder; Obsidian's day links
-  (`[[Oct 01, 2024]]`) to the matching `days/` page. Web links open in the browser.
+  (`[[Oct 01, 2024]]`) to the matching `days/` page. Web links open in the browser, bare ones too (`https://…`
+  pasted as is, read as GitHub reads them; not in code).
 - **When the path no longer leads anywhere** (the note was moved or renamed in Finder): found by its file name
   anywhere in the folder (as images are). If that fails, a notice says "No note at …" (built); offering the picker
   prefilled with its name is still to come.

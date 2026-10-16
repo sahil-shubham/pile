@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, point,
-    px,
+    AnyWindowHandle, AppContext as _, ClipboardItem, Entity, Modifiers, TestAppContext,
+    VisualTestContext, point, px,
 };
+use pile::markdown::{Role, marks};
 use pile::pad::{MenuShown, Pad, Shown};
 use pile::vim::Mode;
 use pile_core::PileDir;
@@ -478,6 +479,40 @@ fn command_click_follows_markdown_wiki_and_day_links(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_pasted_bare_address_is_a_link_that_opens_in_the_browser(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(cx, dir.path());
+    let url = "https://github.com/example/repo/pull/6811";
+    app.input("- [ ] review PR -- ");
+    app.cx
+        .write_to_clipboard(ClipboardItem::new_string(url.into()));
+    app.keys("cmd-v");
+    app.input(". Then `see https://code.x`");
+    app.keys("escape");
+    let body = app.body();
+    assert_eq!(
+        body,
+        format!("- [ ] review PR -- {url}. Then `see https://code.x`")
+    );
+    let roles = marks(&body);
+    let start = body.find(url).unwrap();
+    assert!(
+        (start..start + url.len()).all(|i| roles[i].has(Role::Link)),
+        "styled as a link"
+    );
+    assert!(
+        !roles[start + url.len()].has(Role::Link),
+        "not its full stop"
+    );
+
+    app.command_click(body.find("code.x").unwrap());
+    assert_eq!(app.cx.opened_url(), None, "code isn't followed");
+    app.command_click(body.find("pull").unwrap());
+    assert_eq!(app.cx.opened_url().as_deref(), Some(url));
+    assert!(matches!(app.shown(), Some(Shown::Day(_))), "the page stays");
+}
+
+#[gpui_kit::test]
 fn command_shift_click_and_gd_capital_open_the_link_in_a_new_window(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let mut app = launch(cx, dir.path());
@@ -488,20 +523,23 @@ fn command_shift_click_and_gd_capital_open_the_link_in_a_new_window(cx: &mut Tes
     let reading = app.path("notes/Reading.md");
 
     // ⌘⇧-click: the note in a window of its own; this window stays on today.
-    app.click(body.find("Reading]").unwrap() + 2, Modifiers::command_shift());
+    app.click(
+        body.find("Reading]").unwrap() + 2,
+        Modifiers::command_shift(),
+    );
     let windows = app.windows();
     assert_eq!(windows.len(), 2);
-    let (second, shown) = windows
-        .into_iter()
-        .find(|(w, _)| *w != app.window)
-        .unwrap();
+    let (second, shown) = windows.into_iter().find(|(w, _)| *w != app.window).unwrap();
     assert_eq!(shown, Some(Shown::File(reading.clone())));
     assert_eq!(app.shown(), today);
 
     // Again, or ⌘-click to open it here: the window showing it comes forward, and the note is
     // shown (and written) in that one window only.
     app.activate_main();
-    app.click(body.find("Reading]").unwrap() + 2, Modifiers::command_shift());
+    app.click(
+        body.find("Reading]").unwrap() + 2,
+        Modifiers::command_shift(),
+    );
     assert_eq!(app.windows().len(), 2);
     assert_eq!(app.active(), Some(second));
     app.activate_main();
@@ -512,7 +550,10 @@ fn command_shift_click_and_gd_capital_open_the_link_in_a_new_window(cx: &mut Tes
     assert_eq!(app.notice(), None);
 
     // A link to nowhere: the notice gd gives, and no window.
-    app.click(body.find("Nowhere").unwrap() + 1, Modifiers::command_shift());
+    app.click(
+        body.find("Nowhere").unwrap() + 1,
+        Modifiers::command_shift(),
+    );
     assert_eq!(app.notice().as_deref(), Some("No note at Nowhere"));
     assert_eq!(app.windows().len(), 2);
 
