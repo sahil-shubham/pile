@@ -35,7 +35,9 @@ terminal. `pile .` opens the current folder (only that window, if pile wasn't ru
 forward; both hand off to the one running pile. Files in `~/Pile`
 open in place in the main window; anything else gets a window for its folder. ⌘P (Vim: `Space Space`) finds a file,
 ⌘⇧F (Vim: `Space /`) searches the text of every file in the folder, ⌘⇧L shows the folder and the outline, ⌘[ / ⌘]
-go back and forward, ⌥⌘[ / ⌥⌘] step through days.
+go back and forward, ⌥⌘[ / ⌥⌘] step through days. ⌘-click (Vim: `gd`) follows a link; ⌘⇧-click (Vim: `gD`), or ⌘↩
+instead of ↩ in ⌘P / ⌘⇧F, opens it in a new window. A file is shown in one window at a time: opening it again
+brings that window forward.
 
 **Vim keys**: pile → Vim Keys (saved as `editor.vim` in `.pile/settings.json`). Normal, Insert, Visual and Visual
 Line; counts, motions, `d c y > <` with motions and text objects, `.`, `/ ? n N * #`, `:w :q :N`, and `jk` to leave

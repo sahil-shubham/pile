@@ -68,6 +68,9 @@ const IDLE: Duration = Duration::from_secs(1);
 const JK_WITHIN: Duration = Duration::from_millis(1000);
 /// Files larger than this open read-only, without styling.
 const LARGE: u64 = 10 * 1024 * 1024;
+/// Why a thread note can't open as a page while its card's answer streams in (its card holds it).
+const STILL_ANSWERING: &str =
+    "Its answer is still coming in, in its card: open it once the answer is in";
 
 /// What a window shows.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -287,7 +290,11 @@ impl Pad {
                 .line_number(false)
                 // pile folds nothing; folding would reserve an empty 18 px gutter for its icons.
                 .folding(false)
-                .scroll_beyond_last_line((!embedded).then_some(12));
+                .scroll_beyond_last_line(Some(if embedded { thread::CARD_ROOM } else { 12 }))
+                // A card keeps its writing room under the caret: the line you write on stays put
+                // and the text above it moves up, instead of the caret riding the card's edge.
+                // The margin is measured from the caret's top, so it counts the caret's own row.
+                .cursor_surrounding_lines(embedded.then_some(thread::CARD_ROOM + 1));
             editor.set_highlighter_factory(
                 Rc::new(|language| {
                     (language == MarkdownHighlighter::LANGUAGE)
@@ -368,6 +375,7 @@ impl Pad {
                     cx.notify();
                 });
                 this.sync_caret(cx);
+                this.refresh_thread_marks(cx);
                 cx.notify();
             }),
             // A backup failing or recovering changes what the title bar says.
@@ -408,12 +416,13 @@ impl Pad {
                 cx.stop_propagation();
             }
         }));
-        // The window's own page answers for the window; a card's page goes with its card.
+        // The window's own page answers for the window; a card's page goes with its card. Its
+        // file is let go of at once, free for another window to open.
         if !embedded {
             window.on_window_should_close(cx, move |_, cx| {
                 pad.update(cx, |pad, cx| {
                     pad.remember(cx);
-                    pad.flush_and_save(cx);
+                    pad.close_doc(cx);
                     pad.close_cards(cx);
                 });
                 true
@@ -573,35 +582,91 @@ impl Pad {
 
     /// Shows `shown` in this window: what's on screen goes on the back list.
     pub fn show(&mut self, shown: Shown, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shown.as_ref() == Some(&shown) {
-            self.editor.update(cx, |e, cx| e.focus(window, cx));
-            return;
-        }
-        if let Some(current) = self.shown.clone() {
-            self.back.push(current);
-        }
-        self.forward.clear();
-        self.load(Some(shown), window, cx);
+        self.show_at(shown, None, window, cx);
     }
 
-    /// ⌘[: what was shown before.
-    pub fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(previous) = self.back.pop() {
-            if let Some(current) = self.shown.clone() {
-                self.forward.push(current);
+    /// Shows `shown` with the caret on `line` (1-based) if given. A file another window shows
+    /// gets that window brought forward instead (`make_way`).
+    pub fn show_at(
+        &mut self,
+        shown: Shown,
+        line: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.shown.as_ref() == Some(&shown) {
+            self.editor.update(cx, |e, cx| e.focus(window, cx));
+        } else {
+            if !self.make_way(&shown, line, cx) {
+                return;
             }
-            self.load(Some(previous), window, cx);
+            if let Some(current) = self.shown.clone() {
+                self.back.push(current);
+            }
+            self.forward.clear();
+            self.load(Some(shown), window, cx);
         }
+        if let Some(line) = line {
+            self.go_to_line(line, window, cx);
+        }
+    }
+
+    /// A file is shown in one window at a time, so it has one writer: when another window shows
+    /// `shown`, that window comes forward (at `line`); a thread note a card is still answering
+    /// into stays there, with a notice. Otherwise a card holding it lets go of it. Says whether
+    /// `shown` can load here.
+    fn make_way(&mut self, shown: &Shown, line: Option<usize>, cx: &mut Context<Self>) -> bool {
+        let path = match shown {
+            Shown::Day(date) => self.pile.day_page(*date),
+            Shown::File(path) => path.clone(),
+        };
+        let held = if self.answering_into(&path, None, cx) {
+            Some(windows::Held::Answering)
+        } else {
+            windows::make_way(&path, Some(cx.entity_id()), cx)
+        };
+        match held {
+            None => true,
+            Some(windows::Held::Shown(w)) => {
+                cx.defer(move |cx| windows::bring_forward(&w, line, cx));
+                false
+            }
+            Some(windows::Held::Answering) => {
+                self.notice = Some(STILL_ANSWERING.into());
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    /// ⌘[: what was shown before (or the window showing it now).
+    pub fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(previous) = self.back.last().cloned() else {
+            return;
+        };
+        if !self.make_way(&previous, None, cx) {
+            return;
+        }
+        self.back.pop();
+        if let Some(current) = self.shown.clone() {
+            self.forward.push(current);
+        }
+        self.load(Some(previous), window, cx);
     }
 
     /// ⌘]: undoes ⌘[.
     pub fn go_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(next) = self.forward.pop() {
-            if let Some(current) = self.shown.clone() {
-                self.back.push(current);
-            }
-            self.load(Some(next), window, cx);
+        let Some(next) = self.forward.last().cloned() else {
+            return;
+        };
+        if !self.make_way(&next, None, cx) {
+            return;
         }
+        self.forward.pop();
+        if let Some(current) = self.shown.clone() {
+            self.back.push(current);
+        }
+        self.load(Some(next), window, cx);
     }
 
     /// ⌥⌘[ / ⌥⌘]: the previous or next day that has a page (in the main window).
@@ -897,7 +962,7 @@ impl Pad {
                     &sidebar,
                     window,
                     |this, _, event: &SidebarEvent, window, cx| match event {
-                        SidebarEvent::Open(path) => this.open_here(path.clone(), window, cx),
+                        SidebarEvent::Open(path) => this.open_here(path.clone(), None, window, cx),
                         SidebarEvent::Jump(offset) => {
                             let at = *offset;
                             this.editor.update(cx, |e, cx| {
@@ -998,33 +1063,20 @@ impl Pad {
             window,
             |this, _, event: &QuickOpenEvent, window, cx| {
                 this.quick_open = None;
+                // The page has the keys again, even when the file opens in another window.
+                this.back_to_page(window, cx);
                 match event {
                     QuickOpenEvent::Open {
                         path,
                         line,
                         new_window: false,
-                    } => {
-                        this.open_here(path.clone(), window, cx);
-                        if let Some(line) = *line {
-                            this.go_to_line(line, window, cx);
-                        }
-                    }
+                    } => this.open_here(path.clone(), *line, window, cx),
                     QuickOpenEvent::Open {
                         path,
                         line,
                         new_window: true,
-                    } => {
-                        let (root, path, line) = (this.root.clone(), path.clone(), *line);
-                        this.back_to_page(window, cx);
-                        cx.defer(move |cx| {
-                            let opened = windows::open_window(root, Some(Shown::File(path)), cx);
-                            if let Some(line) = line {
-                                opened
-                                    .update(cx, |pad, window, cx| pad.go_to_line(line, window, cx));
-                            }
-                        });
-                    }
-                    QuickOpenEvent::Dismiss => this.back_to_page(window, cx),
+                    } => this.open_in_new_window(path.clone(), *line, cx),
+                    QuickOpenEvent::Dismiss => {}
                 }
                 cx.notify();
             },
@@ -1040,14 +1092,32 @@ impl Pad {
         self.quick_open.as_ref()
     }
 
-    /// Opens a file chosen inside this window (quick open, sidebar); in the main window, a day
-    /// page opens as that day.
-    fn open_here(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens a file chosen inside this window (quick open, sidebar, a link), with the caret on
+    /// `line` if given; in the main window, a day page opens as that day.
+    fn open_here(
+        &mut self,
+        path: PathBuf,
+        line: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let shown = match self.pile.day_of(&path) {
             Some(date) if self.is_main() => Shown::Day(date),
             _ => Shown::File(path),
         };
-        self.show(shown, window, cx);
+        self.show_at(shown, line, window, cx);
+    }
+
+    /// ⌘↩ in quick open, `gD`, ⌘⇧-click: `path` in a new window on this window's folder, with
+    /// the caret on `line` if given; a file already on screen gets its window brought forward.
+    fn open_in_new_window(&mut self, path: PathBuf, line: Option<usize>, cx: &mut Context<Self>) {
+        if self.answering_into(&path, None, cx) {
+            self.notice = Some(STILL_ANSWERING.into());
+            cx.notify();
+            return;
+        }
+        let root = self.root.clone();
+        cx.defer(move |cx| windows::open_in_new_window(root, path, line, cx));
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
@@ -1784,7 +1854,8 @@ impl Pad {
                 vim::Effect::Save => self.flush_and_save(cx),
                 vim::Effect::Close => window.dispatch_action(Box::new(CloseWindow), cx),
                 vim::Effect::Leader(leader) => self.lead(leader, window, cx),
-                vim::Effect::FollowLink => self.follow_link(window, cx),
+                vim::Effect::FollowLink => self.follow_link(false, window, cx),
+                vim::Effect::FollowLinkInNewWindow => self.follow_link(true, window, cx),
             }
         }
     }
@@ -1949,7 +2020,7 @@ fn opened_notice(opened: Opened, path: &Path) -> Option<SharedString> {
     }
 }
 
-fn human_size(bytes: u64) -> String {
+pub(crate) fn human_size(bytes: u64) -> String {
     match bytes {
         b if b >= 1_048_576 => format!("{:.1} MB", b as f64 / 1_048_576.0),
         b if b >= 1024 => format!("{:.0} KB", b as f64 / 1024.0),
@@ -2340,7 +2411,12 @@ impl Render for Pad {
                 this.quick_open(quick_open::Mode::Text, window, cx)
             }))
             .on_action(cx.listener(|_, _: &OpenFile, _, cx| cx.defer(windows::prompt_open)))
-            .on_action(cx.listener(|_, _: &CloseWindow, window, _| window.remove_window()))
+            // ⌘W: the window's file is let go of at once, free for another window to open.
+            .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
+                this.close_doc(cx);
+                this.close_cards(cx);
+                window.remove_window();
+            }))
             .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
             .on_action(cx.listener(|this, _: &GoForward, window, cx| this.go_forward(window, cx)))
             .on_action(
@@ -2402,11 +2478,13 @@ impl Render for Pad {
                                             this.close_card(window, cx);
                                         }
                                         this.editor.update(cx, |e, cx| e.focus(window, cx));
-                                        // ⌘-click follows a link: once the editor (which
-                                        // handles the press first) has put the caret there.
+                                        // ⌘-click follows a link, ⌘⇧-click into a new window:
+                                        // once the editor (which handles the press first) has put
+                                        // the caret there.
                                         if event.modifiers.platform && event.click_count == 1 {
-                                            cx.defer_in(window, |this, window, cx| {
-                                                this.follow_link(window, cx)
+                                            let new_window = event.modifiers.shift;
+                                            cx.defer_in(window, move |this, window, cx| {
+                                                this.follow_link(new_window, window, cx)
                                             });
                                         }
                                     }),

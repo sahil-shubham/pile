@@ -100,7 +100,15 @@ current folder opening in their own window (`research/notes-corpus.md` §B 3.8).
   - ⌘T returns to today (from any window). ⌥⌘[ / ⌥⌘] step to the previous/next day that has a page.
 - **Files outside `~/Pile`** (Finder, `pile path`, drag onto the Dock icon) open in the window whose folder holds
   them (the closest one), or in **a new window rooted at the file's folder**; ⌘P and the sidebar search that
-  folder. A file that's already open gets its window focused instead of a duplicate.
+  folder.
+- **A new window on purpose** *(Built, 2026-10-16)*: ⌘↩ instead of ↩ in ⌘P / ⌘⇧F, ⌘⇧-click on a link, or Vim `gD`
+  opens the file in a new window on the same folder (a link to nowhere gives `gd`'s notice; web links open in the
+  browser).
+- **One window per file, one writer per file** *(Built, 2026-10-16)*: a file already on screen gets its window
+  brought forward (at the line asked for) instead of a duplicate, however it's asked for: Finder, ⌘P, the
+  sidebar, a link, ⌘[ / ⌘], day stepping, ⌘T. A thread note open in a card closes the card when it opens as a page;
+  while the card's answer is still coming in, the page stays and says so. Underneath, `pile_core::Doc` refuses a
+  second open of a file in the process (`ResourceBusy`), and every save writes its own temp file.
 - **Folders** open as a window rooted at the folder, with the sidebar showing it and "⌘P to open a file here".
 - **What a document is:** a page pile created (a ULID `id` and `created` in its frontmatter: day pages) shows its
   body; pile writes the frontmatter once and never changes it. Every other file, including Dendron notes and skills
@@ -327,7 +335,9 @@ Two ways in, one panel, never a prefix that switches modes inside the input:
   from the first row goes back to the input and the preview folds back the same way. Esc goes back to the input,
   then closes. The preview reads only that file (its first 256 KB) and shows it styled like the page, from the top
   or from a few lines before the hit, with the hit's line marked; it's laid out at its full width from the start,
-  so the text doesn't rewrap as it opens.
+  so the text doesn't rewrap as it opens. An image shows as itself, fitted to the preview and never enlarged
+  (decoded off the UI thread at most 1,600 px, its GPU texture freed when the preview moves on or the picker
+  closes); any other binary file (a NUL early on, or not UTF-8) says "Binary file · size".
 - Enter opens in this window, ⌘Enter in a new one; a text hit opens with the caret on its line (a pile page's
   hidden frontmatter counted, as in the file).
 - No commands here yet.

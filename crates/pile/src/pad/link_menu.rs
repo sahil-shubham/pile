@@ -1,5 +1,5 @@
 //! The page's side of links (`crate::links`): the list that comes up under a `[[` as you type, and
-//! following the link under the caret (`gd`, ⌘-click).
+//! following the link under the caret (`gd`, ⌘-click; `gD`, ⌘⇧-click into a new window).
 //!
 //! **When the list shows.** Only typing opens it: a keystroke that leaves the caret just after a
 //! `[[` and a name being typed (`links::token_at`), outside code, with nothing selected, while the
@@ -172,10 +172,10 @@ impl Pad {
     }
 
     /// Lists the folder's notes off the UI thread; then refreshes the list, and follows `then`'s
-    /// link if a follow was waiting on them.
+    /// link (into a new window if it says so) if a follow was waiting on them.
     fn list_notes(
         &mut self,
-        then: Option<links::Target>,
+        then: Option<(links::Target, bool)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -195,8 +195,8 @@ impl Pad {
                     this.refresh_link_items();
                     cx.notify();
                 }
-                if let Some(target) = then {
-                    this.follow(target, true, window, cx);
+                if let Some((target, new_window)) = then {
+                    this.follow(target, new_window, true, window, cx);
                 }
             });
         })
@@ -308,22 +308,29 @@ impl Pad {
             .unwrap_or_else(|| self.root.clone())
     }
 
-    /// `gd`, ⌘-click: opens what the link under the caret leads to.
-    pub(super) fn follow_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// `gd`, ⌘-click: opens what the link under the caret leads to; `gD`, ⌘⇧-click: in a new
+    /// window (`new_window`).
+    pub(super) fn follow_link(
+        &mut self,
+        new_window: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let target = {
             let editor = self.editor.read(cx);
             links::link_at(&editor.value(), editor.cursor())
         };
         if let Some(target) = target {
-            self.follow(target, false, window, cx);
+            self.follow(target, new_window, false, window, cx);
         }
     }
 
-    /// Opens what `target` leads to. A link that only its name could find waits for the notes
-    /// to be listed (once: `listed`).
+    /// Opens what `target` leads to, here or in a new window. A link that only its name could
+    /// find waits for the notes to be listed (once: `listed`). Web links open in the browser.
     fn follow(
         &mut self,
         target: links::Target,
+        new_window: bool,
         listed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -331,9 +338,12 @@ impl Pad {
         let notes = self.links.notes.as_ref().map(|(n, _)| n.as_slice());
         let days = self.pile.days();
         match links::resolve(&target, &self.note_dir(), &self.root, &days, notes) {
-            Follow::Open(path) => self.open_here(path, window, cx),
+            Follow::Open(path) if new_window => self.open_in_new_window(path, None, cx),
+            Follow::Open(path) => self.open_here(path, None, window, cx),
             Follow::Url(url) => cx.open_url(&url),
-            Follow::NotFound(_) if !listed => self.list_notes(Some(target), window, cx),
+            Follow::NotFound(_) if !listed => {
+                self.list_notes(Some((target, new_window)), window, cx)
+            }
             Follow::NotFound(name) => {
                 self.notice = Some(format!("No note at {name}").into());
                 cx.notify();

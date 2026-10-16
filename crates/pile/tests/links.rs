@@ -5,7 +5,10 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gpui_kit::{AnyWindowHandle, Entity, Modifiers, TestAppContext, VisualTestContext, point, px};
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Entity, Modifiers, TestAppContext, VisualTestContext, point,
+    px,
+};
 use pile::pad::{MenuShown, Pad, Shown};
 use pile::vim::Mode;
 use pile_core::PileDir;
@@ -122,6 +125,11 @@ impl App<'_> {
 
     /// ⌘-clicks the character at byte `offset` of the page.
     fn command_click(&mut self, offset: usize) {
+        self.click(offset, Modifiers::command());
+    }
+
+    /// Clicks the character at byte `offset` of the page with `modifiers` held.
+    fn click(&mut self, offset: usize, modifiers: Modifiers) {
         let pad = self.pad.clone();
         let at = self
             .cx
@@ -130,8 +138,39 @@ impl App<'_> {
         let mut visual = VisualTestContext::from_window(self.window, self.cx);
         visual.simulate_click(
             point(at.left() + px(2.), at.top() + at.size.height / 2.),
-            Modifiers::command(),
+            modifiers,
         );
+        self.settle();
+    }
+
+    /// Every window, and what each shows.
+    fn windows(&mut self) -> Vec<(AnyWindowHandle, Option<Shown>)> {
+        self.cx.update(|cx| {
+            pile::windows::pads(cx)
+                .into_iter()
+                .map(|w| (w.window, w.pad.read(cx).shown().cloned()))
+                .collect()
+        })
+    }
+
+    fn active(&mut self) -> Option<AnyWindowHandle> {
+        self.cx.update(|cx| cx.active_window())
+    }
+
+    fn activate_main(&mut self) {
+        self.cx
+            .update_window(self.window, |_, window, _| window.activate_window())
+            .unwrap();
+        self.settle();
+    }
+
+    /// Puts the caret at byte `offset` of the page.
+    fn caret_to(&mut self, offset: usize) {
+        let pad = self.pad.clone();
+        self.cx.update(|cx| {
+            let editor = pad.read(cx).editor().clone();
+            editor.update(cx, |e, cx| e.set_selected_range(offset..offset, cx));
+        });
         self.settle();
     }
 }
@@ -436,4 +475,55 @@ fn command_click_follows_markdown_wiki_and_day_links(cx: &mut TestAppContext) {
     app.command_click(body.find("Nowhere").unwrap() + 1);
     assert!(matches!(app.shown(), Some(Shown::Day(_))), "nowhere to go");
     assert_eq!(app.notice().as_deref(), Some("No note at Nowhere"));
+}
+
+#[gpui_kit::test]
+fn command_shift_click_and_gd_capital_open_the_link_in_a_new_window(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(cx, dir.path());
+    app.input("a [Reading](../notes/Reading.md) b [[Bio-Hackathon]] c [[Nowhere]]");
+    app.keys("escape");
+    let body = app.body();
+    let today = app.shown();
+    let reading = app.path("notes/Reading.md");
+
+    // ⌘⇧-click: the note in a window of its own; this window stays on today.
+    app.click(body.find("Reading]").unwrap() + 2, Modifiers::command_shift());
+    let windows = app.windows();
+    assert_eq!(windows.len(), 2);
+    let (second, shown) = windows
+        .into_iter()
+        .find(|(w, _)| *w != app.window)
+        .unwrap();
+    assert_eq!(shown, Some(Shown::File(reading.clone())));
+    assert_eq!(app.shown(), today);
+
+    // Again, or ⌘-click to open it here: the window showing it comes forward, and the note is
+    // shown (and written) in that one window only.
+    app.activate_main();
+    app.click(body.find("Reading]").unwrap() + 2, Modifiers::command_shift());
+    assert_eq!(app.windows().len(), 2);
+    assert_eq!(app.active(), Some(second));
+    app.activate_main();
+    app.command_click(body.find("Reading]").unwrap() + 2);
+    assert_eq!(app.windows().len(), 2);
+    assert_eq!(app.active(), Some(second));
+    assert_eq!(app.shown(), today, "not loaded here a second time");
+    assert_eq!(app.notice(), None);
+
+    // A link to nowhere: the notice gd gives, and no window.
+    app.click(body.find("Nowhere").unwrap() + 1, Modifiers::command_shift());
+    assert_eq!(app.notice().as_deref(), Some("No note at Nowhere"));
+    assert_eq!(app.windows().len(), 2);
+
+    // gD in Vim does the same for a wiki link.
+    app.vim();
+    app.caret_to(body.find("Bio-").unwrap() + 1);
+    app.keys("g shift-d");
+    let windows = app.windows();
+    assert_eq!(windows.len(), 3);
+    assert!(windows.iter().any(|(w, shown)| {
+        *w != app.window && *shown == Some(Shown::File(app.path("notes/Bio-Hackathon.md")))
+    }));
+    assert_eq!(app.shown(), today);
 }

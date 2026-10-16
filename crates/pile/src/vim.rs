@@ -6,9 +6,9 @@
 //! modes; counts; motions (`h j k l w b e W B E 0 ^ $ gg G { } f F t T ; , % + - gj gk`, Ctrl-D/U);
 //! the operators `d c y > <` with any motion or text object (`iw aw iW aW` quotes, brackets, `ip
 //! ap`); `x X s S r D C Y p P J ~ u` Ctrl-R; `i a I A o O`; `.`; search with `/ ? n N * #`; a
-//! small command line (`:w`, `:q`, `:wq`, `:x`, `:N`); and Space as the leader (`Leader`). Yanks
-//! and deletes go to the system clipboard (as `clipboard=unnamed`), and `p` pastes whatever is on
-//! it.
+//! small command line (`:w`, `:q`, `:wq`, `:x`, `:N`); `gd` / `gD` to follow the link under the
+//! caret here or in a new window; and Space as the leader (`Leader`). Yanks and deletes go to the
+//! system clipboard (as `clipboard=unnamed`), and `p` pastes whatever is on it.
 //!
 //! Positions are byte offsets into the text, always on character boundaries. In Normal mode the
 //! caret sits on a character (never past the last one of a non-empty line).
@@ -92,6 +92,8 @@ pub enum Effect {
     Leader(Leader),
     /// `gd`: go to the link under the caret.
     FollowLink,
+    /// `gD`: open the link under the caret in a new window.
+    FollowLinkInNewWindow,
 }
 
 /// What `Space` and the next key open.
@@ -386,6 +388,9 @@ impl Vim {
                     Some('k') => self.motion(Motion::RowUp, cx),
                     Some('d') if self.op.is_none() && !self.visual() => {
                         self.finish_with(Effect::FollowLink)
+                    }
+                    Some('D') if self.op.is_none() && !self.visual() => {
+                        self.finish_with(Effect::FollowLinkInNewWindow)
                     }
                     _ => self.cancel(),
                 };
@@ -2235,6 +2240,12 @@ mod tests {
         assert_eq!(
             page.vim.key(&Key::char('d'), &cx),
             Some(vec![Effect::FollowLink])
+        );
+        page.keys("g");
+        assert_eq!(
+            page.vim.key(&Key::char('D'), &cx),
+            Some(vec![Effect::FollowLinkInNewWindow]),
+            "gD: the same link, in a new window"
         );
         assert_eq!(
             run("a|b", "gdx"),

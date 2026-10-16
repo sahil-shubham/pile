@@ -385,6 +385,61 @@ fn writing_while_the_answer_streams_and_stopping_it(cx: &mut TestAppContext) {
     );
 }
 
+/// A thread note has one writer. Opened as a page while its card's answer streams in, it stays in
+/// the card, with a notice; once the answer is in, the card lets go of it and it opens as the
+/// page, with everything in it.
+#[gpui_kit::test]
+fn a_thread_note_opens_as_a_page_once_its_card_lets_go(cx: &mut TestAppContext) {
+    let model = FakeModel::start(vec![Reply::Hang("Half an")]);
+    let disk = Disk::with_model(&model);
+    let mut app = launch(cx, &disk.pile);
+    app.keys("cmd-l");
+    let note = app.note();
+    let path = app.path(&note);
+    app.type_text("tell me everything");
+    app.keys("cmd-enter");
+    for _ in 0..50 {
+        if app.body(&note).contains("Half an") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        app.wait(16);
+    }
+    let page = app.pad.clone();
+    let show_note = |app: &mut App| {
+        app.cx
+            .update_window(app.window, |_, window, cx| {
+                page.update(cx, |pad, cx| {
+                    pad.show(Shown::File(path.clone()), window, cx)
+                })
+            })
+            .unwrap();
+        app.wait(50);
+    };
+    let shown = |app: &mut App| app.cx.update(|cx| app.pad.read(cx).shown().cloned());
+
+    let today = shown(&mut app);
+    show_note(&mut app);
+    assert_eq!(shown(&mut app), today);
+    assert_eq!(app.card().map(|c| c.entity_id()), Some(note.entity_id()));
+    let notice = app
+        .cx
+        .update(|cx| app.pad.read(cx).notice().map(str::to_owned));
+    assert!(notice.unwrap().contains("still coming in"));
+
+    app.keys("cmd-.");
+    model.release();
+    app.settle_answer(&note);
+    show_note(&mut app);
+    assert_eq!(shown(&mut app), Some(Shown::File(path.clone())));
+    let body = app.body(&page);
+    assert!(
+        body.ends_with("tell me everything\n\nHalf an\n\n"),
+        "{body:?}"
+    );
+    assert!(app.card().is_none());
+}
+
 #[gpui_kit::test]
 fn the_first_send_connects_openrouter(cx: &mut TestAppContext) {
     let disk = Disk::empty();
@@ -525,6 +580,64 @@ fn a_long_answer_keeps_the_end_in_view(cx: &mut TestAppContext) {
     assert!(
         at.top() >= view.top() && at.bottom() <= view.bottom(),
         "the caret is in view: {at:?} in {view:?}"
+    );
+}
+
+/// Writing in a card: it grows with the note on the frame the text changes, never scrolls while
+/// it's still growing, and keeps two empty rows under the line you write on. Once at its cap,
+/// that line stays put and the text above it moves up.
+#[gpui_kit::test]
+fn the_card_grows_as_you_write_and_keeps_room_under_the_caret(cx: &mut TestAppContext) {
+    let model = FakeModel::start(vec![]);
+    let disk = Disk::with_model(&model);
+    let mut app = launch(cx, &disk.pile);
+    app.keys("cmd-l");
+    let note = app.note();
+    let editor = app.cx.update(|cx| note.read(cx).editor().clone());
+    // (scroll, height, caret top) after each line.
+    let mut seen = Vec::new();
+    for i in 0..40 {
+        // A long line wraps, so rows and lines differ.
+        let words = if i % 5 == 0 { " and more".repeat(30) } else { String::new() };
+        app.type_text(&format!("line {i}{words}\n"));
+        // Measured from the frame the keystroke drew, not one after it.
+        app.cx
+            .update_window(app.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        let (scroll, view, caret, line) = app.cx.update(|cx| {
+            let editor = editor.read(cx);
+            let at = editor.cursor();
+            (
+                editor.scroll_offset().y,
+                editor.input_bounds(),
+                editor.range_to_bounds(&(at..at)).expect("the caret is laid out"),
+                editor.line_height().unwrap(),
+            )
+        });
+        let room = view.bottom() - caret.bottom();
+        assert!(
+            room >= line * 2. - gpui_kit::px(0.5),
+            "line {i}: two rows to write in under the caret, got {room:?} ({caret:?} in {view:?})"
+        );
+        seen.push((scroll, view.size.height, caret.top()));
+    }
+    let heights: Vec<_> = seen.iter().map(|s| s.1).collect();
+    assert!(
+        heights.windows(2).all(|w| w[0] <= w[1]),
+        "it never shrinks while you write: {heights:?}"
+    );
+    let cap = *heights.last().unwrap();
+    let below_cap: Vec<_> = seen.iter().filter(|s| s.1 < cap).collect();
+    assert!(below_cap.len() >= 3, "the card grew before its cap: {heights:?}");
+    assert!(
+        below_cap.iter().all(|s| s.0 == gpui_kit::px(0.)),
+        "no scrolling while the card grows: {seen:?}"
+    );
+    let capped_tops: Vec<_> = seen.iter().filter(|s| s.1 == cap).map(|s| s.2).collect();
+    assert!(capped_tops.len() > 5, "the card reached its cap: {heights:?}");
+    assert!(
+        capped_tops.windows(2).all(|w| w[0] == w[1]),
+        "at the cap the line you write on stays put: {capped_tops:?}"
     );
 }
 

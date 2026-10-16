@@ -1,10 +1,12 @@
 //! Atomic, durable file writes: temp file in the same folder, full sync, rename, sync the folder.
 //! A crash leaves the old file or the new one, never half of one.
 
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use jiff::Timestamp;
 
@@ -38,6 +40,15 @@ pub fn stat(path: &Path) -> io::Result<Saved> {
     })
 }
 
+/// A temp file beside `name` in `dir` that no other write uses: this process's id and a count
+/// make it unique, so two writes of the same file never share one. It ends in `suffix`.
+fn temp_path(dir: &Path, name: &OsStr, suffix: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    dir.join(format!(".{}.{pid}-{n}{suffix}", name.to_string_lossy()))
+}
+
 /// Writes `bytes` to `path` atomically. Keeps the existing file's permissions. Creates the parent
 /// folder if needed.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<Saved> {
@@ -48,7 +59,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<Saved> {
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
-    let tmp = dir.join(format!(".{}.pile-tmp", name.to_string_lossy()));
+    let tmp = temp_path(dir, name, ".pile-tmp");
     let mode = fs::metadata(path)
         .map(|m| m.permissions().mode())
         .unwrap_or(0o644);
@@ -85,7 +96,7 @@ pub fn write_new(path: &Path, bytes: &[u8]) -> io::Result<Option<Saved>> {
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
-    let tmp = dir.join(format!(".{}.pile-new", name.to_string_lossy()));
+    let tmp = temp_path(dir, name, ".pile-new");
     let result = (|| -> io::Result<bool> {
         let mut file = OpenOptions::new()
             .write(true)
@@ -157,6 +168,20 @@ mod tests {
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert!(!dir.path().join("nested/.page.md.pile-tmp").exists());
+        let left: Vec<_> = fs::read_dir(dir.path().join("nested"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["page.md"], "no temp file is left behind");
+    }
+
+    #[test]
+    fn every_write_has_its_own_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = temp_path(dir.path(), OsStr::new("page.md"), ".pile-tmp");
+        let b = temp_path(dir.path(), OsStr::new("page.md"), ".pile-tmp");
+        assert_ne!(a, b);
+        let name = a.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.starts_with(".page.md.") && name.ends_with(".pile-tmp"));
     }
 }

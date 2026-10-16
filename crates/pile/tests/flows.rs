@@ -292,6 +292,8 @@ fn a_crash_mid_sentence_loses_nothing_that_was_logged(
     assert_eq!(app.save_state(), SaveState::Pending);
     assert_eq!(disk.page().body(), "Saved part. ");
 
+    // The crash: the first pile's hold on its files dies with it.
+    pile_core::doc::forget_open_files(disk.pile.root());
     let mut after = launch(cx2, &disk.pile);
     assert_eq!(
         after.body(),

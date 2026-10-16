@@ -928,7 +928,13 @@ impl<M: InputModeKind> InputBaseState<M> {
         let mut y_offset = last_layout.visible_top;
         for (vi, line) in last_layout.lines.iter().enumerate() {
             let prev_lines_offset = last_layout.visible_line_byte_offsets[vi];
-            let local_offset = offset.saturating_sub(prev_lines_offset);
+            // pile patch: an offset before the first laid-out line is not on screen. Clamping it
+            // to that line (as `saturating_sub` did) put marks for text scrolled off the top on
+            // whichever line was first visible.
+            if offset < prev_lines_offset {
+                break;
+            }
+            let local_offset = offset - prev_lines_offset;
             if let Some(pos) = line.position_for_index(local_offset, last_layout, false) {
                 let sub_line_index = (pos.y / line_height) as usize;
                 let adjusted_pos = point(pos.x + last_layout.line_number_width, pos.y + y_offset);
@@ -3099,6 +3105,21 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// Laid-out line height; `None` before first layout.
     pub fn line_height(&self) -> Option<gpui::Pixels> {
         self.last_layout.as_ref().map(|l| l.line_height)
+    }
+
+    /// Display rows the text takes, wrapped at the width it was last laid out at (pile patch).
+    /// Up to date as soon as the text changes, so a container sized by it is as tall as its text
+    /// on the frame the text changed, not one frame later.
+    pub fn display_row_count(&self) -> usize {
+        self.display_map.wrap_row_count()
+    }
+
+    /// The byte range of the text laid out in the last frame (pile patch); `None` before the
+    /// first layout.
+    pub fn visible_byte_range(&self) -> Option<std::ops::Range<usize>> {
+        self.last_layout
+            .as_ref()
+            .map(|l| l.visible_range_offset.clone())
     }
 
     /// Returns the active selection as a byte range into the text.
@@ -6164,6 +6185,40 @@ mod tests {
                     deferred.y,
                     safe_y_min,
                 );
+            });
+        });
+    }
+
+    /// pile patch: text scrolled off the top has no bounds. It used to report the first visible
+    /// line's, so a mark for it (pile's thread dot) sat on whichever line was at the top.
+    #[gpui::test]
+    fn test_range_to_bounds_is_none_above_the_view(cx: &mut TestAppContext) {
+        let input_view = InputView::new(cx);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                let text: String = (1..=200)
+                    .map(|i| format!("line {i}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                state.set_value(text, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            input.update(cx, |state, cx| {
+                let line_height = state.last_layout.as_ref().unwrap().line_height;
+                state.set_scroll_offset(point(px(0.), -line_height * 80.), cx);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            input.read_with(cx, |state, _| {
+                let shown = state.visible_byte_range().expect("laid out");
+                assert!(shown.start > 0, "the view is scrolled down: {shown:?}");
+                assert_eq!(state.range_to_bounds(&(0..0)), None);
+                assert!(state.range_to_bounds(&(shown.start..shown.start)).is_some());
             });
         });
     }

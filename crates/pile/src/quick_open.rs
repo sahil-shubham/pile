@@ -20,13 +20,14 @@ use std::sync::atomic::{AtomicBool, Ordering as Atomic};
 use std::time::{Duration, SystemTime};
 
 use futures::StreamExt;
+use gpui_kit::ObjectFit;
 use gpui_kit::base::input::{HighlightStyleResolver, Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Animation, AnimationExt, App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle,
     Focusable, HighlightStyle, IntoElement, KeyBinding, MouseButton, Pixels, Render,
     ScrollStrategy, SharedString, Stateful, StyledText, Subscription, Task,
-    UniformListScrollHandle, Window, div, ease_out_quint, px, uniform_list,
+    UniformListScrollHandle, Window, div, ease_out_quint, img, px, uniform_list,
 };
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
@@ -34,6 +35,7 @@ use pile_core::files::walk;
 use pile_core::search::{Hit, search};
 use pile_core::{Page, PileDir};
 
+use crate::images::{self, Decoded};
 use crate::markdown::{Role, Roles, marks};
 use crate::style::Style;
 
@@ -159,12 +161,37 @@ struct PreviewLine {
     runs: Vec<(Range<usize>, Roles)>,
 }
 
-/// The highlighted file's opening lines, or the lines around a hit.
+/// The highlighted file's opening lines, or the lines around a hit; an image as itself; any other
+/// binary file as a note.
 struct Preview {
     path: PathBuf,
     /// The hit's line (1-based), drawn highlighted.
     line: Option<usize>,
-    lines: Vec<PreviewLine>,
+    body: PreviewBody,
+}
+
+enum PreviewBody {
+    Text(Vec<PreviewLine>),
+    Image(Decoded),
+    Note(SharedString),
+}
+
+/// What the preview shows, for tests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreviewKind {
+    Text,
+    /// Decoded width and height, in pixels.
+    Image(u32, u32),
+    Note(String),
+}
+
+impl Preview {
+    fn into_image(self) -> Option<Arc<gpui_kit::RenderImage>> {
+        match self.body {
+            PreviewBody::Image(decoded) => Some(decoded.image),
+            _ => None,
+        }
+    }
 }
 
 /// Whether the preview is open, and if it's moving, which way (each move gets a new animation).
@@ -205,6 +232,7 @@ pub struct QuickOpen {
     stop: Arc<AtomicBool>,
     _work: Task<()>,
     _input_events: Subscription,
+    _release: Subscription,
 }
 
 impl QuickOpen {
@@ -233,6 +261,12 @@ impl QuickOpen {
             Mode::Files => list(root.clone(), pile, recent, cx),
             Mode::Text => Task::ready(()),
         };
+        // The previewed image's texture is freed when the picker closes.
+        let release = cx.on_release_in(window, |this: &mut Self, window, cx| {
+            if let Some(image) = this.preview.take().and_then(Preview::into_image) {
+                cx.drop_image(image, Some(window));
+            }
+        });
         Self {
             mode,
             root,
@@ -255,6 +289,7 @@ impl QuickOpen {
             stop: Arc::new(AtomicBool::new(false)),
             _work: work,
             _input_events: input_events,
+            _release: release,
         }
     }
 
@@ -305,10 +340,24 @@ impl QuickOpen {
         }
     }
 
-    /// The previewed file and its first shown line, once loaded.
+    /// The previewed text file and its first shown line, once loaded.
     pub fn previewed(&self) -> Option<(PathBuf, usize)> {
         let preview = self.preview.as_ref()?;
-        Some((preview.path.clone(), preview.lines.first()?.number))
+        let PreviewBody::Text(lines) = &preview.body else {
+            return None;
+        };
+        Some((preview.path.clone(), lines.first()?.number))
+    }
+
+    /// The previewed file and what its preview shows, once loaded.
+    pub fn preview_kind(&self) -> Option<(PathBuf, PreviewKind)> {
+        let preview = self.preview.as_ref()?;
+        let kind = match &preview.body {
+            PreviewBody::Text(_) => PreviewKind::Text,
+            PreviewBody::Image(d) => PreviewKind::Image(d.width, d.height),
+            PreviewBody::Note(note) => PreviewKind::Note(note.to_string()),
+        };
+        Some((preview.path.clone(), kind))
     }
 
     fn len(&self) -> usize {
@@ -609,7 +658,11 @@ impl QuickOpen {
                 .background_spawn(async move { read_preview(path, line) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.preview = preview;
+                // One image's texture at a time: the last one's is freed as the next shows.
+                let old = std::mem::replace(&mut this.preview, preview);
+                if let Some(image) = old.and_then(Preview::into_image) {
+                    cx.drop_image(image, None);
+                }
                 cx.notify();
             });
         });
@@ -686,11 +739,18 @@ impl QuickOpen {
         let p = style.palette;
         let line_height = preview_line_height(style);
         let resolver = style.markdown();
-        let lines = self.preview.iter().flat_map(|preview| {
-            preview
-                .lines
-                .iter()
-                .map(|PreviewLine { number, text, runs }| {
+        let content = div()
+            .w(room.preview)
+            .flex()
+            .flex_col()
+            .py(style.space.chrome)
+            .text_size(style.type_.body_size * 0.85)
+            .line_height(line_height);
+        // Laid out at its full width from the start, so the text doesn't rewrap as it opens.
+        let content = match self.preview.as_ref().map(|p| (p, &p.body)) {
+            None => content,
+            Some((preview, PreviewBody::Text(lines))) => {
+                content.children(lines.iter().map(|PreviewLine { number, text, runs }| {
                     let styled = StyledText::new(text.clone()).with_highlights(
                         runs.iter()
                             .map(|(range, roles)| (range.clone(), style_of(*roles, &resolver)))
@@ -703,17 +763,27 @@ impl QuickOpen {
                             d.bg(p.selection.opacity(0.5))
                         })
                         .child(styled)
-                })
-        });
-        // Laid out at its full width from the start, so the text doesn't rewrap as it opens.
-        let content = div()
-            .w(room.preview)
-            .flex()
-            .flex_col()
-            .py(style.space.chrome)
-            .text_size(style.type_.body_size * 0.85)
-            .line_height(line_height)
-            .children(lines);
+                }))
+            }
+            // Fitted within the open preview, never larger than decoded, centered.
+            Some((_, PreviewBody::Image(decoded))) => content
+                .h(room.tall)
+                .px(style.space.chrome)
+                .items_center()
+                .justify_center()
+                .child(
+                    img(decoded.image.clone())
+                        .max_w_full()
+                        .max_h_full()
+                        .object_fit(ObjectFit::ScaleDown),
+                ),
+            Some((_, PreviewBody::Note(note))) => content.child(
+                div()
+                    .px(style.space.chrome)
+                    .text_color(p.muted)
+                    .child(note.clone()),
+            ),
+        };
         Some(
             div()
                 .flex_none()
@@ -760,19 +830,47 @@ fn list(
     })
 }
 
-/// The lines to preview of `path`: from the top, or from a little before `line`.
+/// What to preview of `path`: an image decoded; the lines from the top, or from a little before
+/// `line`; or, for any other binary file, a note saying so.
 fn read_preview(path: PathBuf, line: Option<usize>) -> Option<Preview> {
     use std::io::Read;
+    let preview = |body| {
+        Some(Preview {
+            path: path.clone(),
+            line,
+            body,
+        })
+    };
+    if images::is_image(&path) {
+        return preview(match images::decode(&path) {
+            Ok(decoded) => PreviewBody::Image(decoded),
+            Err(e) => PreviewBody::Note(format!("Can't show this image: {e}").into()),
+        });
+    }
     let mut bytes = Vec::new();
-    std::fs::File::open(&path)
-        .ok()?
+    let mut file = std::fs::File::open(&path).ok()?;
+    (&mut file)
         .take(PREVIEW_BYTES)
         .read_to_end(&mut bytes)
         .ok()?;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let text = match std::str::from_utf8(&bytes) {
+        _ if bytes[..bytes.len().min(8192)].contains(&0) => None,
+        Ok(text) => Some(text),
+        // A character cut by the read's end is fine; anything else isn't text.
+        Err(e) if e.error_len().is_none() && bytes.len() as u64 == PREVIEW_BYTES => {
+            std::str::from_utf8(&bytes[..e.valid_up_to()]).ok()
+        }
+        Err(_) => None,
+    };
+    let Some(text) = text else {
+        let size = file.metadata().map_or(bytes.len() as u64, |m| m.len());
+        return preview(PreviewBody::Note(
+            format!("Binary file · {}", crate::pad::human_size(size)).into(),
+        ));
+    };
     // Roles over the whole start of the file, so a code block or frontmatter above the shown
     // lines still colours them.
-    let roles = marks(&text);
+    let roles = marks(text);
     let first = line.map_or(1, |l| l.saturating_sub(PREVIEW_BEFORE).max(1));
     let mut at = 0;
     let mut lines = Vec::new();
@@ -794,7 +892,7 @@ fn read_preview(path: PathBuf, line: Option<usize>) -> Option<Preview> {
             runs,
         });
     }
-    Some(Preview { path, line, lines })
+    preview(PreviewBody::Text(lines))
 }
 
 /// A hit's line as listed: without its indent, and starting a little before the first match when

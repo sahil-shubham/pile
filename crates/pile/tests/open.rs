@@ -87,6 +87,32 @@ impl App<'_> {
         self.cx.update(|cx| w.pad.read(cx).root().to_path_buf())
     }
 
+    fn notice(&mut self, w: &PadWindow) -> Option<String> {
+        self.cx
+            .update(|cx| w.pad.read(cx).notice().map(str::to_owned))
+    }
+
+    /// The window in front.
+    fn active(&mut self) -> Option<gpui_kit::AnyWindowHandle> {
+        self.cx.update(|cx| cx.active_window())
+    }
+
+    /// Clicks `w` to the front.
+    fn activate(&mut self, w: &PadWindow) {
+        self.cx
+            .update_window(w.window, |_, window, _| window.activate_window())
+            .unwrap();
+        self.wait(16);
+    }
+
+    /// ⌘P in `w`, the file named `query`, then `key` (`enter` or `cmd-enter`).
+    fn pick(&mut self, w: &PadWindow, query: &str, key: &str) {
+        self.activate(w);
+        self.keys(w, "cmd-p");
+        self.type_text(w, query);
+        self.keys(w, key);
+    }
+
     fn quit(self) {
         self.cx.update(|cx| cx.shutdown());
         self.cx.run_until_parked();
@@ -387,6 +413,68 @@ fn the_sidebar_and_day_keys_move_through_the_pile(cx: &mut TestAppContext) {
     // Esc from the sidebar goes back to the page; ⌘⇧L hides it.
     app.keys(&main, "cmd-shift-l");
     assert!(app.cx.update(|cx| main.pad.read(cx).sidebar().is_none()));
+    app.quit();
+}
+
+/// ⌘↩ in ⌘P opens the file in a window of its own on the same folder. A file is on screen in one
+/// window at a time (so it has one writer): anything that would show it in another brings its
+/// window forward instead.
+#[gpui_kit::test]
+fn cmd_enter_opens_a_new_window_and_a_file_is_shown_in_one(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let idea = disk.write(&disk.pile.root().join("notes/idea.md"), "An idea.\n");
+    let mut app = launch(cx, &disk.pile);
+    let main = app.main();
+
+    app.pick(&main, "idea", "cmd-enter");
+    let windows = app.windows();
+    assert_eq!(windows.len(), 2);
+    let second = windows
+        .into_iter()
+        .find(|w| w.window != main.window)
+        .unwrap();
+    assert_eq!(app.shown(&second), Some(Shown::File(idea.clone())));
+    assert_eq!(app.root(&second), disk.pile.root(), "on the same folder");
+    assert_eq!(app.shown(&main), Some(today()), "this window stays put");
+
+    // ⌘↩ again, or ↩ to open it here: the window showing it comes forward.
+    app.pick(&main, "idea", "cmd-enter");
+    assert_eq!(app.windows().len(), 2);
+    assert_eq!(app.active(), Some(second.window));
+    app.pick(&main, "idea", "enter");
+    assert_eq!(app.windows().len(), 2);
+    assert_eq!(app.active(), Some(second.window));
+    assert_eq!(app.shown(&main), Some(today()), "not loaded here a second time");
+    assert_eq!(app.notice(&main), None);
+    // Its one window writes it.
+    app.type_text(&second, "More. ");
+    app.wait(1_000);
+    assert_eq!(disk.read(&idea), "More. An idea.\n");
+
+    // ⌘W lets go of it: it opens here now. Back and forward bring forward the window showing
+    // their file too.
+    app.keys(&second, "cmd-w");
+    app.pick(&main, "idea", "enter");
+    assert_eq!(app.shown(&main), Some(Shown::File(idea.clone())));
+    assert_eq!(app.body(&main), "More. An idea.\n");
+    assert_eq!(app.notice(&main), None);
+    app.keys(&main, "cmd-[");
+    assert_eq!(app.shown(&main), Some(today()));
+    app.pick(&main, "idea", "cmd-enter");
+    let second = app
+        .windows()
+        .into_iter()
+        .find(|w| w.window != main.window)
+        .unwrap();
+    app.activate(&main);
+    app.keys(&main, "cmd-]");
+    assert_eq!(app.shown(&main), Some(today()));
+    assert_eq!(app.active(), Some(second.window));
+    // With that window closed, forward goes there here.
+    app.keys(&second, "cmd-w");
+    app.keys(&main, "cmd-]");
+    assert_eq!(app.shown(&main), Some(Shown::File(idea.clone())));
+    assert_eq!(app.body(&main), "More. An idea.\n");
     app.quit();
 }
 

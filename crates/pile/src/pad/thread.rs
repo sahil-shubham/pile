@@ -15,7 +15,8 @@ use std::time::Duration;
 use gpui_kit::base::input::{Editor, RopeExt, TextDecoration, TextDecorationCollection};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, EventEmitter, MouseButton, SharedString, Subscription,
+    AnyElement, App, Context, Entity, EntityId, EventEmitter, MouseButton, SharedString,
+    Subscription,
     Window, anchored, canvas, deferred, div, point, px,
 };
 use pile_agent::{Config, Event, Question, Session};
@@ -32,6 +33,11 @@ use crate::{IndentItem, NewLine, OutdentItem, SendQuestion, StopAnswer};
 
 /// How often the agent's events are taken in while an answer streams: once a frame.
 const POLL: Duration = Duration::from_millis(16);
+
+/// Empty rows a card keeps under its note's last line: the room you write in. The card is as tall
+/// as its note plus this room (up to its cap), so typing grows the card instead of scrolling it;
+/// once at the cap, the line you write on stays this far above the card's bottom.
+pub(super) const CARD_ROOM: usize = 2;
 
 /// Where a thread's answer stands.
 #[derive(Clone, Debug, PartialEq)]
@@ -73,7 +79,7 @@ pub(super) struct PageThreads {
     list: Vec<PageThread>,
     /// Places moved since they were last saved.
     dirty: bool,
-    /// The underline on their text.
+    /// The highlighter mark under their text.
     marks: Option<TextDecorationCollection>,
 }
 
@@ -296,31 +302,24 @@ impl Pad {
         }
     }
 
-    /// A thin underline on each thread's text: marked, not highlighted, so it never reads as a
-    /// selection.
-    fn refresh_thread_marks(&mut self, cx: &mut Context<Self>) {
-        let underline = gpui_kit::UnderlineStyle {
-            thickness: px(1.),
-            color: Some(Style::get(cx).palette.accent.opacity(0.7)),
-            wavy: false,
+    /// A highlighter's colour under each thread's text (`Palette::thread`), amber against the
+    /// selection's blue so a mark never reads as a selection. Called again when the style
+    /// changes, so marks follow light and dark.
+    pub(super) fn refresh_thread_marks(&mut self, cx: &mut Context<Self>) {
+        let mark = gpui_kit::HighlightStyle {
+            background_color: Some(Style::get(cx).palette.thread),
+            ..Default::default()
         };
         let marks: Vec<TextDecoration> = self
             .page_threads
             .list
             .iter()
             .filter_map(|t| t.place.clone().filter(|p| !p.is_empty()))
-            .map(|place| {
-                TextDecoration::new(
-                    place,
-                    gpui_kit::HighlightStyle {
-                        underline: Some(underline),
-                        ..Default::default()
-                    },
-                )
-            })
+            .map(|place| TextDecoration::new(place, mark))
             .collect();
         match &self.page_threads.marks {
             Some(collection) => collection.set(marks, cx),
+            None if marks.is_empty() => {}
             None => {
                 let collection = self
                     .editor
@@ -430,8 +429,23 @@ impl Pad {
                 cx.notify();
                 return;
             }
-            let pile = self.pile.clone();
-            let pad = cx.new(|cx| Pad::embedded(pile, note, window, cx));
+            // The note shown as a page in another window: that window comes forward.
+            if let Some(w) = crate::windows::showing(&note, Some(cx.entity_id()), cx) {
+                cx.defer(move |cx| crate::windows::bring_forward(&w, None, cx));
+                return;
+            }
+            // A card let go while its answer comes in is the same card again.
+            let held = self
+                .background
+                .iter()
+                .position(|p| p.read(cx).path().as_deref() == Some(note.as_path()));
+            let pad = match held {
+                Some(ix) => self.background.remove(ix),
+                None => {
+                    let pile = self.pile.clone();
+                    cx.new(|cx| Pad::embedded(pile, note, window, cx))
+                }
+            };
             let events =
                 cx.subscribe_in(&pad, window, |this, pad, event, window, cx| match event {
                     PadEvent::CloseCard => this.close_card(window, cx),
@@ -482,6 +496,50 @@ impl Pad {
     pub(super) fn release_card(&mut self, cx: &mut Context<Self>) {
         if let Some(card) = self.thread_card.take() {
             self.let_go(card.pad, cx);
+        }
+    }
+
+    /// This page's cards, open, closed or let go, with the note at `path`; `except` (a pad being
+    /// updated) is passed over.
+    fn cards_on<'a>(
+        &'a self,
+        path: &'a Path,
+        except: Option<EntityId>,
+        cx: &'a App,
+    ) -> impl Iterator<Item = &'a Entity<Pad>> + 'a {
+        self.thread_card
+            .iter()
+            .map(|card| &card.pad)
+            .chain(&self.background)
+            .filter(move |pad| Some(pad.entity_id()) != except)
+            .filter(move |pad| pad.read(cx).path().as_deref() == Some(path))
+    }
+
+    /// Whether one of this page's cards has the note at `path` while its answer comes in: it
+    /// can't open as a page until the answer is in.
+    pub(crate) fn answering_into(&self, path: &Path, except: Option<EntityId>, cx: &App) -> bool {
+        self.cards_on(path, except, cx).any(|pad| {
+            matches!(
+                pad.read(cx).thread_status(),
+                Some(ThreadStatus::Answering { .. })
+            )
+        })
+    }
+
+    /// The note at `path` is opening as a page: this page's card on it closes.
+    pub(crate) fn close_card_on(
+        &mut self,
+        path: &Path,
+        except: Option<EntityId>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .thread_card
+            .as_ref()
+            .is_some_and(|card| self.cards_on(path, except, cx).any(|p| *p == card.pad))
+        {
+            self.release_card(cx);
+            cx.notify();
         }
     }
 
@@ -833,10 +891,21 @@ impl Pad {
         let block = self.block_caret(window, cx);
         let link_menu = self.render_link_menu(&style, window, cx);
         let footer = self.thread_footer(&style);
+        // As tall as the note's rows as wrapped now (not as last laid out, which lags a frame and
+        // made the card jump), plus the room you write in. The card caps it; past the cap the note
+        // scrolls and the footer stays.
+        let note = self.editor.read(cx);
+        let line = note
+            .line_height()
+            .unwrap_or(style.type_.body_size * style.type_.line_height);
+        let rows = note.display_row_count().max(1) + CARD_ROOM;
+        let top = px(8.);
         let page = self.edit_actions(
             div()
                 .id("thread-note")
-                .size_full()
+                .w_full()
+                .min_h_0()
+                .flex_shrink(1.)
                 .flex()
                 .flex_col()
                 .font_family(style.type_.body_family.clone())
@@ -855,10 +924,11 @@ impl Pad {
             .child(
                 div()
                     .relative()
-                    .flex_1()
+                    .h(top + line * rows as f32)
+                    .flex_shrink(1.)
                     .min_h_0()
                     .px(style.space.chrome)
-                    .pt_2()
+                    .pt(top)
                     .child(Editor::new(&self.editor))
                     .children(self.paint_authors(&style, cx))
                     .when(block, |d| {
@@ -964,16 +1034,29 @@ impl Pad {
                 move |_, _, window, cx| {
                     let editor = editor.read(cx);
                     let view = editor.input_bounds();
+                    let Some(shown) = editor.visible_byte_range() else {
+                        return;
+                    };
                     for (range, color, first, last) in &lines {
+                        // Only the part laid out this frame has bounds: a run that starts above
+                        // the view is drawn from the view's top, one that ends below it to its
+                        // bottom.
+                        let start = range.start.max(shown.start);
+                        let end = range.end.min(shown.end);
+                        if start > end {
+                            continue;
+                        }
                         let (Some(top), Some(bottom)) = (
-                            editor.range_to_bounds(&(range.start..range.start)),
-                            editor.range_to_bounds(&(range.end..range.end)),
+                            editor.range_to_bounds(&(start..start)),
+                            editor.range_to_bounds(&(end..end)),
                         ) else {
                             continue;
                         };
+                        let first = *first && start == range.start;
+                        let last = *last && end == range.end;
                         let inset = |end: bool| if end { px(2.) } else { px(0.) };
-                        let top = (top.top() + inset(*first)).max(view.top());
-                        let bottom = (bottom.bottom() - inset(*last)).min(view.bottom());
+                        let top = (top.top() + inset(first)).max(view.top());
+                        let bottom = (bottom.bottom() - inset(last)).min(view.bottom());
                         if bottom <= top {
                             continue;
                         }
@@ -1040,8 +1123,8 @@ impl Pad {
     }
 
     /// The open card, under the line its thread hangs from (over the text below it; moved up when
-    /// there's no room below), as wide as the column and as tall as its note, up to 45 % of the
-    /// window.
+    /// there's no room below), as wide as the column and as tall as its note and the room to
+    /// write in (`render_embedded`), up to 45 % of the window.
     pub(super) fn render_thread_card(
         &self,
         width: gpui_kit::Pixels,
@@ -1068,22 +1151,16 @@ impl Pad {
         let style = Style::get(cx);
         let p = style.palette;
         let most = (window.viewport_size().height * 0.45).max(px(220.));
-        let line = style.type_.body_size * style.type_.line_height;
-        // The note's height as last laid out, else a line per line of text; the footer and the
-        // padding besides.
-        let note = card.pad.read(cx).editor.read(cx);
-        let end = note.text().len();
-        let laid_out = note
-            .range_to_bounds(&(0..0))
-            .zip(note.range_to_bounds(&(end..end)))
-            .map(|(first, last)| last.bottom() - first.top());
-        let lines = note.text().to_string().lines().count().max(1) as f32;
-        let content = laid_out.unwrap_or(line * lines).max(line * lines);
-        let height = (content + px(56.)).min(most);
+        // Until the note has been laid out once its rows aren't wrapped yet: the card is drawn
+        // unseen for that frame, so it never shows at a height it's about to leave.
+        let measured = card.pad.read(cx).editor.read(cx).line_height().is_some();
+        if !measured {
+            window.request_animation_frame();
+        }
         let card = div()
             .id("thread-card")
             .w(width)
-            .h(height)
+            .max_h(most)
             .flex()
             .flex_col()
             .bg(p.paper)
@@ -1092,6 +1169,7 @@ impl Pad {
             .rounded(px(6.))
             .shadow_md()
             .overflow_hidden()
+            .when(!measured, |d| d.opacity(0.))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(card.pad.clone());
         Some(

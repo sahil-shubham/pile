@@ -3,7 +3,10 @@
 //! - The **main window** is your pile (`~/Pile`). Anything under it opens there, in place.
 //! - Anything else opens in the window whose folder holds it (the deepest one), or in a new window
 //!   rooted at its folder. A folder opens as a window rooted at it, with the sidebar showing it.
-//! - Something already on screen just gets its window brought forward.
+//! - Something already on screen just gets its window brought forward, however it's opened: a
+//!   file is shown in one window at a time, so it has one writer (`pile_core::Doc`).
+//! - ⌘↩ in quick open, `gD` and ⌘⇧-click open a file in a new window on the same folder
+//!   (`open_in_new_window`).
 //!
 //! Every window remembers its frame, sidebar and last document per folder in
 //! `.pile/windows.json`, used the next time a window opens on that folder.
@@ -13,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyWindowHandle, App, Bounds, Entity, Global, PathPromptOptions, WeakEntity, Window,
+    AnyWindowHandle, App, Bounds, Entity, EntityId, Global, PathPromptOptions, WeakEntity, Window,
     WindowBounds, point, px, size,
 };
 use pile_core::PileDir;
@@ -102,6 +105,69 @@ pub fn pads(cx: &App) -> Vec<PadWindow> {
         .collect()
 }
 
+/// The window showing `path`, other than the one whose pad is `except`.
+pub fn showing(path: &Path, except: Option<EntityId>, cx: &App) -> Option<PadWindow> {
+    pads(cx)
+        .into_iter()
+        .filter(|w| Some(w.pad.entity_id()) != except)
+        .find(|w| w.pad.read(cx).path().as_deref() == Some(path))
+}
+
+/// Brings `w` forward, with the caret on `line` (1-based) if given.
+pub fn bring_forward(w: &PadWindow, line: Option<usize>, cx: &mut App) {
+    w.update(cx, |pad, window, cx| {
+        window.activate_window();
+        if let Some(line) = line {
+            pad.go_to_line(line, window, cx);
+        }
+    });
+}
+
+/// What keeps a file from opening as a page.
+pub enum Held {
+    /// Another window shows it.
+    Shown(PadWindow),
+    /// It's a thread note whose answer is still coming in, in a card.
+    Answering,
+}
+
+/// Makes way for `path` to open as a page in pad `asking` (`None` for a new window): a card in
+/// another window that has it (a thread note) closes. Says what keeps it from opening instead.
+/// The asking pad's own cards are its own to let go.
+pub fn make_way(path: &Path, asking: Option<EntityId>, cx: &mut App) -> Option<Held> {
+    if let Some(w) = showing(path, asking, cx) {
+        return Some(Held::Shown(w));
+    }
+    let others: Vec<PadWindow> = pads(cx)
+        .into_iter()
+        .filter(|w| Some(w.pad.entity_id()) != asking)
+        .collect();
+    if others
+        .iter()
+        .any(|w| w.pad.read(cx).answering_into(path, asking, cx))
+    {
+        return Some(Held::Answering);
+    }
+    for w in others {
+        w.pad
+            .update(cx, |pad, cx| pad.close_card_on(path, asking, cx));
+    }
+    None
+}
+
+/// `path` in a new window on `root` (the asking window's folder), with the caret on `line` if
+/// given. A file already on screen gets its window brought forward instead.
+pub fn open_in_new_window(root: PathBuf, path: PathBuf, line: Option<usize>, cx: &mut App) {
+    if let Some(Held::Shown(w)) = make_way(&path, None, cx) {
+        bring_forward(&w, line, cx);
+        return;
+    }
+    let w = open_window(root, Some(Shown::File(path)), cx);
+    if let Some(line) = line {
+        w.update(cx, |pad, window, cx| pad.go_to_line(line, window, cx));
+    }
+}
+
 /// ⌘T from anywhere, and the Dock icon when no window is open: the main window, on today.
 pub fn show_today(cx: &mut App) {
     match main_window(cx) {
@@ -134,16 +200,8 @@ pub fn open(path: &Path, line: Option<usize>, cx: &mut App) {
     }
     let windows = pads(cx);
     // Already on screen: bring it forward.
-    if let Some(w) = windows
-        .iter()
-        .find(|w| w.pad.read(cx).path().as_deref() == Some(path.as_path()))
-    {
-        w.update(cx, |pad, window, cx| {
-            window.activate_window();
-            if let Some(line) = line {
-                pad.go_to_line(line, window, cx);
-            }
-        });
+    if let Some(w) = showing(&path, None, cx) {
+        bring_forward(&w, line, cx);
         return;
     }
     // The window whose folder is the closest ancestor.
@@ -169,10 +227,7 @@ pub fn open(path: &Path, line: Option<usize>, cx: &mut App) {
         Some(w) => {
             w.update(cx, |pad, window, cx| {
                 window.activate_window();
-                pad.show(Shown::File(path.clone()), window, cx);
-                if let Some(line) = line {
-                    pad.go_to_line(line, window, cx);
-                }
+                pad.show_at(Shown::File(path.clone()), line, window, cx);
             });
         }
         None => {
@@ -221,11 +276,12 @@ pub fn open_window(root: PathBuf, shown: Option<Shown>, cx: &mut App) -> PadWind
             size: size(px(w), px(h)),
         }));
     }
+    // A file another window shows stays there.
     let shown = shown.or_else(|| {
         remembered
             .last
             .clone()
-            .filter(|p| p.is_file())
+            .filter(|p| p.is_file() && showing(p, None, cx).is_none())
             .map(Shown::File)
     });
     let is_main = root == pile.root();

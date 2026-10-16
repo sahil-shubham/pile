@@ -2,7 +2,8 @@
 
 Status: **S2 built, S1 mostly built (2026-10-14).** Typing `[[`, the list, making a note and following links work
 (`crates/pile/src/links.rs`, `crates/pile/src/pad/link_menu.rs`, flow tests in `crates/pile/tests/links.rs`). Still
-to come in S1: ⌘⇧-click, a dimmer look for links to missing notes, the picker for a link that leads nowhere.
+to come in S1: a dimmer look for links to missing notes, the picker for a link that leads nowhere. ⌘⇧-click and `gD`
+(a new window) are built (2026-10-16).
 Stemming a selection (S3) is on hold.
 Comes before the thread model (`PLAN-threads.md`), which builds on it.
 
@@ -79,7 +80,8 @@ rename-everywhere) broke the trust that your files are yours. pile never rewrite
 ## Following a link
 
 - **`gd`** (Vim), **⌘-click**, from anywhere on the link. Opens in the same window (a day page as that day); ⌘[ comes
-  back. ⌘⇧-click for a new window: not built yet.
+  back. **`gD`** (Vim), **⌘⇧-click**: in a new window on the same folder (built 2026-10-16). A note another window
+  already shows gets that window brought forward instead.
 - **What's followed:** Markdown links to local files (relative to the note, `<…>` and `%20` decoded); wiki links
   `[[Name]]`, `[[Name|label]]`, `[[Name#heading]]` by name anywhere in the folder; Obsidian's day links
   (`[[Oct 01, 2024]]`) to the matching `days/` page. Web links open in the browser.
@@ -120,7 +122,7 @@ rename-everywhere) broke the trust that your files are yours. pile never rewrite
 
 | Tranche | What | Acceptance |
 |---|---|---|
-| **S1 Follow** | Find links (Markdown + wiki + Obsidian dates) at the caret; resolve (relative → by name → Obsidian day → not found); `gd`, ⌘-click, ⌘⇧-click; missing links dimmer | Built except ⌘⇧-click, the dimmer missing links and the picker fallback. Tests: resolution; following each kind; a missing note's notice; back returns |
+| **S1 Follow** | Find links (Markdown + wiki + Obsidian dates) at the caret; resolve (relative → by name → Obsidian day → not found); `gd`, ⌘-click, ⌘⇧-click; missing links dimmer | Built except the dimmer missing links and the picker fallback. Tests: resolution; following each kind; a missing note's notice; back returns; `gD` / ⌘⇧-click into a new window |
 | **S2 Type** | `[[` list; name rules; New note makes the file; Markdown link written; caret moves, Esc, Vim | Built. Tests: each row of the names table; the note made once, never over a file; caret rules; undo |
 | **S3 Stem** | `Space n` / ⌥⌘N with and without a selection; move, dedent, append to an existing note | Tests: the page changes only in the moved range; the note gets the lines; the crash order; undo brings lines back |
 | **S4 Shape** | Title bar parent, `gp`; `Space l` connections in the picker; picker labels | Tests: parent from names; links in found by search; labels |

@@ -7,9 +7,15 @@
 //!
 //! Files pile didn't create are known by their path. When one is renamed or moved while pile
 //! isn't looking, opening it at the new path takes its history along (`index`).
+//!
+//! A file has one writer: while a `Doc` holds it, opening it again in the same process fails with
+//! `io::ErrorKind::ResourceBusy` (`Claim`).
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use jiff::Zoned;
 use jiff::civil::Date;
@@ -62,6 +68,72 @@ impl AgesJob {
     }
 }
 
+/// The files this process has open as a `Doc`, by canonical path, each with its holder's `Claim`
+/// number.
+static CLAIMED: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
+static NEXT_CLAIM: AtomicU64 = AtomicU64::new(0);
+
+/// A file held for writing; let go when dropped.
+struct Claim {
+    path: PathBuf,
+    id: u64,
+}
+
+impl Claim {
+    fn take(path: &Path) -> io::Result<Claim> {
+        let path = canonical(path);
+        let mut claimed = CLAIMED.lock().unwrap_or_else(|e| e.into_inner());
+        if claimed.contains_key(&path) {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                format!("{} is already open", path.display()),
+            ));
+        }
+        let id = NEXT_CLAIM.fetch_add(1, Ordering::Relaxed);
+        claimed.insert(path.clone(), id);
+        Ok(Claim { path, id })
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let mut claimed = CLAIMED.lock().unwrap_or_else(|e| e.into_inner());
+        if claimed.get(&self.path) == Some(&self.id) {
+            claimed.remove(&self.path);
+        }
+    }
+}
+
+/// Lets go of every file under `root` as a crash would, though the `Doc`s holding them live on.
+/// For tests that start a second pile in this process to stand for the next launch after a crash.
+#[doc(hidden)]
+pub fn forget_open_files(root: &Path) {
+    let root = canonical(root);
+    CLAIMED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|path, _| !path.starts_with(&root));
+}
+
+/// `path` as the file system resolves it, for a file that may not exist yet: its nearest
+/// existing folder resolved, the rest as given.
+fn canonical(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut at = path;
+    loop {
+        if let Ok(real) = at.canonicalize() {
+            return rest.iter().rev().fold(real, |real, name| real.join(name));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                at = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
 pub struct Doc {
     path: PathBuf,
     private: PathBuf,
@@ -76,6 +148,8 @@ pub struct Doc {
     managed: bool,
     /// Created as a pile page (with frontmatter) on its first keystroke: day pages.
     new_page: bool,
+    /// This file's one writer is this `Doc`.
+    _claim: Claim,
 }
 
 impl Doc {
@@ -84,7 +158,8 @@ impl Doc {
         Self::open_as(pile.day_page(date), pile.private(), true, now)
     }
 
-    /// Any file. A missing one is created, plain, on its first keystroke.
+    /// Any file. A missing one is created, plain, on its first keystroke. Fails with
+    /// `io::ErrorKind::ResourceBusy` while another `Doc` has the file open.
     pub fn open(path: PathBuf, private: PathBuf, now: &Zoned) -> io::Result<(Doc, Opened)> {
         Self::open_as(path, private, false, now)
     }
@@ -92,6 +167,7 @@ impl Doc {
     /// Makes a new pile page at `path` (`id`, `created`, then `body`), written at once, so a link to
     /// it leads somewhere before anything is typed in it; all of it is logged as pile's (`meta`).
     /// Returns its id, or `None` when a file is already there: that file is left exactly as it is.
+    /// Fails with `io::ErrorKind::ResourceBusy` while a `Doc` has the missing path open.
     pub fn create_page(
         path: &Path,
         private: &Path,
@@ -101,6 +177,7 @@ impl Doc {
         if std::fs::symlink_metadata(path).is_ok() {
             return Ok(None);
         }
+        let _claim = Claim::take(path)?;
         let ulid = Ulid::generate();
         let id = ulid.to_string();
         let page = Page::new(ulid, now);
@@ -125,6 +202,7 @@ impl Doc {
         new_page: bool,
         now: &Zoned,
     ) -> io::Result<(Doc, Opened)> {
+        let _claim = Claim::take(&path)?;
         let mut doc = Doc {
             path,
             private,
@@ -134,6 +212,7 @@ impl Doc {
             path_id: None,
             managed: new_page,
             new_page,
+            _claim,
         };
         let text = match std::fs::read(&doc.path) {
             Ok(bytes) => String::from_utf8(bytes)
@@ -266,8 +345,8 @@ impl Doc {
         self.log.as_ref().map_or(Ok(()), DocLog::sync)
     }
 
-    /// Saves, records the close, and syncs.
-    pub fn close(&mut self, now: &Zoned) -> io::Result<()> {
+    /// Saves, records the close, and syncs. The file is free to open again afterwards.
+    pub fn close(mut self, now: &Zoned) -> io::Result<()> {
         self.save(now)?;
         if let Some(log) = &mut self.log {
             log.closed(now)?;
@@ -471,7 +550,7 @@ mod tests {
         doc.close(&t1).unwrap();
         let before = std::fs::read(pile.day_page(day)).unwrap();
         let later = at("2026-10-08T15:00[Asia/Kolkata]");
-        let (mut doc, opened) = Doc::open_day(&pile, day, &later).unwrap();
+        let (doc, opened) = Doc::open_day(&pile, day, &later).unwrap();
         assert_eq!(opened, Opened::Normal);
         doc.close(&later).unwrap();
         assert_eq!(std::fs::read(pile.day_page(day)).unwrap(), before);
@@ -551,6 +630,38 @@ mod tests {
         doc.close(&now).unwrap();
         let (doc, opened) = Doc::open(new, pile.private(), &now).unwrap();
         assert_eq!((doc.body(), opened), ("an idea\n", Opened::Normal));
+    }
+
+    #[test]
+    fn a_file_has_one_writer_at_a_time() {
+        let (dir, pile, day) = setup();
+        let now = at("2026-10-08T09:00[Asia/Kolkata]");
+        let path = dir.path().join("note.md");
+        std::fs::write(&path, "words\n").unwrap();
+        let busy = |result: io::Result<(Doc, Opened)>| {
+            matches!(result, Err(e) if e.kind() == io::ErrorKind::ResourceBusy)
+        };
+
+        let (doc, _) = Doc::open(path.clone(), pile.private(), &now).unwrap();
+        assert!(busy(Doc::open(path.clone(), pile.private(), &now)));
+        // However the path is spelled.
+        let other = dir.path().join(".").join("note.md");
+        assert!(busy(Doc::open(other, pile.private(), &now)));
+        // Closing lets it go.
+        doc.close(&now).unwrap();
+        let (doc, _) = Doc::open(path.clone(), pile.private(), &now).unwrap();
+        assert_eq!(doc.body(), "words\n");
+        drop(doc);
+        Doc::open(path, pile.private(), &now).unwrap();
+
+        // A day page not yet on disk is held as well: as a day, as a file, and from being made.
+        let (_today, _) = Doc::open_day(&pile, day, &now).unwrap();
+        assert!(busy(Doc::open_day(&pile, day, &now)));
+        assert!(busy(Doc::open(pile.day_page(day), pile.private(), &now)));
+        assert!(matches!(
+            Doc::create_page(&pile.day_page(day), &pile.private(), "", &now),
+            Err(e) if e.kind() == io::ErrorKind::ResourceBusy
+        ));
     }
 
     #[test]

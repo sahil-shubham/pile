@@ -12,7 +12,7 @@ use gpui_kit::{
     AnyWindowHandle, AppContext, Context, Entity, Focusable, IntoElement, ParentElement, Render,
     Styled, TestAppContext, Window, div,
 };
-use pile::quick_open::{Mode, QuickOpen, QuickOpenEvent};
+use pile::quick_open::{Mode, PreviewKind, QuickOpen, QuickOpenEvent};
 use pile_core::PileDir;
 
 /// The window's root view: just the panel.
@@ -399,5 +399,66 @@ fn text_mode_keeps_the_last_results_until_the_new_ones_are_ready(cx: &mut TestAp
     assert_eq!(
         panel.labels(),
         ["days/2026-10-07.md:5  Called the plumber about the sink"]
+    );
+}
+
+fn png(w: u32, h: u32, red: u8) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    image::RgbaImage::from_pixel(w, h, image::Rgba([red, 0, 0, 255]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    bytes
+}
+
+/// The preview shows an image as the image and another binary file as a note, not as garbled
+/// text; a note is still text.
+#[gpui_kit::test]
+fn the_preview_shows_images_and_says_when_a_file_is_binary(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    std::fs::create_dir_all(disk.path("assets")).unwrap();
+    std::fs::write(disk.path("assets/photo.png"), png(40, 30, 200)).unwrap();
+    let mut blob = b"PK\x03\x04".to_vec();
+    blob.extend([0u8; 2048]);
+    std::fs::write(disk.path("assets/archive.bin"), blob).unwrap();
+    let mut panel = open(cx, &disk, Mode::Files, &[]);
+    let kind = |panel: &mut Panel| {
+        panel
+            .cx
+            .update(|cx| panel.quick_open.read(cx).preview_kind())
+    };
+
+    panel.type_text("photo");
+    panel.keys("down");
+    assert_eq!(
+        kind(&mut panel),
+        Some((disk.path("assets/photo.png"), PreviewKind::Image(40, 30)))
+    );
+    assert_eq!(panel.previewed(), None, "no text lines for an image");
+
+    panel.keys("up");
+    panel.keys("cmd-a backspace");
+    panel.type_text("archive");
+    panel.keys("down");
+    assert_eq!(
+        kind(&mut panel),
+        Some((
+            disk.path("assets/archive.bin"),
+            PreviewKind::Note("Binary file · 2 KB".into())
+        ))
+    );
+
+    panel.keys("up cmd-a backspace");
+    panel.type_text("gdnplan");
+    panel.keys("down");
+    assert_eq!(
+        kind(&mut panel),
+        Some((disk.path("notes/garden-plans.md"), PreviewKind::Text))
+    );
+    assert_eq!(
+        panel.previewed(),
+        Some((disk.path("notes/garden-plans.md"), 1))
     );
 }

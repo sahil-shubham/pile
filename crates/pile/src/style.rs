@@ -61,6 +61,10 @@ pub struct Palette {
     pub danger: Hsla,
     /// Image references in the page: their own colour, apart from prose, links and headings.
     pub image: Hsla,
+    /// The text a thread hangs from: a highlighter's amber, under the text, far in hue from the
+    /// selection's blue so the two never read as each other (highlights of your own get colours
+    /// you choose).
+    pub thread: Hsla,
 }
 
 #[derive(Clone, Debug)]
@@ -144,6 +148,7 @@ impl Style {
                 selection: hex(0x2F6AA3).opacity(0.18),
                 danger: hex(0xB3261E),
                 image: hex(0x7A5BB0),
+                thread: hex(0xE0A030).opacity(0.26),
             },
             Appearance::Dark => Palette {
                 paper: hex(0x1B1A18),
@@ -154,6 +159,7 @@ impl Style {
                 selection: hex(0x86AEDB).opacity(0.28),
                 danger: hex(0xF2867C),
                 image: hex(0xB7A3E0),
+                thread: hex(0xD9A441).opacity(0.22),
             },
         };
         Style {
