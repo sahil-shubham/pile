@@ -46,7 +46,7 @@ lib=$PWD/target/$triple/$profile/libpile_ios.a
 xcodegen generate --quiet --spec crates/pile-ios/ios/project.yml
 build() {
   xcodebuild -quiet -project crates/pile-ios/ios/pile.xcodeproj -scheme pile -configuration "$configuration" \
-    -sdk "$sdk" -derivedDataPath target/ios/build -allowProvisioningUpdates \
+    -sdk "$sdk" -derivedDataPath target/ios/build -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
     PILE_RUST_LIB="$lib" "$@" build
 }
 app=target/ios/build/Build/Products/$configuration-$sdk/pile.app
@@ -69,16 +69,21 @@ if [[ $where == sim ]]; then
     xcrun simctl io "$udid" screenshot "$screenshot"
   fi
 else
-  device=${PILE_IOS_DEVICE:-}
-  if [[ -z $device ]]; then
-    device=$(xcrun devicectl list devices --json-output /dev/stdout 2>/dev/null | python3 -c \
-      'import json,sys
-d=json.load(sys.stdin)["result"]["devices"]
-d=[x for x in d if x["hardwareProperties"].get("platform")=="iOS" and x["connectionProperties"].get("pairingState")=="paired"]
-print(d[0]["identifier"] if d else "")')
-  fi
+  # The paired iPhone's hardware UDID: xcodebuild needs it to register the phone with the team (a
+  # build for "any iOS device" can't make a development profile), and devicectl takes it too.
+  device=$(xcrun devicectl list devices --json-output /dev/stdout \
+    2>/dev/null | python3 -c \
+    'import json,os,sys
+want=os.environ.get("PILE_IOS_DEVICE", "")
+for x in json.load(sys.stdin)["result"]["devices"]:
+    h, c = x["hardwareProperties"], x["connectionProperties"]
+    names = {x["identifier"], h.get("udid"), x["deviceProperties"].get("name")}
+    if h.get("reality") == "physical" and h.get("platform") == "iOS" \
+            and c.get("pairingState") == "paired" and (not want or want in names):
+        print(h["udid"])
+        break')
   [[ -n $device ]] || { echo "no paired iPhone: connect it, trust this Mac, turn on Developer Mode" >&2; exit 1; }
-  build -destination "generic/platform=iOS"
+  build -destination "id=$device"
   xcrun devicectl device install app --device "$device" "$app"
   xcrun devicectl device process launch --device "$device" --terminate-existing quest.pile
 fi
