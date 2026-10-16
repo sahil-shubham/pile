@@ -13,7 +13,9 @@ grep-regex = "0.1"
 grep-searcher = "0.1"
 ignore = "0.4"
 jiff = "0.2.38"
-libc = "0.2.190"
+# Cargo.lock holds 0.2.189: 0.2.190 dropped the iOS `_dyld_*` declarations `backtrace` uses, so nothing
+# builds for iOS on it. Move on once a later libc has them back.
+libc = "0.2.189"
 parking_lot = "0.12"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"

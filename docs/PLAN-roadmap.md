@@ -77,7 +77,7 @@ that, now with reading and the agent in it.
 | **Built** | Open and find: Finder / Dock / `pile`, `pile .`, `pile path[:line]` / ⌘O, a window per folder, a note in a new window (⌘↩ in the picker, Vim `gD`, ⌘⇧-click) with one writer per file (a file already on screen brings its window forward), sidebar (files, outline), back/forward, day stepping; the picker: files (⌘P, `Space Space`) and text search (⌘⇧F, `Space /`) with a preview beside the list that shows images as images; history follows a moved file and survives moving the whole pile; saving never rewrites frontmatter; `pile.app` reinstalled after every commit | `PLAN-v0-core-flows.md` §3, §6–7 |
 | **Built** | Threads (T1–T3): ⌘L opens a card under the line with a thread note in `threads/`; the note is the conversation, ⌘↩ sends it, the answer streams into it as the agent's (your caret and undo untouched); threads sit on their text (a highlighter mark in their own amber and a dot), follow your edits, open with ⌘L on them, and are listed in the sidebar's Threads tab; the card grows with its note and keeps two rows to write in; bars show who wrote each line. Read-only agent, OpenRouter pinned to zero retention, raw traffic in `.pile/threads/`, its character from `agent/SOUL.md`; it writes only its answers and `agent/feedback.md`. The Ask panel is gone | `crates/pile-agent`, `PLAN-threads.md` |
 | **Built** | Perf from day one (launch marks, `pile perf`, `scripts/bench.sh --pile/--open`); 2026-10-13 on the journal: 262 ms to typing, ~50 MB at rest, memory traced by kind | `SPIKES.md` |
-| **Built** | Links: `[[` lists notes as you type (`[[.work` stems of this page, `[[Name` any note) and offers **New note …**, which makes the page and writes a Markdown link; `gd` / ⌘-click follow Markdown, wiki and Obsidian day links | `PLAN-stems.md` S1–S2 |
+| **Built** | Links: `[[` lists notes as you type (`[[.work` stems of this page, `[[Name` any note) and offers **New note …**, which makes the page and writes a Markdown link; `gd` / ⌘-click follow Markdown, wiki and Obsidian day links, and web addresses (bare ones too) in the browser | `PLAN-stems.md` S1–S2 |
 | **In use** | Your journal: 614 Obsidian days copied into `~/Projects/journal` (`~/Pile` links to it), written in daily | — |
 | **Parked** | **pile-editor**, the Typora-model editor (E0–E7): styled source in one font is good enough for daily use; comes back if hidden markers or sized headings are missed | `PLAN-editor.md` |
 | **Researched** | **Threads**: own view, diff of a thread's changes, queued comments, where agent writes land, anchoring, attribution; decisions pending | `research/threads.md` → `PLAN-threads.md` |
@@ -116,12 +116,13 @@ text scrolled away no longer sit on the top line.
    tab, the title bar), and ⌘↩ while it answers (today it does nothing); all threads, not only this page's; putting
    an answer into the page; Esc mentioned while answering.
 6. **Keyboard flow never breaks.** The caret back when you return to the app (Vim Normal shows none when the
-   editor lost focus); a pasted link keeping its URL (GPUI reads only plain text from the pasteboard); ⌘N / `Space
-   n` for a new note and opening a note as it's made.
+   editor lost focus); a pasted link keeping its URL (GPUI reads only plain text from the pasteboard);
+   ~~a bare `https://…` styled and followed as a link~~ (done 2026-10-17); ⌘N / `Space n` for a new note and
+   opening a note as it's made.
 7. **The day is the spine** (`PLAN-stems.md`). `gp` to the parent, the note's connections and backlinks, a Days
    view, dimmer missing links, stemming a selection.
 8. **Pile in my pocket.** iOS on `gpui-pre-mobile` (below).
-9. **Builds I can trust.** Install from the commit, not the working tree; tests that wait for a state instead of
+9. **Builds I can trust.** ~~Install from the commit, not the working tree~~ (done 2026-10-17); tests that wait for a state instead of
    fixed seconds; opening documents and dropped images off the UI thread; the picker reading only the first line
    of each day page.
 
@@ -147,6 +148,14 @@ into `pile-ui` (the page, sidebar, picker, Vim, styling, threads, settings), `pi
 CLI) and `pile-ios`; `pile-core`'s macOS-only sync and rename paths widen to iOS. First the pile lives in the app's
 own folder; sync goes through R2 once edit logs carry a device id (today two devices on one folder would append to
 the same logs).
+
+*Spike, 2026-10-17:* the whole `pile` crate builds for iOS unchanged (libc held at 0.2.189: 0.2.190 broke
+`backtrace` there). `crates/pile-ios` registers today's page with `gpui-mobile` (pinned to `c24a130`, with its
+`camera` and `video_player` features, without which it doesn't build) and `scripts/ios.sh` runs it. On the iPhone 17
+simulator the page opens and draws as on the Mac: headings, lists hanging under their text, indent guides, tasks,
+code, links. The iOS 27 SDK requires the scene lifecycle and gpui-mobile makes its own window without one, so
+GPUI runs embedded in a view controller the app's scene owns (`crates/pile-ios/ios/main.m`). Next: the iPhone
+itself (typing, the keyboard, selection, IME, feel), then what the phone needs that the Mac page doesn't.
 
 **Also open (from before)**
 - Pile chooses the journal folder (pile → Journal Folder…, kept in `~/Library/Application Support/pile/`), then the

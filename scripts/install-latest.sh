@@ -1,14 +1,27 @@
 #!/usr/bin/env bash
-# Keeps /Applications/pile.app on the code in this checkout: the git hooks in .githooks/ run this
-# after a commit, merge, rebase or branch switch (`git config core.hooksPath .githooks` turns them
-# on). It returns at once and builds in the background, one build at a time; anything asked for
-# during a build runs once more after it. A running pile is left alone and starts on the new build
-# the next time it opens. Output goes to target/install.log.
+# Keeps /Applications/pile.app on the latest commit: the git hooks in .githooks/ run this after a
+# commit, merge, rebase or branch switch (`git config core.hooksPath .githooks` turns them on). It
+# builds the commit HEAD is on, never uncommitted edits: that commit is checked out into
+# target/install-tree and built there, sharing target/ so builds stay incremental. It returns at
+# once and builds in the background, one build at a time; a commit made during a build is built
+# once more after it. A running pile is left alone and starts on the new build the next time it
+# opens. Output goes to target/install.log.
+#
+#   PILE_INSTALL_DRY=1 scripts/install-latest.sh   build the commit but don't install it
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Hooks run with git's variables pointing at this checkout; the build tree needs its own.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+root=$PWD
 mkdir -p target
 lock=target/.install-lock
 log=target/install.log
+tree=$root/target/install-tree
+mode=--install-later
+[[ -n "${PILE_INSTALL_DRY:-}" ]] && mode=
+
+# The newest commit asked for; the build loop reads it each time round.
+git rev-parse HEAD >target/install-pending
 
 # A lock left by a build that died (a crash, a reboot) doesn't block the next one.
 if [[ -f $lock/pid ]] && ! kill -0 "$(cat "$lock/pid")" 2>/dev/null; then
@@ -24,8 +37,17 @@ fi
   trap 'rm -rf "$lock"' EXIT
   while :; do
     rm -f "$lock/again"
-    echo "== $(date '+%F %T') $(git rev-parse --short HEAD)"
-    scripts/bundle.sh --install-later || echo "install failed"
+    oid=$(cat target/install-pending)
+    echo "== $(date '+%F %T') $(git rev-parse --short "$oid")"
+    git worktree prune
+    # Hooks off: checking out the build tree mustn't start another install.
+    if { [[ -e $tree/.git ]] || git -c core.hooksPath=/dev/null worktree add --detach --force "$tree" "$oid"; } &&
+      git -C "$tree" -c core.hooksPath=/dev/null checkout -q --detach --force "$oid" &&
+      git -C "$tree" clean -qfdx; then
+      CARGO_TARGET_DIR=$root/target "$tree/scripts/bundle.sh" $mode || echo "install failed"
+    else
+      echo "couldn't check out $oid; nothing built"
+    fi
     [[ -e $lock/again ]] || break
   done
 ) </dev/null >>"$log" 2>&1 &

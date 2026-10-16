@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds pile.app: the release binary in a signed macOS app bundle.
 #
-#   scripts/bundle.sh                  build target/release/bundle/pile.app
+#   scripts/bundle.sh                  build target/release/bundle/pile.app (under $CARGO_TARGET_DIR if set)
 #   scripts/bundle.sh --install        ... install it as /Applications/pile.app, with `pile` in ~/.local/bin;
 #                                      a running pile quits (saving, as ⌘Q does) and comes back on the new build
 #   scripts/bundle.sh --install-later  ... install it, leaving a running pile alone until it next starts
@@ -35,10 +35,11 @@ cargo build --release -q -p pile "${features[@]+"${features[@]}"}"
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 build=$(git rev-parse --short HEAD 2>/dev/null || echo dev)
-app=target/release/bundle/pile.app
+target=${CARGO_TARGET_DIR:-target}
+app=$target/release/bundle/pile.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/pile "$app/Contents/MacOS/pile"
+cp "$target/release/pile" "$app/Contents/MacOS/pile"
 cp bundle/pile.icns "$app/Contents/Resources/pile.icns"
 sed -e "s/@VERSION@/$version/" -e "s/@BUILD@/$build/" bundle/Info.plist >"$app/Contents/Info.plist"
 

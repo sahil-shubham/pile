@@ -1,0 +1,56 @@
+# The iOS app: a thin host around the Rust library (crates/pile-ios). `scripts/ios.sh` builds the
+# library, generates pile.xcodeproj from this file with XcodeGen, then builds and installs.
+name: pile
+options:
+  bundleIdPrefix: quest
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    DEVELOPMENT_TEAM: A8D4TQHF42
+
+targets:
+  pile:
+    type: application
+    platform: iOS
+    sources:
+      - path: main.m
+      - path: pile_ios.h
+        buildPhase: headers
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: quest.pile
+        PRODUCT_NAME: pile
+        INFOPLIST_FILE: Info.plist
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
+        CLANG_ENABLE_OBJC_ARC: YES
+        ENABLE_BITCODE: NO
+        # The Rust library is linked statically; Xcode's debug dylib launcher would look for it.
+        ENABLE_DEBUG_DYLIB: NO
+        ARCHS: arm64
+        ONLY_ACTIVE_ARCH: YES
+        # Set by scripts/ios.sh: the .a for this SDK and profile.
+        OTHER_LDFLAGS:
+          - "-force_load"
+          - "$(PILE_RUST_LIB)"
+          - "-lc++"
+          - "-framework UIKit"
+          - "-framework Metal"
+          - "-framework MetalKit"
+          - "-framework QuartzCore"
+          - "-framework CoreGraphics"
+          - "-framework CoreText"
+          - "-framework CoreFoundation"
+          # gpui-mobile's camera and video views (it needs them built in, see crates/pile-ios).
+          - "-framework AVFoundation"
+          - "-framework CoreMedia"
+          - "-framework CoreVideo"
+          - "-framework AudioToolbox"
+          - "-framework Foundation"
+          - "-framework Security"
+          - "-framework SystemConfiguration"
+          - "-framework UniformTypeIdentifiers"

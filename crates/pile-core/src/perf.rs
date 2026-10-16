@@ -63,6 +63,7 @@ pub fn usage() -> Option<Usage> {
 }
 
 /// User + system CPU time of this process.
+#[cfg(target_os = "macos")]
 fn cpu_time() -> Duration {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     // SAFETY: plain out-parameter.

@@ -21,23 +21,32 @@ cargo run -p pile --release                   # or run it from here; writes to ~
 PILE_DIR=/tmp/pile-try cargo run -p pile      # a scratch pile
 cargo test --workspace                        # unit tests + whole user flows through the real window
 scripts/bench.sh --launch                     # perf against bench/budgets.json (opens pile.app 22 times)
+scripts/ios.sh sim [--screenshot out.png]     # iOS: build crates/pile-ios and run it on an iPhone 17 simulator
+scripts/ios.sh device                         # iOS: on a paired iPhone (release; signed with the Xcode account)
 ```
 
+iOS needs `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`, `brew install xcodegen` and, for `sim`,
+the simulator runtime (`xcodebuild -downloadPlatform iOS`). The pile is in the app's Documents folder, which the
+Files app shows.
+
 With the hooks on, `scripts/install-latest.sh` rebuilds after git changes the code and installs without
-interrupting you: a running pile keeps its build until you next open it. Builds log to `target/install.log`.
+interrupting you: a running pile keeps its build until you next open it. It builds the commit, not uncommitted
+edits (in a checkout at `target/install-tree`, sharing `target/`); `scripts/bundle.sh --install` builds what's in
+the working tree. `PILE_INSTALL_DRY=1 scripts/install-latest.sh` builds without installing. Builds log to
+`target/install.log`.
 
 The first ⌘L asks for a model: OpenRouter (requests only go to providers that keep nothing), a model on this Mac
 (Ollama `http://localhost:11434/v1`, LM Studio `http://localhost:1234/v1`) or any OpenAI-compatible endpoint. The
-key goes to the keychain. ⌘↩ sends, ⌘. stops, Esc goes back to the page, ⌘J shows or hides the thread.
+key goes to the keychain. ⌘↩ sends, ⌘. stops, Esc goes back to the page.
 
 Any markdown or text file opens in pile: Finder's Open With, a drop on the Dock icon, ⌘O, or `pile path[:line]` in a
 terminal. `pile .` opens the current folder (only that window, if pile wasn't running), and a bare `pile` brings pile
 forward; both hand off to the one running pile. Files in `~/Pile`
 open in place in the main window; anything else gets a window for its folder. ⌘P (Vim: `Space Space`) finds a file,
 ⌘⇧F (Vim: `Space /`) searches the text of every file in the folder, ⌘⇧L shows the folder and the outline, ⌘[ / ⌘]
-go back and forward, ⌥⌘[ / ⌥⌘] step through days. ⌘-click (Vim: `gd`) follows a link; ⌘⇧-click (Vim: `gD`), or ⌘↩
-instead of ↩ in ⌘P / ⌘⇧F, opens it in a new window. A file is shown in one window at a time: opening it again
-brings that window forward.
+go back and forward, ⌥⌘[ / ⌥⌘] step through days. ⌘-click (Vim: `gd`) follows a link (a web address, bare `https://…`
+too, opens in the browser); ⌘⇧-click (Vim: `gD`), or ⌘↩ instead of ↩ in ⌘P / ⌘⇧F, opens it in a new window. A file
+is shown in one window at a time: opening it again brings that window forward.
 
 **Vim keys**: pile → Vim Keys (saved as `editor.vim` in `.pile/settings.json`). Normal, Insert, Visual and Visual
 Line; counts, motions, `d c y > <` with motions and text objects, `.`, `/ ? n N * #`, `:w :q :N`, and `jk` to leave
