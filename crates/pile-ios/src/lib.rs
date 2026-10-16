@@ -5,21 +5,43 @@
 //! The Xcode app in `ios/` calls `pile_ios_register` and then `gpui_ios_run_demo` (from
 //! `gpui-mobile`, which starts GPUI's run loop with what was registered); `scripts/ios.sh` builds
 //! and installs it.
+//!
+//! Launches are timed as on the Mac (`pile::perf`): to `.pile/perf.jsonl`, and with `PILE_BENCH=1`
+//! one measured launch on a scratch pile (`Documents/bench`, emptied first with
+//! `PILE_BENCH_FRESH=1`) that prints its records to stdout and exits (`scripts/ios.sh bench`).
 
 #![cfg(target_os = "ios")]
 
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
 
 use gpui_kit::App;
 use pile_core::PileDir;
+use pile_core::perf::mark;
 
-/// Registers pile as the app GPUI runs. Called once, before `gpui_ios_run_demo`.
+/// Registers pile as the app GPUI runs. Called once, before `gpui_ios_run_demo`, when UIKit has
+/// launched and loaded the app's view: the iOS counterpart of the Mac's `main`.
 #[unsafe(no_mangle)]
 pub extern "C" fn pile_ios_register() {
+    let main_at = SystemTime::now();
+    mark("uikit");
     std::panic::set_hook(Box::new(|info| nslog(&format!("pile panicked: {info}"))));
     let _ = log::set_logger(&NsLog).map(|()| log::set_max_level(log::LevelFilter::Info));
-    gpui_mobile::ios::ffi::set_app_callback(Box::new(|cx: &mut App| {
-        let pile = PileDir::new(documents().join("Pile"));
+    let bench = pile::perf::bench_mode();
+    if bench {
+        // A measured launch must end, even if the page never takes typing.
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(30));
+            println!(r#"{{"k":"timeout","reason":"no typeable frame within 30 s"}}"#);
+            std::process::exit(3);
+        });
+    }
+    gpui_mobile::ios::ffi::set_app_callback(Box::new(move |cx: &mut App| {
+        mark("launched");
+        let pile = PileDir::new(documents().join(if bench { "bench" } else { "Pile" }));
+        if bench && std::env::var_os("PILE_BENCH_FRESH").is_some() {
+            let _ = std::fs::remove_dir_all(pile.root());
+        }
         if let Err(error) = pile.ensure() {
             nslog(&format!(
                 "pile: couldn't make {}: {error}",
@@ -27,9 +49,55 @@ pub extern "C" fn pile_ios_register() {
             ));
         }
         pile::init(cx);
+        pile::touch::enable(cx);
+        mark("init");
+        let private = pile.private();
         pile::windows::init(pile, cx);
-        pile::windows::open_main(cx);
+        let first = pile::windows::open_main(cx);
+        mark("first_draw");
+        let pad = first.pad.clone();
+        first.update(cx, |_, window, _| {
+            pile::perf::start(&private, main_at, window, pad);
+        });
+        if bench {
+            println!("{}", device_state());
+        }
     }));
+}
+
+/// What the phone was doing during a measured launch, so a hot or throttled phone shows in the
+/// numbers instead of passing for pile.
+fn device_state() -> String {
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{class, msg_send};
+    // SAFETY: plain property reads on the shared process-info and device objects, on the main
+    // thread (GPUI's app callback).
+    let (thermal, low_power, battery, level) = unsafe {
+        let info: *mut AnyObject = msg_send![class!(NSProcessInfo), processInfo];
+        let thermal: isize = msg_send![info, thermalState];
+        let low_power: Bool = msg_send![info, isLowPowerModeEnabled];
+        let device: *mut AnyObject = msg_send![class!(UIDevice), currentDevice];
+        let _: () = msg_send![device, setBatteryMonitoringEnabled: true];
+        let battery: isize = msg_send![device, batteryState];
+        let level: f32 = msg_send![device, batteryLevel];
+        (thermal, low_power.as_bool(), battery, level)
+    };
+    let thermal = ["nominal", "fair", "serious", "critical"]
+        .get(thermal as usize)
+        .copied()
+        .unwrap_or("unknown");
+    let battery = ["unknown", "unplugged", "charging", "full"]
+        .get(battery as usize)
+        .copied()
+        .unwrap_or("unknown");
+    serde_json::json!({
+        "k": "device",
+        "thermal": thermal,
+        "low_power": low_power,
+        "battery": battery,
+        "battery_level": (level * 100.0).round() / 100.0,
+    })
+    .to_string()
 }
 
 /// `log` records to the device log: gpui-mobile reports the keyboard, lifecycle and frames there.

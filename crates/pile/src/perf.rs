@@ -130,6 +130,11 @@ fn record(
             cx.background_executor().timer(BENCH_IDLE).await;
             print_record(log.sample().ok().flatten());
             cx.update(|cx| cx.quit());
+            // iOS apps can't quit themselves (GPUI's quit does nothing there); a measured launch
+            // ends anyway.
+            if cfg!(target_os = "ios") {
+                std::process::exit(0);
+            }
             return;
         }
         loop {

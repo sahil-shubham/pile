@@ -152,6 +152,46 @@ activating the app.
 | Instruments App Launch template to confirm AppKit/window costs | — | — | with Xcode now |
 | Present-time probe (`addPresentedHandler` on the drawable) to measure to the screen, not the paint | — | dev-only swizzle | later (`research/benchmarking.md` §7.1) |
 
+## iPhone baseline (2026-10-17)
+
+iPhone 13 (iPhone14,5, 60 Hz), iOS 27.0.1 beta, release build of `crates/pile-ios` on GPUI through `gpui-mobile`
+(wgpu → Metal). Unplugged, thermal state nominal, Low Power Mode off, Auto-Lock off. `scripts/ios.sh bench 20
+[--pile DIR]`: launches pile through `devicectl` with `PILE_BENCH=1` on a scratch pile in the app's Documents
+(never the real one), the same probe as the Mac (a keystroke through the window's real input path, its frame
+painted, 30 more keystrokes at 120 ms, 5 s idle), after the first launch after install and 2 warm-ups. Budgets:
+`bench/budgets-ios.json` (the Mac's, with launch held to Apple's 400 ms).
+
+| Measurement | Empty pile | 661 files, 25 KB page open | Budget | Mac (2026-10-09/13) |
+|---|---|---|---|---|
+| **Exec → typing**, p50 (p90) | **113 ms** (116) | **115 ms** (117) | 400 ms | 181 ms (220) from exec |
+| First launch after installing a new build | 246 ms | — | — | — |
+| Keystroke → painted | p50 4.5, p95 11.9, **p99 12.2**, max 14.9 ms | p50 4.8, p99 12.4, max 15.4 ms | 18 ms | p99 17.9 ms |
+| Idle CPU (5 s) | 0.5 % | 0.6 % (over) | 0.5 % | 0.5 %; 0.7 % on the journal |
+| Idle footprint | 42.9 MB | 53.6 MB | 150 MB | 41.6 MB; 49.7 MB on the journal |
+| App binary | 16.8 MB | | | 11.8 MB (Mac binary) |
+
+**Where the 113 ms goes** (p50 of the marks; the system's share from Instruments' App Launch template on one traced
+launch, which ran slower under tracing):
+
+| Phase | p50 | Whose | What happens |
+|---|---|---|---|
+| exec → UIKit hands pile its view | 48 ms | iOS | dyld and the system frameworks (~23 ms traced), static initialisers (~7), UIKit and the scene (~35) |
+| → GPUI running (`launched`, `init`) | 5 ms | GPUI + pile | the platform, base init and style |
+| init → window | 30 ms | GPUI + iOS | the Metal device and layer, the fonts (CoreText descriptors, ~10 ms), and wgpu's shaders: naga parses WGSL and Metal builds the library from source, found in its on-disk cache |
+| → page | 19 ms | pile | the editor, today's page and its edit log |
+| → first frame | 10 ms | GPUI | first draw |
+| → keystroke handled and painted | ~1 ms | GPUI | the probe's keystroke is drawn in the same tick: no activation wait, unlike AppKit's ~44 ms. (The summary's `keystroke_handled → keystroke_painted` row, ~10 ms, is when the probe looks, at the start of the next frame, not when it painted) |
+
+- **The 4 s seen earlier was a debug build on the simulator**, not the phone: optimised, on the device, pile takes
+  typing about a tenth of a second after the process starts, quicker than on the Mac (no AppKit activation).
+- **First launch after an install: 246 ms.** Metal's shader cache is empty for a new binary, so it compiles the
+  shaders wgpu generates. Inferred from the cache hits in the warm trace; the Mac app ships precompiled shaders for
+  the same reason, and wgpu can be given precompiled Metal libraries too.
+- **Idle CPU on the big pile (0.6 %)** is the 25 KB page's autosave and log flush after the bench's keystrokes,
+  landing in the idle sample (the Mac's journal run shows the same, 0.7 %).
+- Not measured yet: a cold launch (after a reboot, nothing in the page cache), returning to the app from the
+  background, energy over a writing session, and anything on screen beyond the page (picker, sidebar).
+
 ## S1: the editor for prose
 
 - **Soft wrap with a proportional font**: works (680 px column, system font 17 px, line height 1.65).

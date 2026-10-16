@@ -121,7 +121,9 @@ text scrolled away no longer sit on the top line.
    opening a note as it's made.
 7. **The day is the spine** (`PLAN-stems.md`). `gp` to the parent, the note's connections and backlinks, a Days
    view, dimmer missing links, stemming a selection.
-8. **Pile in my pocket.** iOS on `gpui-pre-mobile` (below).
+8. **Pile in my pocket.** iOS on `gpui-pre-mobile` (below). ~~Getting around by finger~~ (done 2026-10-17): a
+   swipe from the left edge brings the sidebar out as a panel over the page, pulling the page down from its top
+   opens the picker with the keyboard up, and the keyboard's Return continues lists and quotes (`pile::touch`).
 9. **Builds I can trust.** ~~Install from the commit, not the working tree~~ (done 2026-10-17); tests that wait for a state instead of
    fixed seconds; opening documents and dropped images off the UI thread; the picker reading only the first line
    of each day page.

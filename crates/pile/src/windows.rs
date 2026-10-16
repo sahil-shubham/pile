@@ -285,7 +285,9 @@ pub fn open_window(root: PathBuf, shown: Option<Shown>, cx: &mut App) -> PadWind
             .map(Shown::File)
     });
     let is_main = root == pile.root();
+    // On a phone the sidebar is a panel over the page: the page comes first.
     let sidebar = match remembered.sidebar.as_deref() {
+        _ if crate::touch::enabled(cx) => None,
         Some("outline") => Some(View::Outline),
         Some("threads") => Some(View::Threads),
         Some(_) => Some(View::Files),

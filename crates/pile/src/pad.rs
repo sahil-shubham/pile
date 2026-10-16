@@ -44,6 +44,7 @@ use crate::markdown::{self, ListItem, MarkdownHighlighter, OnEnter, Role, on_ent
 use crate::quick_open::{self, QuickOpen, QuickOpenEvent};
 use crate::sidebar::{Sidebar, SidebarEvent, View};
 use crate::style::{self, Style};
+use crate::touch;
 use crate::vim::{self, Mode, Vim};
 use crate::windows::{self, WindowState};
 use crate::{
@@ -52,6 +53,7 @@ use crate::{
     ToggleSidebar,
 };
 
+mod gestures;
 mod link_menu;
 mod thread;
 
@@ -183,6 +185,8 @@ pub struct Pad {
     sidebar: Option<Entity<Sidebar>>,
     sidebar_open: bool,
     quick_open: Option<Entity<QuickOpen>>,
+    /// A finger on the page in touch mode, the panel sliding, the page settling after a pull.
+    gestures: gestures::Gestures,
     bounds: Option<[f32; 4]>,
     /// Holds keyboard focus when there's no document to type in.
     focus: FocusHandle,
@@ -346,9 +350,11 @@ impl Pad {
                 }
             }),
             cx.observe_window_bounds(window, |this, window, cx| {
-                // Focus can't stay in a sidebar that folded away.
+                // Focus can't stay in a sidebar that folded away. (In touch mode it's a panel over
+                // the page, never beside it.)
                 let layout = this.layout(window.viewport_size().width, cx);
                 if !layout.sidebar
+                    && !touch::enabled(cx)
                     && this
                         .sidebar()
                         .is_some_and(|s| s.focus_handle(cx).contains_focused(window, cx))
@@ -442,6 +448,7 @@ impl Pad {
             sidebar: None,
             sidebar_open: false,
             quick_open: None,
+            gestures: Default::default(),
             bounds: None,
             focus: cx.focus_handle(),
             _overlays: Vec::new(),
@@ -843,11 +850,14 @@ impl Pad {
     }
 
     /// What fits in a window `width` wide. The page keeps at least `min_page`: the sidebar folds
-    /// away when there isn't room for both (it comes back when the window widens).
+    /// away when there isn't room for both (it comes back when the window widens). In touch mode
+    /// the sidebar is a panel over the page, which keeps the window's width.
     pub fn layout(&self, width: Pixels, cx: &App) -> Layout {
         let space = Style::get(cx).space;
         Layout {
-            sidebar: self.sidebar_open && width >= space.sidebar + space.min_page,
+            sidebar: self.sidebar_open
+                && !touch::enabled(cx)
+                && width >= space.sidebar + space.min_page,
         }
     }
 
@@ -945,7 +955,8 @@ impl Pad {
 
     // ---- sidebar and quick open -------------------------------------------------------
 
-    /// Shows the sidebar on `view`, focusing it if asked.
+    /// Shows the sidebar on `view`, focusing it if asked. In touch mode it slides out over the
+    /// page.
     pub fn open_sidebar(
         &mut self,
         view: View,
@@ -961,17 +972,29 @@ impl Pad {
                 let sub = cx.subscribe_in(
                     &sidebar,
                     window,
-                    |this, _, event: &SidebarEvent, window, cx| match event {
-                        SidebarEvent::Open(path) => this.open_here(path.clone(), None, window, cx),
-                        SidebarEvent::Jump(offset) => {
-                            let at = *offset;
-                            this.editor.update(cx, |e, cx| {
-                                e.set_selected_range(at..at, cx);
-                                e.focus(window, cx);
-                            });
+                    |this, _, event: &SidebarEvent, window, cx| {
+                        match event {
+                            SidebarEvent::Open(path) => {
+                                this.open_here(path.clone(), None, window, cx)
+                            }
+                            SidebarEvent::Jump(offset) => {
+                                let at = *offset;
+                                this.editor.update(cx, |e, cx| {
+                                    e.set_selected_range(at..at, cx);
+                                    e.focus(window, cx);
+                                });
+                            }
+                            SidebarEvent::Thread(id) => this.open_card(id, window, cx),
+                            SidebarEvent::Dismiss => this.back_to_page(window, cx),
                         }
-                        SidebarEvent::Thread(id) => this.open_card(id, window, cx),
-                        SidebarEvent::Dismiss => this.back_to_page(window, cx),
+                        // The panel covers the page: whatever's chosen in it, it goes away.
+                        if touch::enabled(cx) {
+                            match event {
+                                // The card has the focus.
+                                SidebarEvent::Thread(_) => this.close_panel(cx),
+                                _ => this.hide_sidebar(window, cx),
+                            }
+                        }
                     },
                 );
                 self._overlays.push(sub);
@@ -979,6 +1002,9 @@ impl Pad {
                 sidebar
             }
         };
+        if !self.sidebar_open && touch::enabled(cx) {
+            self.slide_panel_out(cx);
+        }
         self.sidebar_open = true;
         sidebar.update(cx, |s, cx| s.set_view(view, cx));
         self.update_sidebar(cx);
@@ -996,8 +1022,7 @@ impl Pad {
     /// ⌘⇧L: shows the sidebar with focus in it, or hides it.
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.sidebar_open {
-            self.sidebar_open = false;
-            self.back_to_page(window, cx);
+            self.hide_sidebar(window, cx);
         } else {
             let view = self
                 .sidebar
@@ -1012,12 +1037,16 @@ impl Pad {
     fn toggle_view(&mut self, view: View, window: &mut Window, cx: &mut Context<Self>) {
         let showing = self.sidebar().is_some_and(|s| s.read(cx).view() == view);
         if showing {
-            self.sidebar_open = false;
-            self.back_to_page(window, cx);
-            cx.notify();
+            self.hide_sidebar(window, cx);
         } else {
             self.open_sidebar(view, true, window, cx);
         }
+    }
+
+    /// Hides the sidebar (in touch mode, slides the panel away) and gives the page the keys.
+    fn hide_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_panel(cx);
+        self.back_to_page(window, cx);
     }
 
     /// What a Vim leader key opens.
@@ -1062,9 +1091,7 @@ impl Pad {
             &panel,
             window,
             |this, _, event: &QuickOpenEvent, window, cx| {
-                this.quick_open = None;
-                // The page has the keys again, even when the file opens in another window.
-                this.back_to_page(window, cx);
+                this.close_quick_open(window, cx);
                 match event {
                     QuickOpenEvent::Open {
                         path,
@@ -1083,6 +1110,10 @@ impl Pad {
         );
         self._overlays.push(sub);
         panel.read(cx).focus_handle(cx).focus(window, cx);
+        // Focus alone brings up no keyboard on a phone; a tap would. The picker is for typing.
+        if touch::enabled(cx) {
+            window.request_virtual_keyboard();
+        }
         self.quick_open = Some(panel);
         cx.notify();
     }
@@ -1090,6 +1121,16 @@ impl Pad {
     /// The quick open panel, while it's shown.
     pub fn quick_open_panel(&self) -> Option<&Entity<QuickOpen>> {
         self.quick_open.as_ref()
+    }
+
+    /// Closes the picker. The page has the keys again, even when the file opens in another
+    /// window; on a phone the keyboard goes away with the picker, leaving the page to read.
+    fn close_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quick_open = None;
+        self.back_to_page(window, cx);
+        if touch::enabled(cx) {
+            window.dismiss_virtual_keyboard();
+        }
     }
 
     /// Opens a file chosen inside this window (quick open, sidebar, a link), with the caret on
@@ -2369,6 +2410,10 @@ impl Render for Pad {
             .filter(|_| thread_card.is_none());
         let link_menu = self.render_link_menu(&style, window, cx);
         let footer = self.thread_footer(&style);
+        let touch = touch::enabled(cx);
+        // Touch mode: the panel over the page, and how far a pull has moved the page down.
+        let panel = self.render_panel(window, cx);
+        let pull = self.pull_offset(window, cx);
         let p = style.palette;
         let notice = self.notice.clone().map(|text| {
             div()
@@ -2442,6 +2487,7 @@ impl Render for Pad {
                     .flex_1()
                     .min_h_0()
                     .flex()
+                    .when(touch, |row| row.relative().top(pull))
                     .children(self.sidebar().cloned().filter(|_| layout.sidebar))
                     .children(self.card.as_ref().map(|card| render_card(card, &style, cx)))
                     .when(self.card.is_none() && self.shown.is_none(), |row| {
@@ -2452,7 +2498,11 @@ impl Render for Pad {
                                 .justify_center()
                                 .pt(style.space.top)
                                 .text_color(p.muted)
-                                .child("⌘P to open a file here"),
+                                .child(if touch {
+                                    "Pull down to open a file"
+                                } else {
+                                    "⌘P to open a file here"
+                                }),
                         )
                     })
                     .when(self.card.is_none() && self.shown.is_some(), |row| {
@@ -2524,6 +2574,22 @@ impl Render for Pad {
                         )
                     }),
             )
+            .children(self.render_pull_hint(pull, &style))
+            .children(panel)
+            .when(touch && self.quick_open.is_some(), |pad| {
+                // A tap outside the picker closes it.
+                pad.child(
+                    div()
+                        .id("picker-scrim")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| this.close_quick_open(window, cx)),
+                        ),
+                )
+            })
             .children(self.quick_open.clone().map(|panel| {
                 div()
                     .absolute()
@@ -2542,6 +2608,7 @@ impl Render for Pad {
                     .absolute()
                     .size_0()
             }))
+            .children(touch.then(|| self.watch_pans(cx)))
             .into_any_element()
     }
 }

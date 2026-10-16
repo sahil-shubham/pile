@@ -15,6 +15,7 @@ pub mod sidebar;
 pub mod snapshots_cli;
 pub mod style;
 pub mod thread;
+pub mod touch;
 pub mod vim;
 pub mod windows;
 

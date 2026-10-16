@@ -1,27 +1,134 @@
-// Through the real app on a simulator, as a finger would (`scripts/ios.sh test`): tap the page,
-// the keyboard comes up, and what's typed reaches today's page.
+// Through the real app on a simulator, as a finger would (`scripts/ios.sh test`): tap the page and
+// the keyboard comes up and typing reaches today's page; Return continues a list; a swipe from the
+// left edge brings out the panel; pulling the page down from its top brings up the picker, ready
+// to type in. GPUI draws everything itself and shows UIKit no elements, so what's checked is what
+// UIKit does see (the keyboard) and the page on disk; screenshots record the rest.
 
 import XCTest
 
 final class PileUITests: XCTestCase {
-    func testTappingThePageBringsUpTheKeyboardAndTypes() throws {
-        let app = XCUIApplication()
+    private var app: XCUIApplication!
+    private var window: XCUIElement!
+
+    override func setUpWithError() throws {
+        continueAfterFailure = false
+        app = XCUIApplication()
         app.launch()
-        let window = app.windows.firstMatch
+        window = app.windows.firstMatch
         XCTAssertTrue(window.waitForExistence(timeout: 30))
         // The first frame waits on shader compilation; give it room before touching.
         sleep(8)
+    }
 
-        window.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 10), "no keyboard after a tap")
+    func testTappingThePageBringsUpTheKeyboardAndTypes() throws {
+        at(0.5, 0.5).tap()
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 10), "no keyboard after a tap")
 
         app.typeText("typed on a phone")
         app.typeText("\n")
         app.typeText("second line")
         // Autosave runs a moment after typing stops.
         sleep(2)
+        screenshot("typed")
+    }
+
+    func testReturnContinuesAList() throws {
+        // Below the text: the caret goes to the page's end.
+        at(0.5, 0.92).tap()
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 10), "no keyboard after a tap")
+
+        // A blank line first, so the list starts on its own whatever the page ended with (a second
+        // Return on an empty item ends a list).
+        let stamp = Int(Date().timeIntervalSince1970)
+        app.typeText("\n\n- one \(stamp)\ntwo \(stamp)")
+        sleep(2)
+        screenshot("list")
+        let page = try todaysPage()
+        XCTAssertTrue(
+            page.contains("- one \(stamp)\n- two \(stamp)"),
+            "Return didn't continue the list:\n\(page)")
+    }
+
+    func testSwipingFromTheLeftEdgeBringsOutThePanel() throws {
+        at(0.5, 0.92).tap()
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 10), "no keyboard after a tap")
+
+        at(0.005, 0.3).press(forDuration: 0.05, thenDragTo: at(0.7, 0.3))
+        // The panel takes the keys from the page, so the keyboard goes.
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5), "the panel didn't come out")
+        screenshot("panel")
+
+        // Its rows, under the tabs, below the status bar (an iPhone 17's 62 points): agent/,
+        // days/ (open, since today's page is in it) and today's page, which a tap opens, putting
+        // the panel away.
+        point(60, 62 + 44 + 2 * 44 + 22).tap()
+        sleep(1)
+        screenshot("page chosen")
+
+        // The page is back under the finger: a tap brings the keyboard up again.
+        at(0.5, 0.92).tap()
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 10), "the panel is still out")
+    }
+
+    func testPullingDownFromTheTopBringsUpThePickerWithTheKeyboard() throws {
+        XCTAssertFalse(keyboard.exists)
+        // A long page opens at its end: pulls scroll it back to the top before one opens the picker.
+        for _ in 0..<8 {
+            at(0.5, 0.25).press(
+                forDuration: 0.05, thenDragTo: at(0.5, 0.6), withVelocity: .slow,
+                thenHoldForDuration: 0.2)
+            if keyboard.waitForExistence(timeout: 3) {
+                break
+            }
+        }
+        XCTAssertTrue(keyboard.exists, "no picker, ready to type in, after pulling the page down")
+        screenshot("picker")
+
+        // Return opens the first file listed; the keyboard goes with the picker.
+        app.typeText("\n")
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5), "the picker didn't close")
+        screenshot("picked")
+    }
+
+    private var keyboard: XCUIElement { app.keyboards.firstMatch }
+
+    /// A point in the window, as fractions of its width and height.
+    private func at(_ x: CGFloat, _ y: CGFloat) -> XCUICoordinate {
+        window.coordinate(withNormalizedOffset: CGVector(dx: x, dy: y))
+    }
+
+    /// A point in the window, in points from its top-left corner.
+    private func point(_ x: CGFloat, _ y: CGFloat) -> XCUICoordinate {
+        at(0, 0).withOffset(CGVector(dx: x, dy: y))
+    }
+
+    private func screenshot(_ name: String) {
         let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = name
         shot.lifetime = .keepAlways
         add(shot)
+    }
+
+    /// Today's page as pile saved it. In the simulator the app's container sits beside this test
+    /// runner's.
+    private func todaysPage() throws -> String {
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.dateFormat = "yyyy-MM-dd"
+        let name = "Documents/Pile/days/\(format.string(from: Date())).md"
+        let containers = URL(fileURLWithPath: NSHomeDirectory()).deletingLastPathComponent()
+        let files = FileManager.default
+        let pages = try files.contentsOfDirectory(
+            at: containers, includingPropertiesForKeys: nil
+        )
+        .map { $0.appendingPathComponent(name) }
+        .filter { files.fileExists(atPath: $0.path) }
+        let modified = { (url: URL) -> Date in
+            (try? files.attributesOfItem(atPath: url.path)[.modificationDate] as? Date)
+                ?? .distantPast
+        }
+        let page = try XCTUnwrap(
+            pages.max { modified($0) < modified($1) }, "no \(name) in \(containers.path)")
+        return try String(contentsOf: page, encoding: .utf8)
     }
 }

@@ -1084,6 +1084,21 @@ impl IosWindow {
             // send key events below.
             let dispatched = crate::dispatch_text_input(&text_str);
 
+            // pile patch: the keyboard's Return arrives here as "\n" (committed, no composition
+            // open). Press Enter for it first, as a key does on macOS, so the app's Enter
+            // bindings run (a list continuing, a picker opening its row); only an Enter nothing
+            // takes inserts the newline.
+            if !dispatched && text_str == "\n" {
+                let event = super::text_input::return_key_down();
+                let taken = match self.input_callback.borrow_mut().as_mut() {
+                    Some(callback) => !callback(event).propagate,
+                    None => false,
+                };
+                if taken {
+                    return;
+                }
+            }
+
             // Try the input handler (for GPUI's built-in text fields)
             if !dispatched {
                 if let Some(handler) = self.input_handler.borrow_mut().as_mut() {

@@ -38,7 +38,7 @@ pub struct Usage {
 
 /// Counters for this process. `None` where the platform doesn't provide them.
 pub fn usage() -> Option<Usage> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
         // SAFETY: the buffer is a correctly sized rusage_info_v2 for flavor RUSAGE_INFO_V2.
@@ -58,12 +58,12 @@ pub fn usage() -> Option<Usage> {
             cpu: cpu_time(),
         })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     None
 }
 
 /// User + system CPU time of this process.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn cpu_time() -> Duration {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     // SAFETY: plain out-parameter.
@@ -76,7 +76,7 @@ fn cpu_time() -> Duration {
 
 /// When the kernel started this process (before the dynamic loader and `main`).
 pub fn process_start() -> Option<SystemTime> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
@@ -98,7 +98,7 @@ pub fn process_start() -> Option<SystemTime> {
                 + Duration::new(info.pbi_start_tvsec, info.pbi_start_tvusec as u32 * 1_000),
         )
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     None
 }
 
@@ -262,7 +262,7 @@ pub fn read(path: &Path) -> io::Result<Vec<PerfRecord>> {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     #[test]
     fn this_process_reports_its_start_and_usage() {
         let start = process_start().expect("start time");

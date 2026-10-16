@@ -1,0 +1,379 @@
+//! The phone's gestures, in touch mode, through a real (headless) window the width of a phone: a
+//! swipe from the left edge pulls the sidebar out over the page, and a tap beside it, a swipe back
+//! or a file chosen in it puts it away; pulling the page down from its top opens the picker, and
+//! nothing else does. Pans arrive as GPUI's recognizer makes them on a phone: scroll steps with
+//! touch phases, all at the point the finger came down, then the fling's momentum.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Bounds, Entity, Focusable, Modifiers, Pixels, ScrollDelta,
+    ScrollWheelEvent, TestAppContext, TouchPhase, VisualTestContext, point, px, size,
+};
+use pile::pad::Pad;
+use pile::quick_open::Mode;
+use pile::sidebar::View;
+use pile_core::PileDir;
+use pile_core::pile::day_of;
+use pile_core::time::now;
+
+/// An iPhone 17's window, below the status bar.
+const WIDTH: f32 = 402.;
+const HEIGHT: f32 = 780.;
+
+struct Phone<'a> {
+    cx: &'a mut TestAppContext,
+    window: AnyWindowHandle,
+    pad: Entity<Pad>,
+}
+
+/// Launches pile on `pile` as the iOS app does (touch mode on, or off for the Mac), on today.
+fn launch<'a>(cx: &'a mut TestAppContext, pile: &PileDir, touch: bool) -> Phone<'a> {
+    cx.update(|cx| {
+        pile::init(cx);
+        if touch {
+            pile::touch::enable(cx);
+        }
+    });
+    let pile = pile.clone();
+    let main = cx.update(|cx| {
+        pile::windows::init(pile, cx);
+        pile::windows::open_main(cx)
+    });
+    cx.simulate_window_resize(main.window, size(px(WIDTH), px(HEIGHT)));
+    cx.run_until_parked();
+    let mut phone = Phone {
+        cx,
+        window: main.window,
+        pad: main.pad,
+    };
+    phone.settle();
+    phone
+}
+
+impl Phone<'_> {
+    /// One scroll step of a pan at `at` (where the finger came down), then `ms` pass.
+    fn step(&mut self, phase: TouchPhase, at: (f32, f32), by: (f32, f32), ms: u64) {
+        let mut visual = VisualTestContext::from_window(self.window, self.cx);
+        visual.simulate_event(ScrollWheelEvent {
+            position: point(px(at.0), px(at.1)),
+            delta: ScrollDelta::Pixels(point(px(by.0), px(by.1))),
+            modifiers: Modifiers::default(),
+            touch_phase: phase,
+        });
+        self.cx.executor().advance_clock(Duration::from_millis(ms));
+        self.cx.run_until_parked();
+    }
+
+    /// A finger put down at `at`, moved by each of `moves` with `ms` between, and lifted.
+    fn pan(&mut self, at: (f32, f32), moves: &[(f32, f32)], ms: u64) {
+        self.drag(at, moves, ms);
+        self.step(TouchPhase::Ended, at, (0., 0.), 0);
+    }
+
+    /// The finger down and moving, not yet lifted.
+    fn drag(&mut self, at: (f32, f32), moves: &[(f32, f32)], ms: u64) {
+        for (i, by) in moves.iter().enumerate() {
+            let phase = if i == 0 {
+                TouchPhase::Started
+            } else {
+                TouchPhase::Moved
+            };
+            self.step(phase, at, *by, ms);
+        }
+    }
+
+    /// What a fling does after the finger lifts: momentum steps, then its end.
+    fn coast(&mut self, at: (f32, f32), moves: &[(f32, f32)]) {
+        for by in moves {
+            self.step(TouchPhase::Moved, at, *by, 16);
+        }
+        self.step(TouchPhase::Ended, at, (0., 0.), 0);
+    }
+
+    /// Lets slides finish and draws the window as it is now.
+    fn settle(&mut self) {
+        self.cx.executor().advance_clock(Duration::from_millis(400));
+        self.cx
+            .update_window(self.window, |_, window, _| window.refresh())
+            .unwrap();
+        self.cx.run_until_parked();
+    }
+
+    fn tap(&mut self, at: (f32, f32)) {
+        let mut visual = VisualTestContext::from_window(self.window, self.cx);
+        visual.simulate_click(point(px(at.0), px(at.1)), Modifiers::none());
+        self.settle();
+    }
+
+    /// Where the element with this test selector was last drawn.
+    fn bounds(&mut self, selector: &'static str) -> Bounds<Pixels> {
+        let mut visual = VisualTestContext::from_window(self.window, self.cx);
+        visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} isn't drawn"))
+    }
+
+    fn tap_on(&mut self, selector: &'static str) {
+        let b = self.bounds(selector);
+        self.tap((f32::from(b.center().x), f32::from(b.center().y)));
+    }
+
+    fn panel_open(&mut self) -> bool {
+        self.cx.update(|cx| self.pad.read(cx).sidebar().is_some())
+    }
+
+    fn view(&mut self) -> View {
+        self.cx.update(|cx| {
+            let pad = self.pad.read(cx);
+            pad.sidebar().expect("panel open").read(cx).view()
+        })
+    }
+
+    fn picker(&mut self) -> Option<Mode> {
+        self.cx.update(|cx| {
+            let pad = self.pad.read(cx);
+            pad.quick_open_panel().map(|panel| panel.read(cx).mode())
+        })
+    }
+
+    fn path(&mut self) -> Option<PathBuf> {
+        self.cx.update(|cx| self.pad.read(cx).path())
+    }
+
+    /// The page's editor box on screen.
+    fn page(&mut self) -> Bounds<Pixels> {
+        self.cx
+            .update(|cx| self.pad.read(cx).editor().read(cx).input_bounds())
+    }
+
+    /// How far the page is scrolled down.
+    fn scrolled(&mut self) -> f32 {
+        -f32::from(
+            self.cx
+                .update(|cx| self.pad.read(cx).editor().read(cx).scroll_offset().y),
+        )
+    }
+
+    fn page_focused(&mut self) -> bool {
+        let pad = self.pad.clone();
+        self.cx
+            .update_window(self.window, |_, window, cx| {
+                pad.read(cx)
+                    .editor()
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+            })
+            .unwrap()
+    }
+}
+
+/// A pile with today's page (`today` in it), a note and an older day page.
+fn pile(today: &str) -> (tempfile::TempDir, PileDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let pile = PileDir::new(dir.path().canonicalize().unwrap());
+    pile.ensure().unwrap();
+    std::fs::write(pile.day_page(day_of(&now())), today).unwrap();
+    let note = pile.root().join("notes/idea.md");
+    std::fs::create_dir_all(note.parent().unwrap()).unwrap();
+    std::fs::write(&note, "An idea.\n").unwrap();
+    (dir, pile)
+}
+
+fn idea(pile: &PileDir) -> PathBuf {
+    pile.root().join("notes/idea.md")
+}
+
+#[gpui_kit::test]
+fn a_swipe_from_the_left_edge_pulls_the_panel_out_over_the_page(cx: &mut TestAppContext) {
+    let (_dir, pile) = pile("Morning.\n");
+    let mut phone = launch(cx, &pile, true);
+    let page = phone.page();
+
+    // The panel follows the finger.
+    phone.drag((6., 400.), &[(30., 0.), (40., 0.)], 16);
+    assert!(phone.panel_open(), "out as soon as the finger moves");
+    // A row runs to the panel's edge, less its 1-point border.
+    let row = phone.bounds("sidebar notes");
+    let width = f32::from(pile::touch::panel_width(px(WIDTH)));
+    assert_eq!(
+        f32::from(row.right()),
+        70. - 1.,
+        "its edge is under the finger"
+    );
+
+    phone.step(TouchPhase::Moved, (6., 400.), (60., 0.), 100);
+    phone.step(TouchPhase::Ended, (6., 400.), (0., 0.), 0);
+    phone.settle();
+    assert!(
+        phone.panel_open(),
+        "let go past a third of the way, it stays out"
+    );
+    let row = phone.bounds("sidebar notes");
+    assert_eq!(f32::from(row.left()), 0., "all the way out");
+    assert!(
+        (f32::from(row.right()) - (width - 1.)).abs() < 1.,
+        "most of the window wide: {row:?}"
+    );
+    assert_eq!(phone.page(), page, "over the page, which keeps its width");
+
+    // The tabs take taps.
+    phone.tap_on("tab Outline");
+    assert_eq!(phone.view(), View::Outline);
+    phone.tap_on("tab Files");
+    assert_eq!(phone.view(), View::Files);
+
+    // A folder opens in place; a file opens on the page, and the panel goes.
+    phone.tap_on("sidebar notes");
+    assert!(phone.panel_open());
+    phone.tap_on("sidebar idea.md");
+    assert_eq!(phone.path(), Some(idea(&pile)));
+    assert!(!phone.panel_open(), "choosing a file puts the panel away");
+    assert!(phone.page_focused(), "and the page has the keys");
+}
+
+#[gpui_kit::test]
+fn a_short_swipe_falls_back_unless_it_was_flicked(cx: &mut TestAppContext) {
+    let (_dir, pile) = pile("Morning.\n");
+    let mut phone = launch(cx, &pile, true);
+
+    // 60 points, slowly: not a third of the way, so it slides back.
+    phone.pan((6., 400.), &[(20., 0.), (20., 0.), (20., 0.)], 100);
+    phone.settle();
+    assert!(!phone.panel_open());
+
+    // The same 60 points, quickly: flicked out.
+    phone.pan((6., 400.), &[(20., 0.), (20., 0.), (20., 0.)], 16);
+    phone.settle();
+    assert!(phone.panel_open());
+
+    // A flick back puts it away, however short.
+    phone.pan((200., 400.), &[(-20., 0.), (-20., 0.)], 16);
+    phone.settle();
+    assert!(!phone.panel_open());
+}
+
+#[gpui_kit::test]
+fn only_a_swipe_from_the_edge_pulls_the_panel(cx: &mut TestAppContext) {
+    let (_dir, pile) = pile("Morning.\n");
+    let mut phone = launch(cx, &pile, true);
+
+    phone.pan((200., 400.), &[(60., 0.), (60., 0.), (60., 0.)], 16);
+    phone.settle();
+    assert!(!phone.panel_open(), "a swipe across the middle of the page");
+
+    phone.pan((6., 400.), &[(0., -60.), (0., -60.)], 16);
+    phone.settle();
+    assert!(!phone.panel_open(), "a scroll that starts at the edge");
+}
+
+#[gpui_kit::test]
+fn the_panel_goes_with_a_tap_beside_it_or_a_swipe_back(cx: &mut TestAppContext) {
+    let (_dir, pile) = pile("Morning.\n");
+    let mut phone = launch(cx, &pile, true);
+    let open = |phone: &mut Phone| {
+        phone.pan((6., 400.), &[(60., 0.), (60., 0.), (60., 0.)], 100);
+        phone.settle();
+        assert!(phone.panel_open());
+    };
+
+    open(&mut phone);
+    phone.tap((WIDTH - 10., 400.));
+    assert!(!phone.panel_open(), "a tap on the page beside it");
+    assert!(phone.page_focused());
+    phone.cx.simulate_input(phone.window, "Typed.");
+    assert_eq!(
+        phone.cx.update(|cx| phone.pad.read(cx).body(cx)),
+        "Morning.\nTyped.",
+        "the tap closed the panel without moving the caret"
+    );
+
+    open(&mut phone);
+    phone.pan((200., 400.), &[(-30., 0.)], 100);
+    phone.settle();
+    assert!(phone.panel_open(), "a short, slow swipe back leaves it out");
+    phone.pan((200., 400.), &[(-60., 0.), (-60., 0.), (-60., 0.)], 100);
+    phone.settle();
+    assert!(!phone.panel_open(), "swiped back past a third of its width");
+}
+
+#[gpui_kit::test]
+fn pulling_the_page_down_from_its_top_opens_the_picker(cx: &mut TestAppContext) {
+    let (_dir, pile) = pile("Morning.\n");
+    let mut phone = launch(cx, &pile, true);
+
+    phone.pan((200., 300.), &[(0., 20.), (0., 20.)], 16);
+    phone.settle();
+    assert_eq!(phone.picker(), None, "a short pull does nothing");
+
+    phone.drag((200., 300.), &[(0., 30.), (0., 30.), (0., 30.)], 16);
+    assert_eq!(phone.picker(), None, "nothing until the finger lifts");
+    phone.step(TouchPhase::Ended, (200., 300.), (0., 0.), 0);
+    phone.settle();
+    assert_eq!(phone.picker(), Some(Mode::Files));
+
+    // One column: moving into the list opens no preview beside it.
+    phone.cx.simulate_keystrokes(phone.window, "down");
+    phone.settle();
+    let panel = phone
+        .cx
+        .update(|cx| phone.pad.read(cx).quick_open_panel().unwrap().clone());
+    assert_eq!(phone.cx.update(|cx| panel.read(cx).previewed()), None);
+
+    // A tap outside closes it.
+    phone.tap((200., HEIGHT - 20.));
+    assert_eq!(phone.picker(), None);
+
+    // A tap on a file opens it and closes the picker.
+    phone.pan((200., 300.), &[(0., 40.), (0., 40.)], 16);
+    phone.settle();
+    let first = phone.cx.update(|cx| {
+        let pad = phone.pad.read(cx);
+        pad.quick_open_panel().unwrap().read(cx).matches()[0]
+            .0
+            .clone()
+    });
+    phone.tap_on("picker row 0");
+    assert_eq!(phone.picker(), None);
+    assert_eq!(phone.path(), Some(first));
+}
+
+#[gpui_kit::test]
+fn a_page_scrolled_down_scrolls_and_its_momentum_opens_nothing(cx: &mut TestAppContext) {
+    let long: String = (1..=120).map(|i| format!("Line {i}.\n")).collect();
+    let (_dir, pile) = pile(&long);
+    let mut phone = launch(cx, &pile, true);
+    let bottom = phone.scrolled();
+    assert!(bottom > 1000., "today opens at its end, scrolled down");
+
+    // Pulled down while scrolled down: the page scrolls back up under the finger.
+    phone.pan((200., 300.), &[(0., 50.), (0., 50.)], 16);
+    phone.settle();
+    assert_eq!(phone.scrolled(), bottom - 100.);
+    assert_eq!(phone.picker(), None);
+
+    // Flung to the top: the momentum carries the page there and on, and opens nothing.
+    phone.pan((200., 300.), &[(0., 80.), (0., 80.)], 16);
+    phone.coast((200., 300.), &[(0., 2000.), (0., 2000.), (0., 300.)]);
+    phone.settle();
+    assert_eq!(phone.scrolled(), 0.);
+    assert_eq!(phone.picker(), None, "the fling reached the top on its own");
+
+    // From the top, a pull does.
+    phone.pan((200., 300.), &[(0., 40.), (0., 40.)], 16);
+    phone.settle();
+    assert_eq!(phone.picker(), Some(Mode::Files));
+}
+
+#[gpui_kit::test]
+fn without_touch_mode_a_trackpad_only_scrolls(cx: &mut TestAppContext) {
+    let (_dir, pile) = pile("Morning.\n");
+    let mut phone = launch(cx, &pile, false);
+
+    phone.pan((6., 400.), &[(60., 0.), (60., 0.), (60., 0.)], 16);
+    phone.pan((200., 300.), &[(0., 60.), (0., 60.)], 16);
+    phone.settle();
+    assert!(!phone.panel_open());
+    assert_eq!(phone.picker(), None);
+}

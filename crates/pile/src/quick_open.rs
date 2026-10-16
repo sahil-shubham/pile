@@ -10,6 +10,9 @@
 //! the preview folds away, as Sputlit's bar did. Enter opens the highlighted row (from the input,
 //! the first), at its line in text mode; ⌘Enter opens it in a new window. Esc goes back to the
 //! input, then closes.
+//!
+//! In touch mode (`crate::touch`) it's one column as wide as the window allows, rows a finger's
+//! height, as many as fit above the keyboard, and no preview: a tap on a row opens it.
 
 use std::cmp::Ordering;
 use std::collections::HashSet;
@@ -38,6 +41,7 @@ use pile_core::{Page, PileDir};
 use crate::images::{self, Decoded};
 use crate::markdown::{Role, Roles, marks};
 use crate::style::Style;
+use crate::touch;
 
 gpui_kit::actions!(
     quick_open,
@@ -642,7 +646,10 @@ impl QuickOpen {
 
     /// Reads the highlighted file's preview off the UI thread: only that file, only its start.
     fn load_preview(&mut self, cx: &mut Context<Self>) {
-        let Some((path, line)) = self.target(self.selected).filter(|_| self.browsing) else {
+        let Some((path, line)) = self
+            .target(self.selected)
+            .filter(|_| self.browsing && !touch::enabled(cx))
+        else {
             self._preview_load = Task::ready(());
             return;
         };
@@ -689,7 +696,7 @@ impl QuickOpen {
     fn render_rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
         let style = Style::get(cx);
         let p = style.palette;
-        let height = row_height(style);
+        let height = row_height(style, touch::enabled(cx));
         let padding = style.space.chrome;
         range
             .filter_map(|ix| {
@@ -712,6 +719,7 @@ impl QuickOpen {
                 Some(
                     div()
                         .id(ix)
+                        .debug_selector(|| format!("picker row {ix}"))
                         .w_full()
                         .h(height)
                         .px(padding)
@@ -991,8 +999,12 @@ fn label_highlights(
     out
 }
 
-fn row_height(style: &Style) -> Pixels {
-    style.type_.body_size * 2.
+fn row_height(style: &Style, touch: bool) -> Pixels {
+    if touch {
+        touch::ROW
+    } else {
+        style.type_.body_size * 2.
+    }
 }
 
 /// An item for the file at `rel` under `root`. Day pages are read for their first line.
@@ -1095,10 +1107,11 @@ impl Render for QuickOpen {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let style = Style::get(cx).clone();
         let p = style.palette;
-        let height = row_height(&style);
+        let touch = touch::enabled(cx);
+        let height = row_height(&style, touch);
         let chrome = style.space.chrome;
         let rows = self.len();
-        let room = Room::new(&style, window.viewport_size(), rows);
+        let room = Room::new(&style, window.viewport_size(), rows, touch);
         let note = self.note(cx);
         let body = (rows > 0).then(|| {
             // A uniform list has no height of its own: size it to its rows, up to a screenful, and
@@ -1112,7 +1125,7 @@ impl Render for QuickOpen {
                 )
                 .track_scroll(&self.scroll)
                 .w_full()
-                .h(height * (rows as f32).min(VISIBLE_ROWS)),
+                .h(height * (rows as f32).min(room.visible)),
             );
             // The list narrows as the preview opens beside it.
             let list = match self.fold {
@@ -1135,7 +1148,7 @@ impl Render for QuickOpen {
                 .flex_row()
                 .items_start()
                 .child(list)
-                .children(self.render_preview(&style, room))
+                .children(self.render_preview(&style, room).filter(|_| !touch))
         });
         div()
             .key_context(CONTEXT)
@@ -1183,27 +1196,43 @@ impl Render for QuickOpen {
 }
 
 /// The panel's sizes for this window: the list's width with the preview folded and open, the
-/// preview's width, and the heights of the list and of the open preview.
+/// preview's width, the rows shown before the list scrolls, and the heights of the list and of
+/// the open preview. In touch mode the list keeps its width and the rows fit in the window.
 #[derive(Clone, Copy)]
 struct Room {
     list_closed: Pixels,
     list_open: Pixels,
     preview: Pixels,
+    visible: f32,
     list_height: Pixels,
     tall: Pixels,
 }
 
 impl Room {
-    fn new(style: &Style, viewport: gpui_kit::Size<Pixels>, rows: usize) -> Self {
-        let total = (viewport.width - style.space.side * 2.)
-            .min(OPEN_WIDTH)
-            .max(px(0.));
+    fn new(style: &Style, viewport: gpui_kit::Size<Pixels>, rows: usize, touch: bool) -> Self {
+        let margin = if touch {
+            style.space.chrome
+        } else {
+            style.space.side
+        };
+        let total = (viewport.width - margin * 2.).min(OPEN_WIDTH).max(px(0.));
         let list_closed = WIDTH.min(total);
-        let list_open = (total * 0.42).max(LIST_MIN).min(WIDTH).min(total);
-        let list_height = row_height(style) * (rows as f32).min(VISIBLE_ROWS) + px(8.);
-        // The open preview's height: its lines, within the window (below the input, with a margin
-        // at the bottom like the ones at the sides), and never shorter than the list.
-        let below = viewport.height - style.space.titlebar - style.space.side - INPUT_ROW;
+        let list_open = if touch {
+            list_closed
+        } else {
+            (total * 0.42).max(LIST_MIN).min(WIDTH).min(total)
+        };
+        let height = row_height(style, touch);
+        // Below the input, with a margin at the bottom like the ones at the sides.
+        let below = viewport.height - style.space.titlebar - margin - INPUT_ROW;
+        let visible = if touch {
+            (below / height).floor().max(1.)
+        } else {
+            VISIBLE_ROWS
+        };
+        let list_height = height * (rows as f32).min(visible) + px(8.);
+        // The open preview's height: its lines, within the window, and never shorter than the
+        // list.
         let tall = (preview_line_height(style) * PREVIEW_LINES as f32 + style.space.chrome * 2.)
             .min(below)
             .max(list_height);
@@ -1211,6 +1240,7 @@ impl Room {
             list_closed,
             list_open,
             preview: (total - list_open).max(px(0.)),
+            visible,
             list_height,
             tall,
         }

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Summarises PILE_BENCH launch records (JSON lines on stdin) against bench/budgets.json.
+"""Summarises PILE_BENCH launch records (JSON lines on stdin) against bench/budgets.json, or the
+file after `--budgets` (the iPhone's: bench/budgets-ios.json).
 
 Per launch phase: p50/p90/min/max. Keystrokes: p50/p95/p99/max over all samples. Idle: CPU and
 footprint. GPUI's own histograms if the binary was built with `--features profiler`.
@@ -9,8 +10,14 @@ Exits 1 if a gated measure is over its budget.
 import json, statistics, sys
 from pathlib import Path
 
-warmups = int(sys.argv[1]) if len(sys.argv) > 1 else 0
-budgets = json.loads((Path(__file__).parent.parent / "bench/budgets.json").read_text())
+args = sys.argv[1:]
+budgets_path = Path(__file__).parent.parent / "bench/budgets.json"
+if "--budgets" in args:
+    at = args.index("--budgets")
+    budgets_path = Path(args[at + 1])
+    del args[at:at + 2]
+warmups = int(args[0]) if args else 0
+budgets = json.loads(budgets_path.read_text())
 records = [json.loads(line) for line in sys.stdin if line.startswith("{")]
 
 def runs(kind):

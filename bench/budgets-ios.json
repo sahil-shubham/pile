@@ -1,0 +1,7 @@
+{
+  "_comment": "The iPhone's tripwires (scripts/ios.sh bench), agreed 2026-10-17: the Mac's (budgets.json) except launch, held to Apple's 400 ms to the first frame and here measured to typing, from exec. The measured baseline lives in docs/SPIKES.md.",
+  "launch_p50_ms": 400,
+  "keystroke_frame_p99_ms": 18,
+  "idle_cpu_pct": 0.5,
+  "idle_footprint_mb": 150
+}

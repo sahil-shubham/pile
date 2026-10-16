@@ -22,12 +22,15 @@ PILE_DIR=/tmp/pile-try cargo run -p pile      # a scratch pile
 cargo test --workspace                        # unit tests + whole user flows through the real window
 scripts/bench.sh --launch                     # perf against bench/budgets.json (opens pile.app 22 times)
 scripts/ios.sh sim [--screenshot out.png]     # iOS: build crates/pile-ios and run it on an iPhone 17 simulator
+scripts/ios.sh test                           # iOS: XCUITest on the simulator (typing, Return, the panel, the picker)
 scripts/ios.sh device                         # iOS: on a paired iPhone (release; signed with the Xcode account)
+scripts/ios.sh bench [N] [--pile DIR]         # iOS: perf on the iPhone against bench/budgets-ios.json (unlocked, Auto-Lock off)
 ```
 
 iOS needs `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`, `brew install xcodegen` and, for `sim`,
 the simulator runtime (`xcodebuild -downloadPlatform iOS`). The pile is in the app's Documents folder, which the
-Files app shows.
+Files app shows. On the phone, swipe in from the left edge for the sidebar (files, outline, threads) and pull the
+page down from its top for the picker.
 
 With the hooks on, `scripts/install-latest.sh` rebuilds after git changes the code and installs without
 interrupting you: a running pile keeps its build until you next open it. It builds the commit, not uncommitted

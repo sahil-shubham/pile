@@ -159,6 +159,20 @@ pub fn key_code_to_key_down(key_code: u32, modifier_flags: u32) -> PlatformInput
     })
 }
 
+/// pile patch: the Enter key, as the keyboard's Return is pressed. macOS sends Return as this key
+/// before any text, so apps bind it (to continue a list, say); UIKit only inserts "\n".
+pub fn return_key_down() -> PlatformInput {
+    PlatformInput::KeyDown(KeyDownEvent {
+        keystroke: Keystroke {
+            modifiers: Modifiers::default(),
+            key: "enter".to_string(),
+            key_char: Some("\n".to_string()),
+        },
+        is_held: false,
+        prefer_character_input: false,
+    })
+}
+
 /// Create a key up event from a key code and modifiers.
 pub fn key_code_to_key_up(key_code: u32, modifier_flags: u32) -> PlatformInput {
     let modifiers = modifier_flags_to_modifiers(modifier_flags);

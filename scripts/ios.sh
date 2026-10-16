@@ -4,25 +4,35 @@
 #   scripts/ios.sh sim [--release] [--screenshot out.png]
 #   scripts/ios.sh test                     # XCUITest on the simulator: tap, keyboard, typing reach the page
 #   scripts/ios.sh device [--debug]         # release by default: a debug GPUI is slow on a phone
+#   scripts/ios.sh bench [N] [--pile DIR]   # N measured launches on the iPhone (default 20, after the
+#                                           # first launch after install and 2 warm-ups), against
+#                                           # bench/budgets-ios.json; the phone must be unlocked and awake.
+#                                           # --pile: on a copy of DIR (never written) instead of an
+#                                           # empty pile
 #
 # The Rust library is crates/pile-ios; the app around it is generated from
-# crates/pile-ios/ios/project.yml (XcodeGen; the generated pile.xcodeproj is not checked in), built into target/ios. Signing is automatic with the team in
+# crates/pile-ios/ios/project.yml (XcodeGen; the generated pile.xcodeproj is not checked in), built
+# into target/ios. Signing is automatic with the team in
 # project.yml, through the account signed in to Xcode. PILE_IOS_DEVICE picks a device by name or id
 # when several are paired.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 
-where=${1:?usage: scripts/ios.sh sim|test|device [--release|--debug] [--screenshot out.png]}
+where=${1:?usage: scripts/ios.sh sim|test|device|bench [--release|--debug] [--screenshot out.png]}
 shift
 profile=debug
-[[ $where == device ]] && profile=release
+[[ $where == device || $where == bench ]] && profile=release
 screenshot=
+runs=20
+pile_src=
 while (($#)); do
   case $1 in
     --release) profile=release ;;
     --debug) profile=debug ;;
     --screenshot) screenshot=$2; shift ;;
+    --pile) pile_src=$2; shift ;;
+    [0-9]*) runs=$1 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -30,8 +40,8 @@ done
 
 case $where in
   sim | test) triple=aarch64-apple-ios-sim sdk=iphonesimulator ;;
-  device) triple=aarch64-apple-ios sdk=iphoneos ;;
-  *) echo "sim, test or device, not $where" >&2; exit 2 ;;
+  device | bench) triple=aarch64-apple-ios sdk=iphoneos ;;
+  *) echo "sim, test, device or bench, not $where" >&2; exit 2 ;;
 esac
 configuration=Debug
 cargo_profile=()
@@ -102,5 +112,45 @@ for x in json.load(sys.stdin)["result"]["devices"]:
   [[ -n $device ]] || { echo "no paired iPhone: connect it, trust this Mac, turn on Developer Mode" >&2; exit 1; }
   build -destination "id=$device"
   xcrun devicectl device install app --device "$device" "$app"
-  xcrun devicectl device process launch --device "$device" --terminate-existing quest.pile
+  if [[ $where == device ]]; then
+    xcrun devicectl device process launch --device "$device" --terminate-existing quest.pile
+    exit 0
+  fi
+
+  # Measured launches, as `scripts/bench.sh --launch` does on the Mac. Fail closed: a locked phone
+  # won't launch the app, and a number from a phone that isn't showing it isn't pile's.
+  locked=$(xcrun devicectl device info lockState --device "$device" --json-output /dev/stdout 2>/dev/null |
+    python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["passcodeRequired"])')
+  [[ $locked == False ]] || { echo "bench: unlock the iPhone (and set Auto-Lock to Never)" >&2; exit 2; }
+  records=$(mktemp)
+  trap 'rm -f "$records"' EXIT
+  warmups=2
+  if [[ -n $pile_src ]]; then
+    xcrun devicectl device copy to --device "$device" --domain-type appDataContainer \
+      --domain-identifier quest.pile --source "$pile_src/." --destination Documents/bench \
+      --remove-existing-content true >/dev/null
+  fi
+  for ((i = 0; i < runs + warmups + 1; i++)); do
+    # The first launch after install empties the scratch pile (unless it's a copy); the rest type
+    # into it.
+    env='{"PILE_BENCH":"1"}'
+    ((i == 0)) && [[ -z $pile_src ]] && env='{"PILE_BENCH":"1","PILE_BENCH_FRESH":"1"}'
+    xcrun devicectl device process launch --device "$device" --terminate-existing --console \
+      --environment-variables "$env" quest.pile 2>/dev/null | grep '^{' >>"$records" || true
+  done
+  bytes=$(stat -f %z "$app/pile")
+  printf '{"bench":"app_binary","value":%s,"unit":"MB"}\n' "$(awk -v b="$bytes" 'BEGIN { printf "%.1f", b / 1048576 }')"
+  python3 - "$records" <<'EOF'
+import json, sys
+records = [json.loads(l) for l in open(sys.argv[1])]
+first = next((r for r in records if r.get("k") == "launch"), None)
+if first:
+    phases = " · ".join(f"{a} {t:.0f}" for a, t in first["marks"])
+    print(f"first launch after install: exec → typing {first.get('exec_to_typeable_ms')} ms ({phases})", file=sys.stderr)
+states = [r for r in records if r.get("k") == "device"]
+if states:
+    seen = sorted({(s["thermal"], s["low_power"], s["battery"]) for s in states})
+    print(f"phone during the runs (thermal, low power, battery): {seen}", file=sys.stderr)
+EOF
+  python3 scripts/bench_summary.py $((warmups + 1)) --budgets bench/budgets-ios.json <"$records"
 fi

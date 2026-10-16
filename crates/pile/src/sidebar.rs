@@ -1,7 +1,8 @@
 //! The sidebar: the window's folder as a tree (Files) and the current document's headings
 //! (Outline). Driven from the keyboard: ↑↓ move, → opens a folder, ← closes it or goes to the
 //! parent, ↩ opens or jumps, Esc hands focus back. Folders are listed when first opened and again
-//! whenever the current document changes, so new pages show up.
+//! whenever the current document changes, so new pages show up. In touch mode it fills the panel
+//! it's in (`crate::pad`), with rows and tabs a finger can hit.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -16,6 +17,7 @@ use pile_core::PileDir;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 use crate::style::Style;
+use crate::touch;
 
 /// The sidebar's key context.
 pub const CONTEXT: &str = "Sidebar";
@@ -424,7 +426,12 @@ impl Sidebar {
         let p = style.palette;
         div()
             .id(label)
+            .debug_selector(|| format!("tab {label}"))
             .cursor_pointer()
+            // A finger's height, so the whole row takes a tap, not just the word.
+            .when(touch::enabled(cx), |tab| {
+                tab.h(touch::ROW).flex().items_center()
+            })
             .text_color(if self.view == view { p.ink } else { p.muted })
             .on_click(cx.listener(move |this, _, _, cx| this.set_view(view, cx)))
             .child(label)
@@ -478,6 +485,7 @@ impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let style = Style::get(cx).clone();
         let p = style.palette;
+        let touch = touch::enabled(cx);
         let indent = px(12.);
         let tint = if self.focus.contains_focused(window, cx) {
             p.selection
@@ -490,7 +498,8 @@ impl Render for Sidebar {
                 .w_full()
                 .pl(style.space.chrome + indent * depth as f32)
                 .pr(style.space.chrome)
-                .py(px(2.))
+                .when(!touch, |row| row.py(px(2.)))
+                .when(touch, |row| row.h(touch::ROW).flex().items_center())
                 .truncate()
                 .cursor_pointer()
                 .when(selected, |d| d.bg(tint))
@@ -500,6 +509,7 @@ impl Render for Sidebar {
                 self.files.iter().enumerate().map(|(ix, r)| {
                     let current = self.current.as_ref() == Some(&r.item.path);
                     row(ix, r.depth, ix == self.file_sel)
+                        .debug_selector(|| format!("sidebar {}", r.item.name))
                         .text_color(if current { p.ink } else { p.muted })
                         .when(current, |d| d.font_weight(FontWeight::MEDIUM))
                         .child(if r.item.is_dir {
@@ -570,14 +580,19 @@ impl Render for Sidebar {
             .id("sidebar")
             .key_context(CONTEXT)
             .track_focus(&self.focus)
-            .w(style.space.sidebar)
+            .when(!touch, |d| d.w(style.space.sidebar))
+            .when(touch, |d| d.w_full())
             .h_full()
             .flex()
             .flex_col()
             .border_r_1()
             .border_color(p.faint.opacity(0.5))
             .bg(p.paper)
-            .text_size(style.type_.small_size)
+            .text_size(if touch {
+                style.type_.body_size
+            } else {
+                style.type_.small_size
+            })
             .on_action(cx.listener(Self::select_prev))
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::expand))
@@ -592,9 +607,9 @@ impl Render for Sidebar {
                 div()
                     .flex()
                     .flex_none()
-                    .gap_1()
+                    .when(!touch, |d| d.gap_1().py(px(6.)))
+                    .when(touch, |d| d.items_center().gap_3())
                     .px(style.space.chrome)
-                    .py(px(6.))
                     .child(self.render_tab(View::Files, "Files", &style, cx))
                     .child(div().text_color(p.faint).child("·"))
                     .child(self.render_tab(View::Outline, "Outline", &style, cx))
