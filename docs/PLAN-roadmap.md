@@ -67,15 +67,15 @@ that, now with reading and the agent in it.
 
 ---
 
-## Status (2026-10-13)
+## Status (2026-10-16)
 
 | | What | Where |
 |---|---|---|
 | **Built** | Write, for day pages: today's page (`days/YYYY-MM-DD.md`), the write-ahead edit log and `pile history`, atomic saves on a per-page writer thread (silent; only a failure shows), each line's age from the log when the page is still, title bar, style system, styled-source markdown with list/quote/task continuation, wrapped items hanging under their text and indent guides that end with the list; one monospaced font from the installed ones (Iosevka, else Menlo) in a column that widens with the window; Vim keys (pile → Vim Keys) with a solid block caret, leader keys and one undo per change | `crates/pile-core`, `crates/pile`; `PLAN-v0-core-flows.md` §4–5, `PLAN-v0-edit-log.md` |
 | **Built** | Images: dropped or pasted images copied into `assets/` by content and linked; `![](…)` and Obsidian `![[…]]` found next to the note, from the root, or by name; shown under the caret's line | `PLAN-v0-core-flows.md` §4.4 |
 | **Built** | Snapshots to a folder you pick (pile → Backup Folder…): content-addressed, write-once, hourly / new day / quit; `pile snapshots`, `pile backup`, `pile restore` | `PLAN-v0-core-flows.md` "Snapshots" |
-| **Built** | Open and find: Finder / Dock / `pile`, `pile .`, `pile path[:line]` / ⌘O, a window per folder, sidebar (files, outline), back/forward, day stepping; the picker: files (⌘P, `Space Space`) and text search (⌘⇧F, `Space /`) with a preview beside the list; history follows a moved file and survives moving the whole pile; saving never rewrites frontmatter; `pile.app` reinstalled after every commit | `PLAN-v0-core-flows.md` §3, §6–7 |
-| **Built** | Threads (T1–T3): ⌘L opens a card under the line with a thread note in `threads/`; the note is the conversation, ⌘↩ sends it, the answer streams into it as the agent's (your caret and undo untouched); threads sit on their text (an underline and a dot), follow your edits, open with ⌘L on them, and are listed in the sidebar's Threads tab; bars show who wrote each line. Read-only agent, OpenRouter pinned to zero retention, raw traffic in `.pile/threads/`, its character from `agent/SOUL.md`; it writes only its answers and `agent/feedback.md`. The Ask panel is gone | `crates/pile-agent`, `PLAN-threads.md` |
+| **Built** | Open and find: Finder / Dock / `pile`, `pile .`, `pile path[:line]` / ⌘O, a window per folder, a note in a new window (⌘↩ in the picker, Vim `gD`, ⌘⇧-click) with one writer per file (a file already on screen brings its window forward), sidebar (files, outline), back/forward, day stepping; the picker: files (⌘P, `Space Space`) and text search (⌘⇧F, `Space /`) with a preview beside the list that shows images as images; history follows a moved file and survives moving the whole pile; saving never rewrites frontmatter; `pile.app` reinstalled after every commit | `PLAN-v0-core-flows.md` §3, §6–7 |
+| **Built** | Threads (T1–T3): ⌘L opens a card under the line with a thread note in `threads/`; the note is the conversation, ⌘↩ sends it, the answer streams into it as the agent's (your caret and undo untouched); threads sit on their text (a highlighter mark in their own amber and a dot), follow your edits, open with ⌘L on them, and are listed in the sidebar's Threads tab; the card grows with its note and keeps two rows to write in; bars show who wrote each line. Read-only agent, OpenRouter pinned to zero retention, raw traffic in `.pile/threads/`, its character from `agent/SOUL.md`; it writes only its answers and `agent/feedback.md`. The Ask panel is gone | `crates/pile-agent`, `PLAN-threads.md` |
 | **Built** | Perf from day one (launch marks, `pile perf`, `scripts/bench.sh --pile/--open`); 2026-10-13 on the journal: 262 ms to typing, ~50 MB at rest, memory traced by kind | `SPIKES.md` |
 | **Built** | Links: `[[` lists notes as you type (`[[.work` stems of this page, `[[Name` any note) and offers **New note …**, which makes the page and writes a Markdown link; `gd` / ⌘-click follow Markdown, wiki and Obsidian day links | `PLAN-stems.md` S1–S2 |
 | **In use** | Your journal: 614 Obsidian days copied into `~/Projects/journal` (`~/Pile` links to it), written in daily | — |
@@ -84,40 +84,78 @@ that, now with reading and the agent in it.
 | **Researched** | Views and extensibility: the day page as a file inside a view; query blocks and agent sections; triggers and their guards | `research/extensibility.md` |
 | **Not started** | Agent platform: hosting external agents over ACP, skills, MCP, sandbox (network off by default) | `PLAN-v0-agent-platform.md` (to be revised after threads) |
 
-## Backlog (2026-10-13)
+## Backlog (2026-10-16): buckets by outcome
 
-What's left, in the order it should go. Daily use comes first: whatever annoys you goes in `agent/feedback.md`, and
-that list reorders this one.
+Sorted by where it gets pile, not by effort. Daily use still decides: whatever annoys you goes in
+`agent/feedback.md`, and that list reorders these. The triage of the feedback up to 2026-10-16, with root causes, is
+the source of most items below.
 
-**Next**
-1. **Stems** (`PLAN-stems.md`): typing and following links built (S2, most of S1). Left: ⌘⇧-click, missing links
-   dimmer, the picker for a link that leads nowhere, the note's connections (S4). Stemming a selection is on hold.
-2. **Threads** (`PLAN-threads.md`): T1–T3 built; in daily use, and what's rough reorders the rest. Then proposals
-   as diffs you choose from.
-   Focus mode: day stems cover writing apart (open the `.work` note); Typora-style dimming is a later option.
-3. **S3-compatible target for snapshots**: the same write-once format to R2 / B2 / MinIO / AWS, encrypted on the Mac
-   before upload (keys in the Keychain, keyed-hash object names); the cloud holds copies, links stay local.
-4. **Pile chooses the journal folder**: pile → Journal Folder…, kept in `~/Library/Application Support/pile/`, read
-   by the app and the `pile` command; then drop the `~/Pile` link. `PILE_DIR` stays for tests.
-5. **Install from the commit, not the working tree**: the post-commit hook builds whatever is in the folder, half-done
-   work included; it should build the commit it was run for.
+**Done 2026-10-16 (first priorities):** opening a note in a new window (Vim `gD`, ⌘⇧-click, ⌘↩ in the picker),
+with one writer per file; images and binary files in the picker's preview; the thread card sized by its note (no
+flicker, no scrolling while it grows, room to write under the caret); thread marks as a highlighter fill; dots for
+text scrolled away no longer sit on the top line.
 
-**Soon**
-6. **Days navigation**: a Days view grouped by relative time that widens with age (Today, Yesterday, this week by
-   weekday, Last week, Earlier this month, months, years), each day with its first line and its stems.
-7. **Vim**: `.` after Visual changes; registers and marks; `G`/`o` on a file's final line break (pile shows an empty
-   last line, so `o` there leaves a blank line Vim wouldn't).
-8. **Picker**: day pages as dates in the list ("16 Jun 2025:14"); searching the whole pile from a window opened on one
-   file (today it searches that file's folder).
-9. **A View menu / commands in the picker**: on hold while you try the leader keys.
-10. **Snapshots**: logs are stored whole, so a log that grew is copied again each snapshot (fine at today's size;
-    chunking later); old snapshots are never thinned.
+1. **Nothing I write is ever lost.** Autosave overwrites a change another app made to an open file (only reopening
+   notices it): check the file before replacing it. A failed log append leaves the page ahead of the log
+   (`Doc::update`): commit the page only after the record. Sync parent directories of new log segments and the
+   pile id. Backups: verify objects a manifest names instead of trusting the last manifest, hash every file instead
+   of trusting size and mtime, restore into a staging folder. **Encrypted backups to R2** (below).
+2. **Pile is mine to set up and understand.** A Settings window (⌘,): agent (OpenRouter, a model on this Mac, a
+   custom endpoint; any model id, e.g. `z-ai/glm-5.3-flash`, flagged when OpenRouter has no zero-retention provider
+   for it; replace or remove the key; test the connection), backup (folder or R2, last backup, errors, Back Up
+   Now), sharing, editor (Vim keys, your highlight colour). Built-in help the agent reads (a `pile` skill compiled
+   into the app, checked against the key bindings). The feedback tool: one entry per remark, no doubled "said
+   while in".
+3. **My notes leave only when I say so.** Check secret-file rules before a thread is sent, not only in tools; deny
+   list case-insensitive; endpoint URLs parsed and normalised so the zero-retention block can't be skipped by
+   spelling; `note_feedback` refuses links out of the pile; decide how long raw model traffic stays in
+   `.pile/threads/` (it is backed up with everything else).
+4. **A beautiful reading surface.** Blockquotes with a bar and quieter text; `==highlights==` in a colour you
+   choose (never the thread amber); shared notes as static HTML (below).
+5. **Talking to the agent is calm.** Whether an answer is still coming when its card is closed (the dot, the Threads
+   tab, the title bar), and ⌘↩ while it answers (today it does nothing); all threads, not only this page's; putting
+   an answer into the page; Esc mentioned while answering.
+6. **Keyboard flow never breaks.** The caret back when you return to the app (Vim Normal shows none when the
+   editor lost focus); a pasted link keeping its URL (GPUI reads only plain text from the pasteboard); ⌘N / `Space
+   n` for a new note and opening a note as it's made.
+7. **The day is the spine** (`PLAN-stems.md`). `gp` to the parent, the note's connections and backlinks, a Days
+   view, dimmer missing links, stemming a selection.
+8. **Pile in my pocket.** iOS on `gpui-pre-mobile` (below).
+9. **Builds I can trust.** Install from the commit, not the working tree; tests that wait for a state instead of
+   fixed seconds; opening documents and dropped images off the UI thread; the picker reading only the first line
+   of each day page.
 
-**Then**
-11. **Agent beyond threads**: proposals, queued comments, skills and memory learned as proposals, sharing
-   (`PLAN-threads.md` "Later").
-12. **Agent platform**: ACP agents, skills, MCP, Seatbelt sandbox, network off unless granted per thread.
-13. **More than one Mac**: edit logs are per device; history of edits made elsewhere arrives as one outside change.
+**Backups and sharing on Cloudflare R2** (decided 2026-10-16). The domain `pile.quest` is on Cloudflare and there is
+a paid Apple developer account.
+- Connect Cloudflare with pile's own OAuth client (PKCE, a loopback redirect; `pile.quest` verifies it if it is
+  ever made public). Wrangler shows the calls (`r2 bucket create`, `dev-url`, `domain add`, `lock`) but can't mint
+  the S3 credentials R2 needs, and needs Node, so pile makes the same REST calls itself: the account, a backup
+  bucket and a share bucket, a token scoped to each bucket (S3 key = token id, secret = SHA-256 of its value), kept
+  in the Keychain. Enabling R2 once (it asks for a card) is the one step left to you.
+- Backups: the existing write-once snapshot format behind a `Store` trait (folder or S3), encrypted on the Mac
+  (XChaCha20-Poly1305, names a keyed BLAKE3 hash), `If-None-Match: *` for write-once, objects before the manifest,
+  a recovery phrase. `rusty-s3` signs, the `ureq` already in `pile-agent` sends.
+- Sharing: a note rendered on the Mac to one static HTML page (CSS inline, no JavaScript, dark mode, images beside
+  it, metadata stripped), in its own public bucket on a `pile.quest` subdomain under an unguessable path; published
+  and updated only when you say, unshared by deleting it; links to notes you haven't shared become plain text.
+
+**iOS** (decided 2026-10-16): GPUI on `longbridge/gpui-mobile` (`gpui-pre-mobile`, iOS through wgpu/Metal, which
+pins `gpui-pre =0.3.9`), so gpui-kit moves from 0.7.1 to the release on that snapshot (0.7.3 by the research; confirm
+at the bump) with the vendored patches re-applied. Zed's own
+`gpui_ios` (merged 2026-10-14) is the likely later home; only the iOS app crate names the backend. The app splits
+into `pile-ui` (the page, sidebar, picker, Vim, styling, threads, settings), `pile-mac` (windows, routes, menus,
+CLI) and `pile-ios`; `pile-core`'s macOS-only sync and rename paths widen to iOS. First the pile lives in the app's
+own folder; sync goes through R2 once edit logs carry a device id (today two devices on one folder would append to
+the same logs).
+
+**Also open (from before)**
+- Pile chooses the journal folder (pile → Journal Folder…, kept in `~/Library/Application Support/pile/`), then the
+  `~/Pile` link goes.
+- Vim: `.` after Visual changes; registers and marks; `G`/`o` on a file's final line break.
+- Picker: day pages as dates; searching the whole pile from a window opened on one file.
+- Snapshots: logs are stored whole and copied again when they grow; old snapshots are never thinned.
+- Agent beyond threads (proposals, queued comments, skills, memory) and the agent platform (ACP, MCP, the
+  sandbox), as before.
 
 **Known and accepted for now**
 - Text from before pile first opened a file has no age. Ages are per line, not per word.
