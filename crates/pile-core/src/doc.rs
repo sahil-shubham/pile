@@ -638,9 +638,7 @@ mod tests {
         let now = at("2026-10-08T09:00[Asia/Kolkata]");
         let path = dir.path().join("note.md");
         std::fs::write(&path, "words\n").unwrap();
-        let busy = |result: io::Result<(Doc, Opened)>| {
-            matches!(result, Err(e) if e.kind() == io::ErrorKind::ResourceBusy)
-        };
+        let busy = |result: io::Result<(Doc, Opened)>| matches!(result, Err(e) if e.kind() == io::ErrorKind::ResourceBusy);
 
         let (doc, _) = Doc::open(path.clone(), pile.private(), &now).unwrap();
         assert!(busy(Doc::open(path.clone(), pile.private(), &now)));

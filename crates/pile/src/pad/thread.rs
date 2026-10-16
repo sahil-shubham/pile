@@ -16,8 +16,7 @@ use gpui_kit::base::input::{Editor, RopeExt, TextDecoration, TextDecorationColle
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, Entity, EntityId, EventEmitter, MouseButton, SharedString,
-    Subscription,
-    Window, anchored, canvas, deferred, div, point, px,
+    Subscription, Window, anchored, canvas, deferred, div, point, px,
 };
 use pile_agent::{Config, Event, Question, Session};
 use pile_core::time::now;

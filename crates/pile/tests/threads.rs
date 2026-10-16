@@ -598,7 +598,11 @@ fn the_card_grows_as_you_write_and_keeps_room_under_the_caret(cx: &mut TestAppCo
     let mut seen = Vec::new();
     for i in 0..40 {
         // A long line wraps, so rows and lines differ.
-        let words = if i % 5 == 0 { " and more".repeat(30) } else { String::new() };
+        let words = if i % 5 == 0 {
+            " and more".repeat(30)
+        } else {
+            String::new()
+        };
         app.type_text(&format!("line {i}{words}\n"));
         // Measured from the frame the keystroke drew, not one after it.
         app.cx
@@ -610,7 +614,9 @@ fn the_card_grows_as_you_write_and_keeps_room_under_the_caret(cx: &mut TestAppCo
             (
                 editor.scroll_offset().y,
                 editor.input_bounds(),
-                editor.range_to_bounds(&(at..at)).expect("the caret is laid out"),
+                editor
+                    .range_to_bounds(&(at..at))
+                    .expect("the caret is laid out"),
                 editor.line_height().unwrap(),
             )
         });
@@ -628,13 +634,19 @@ fn the_card_grows_as_you_write_and_keeps_room_under_the_caret(cx: &mut TestAppCo
     );
     let cap = *heights.last().unwrap();
     let below_cap: Vec<_> = seen.iter().filter(|s| s.1 < cap).collect();
-    assert!(below_cap.len() >= 3, "the card grew before its cap: {heights:?}");
+    assert!(
+        below_cap.len() >= 3,
+        "the card grew before its cap: {heights:?}"
+    );
     assert!(
         below_cap.iter().all(|s| s.0 == gpui_kit::px(0.)),
         "no scrolling while the card grows: {seen:?}"
     );
     let capped_tops: Vec<_> = seen.iter().filter(|s| s.1 == cap).map(|s| s.2).collect();
-    assert!(capped_tops.len() > 5, "the card reached its cap: {heights:?}");
+    assert!(
+        capped_tops.len() > 5,
+        "the card reached its cap: {heights:?}"
+    );
     assert!(
         capped_tops.windows(2).all(|w| w[0] == w[1]),
         "at the cap the line you write on stays put: {capped_tops:?}"

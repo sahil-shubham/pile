@@ -444,7 +444,11 @@ fn cmd_enter_opens_a_new_window_and_a_file_is_shown_in_one(cx: &mut TestAppConte
     app.pick(&main, "idea", "enter");
     assert_eq!(app.windows().len(), 2);
     assert_eq!(app.active(), Some(second.window));
-    assert_eq!(app.shown(&main), Some(today()), "not loaded here a second time");
+    assert_eq!(
+        app.shown(&main),
+        Some(today()),
+        "not loaded here a second time"
+    );
     assert_eq!(app.notice(&main), None);
     // Its one window writes it.
     app.type_text(&second, "More. ");
