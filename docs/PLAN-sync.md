@@ -1,6 +1,7 @@
 # pile sync: write on every device, offline, and agree when they meet
 
-Status: **Decided 2026-10-18, not started.** Child of `PLAN-roadmap.md` (buckets 1 and 8). It changes the edit log
+Status: **Decided 2026-10-18; Sync 0 built the same day** (`crates/pile-merge`: the reference and the harness; results
+under *Order*). Child of `PLAN-roadmap.md` (buckets 1 and 8). It changes the edit log
 (`PLAN-v0-edit-log.md`: per-writer logs, parents on every edit) and replaces the planned "external changes while open"
 banner (`PLAN-v0-core-flows.md` §5). The decisions came out of the conversation of 2026-10-16 → 10-18; the evidence is
 at the end.
@@ -218,13 +219,32 @@ tripwire.
 
 | Step | What | Done when |
 |---|---|---|
-| **Sync 0** | The properties as tests; the slow reference; the diamond-types harness with the tie-break mapping; exhaustive small cases; property tests; fuzz targets | The reference passes every property and agrees with diamond-types on every generated history |
+| **Sync 0** *(built 2026-10-18)* | The properties as tests; the slow reference; the diamond-types harness with the tie-break mapping; exhaustive small cases; property tests; fuzz targets | The reference passes every property and agrees with diamond-types on every generated history |
 | **Sync 1** | `pile-merge`: Eg-walker with runs and critical versions; benchmarks; the wasm32 build | Every layer above passes against the engine; budgets met |
 | **Sync 2** | Log v2 (`w`, `p`, `merge`, per-writer layout), migration, real-log replay | Every real history replays to its hashes through the engine; migration leaves old logs readable |
 | **Sync 3** | Remote edits into an open page (changes from elsewhere, generalised), review marks, `merge` records | Flow tests: two simulated writers on one page, caret and undo untouched |
 | **Sync 4** | Edits from outside pile: detection, swap save, capture | The overwrite bug is gone; flow tests with another writer changing the file mid-typing |
 | **Sync 5** | Transport: a folder carrier first, then R2 with encryption and the Cloudflare connection | Two piles on one Mac converge through a folder, then through R2 |
 | **Sync 6** | The iPhone | Write offline on both, reconnect, same text |
+
+**Sync 0, as built** (2026-10-18):
+- `crates/pile-merge/src/reference.rs`: the slow reference (per byte, YjsMod), with every input check the engine
+  will need; `src/lib.rs`: `Writer`, `EditId`, `Edit`, `Op`, `Rejected`, shared with the engine.
+- `tests/common`: writers editing their own copies and syncing in pieces, with clocks that disagree; the checks
+  (convergence across arrival orders and three more replay orders, each edit's text equal to what its writer saw
+  plus its op, no run split by an edit that didn't see it, every writer's copy and the merged text equal to
+  diamond-types'). `tests/properties.rs`, `tests/exhaustive.rs`, `tests/cases.rs` (the journal cases);
+  `fuzz/` (`merge`, `input`).
+- Results: the reference and diamond-types agree everywhere so far:
+  - 1,844,101 histories, every one up to six steps (three writers, two edits each, `--ignored`, 82 s in release);
+  - 100,000 property cases (48 s);
+  - fuzzing smoke runs: `merge` 209,086 runs in 3 min, `input` 428,866 in 1.5 min, no failure.
+- The tests catch real mistakes: three hand-made bugs in the reference (the tie-break reversed, the scanning rule
+  dropped, the right origin taken as the next *visible* byte instead of the next existing one) each failed the
+  suite, the last one found and shrunk by the property tests (its seed is kept in
+  `tests/properties.proptest-regressions`).
+- Runs with the suite: the unit tests, the cases, 256 property cases and every history up to four steps (~2 s).
+  `cargo-fuzz` needs a nightly at least as new as the workspace's `rust-version` (1.98).
 
 ## Open questions
 
