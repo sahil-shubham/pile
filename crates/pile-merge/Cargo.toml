@@ -1,0 +1,16 @@
+[package]
+name = "pile-merge"
+description = "Merging edits several writers made to one text without coordinating (Eg-walker over pile's log)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# No dependencies: the engine builds for macOS, iOS and wasm32 alike (docs/PLAN-sync.md).
+[dependencies]
+
+[dev-dependencies]
+# The oracle: Eg-walker's predecessor, by its author, ordering concurrent inserts the same way
+# (docs/PLAN-sync.md, "Dependability"). Exact pin: its results are what we compare against.
+diamond-types = "=1.0.0"
+proptest = "1"

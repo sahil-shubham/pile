@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 42ca0a46caab9e0f7f41b8f914b018bfa53a4be0cf8ddd73edae8b01f0426119 # shrinks to (writers, steps) = (2, [Insert { writer: 1, at: 0, text: "日aa" }, Insert { writer: 0, at: 0, text: "a" }, Delete { writer: 1, at: 0, len: 5 }, Delete { writer: 1, at: 0, len: 0 }, Insert { writer: 1, at: 0, text: "a日\n" }, Sync { from: 1, to: 0, upto: 18446744073709551615 }, Insert { writer: 0, at: 12962, text: "a" }, Insert { writer: 1, at: 18446744073709551615, text: "a" }, Delete { writer: 1, at: 63014, len: 0 }, Insert { writer: 1, at: 0, text: "b" }])

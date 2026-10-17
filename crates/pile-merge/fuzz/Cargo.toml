@@ -1,0 +1,31 @@
+[package]
+name = "pile-merge-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+pile-merge = { path = ".." }
+diamond-types = "=1.0.0"
+
+# Its own workspace: cargo-fuzz builds with nightly and sanitizers, apart from pile's.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "merge"
+path = "fuzz_targets/merge.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "input"
+path = "fuzz_targets/input.rs"
+test = false
+doc = false
+bench = false
