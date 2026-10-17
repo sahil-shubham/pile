@@ -152,3 +152,9 @@ No testing in Sahil's running pile without asking; each tranche is proven throug
    models notice freely, humans ratify).
 4. Sharing: export a copy; then encrypted links in your own bucket; responses as proposals.
 5. One level of sub-threads.
+
+**With sync** (`PLAN-sync.md`, decided 2026-10-18): threads stay as built while sync is made. Answers stream on the
+device that runs them and are recorded as that device's edits (`src: agent`), so thread notes sync like any note.
+Deferred until threads come back up, and none of it blocked by the sync format: a writer per thread, an answer as a
+concurrent branch, deleting text a thread is still writing into, a thread changing text you edited after it read
+the page, and where an answer goes against your typing at the same spot.

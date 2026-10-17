@@ -13,8 +13,9 @@ marked *(Planned)* aren't in the code yet.
 3. **Readable.** Plain text a person can inspect with `jq`, self-checking, append-only.
 4. **Invisible.** No effect on typing latency, small on disk, and nothing ever written next to your files.
 
-Not goals: merging edits from several machines (no CRDT), recording cursor movement, or an undo tree (undo and
-redo are just more edits in the log).
+Not goals in v0: merging edits from several machines, recording cursor movement, or an undo tree (undo and redo are
+just more edits in the log). **Merging is now planned** (2026-10-18, `PLAN-sync.md`): log v2 adds a writer and
+parents to every edit and one folder per writer; this document stays accurate for v0's single-writer log.
 
 ## The model
 
@@ -143,7 +144,8 @@ e2a9f330 {"k":"edit","s":2,"t":"2026-10-08T09:14:03.512+05:30","t0":"2026-10-08T
 | No history for this path, and it's a file pile last saw at a path that's now empty | Moved while pile was closed | Renames that history to this path's id, records `move`, then as above (usually Clean) |
 
 While a document is open, an external change will go through the same `ext` path *(Planned:* watching while open,
-core-flows §5; the banner decides whether your buffer or theirs wins, and both sides are in the log either way).
+core-flows §5). With sync (`PLAN-sync.md`), the last row above and changes while open become a merge: the outside
+change is recorded as an outside writer's edits and merged with the unsaved typing, nothing chosen between.
 
 ## Any point: reading the log
 
@@ -186,7 +188,7 @@ core-flows §5; the banner decides whether your buffer or theirs wins, and both 
 | Snapshots only (a copy per save, like git) | "Any point" only at save points; full copies are bigger than ops |
 | SQLite table | Queryable, but binary and not grep-able, and one more component in the "files are the database" design. The record format can be loaded into SQLite later if queries need it |
 | Binary records (LevelDB-style length + CRC) | ~40 % smaller uncompressed, but unreadable without a tool; compressing closed segments recovers most of the difference |
-| A CRDT log (diamond-types, Automerge) | Solves multi-writer merging we don't have; its format would become our format |
+| A CRDT log (diamond-types, Automerge) | Solved multi-writer merging we didn't have, and its format would have become ours. Revisited 2026-10-18: offline writing on several devices needs merging, and Eg-walker merges over a log like this one without a CRDT format at rest (`PLAN-sync.md`) |
 | One record per keystroke | 3–10× the size for precision nobody can perceive |
 
 ## Tests (permanent; these are the format's guarantees)

@@ -1,7 +1,7 @@
 # pile docs
 
-Start at **`PLAN-roadmap.md`**: what pile is (write, read and work with an agent on files you own), what pile builds
-versus what people build with their agent, status, order and decisions. Then **`PLAN-editor.md`** (the editor, next).
+Start at **`PLAN-roadmap.md`**: what pile is (write, read and work with an agent, on files you own), what pile builds
+versus what people build with their agent, status, order and decisions. Then **`PLAN-sync.md`** (sync, next).
 The `PLAN-v0-*` documents describe what v0 built.
 
 | Doc | What |
@@ -11,9 +11,12 @@ The `PLAN-v0-*` documents describe what v0 built.
 | `PLAN-v0-edit-log.md` | The write-ahead edit log as built: line format, records, writer-thread durability, recovery, any-point reads, tests |
 | `PLAN-v0-ask.md` | Ask (read-only agent): interaction, tools, engine, endpoints + privacy, threads, acceptance |
 | `PLAN-v0-agent-platform.md` | Compatibility (skills, MCP, ACP slot), day-1 Seatbelt sandbox, concurrent threads and Delta-style workspaces |
+| `PLAN-sync.md` | Sync: offline writing on every device merged by our own Eg-walker over pile's log; first principles, decisions, log v2, the engine, edits from outside pile, R2 as carrier, how we know it's right (oracles, layers, safety nets), order Sync 0–6 |
+| `PLAN-threads.md` | Threads as built (T1–T3) and next |
+| `PLAN-stems.md` | Links and stems off the day page |
 | `PLAN-editor.md` | pile-editor: the Typora-model editor as two crates (`pile-markdown`, `pile-editor`): invariants, decisions with evidence, tranches E0–E7, risks, open questions |
-| `SPIKES.md` | Spike answers and the perf baseline (launch to typing, idle cost, keystroke frames, edit log); re-measure with `scripts/bench.sh`. `bench/budgets.json` holds tripwires, not targets |
-| `../vendor/README.md` | Vendored gpui-kit and gpui-base: which patches (precompiled Metal shaders, steady caret) and why |
+| `SPIKES.md` | Spike answers and the perf baseline, Mac and iPhone (launch to typing, idle cost, keystroke frames, edit log); re-measure with `scripts/bench.sh` and `scripts/ios.sh bench`. `bench/budgets.json` and `bench/budgets-ios.json` hold tripwires, not targets |
+| `../vendor/README.md` | Vendored gpui-kit, gpui-base and gpui-mobile: which patches and why, and how to upgrade |
 | `archive/` | Rev 1–3 plans (agent, providers, skills/reminders, shell/bar, roadmap rev 3), parked material for later steps |
 
 Research (dated snapshots with sources; plans cite them by section):

@@ -1,0 +1,250 @@
+# pile sync: write on every device, offline, and agree when they meet
+
+Status: **Decided 2026-10-18, not started.** Child of `PLAN-roadmap.md` (buckets 1 and 8). It changes the edit log
+(`PLAN-v0-edit-log.md`: per-writer logs, parents on every edit) and replaces the planned "external changes while open"
+banner (`PLAN-v0-core-flows.md` §5). The decisions came out of the conversation of 2026-10-16 → 10-18; the evidence is
+at the end.
+
+## What it's for
+
+1. **Write anywhere, offline.** Every device always writes to its own copy. Nothing waits for the network, a lock or
+   another device.
+2. **Agree when they meet.** Devices that have seen the same edits show the same text, byte for byte, whatever order
+   the edits arrived in.
+3. **Never lose a word.** Every writer's edits are kept. A merge never drops text, and any merge can be computed again
+   from the edits (so a bug in the merge is fixable after the fact).
+4. **Plain files stay plain.** The `.md` file holds the merged text; history and merging live in `.pile/`.
+
+Not goals now: typing live together, thread-specific behaviour (see *Not now*), and people without pile editing
+(designed for, built later).
+
+## Why this shape (first principles)
+
+**Does checking the file before every write make merging unnecessary?** Only on one disk. A check stops pile
+overwriting what another app wrote to the same file, and that bug gets fixed (*Edits from outside pile*). Offline,
+there's no shared file to check: the phone writes its copy, the Mac writes its copy, each check passes, and the two
+versions only meet on reconnect. The only way to prevent that up front is making writes wait for the other device (a
+lock, or being online), which is exactly what offline writing rules out. So divergence is normal, merging is the
+core, and the check's job becomes capturing outside edits into the history.
+
+| Lesson | From | For pile |
+|---|---|---|
+| Other programs write your files; locks bind only programs that ask | POSIX advisory locks; vim's "changed since reading it" | Detect and capture; never assume one writer |
+| Metadata (inode, size, mtime) is a cheap first check; only a hash proves content | git's racy-git rule | Stat first, hash when it differs or timing is close |
+| Check-then-rename has a window | atomic-save practice | `renamex_np(RENAME_SWAP)` hands back what was there; hash it |
+| One writer per log, many logs; logs that only grow never conflict in storage | WALs, Kafka partitions | Each writer appends only to its own files; syncing is copying files nobody else writes |
+| Identity must not travel with copied data | cloned `/etc/machine-id` | The writer id lives outside the pile |
+| Clocks disagree; order by causality | Lamport clocks, version vectors | Every edit names the version it was typed on; wall time is display and tie-break data, never the order |
+| State as a function of the set of edits converges without coordination | CRDTs, strong eventual consistency | The text is computed from the edits; merging whole versions three ways can depend on arrival order with three or more writers |
+| Integrity end to end, not in the transport | the end-to-end argument | Hash on write, verify on read, whatever carries the bytes |
+| Mechanism apart from policy | Unix | The engine merges; what pile shows and asks is policy above it |
+| Never last-writer-wins for what a person typed | every sync product that lost a paragraph | Both sides kept; review marks, not lost text |
+
+## Decisions (2026-10-18)
+
+| Decision | Choice | Why |
+|---|---|---|
+| Model | Offline-first: write locally always, merge when edits arrive. No locks, no online check | Offline writing is the requirement; divergence follows from it |
+| Engine | **Our own Eg-walker** over pile's log, in a new crate `pile-merge`. No bake-off of Loro, Automerge or Yrs | Eg-walker merges positional edits on a version graph and keeps no CRDT state at rest, so pile's log stays the record of truth. Building it is part of the point |
+| Oracle | **diamond-types 1.0.0** (same algorithm family, by Eg-walker's author) plus a slow reference we write | *Dependability* below |
+| Unit | UTF-8 bytes, as the log's ops already are | No conversion; inserts never split a character (*The engine*) |
+| Tie-break for inserts at exactly the same spot | **Earlier edit first** (the edit's recorded `t`), then writer id | Two passages appended to the same day page read in the order they were written. `t` is stored in the edit, so every device sees the same value even if clocks differ |
+| Writers | An opaque id per writer; **for now one per device** | A thread or a guest can get its own writer later with no format change |
+| Same words changed on both sides | Both kept, the spot marked for review (one action keeps one side). Never a "conflicted copy" file | Nothing lost, nothing blocks writing |
+| An edit vs a delete of the note | The edit wins; the note comes back, the delete stays in history | Losing writing is worse than a note returning |
+| The same day page created on two devices | Joined into one page under the earlier id, both histories kept | It's "today" on both; details are an open question (frontmatter) |
+| Edits by other apps | Captured as an outside writer's edits and merged like any other | One mechanism for every source |
+| Threads | **Unchanged for now.** Answers stream locally as today; the log records them (`src: agent`) and they sync as the device's edits | Thread design isn't settled; it mustn't slow the engine, cross-device sync or R2 |
+| WebAssembly | `pile-merge` builds for wasm32 (size measured, with a tripwire) | A web editor for people without pile runs the same engine later |
+| Releases | Built, tested and benchmarked locally; no CI runners | `PLAN-roadmap.md` |
+
+## The model
+
+- **Writer**: a random id per install (a ULID), kept outside the pile (`~/Library/Application Support/pile/` on the
+  Mac; the app's container on iOS, excluded from device backups so a restored phone gets a new one). The pile keeps a
+  name per writer for display ("MacBook", "iPhone") in `.pile/writers.json`. On first sync a device checks its id
+  isn't already writing elsewhere (a cloned disk).
+- **Edit**: id `(writer, seq)`, its parents (the edits it was typed after; empty at a document's start), the ops
+  `[from, to, "text"]` against the text at that version, `t`, `src`.
+- **Version**: the set of latest edits (heads). The document at a version is a deterministic function of the edits in
+  it.
+- **Merge**: given the local text at version A and edits from B, the engine returns ops that turn A's text into
+  (A ∪ B)'s text. Every device that has A ∪ B gets the same bytes.
+
+### Log v2 (changes to `PLAN-v0-edit-log.md`)
+
+- `edit` records gain `w` (writer) and `p` (parents, as `[writer, seq]` pairs). `s` becomes the sequence number per
+  writer per document. A record without `p` means "after the previous record of this writer", so today's logs read
+  as a straight line.
+- **Layout**: `.pile/log/<doc-id>/<writer>/<date>.log`. Each file has exactly one writer anywhere.
+- **`merge` record**: when a device takes in other writers' edits, it appends the heads it now has and `h` of the
+  merged text. Two devices with the same heads must have the same `h` (*Safety nets*).
+- `snap` records name their version (`v`, the heads) so replay can start from them on any writer's segment.
+- **Migration**: on first run of v2, `.pile/log/<doc-id>/*.log` move under this Mac's writer, unchanged. One rename
+  per document; nothing rewritten.
+- Ops are produced today by diffing the page against the last state on the writer thread. Merging is correct either
+  way; next to repeated text a diff can place an insert one character from where it was typed, and the merge follows
+  the diff. Feeding the editor's own changes (already the roadmap's choice for pile-editor) makes placement exact;
+  noted, not blocking.
+
+## The engine: `pile-merge`
+
+- **Pure Rust, no dependencies, no I/O, no GPUI.** Builds for macOS, iOS and wasm32. `pile-core` uses it.
+- **Eg-walker** (Gentle & Kleppmann, EuroSys 2025, arXiv 2409.14252): replay edits in a causal order, keeping a
+  temporary list of inserted runs only for the stretch since the writers diverged; `retreat` and `advance` move the
+  list between versions, `apply` places each edit. Concurrent inserts are ordered by the YjsMod/FugueMax rule (origin
+  left, origin right, then the tie-break), which keeps text typed concurrently at one spot in whole runs, never
+  interleaved letter by letter.
+- **Runs, not characters**: typing "hello" is one entry. Positions are bytes. An edit's position is a character
+  boundary in the version it was typed on, and runs are never interleaved, so a concurrent insert can't land inside a
+  character.
+- **Critical versions**: where every earlier edit is an ancestor (all history with no concurrency), the temporary
+  state is dropped and edits apply directly. Linear history costs nothing; a merge walks only what happened since the
+  writers diverged.
+- **Output**: the remote edits as ops against the local text. In the editor they arrive as changes from elsewhere,
+  the mechanism agent answers already use (`insert_from_elsewhere`, generalised from inserting to replacing): your
+  caret, selection and undo stay put.
+- **Input checks**: unknown parents, cycles, duplicate ids, positions out of range or inside a character are rejected
+  before anything changes. Edits can come from the internet later.
+
+## What you see
+
+| Case | Result |
+|---|---|
+| You wrote on the same day page on two devices (the common case) | Both kept, the earlier-written passage first. No question asked |
+| Different paragraphs changed | Both applied |
+| The same words changed on both | Both edits kept; the spot marked with each writer's author bar and a review mark; one action keeps one side |
+| One device edited a note the other deleted | The edit wins; the note comes back |
+| The same day page created on both | One page, both histories |
+| Another app, the Files app or git changed the file | Diffed against what pile last wrote, recorded as an outside writer's edits, merged |
+| The same edit arrives twice | Nothing changes |
+
+## Edits from outside pile (same disk)
+
+Today autosave overwrites a change another app made to an open file (only reopening notices it). This is the first
+thing built after the engine, and it uses the same merge:
+
+- **Detect**: before each save (stat, then hash when it differs), when the window becomes active, and with a file
+  watcher (FSEvents).
+- **Save by swap**: write the temp file, `renamex_np(RENAME_SWAP)` it with the original, hash what came out. If it's
+  what pile last saved, delete it; if not, it's another writer's version caught mid-race, and it goes through the
+  merge.
+- **Capture**: the diff from the last state pile wrote to what's on disk becomes edits by an outside writer whose
+  parent is that state. Merged with pile's unsaved edits; the merged text is saved.
+- This replaces the planned *Keep mine · Take theirs · Compare* banner (`PLAN-v0-core-flows.md` §5) and the
+  "changed outside and unsaved typing" row of the edit log's recovery table: both become a merge.
+
+## Moving edits between devices
+
+- **R2 layout**, every object write-once (`If-None-Match: *`, which R2 honours atomically):
+  - `o/<keyed hash>`: content (snapshots, large inserts);
+  - `l/<writer>/<doc>/<seq range>`: closed log chunks;
+  - `m/<writer>/<seq>`: manifests (what a writer has published).
+
+  A device writes only under its own writer id and lists the others' prefixes to pull. Nothing is ever overwritten,
+  so nothing needs locks or compare-and-swap, and the same layout works over any carrier (an iCloud Drive or
+  Syncthing folder, a USB disk), which is also how it's tested before R2.
+- **Encrypted on the device**: XChaCha20-Poly1305, object names a keyed BLAKE3 hash, the key in the Keychain, a
+  recovery phrase (format open: 24 words or a passphrase).
+- **Backups and sync share it**: same bucket, format and encryption. Sync makes devices agree; snapshots restore a
+  whole pile as it was at a time (`PLAN-v0-core-flows.md` "Snapshots").
+- Connecting Cloudflare (pile's own OAuth client, the buckets, scoped tokens) is in `PLAN-roadmap.md`.
+- Deleting old data is a separate, deliberate step that records what it removed; never part of the everyday path.
+
+## Dependability: how we know it's right
+
+**Properties** (each a test):
+- *Convergence*: the same set of edits gives the same bytes, in any arrival order.
+- *Faithful replay*: a history with no concurrency reproduces every recorded state (`h`).
+- *No interleaving*: text typed concurrently at one spot stays in whole runs.
+- *Causality*: an edit never lands before text it was typed after.
+- *Idempotent*: receiving an edit twice changes nothing.
+- *Incremental equals from scratch*.
+- *Deterministic*: no clocks, randomness or hash-map order inside the engine.
+- *UTF-8*: the text is always valid; a character is never split.
+- *Total*: never panics; malformed input is rejected before it touches state.
+
+**Oracles**:
+- **diamond-types 1.0.0** (crates.io, ISC). Built and run here on 2026-10-17: two writers appending to `"day: "`
+  concurrently gave `"day: applespears"`, each run whole. Its merge orders exact conflicts by agent name, then
+  sequence (`src/list/merge/merge.rs`, `integrate`); its API takes explicit parents (`add_insert_at(agent, parents,
+  pos, text)`). To compare under our tie-break, each of our edits becomes its own diamond-types agent named by its
+  sort key (`t`, then writer), so its name order is exactly our rule. It counts characters, not bytes; the harness
+  converts positions. It predates the paper: that the two agree in every case is checked, not assumed.
+- **Our slow reference**: about 150 lines that keep every byte ever inserted and integrate each insert in causal
+  order. No runs, no critical versions, no retreat/advance. It catches bugs in our optimisations; diamond-types
+  catches misreadings of the algorithm. If the two oracles disagree, we investigate before trusting either.
+- Loro is not an oracle: it orders concurrent inserts slightly differently (Fugue), so its results can legitimately
+  differ.
+
+**Layers**:
+
+| Layer | What it finds |
+|---|---|
+| Exhaustive small cases: every history up to 3 writers × 2 edits, documents ≤ 3 characters, two letters | Most algorithm bugs, checked completely rather than sampled |
+| Property tests with shrinking: 2–5 writers, random branching histories, weighted to the hard spots (same position, overlapping deletes, deleting text another writer inserted into, start and end, multibyte, long runs) | Breadth; a failure shrinks to a minimal case that becomes a permanent test |
+| Differential against both oracles, every generated history | Wrong placement, positions or UTF-8 handling |
+| Every delivery order, every replay order | Order dependence |
+| Fuzzing (cargo-fuzz), run overnight locally: the merge and the log decoder | Rare cases; malformed input |
+| Your real logs (`~/Pile/.pile/log`), read-only: every history replayed to its recorded hashes, then real day pages split at random points into writers that keep writing | Real edit shapes, sizes and Unicode (agreed 2026-10-18; nothing leaves the Mac) |
+| `josephg/editing-traces` (sequential and concurrent traces, updated 2025-09) | Realistic concurrency at scale; benchmarks |
+| Mutation testing (cargo-mutants) | A deliberately broken engine that still passes means a missing test |
+| Invariant checks after every step in test builds | Corruption caught where it happens |
+
+**Budgets** (tripwires, as `bench/`): merging a day of divergence on a 25 KB page in under one frame on the iPhone 13;
+opening a document unchanged from today (4 ms for 5,000 edits, `SPIKES.md`); the wasm32 build's size recorded with a
+tripwire.
+
+**Safety nets in the app**:
+- Raw edits from every writer are kept; the text is computed from them, so a fixed engine recomputes the right text.
+- `merge` records carry the hash of the merged text: two devices with the same heads and different hashes raise an
+  alarm, keep your text, and lose nothing while the bug is fixed.
+- An edit that fails checks is quarantined and flagged, never half-applied.
+
+## Not now
+
+- **Threads.** A writer per thread, answers as concurrent branches, deleting text a thread is still writing into
+  (its later text would reappear where the deleted text was), a thread changing text you edited after it read the
+  page (apply or propose), how the tie-break orders an answer against your typing. Threads stay as built until they
+  come back up; nothing in this format blocks any of these.
+- **People without pile editing a shared note.** A guest is another writer: a web editor runs `pile-merge` compiled
+  to WebAssembly, reads the note's chunks from R2 and writes its own under its own prefix. Needs separate read and
+  edit links (revocable), validation of untrusted edits, author bars per person, optionally end-to-end encryption
+  with the key in the URL fragment, and a small relay (a Cloudflare Worker or Durable Object) only for typing live
+  together. Read-only sharing stays static HTML (`PLAN-roadmap.md`).
+- Compaction, pruning and `pile history purge` across writers.
+
+## Order
+
+| Step | What | Done when |
+|---|---|---|
+| **Sync 0** | The properties as tests; the slow reference; the diamond-types harness with the tie-break mapping; exhaustive small cases; property tests; fuzz targets | The reference passes every property and agrees with diamond-types on every generated history |
+| **Sync 1** | `pile-merge`: Eg-walker with runs and critical versions; benchmarks; the wasm32 build | Every layer above passes against the engine; budgets met |
+| **Sync 2** | Log v2 (`w`, `p`, `merge`, per-writer layout), migration, real-log replay | Every real history replays to its hashes through the engine; migration leaves old logs readable |
+| **Sync 3** | Remote edits into an open page (changes from elsewhere, generalised), review marks, `merge` records | Flow tests: two simulated writers on one page, caret and undo untouched |
+| **Sync 4** | Edits from outside pile: detection, swap save, capture | The overwrite bug is gone; flow tests with another writer changing the file mid-typing |
+| **Sync 5** | Transport: a folder carrier first, then R2 with encryption and the Cloudflare connection | Two piles on one Mac converge through a folder, then through R2 |
+| **Sync 6** | The iPhone | Write offline on both, reconnect, same text |
+
+## Open questions
+
+1. How a review mark looks and how one side is kept (author bars exist; the action is open).
+2. Joining a day page created on two devices: each device wrote its own frontmatter `id`, and pile never rewrites
+   frontmatter. Which file's frontmatter survives, and how that's recorded.
+3. The recovery phrase: 24 words or a passphrase; whether the key may sync through iCloud Keychain.
+4. Whether a writer per thread comes with threads' next step (it costs nothing in the format).
+
+## Evidence (2026-10-17/18)
+
+| Engine | Approach | crates.io | Notes |
+|---|---|---|---|
+| Loro | Fugue + Eg-walker ideas | 1.16.2, 2026-09-21 | Active, heavily fuzzed; a general toolkit with its own encoding; ships wasm/JS |
+| Automerge | its own CRDT, full history stored | 0.12.0, 2026-09-16 | Its document is the source of truth |
+| Yrs | YATA, CRDT state stored | 0.28.0, 2026-09-17 | Widest use; same shape as Automerge |
+| diamond-types | Eg-walker's predecessor | 1.0.0, 2022-08-25 (repo active, 2026-09) | Plain text; ISC; the oracle |
+| `josephg/eg-walker-reference` | Eg-walker in plain TypeScript | repo, 2025-05 | Read for understanding; no license stated, so nothing is copied |
+
+- Paper: Joseph Gentle and Martin Kleppmann, *Collaborative Text Editing with Eg-walker: Better, Faster, Smaller*,
+  EuroSys 2025, [arXiv 2409.14252](https://arxiv.org/abs/2409.14252).
+- Traces: [josephg/editing-traces](https://github.com/josephg/editing-traces) (`sequential_traces`,
+  `concurrent_traces`).

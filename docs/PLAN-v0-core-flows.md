@@ -280,10 +280,11 @@ Images live in the folder, not wherever they came from, and a note refers to the
 - **Lossless**: bytes you didn't touch are never rewritten. Line endings, trailing newline, encoding and file
   permissions are kept. Saving a file you opened and didn't change writes nothing. Saving never rewrites
   frontmatter, pile's own pages included: when each part changed is in the edit log, not the file.
-- *(Planned)* **External changes while open** (git pull, another editor, Dropbox) are watched with `notify` and
-  checked by (inode, size, mtime, content hash):
-  - Unchanged buffer: reload silently, caret stays on its line.
-  - Unsaved typing in pile: a one-line banner, *Keep mine · Take theirs · Compare*.
+- *(Planned, `PLAN-sync.md` Sync 4)* **External changes while open** (git pull, another editor, Dropbox): detected
+  before each save (stat, then a hash), when the window becomes active, and by a file watcher; saves swap the file in
+  (`renamex_np(RENAME_SWAP)`) and check what came out, so a change landing mid-save is caught too. The change is
+  recorded as an outside writer's edits and merged with any unsaved typing; nothing asks which side wins. (Replaces
+  the *Keep mine · Take theirs · Compare* banner planned here before 2026-10-18.)
 
   *Built:* changes made while pile was closed are folded in on open; if you also had unsaved writing, yours is
   kept in the log and a notice under the title bar says how to get it (`pile history … --seq N`).

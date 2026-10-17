@@ -67,7 +67,7 @@ that, now with reading and the agent in it.
 
 ---
 
-## Status (2026-10-16)
+## Status (2026-10-18)
 
 | | What | Where |
 |---|---|---|
@@ -78,17 +78,23 @@ that, now with reading and the agent in it.
 | **Built** | Threads (T1–T3): ⌘L opens a card under the line with a thread note in `threads/`; the note is the conversation, ⌘↩ sends it, the answer streams into it as the agent's (your caret and undo untouched); threads sit on their text (a highlighter mark in their own amber and a dot), follow your edits, open with ⌘L on them, and are listed in the sidebar's Threads tab; the card grows with its note and keeps two rows to write in; bars show who wrote each line. Read-only agent, OpenRouter pinned to zero retention, raw traffic in `.pile/threads/`, its character from `agent/SOUL.md`; it writes only its answers and `agent/feedback.md`. The Ask panel is gone | `crates/pile-agent`, `PLAN-threads.md` |
 | **Built** | Perf from day one (launch marks, `pile perf`, `scripts/bench.sh --pile/--open`); 2026-10-13 on the journal: 262 ms to typing, ~50 MB at rest, memory traced by kind | `SPIKES.md` |
 | **Built** | Links: `[[` lists notes as you type (`[[.work` stems of this page, `[[Name` any note) and offers **New note …**, which makes the page and writes a Markdown link; `gd` / ⌘-click follow Markdown, wiki and Obsidian day links, and web addresses (bare ones too) in the browser | `PLAN-stems.md` S1–S2 |
+| **Built** | pile on the iPhone (beta, your iPhone 13 and the simulator): today's page on GPUI through `gpui-mobile`, the keyboard, a swipe from the left edge for the panel (files, outline, threads), pull down for the picker; 113 ms from the process starting to typing, keystroke p99 12 ms, 43 MB at rest. No sync yet | `crates/pile-ios`, `scripts/ios.sh`, `SPIKES.md` "iPhone baseline" |
 | **In use** | Your journal: 614 Obsidian days copied into `~/Projects/journal` (`~/Pile` links to it), written in daily | — |
+| **Decided, next** | **Sync**: write offline on every device, merged by our own Eg-walker over pile's log (`pile-merge`), per-writer logs, R2 as a write-once carrier; checked against diamond-types and a slow reference. Starts with Sync 0 (the oracles and test harness) | `PLAN-sync.md` |
 | **Parked** | **pile-editor**, the Typora-model editor (E0–E7): styled source in one font is good enough for daily use; comes back if hidden markers or sized headings are missed | `PLAN-editor.md` |
 | **Researched** | **Threads**: own view, diff of a thread's changes, queued comments, where agent writes land, anchoring, attribution; decisions pending | `research/threads.md` → `PLAN-threads.md` |
 | **Researched** | Views and extensibility: the day page as a file inside a view; query blocks and agent sections; triggers and their guards | `research/extensibility.md` |
 | **Not started** | Agent platform: hosting external agents over ACP, skills, MCP, sandbox (network off by default) | `PLAN-v0-agent-platform.md` (to be revised after threads) |
 
-## Backlog (2026-10-16): buckets by outcome
+## Backlog (2026-10-16, reordered 2026-10-18): buckets by outcome
 
 Sorted by where it gets pile, not by effort. Daily use still decides: whatever annoys you goes in
 `agent/feedback.md`, and that list reorders these. The triage of the feedback up to 2026-10-16, with root causes, is
 the source of most items below.
+
+**Now (2026-10-18): sync, then R2, then the iPhone syncing** (`PLAN-sync.md`, Sync 0–6). These are the big
+milestones and come first; thread work waits and must not shape them. The overwrite bug in bucket 1 is fixed by
+Sync 4, with the same merge.
 
 **Done 2026-10-16 (first priorities):** opening a note in a new window (Vim `gD`, ⌘⇧-click, ⌘↩ in the picker),
 with one writer per file; images and binary files in the picker's preview; the thread card sized by its note (no
@@ -96,7 +102,7 @@ flicker, no scrolling while it grows, room to write under the caret); thread mar
 text scrolled away no longer sit on the top line.
 
 1. **Nothing I write is ever lost.** Autosave overwrites a change another app made to an open file (only reopening
-   notices it): check the file before replacing it. A failed log append leaves the page ahead of the log
+   notices it): fixed by `PLAN-sync.md` Sync 4 (detect, swap the file in, merge). A failed log append leaves the page ahead of the log
    (`Doc::update`): commit the page only after the record. Sync parent directories of new log segments and the
    pile id. Backups: verify objects a manifest names instead of trusting the last manifest, hash every file instead
    of trusting size and mtime, restore into a staging folder. **Encrypted backups to R2** (below).
@@ -124,7 +130,11 @@ text scrolled away no longer sit on the top line.
 8. **Pile in my pocket.** iOS on `gpui-pre-mobile` (below). ~~Getting around by finger~~ (done 2026-10-17): a
    swipe from the left edge brings the sidebar out as a panel over the page, pulling the page down from its top
    opens the picker with the keyboard up, and the keyboard's Return continues lists and quotes (`pile::touch`).
-9. **Builds I can trust.** ~~Install from the commit, not the working tree~~ (done 2026-10-17); tests that wait for a state instead of
+   The same pile on the phone and the Mac is `PLAN-sync.md`.
+9. **Builds I can trust.** ~~Install from the commit, not the working tree~~ (done 2026-10-17); releases from this
+   Mac, no CI runners (decided 2026-10-18): `scripts/release.sh` refuses to release unless the tests, clippy and the
+   Mac and iPhone benchmarks pass, then signs and notarizes the Mac app and uploads the iPhone build to TestFlight
+   (an App Store Connect API key); tests that wait for a state instead of
    fixed seconds; opening documents and dropped images off the UI thread; the picker reading only the first line
    of each day page.
 
@@ -137,7 +147,8 @@ a paid Apple developer account.
   in the Keychain. Enabling R2 once (it asks for a card) is the one step left to you.
 - Backups: the existing write-once snapshot format behind a `Store` trait (folder or S3), encrypted on the Mac
   (XChaCha20-Poly1305, names a keyed BLAKE3 hash), `If-None-Match: *` for write-once, objects before the manifest,
-  a recovery phrase. `rusty-s3` signs, the `ureq` already in `pile-agent` sends.
+  a recovery phrase. `rusty-s3` signs, the `ureq` already in `pile-agent` sends. Sync uses the same bucket, format and
+  encryption: each writer's closed log chunks, write-once under its own prefix (`PLAN-sync.md`).
 - Sharing: a note rendered on the Mac to one static HTML page (CSS inline, no JavaScript, dark mode, images beside
   it, metadata stripped), in its own public bucket on a `pile.quest` subdomain under an unguessable path; published
   and updated only when you say, unshared by deleting it; links to notes you haven't shared become plain text.
@@ -148,16 +159,18 @@ vendored patch re-applied). Zed's own
 `gpui_ios` (merged 2026-10-14) is the likely later home; only the iOS app crate names the backend. The app splits
 into `pile-ui` (the page, sidebar, picker, Vim, styling, threads, settings), `pile-mac` (windows, routes, menus,
 CLI) and `pile-ios`; `pile-core`'s macOS-only sync and rename paths widen to iOS. First the pile lives in the app's
-own folder; sync goes through R2 once edit logs carry a device id (today two devices on one folder would append to
-the same logs).
+own folder; the Mac and the phone share it through `PLAN-sync.md` (each writer its own logs, merged on arrival). The
+app's bundle id is `quest.pile` (`pile.quest` reversed, as the Mac app); it becomes permanent with the first
+TestFlight upload.
 
 *Spike, 2026-10-17:* the whole `pile` crate builds for iOS unchanged (libc held at 0.2.189: 0.2.190 broke
 `backtrace` there). `crates/pile-ios` registers today's page with `gpui-mobile` (pinned to `c24a130`, with its
 `camera` and `video_player` features, without which it doesn't build) and `scripts/ios.sh` runs it. On the iPhone 17
 simulator the page opens and draws as on the Mac: headings, lists hanging under their text, indent guides, tasks,
 code, links. The iOS 27 SDK requires the scene lifecycle and gpui-mobile makes its own window without one, so
-GPUI runs embedded in a view controller the app's scene owns (`crates/pile-ios/ios/main.m`). Next: the iPhone
-itself (typing, the keyboard, selection, IME, feel), then what the phone needs that the Mac page doesn't.
+GPUI runs embedded in a view controller the app's scene owns (`crates/pile-ios/ios/main.m`). *2026-10-17:* on the
+iPhone 13, typing works (a tap brings up the keyboard: patches to gpui-base and gpui-mobile, `vendor/README.md`),
+the page runs edge to edge, and it meets the Mac's budgets (`SPIKES.md` "iPhone baseline").
 
 **Also open (from before)**
 - Pile chooses the journal folder (pile → Journal Folder…, kept in `~/Library/Application Support/pile/`), then the
@@ -227,7 +240,11 @@ Each step gets its own plan, grounded in the code at that time.
 | Privacy | OpenRouter pinned to zero-retention endpoints (`provider.zdr` per request, or a guardrail on the key for agents that can't send it), or a local model; key in the keychain | `PLAN-v0-ask.md` §4; [OpenRouter ZDR](https://openrouter.ai/docs/guides/features/zdr) |
 | Extensibility | Files and conventions; skills (instructions plus `scripts/`, which run in the sandbox; commands are user-invocable skills); MCP; ACP agents; views (query blocks render-only, agent sections written by explicit, logged edits); triggers with guards and per-device trust. Code plugins in pile itself deferred | `research/extensibility.md` §3, §5 |
 | Day page | **A file inside a view:** `days/YYYY-MM-DD.md` holds what you and explicit actions wrote; "Today" renders it with computed sections from one view definition | `research/extensibility.md` §1 |
-| Edit log | Write-ahead, append-only, checksummed, op-based with snapshots; fed by the editor's changes, not a diff | `PLAN-v0-edit-log.md`, `PLAN-editor.md` |
+| Edit log | Write-ahead, append-only, checksummed, op-based with snapshots; fed by the editor's changes, not a diff. From sync's log v2: one folder per writer and parents on every edit | `PLAN-v0-edit-log.md`, `PLAN-editor.md`, `PLAN-sync.md` |
+| Sync | **Offline-first**: every device writes locally; edits merge when they arrive, by our own Eg-walker (`pile-merge`, also built for WebAssembly) over pile's log; earlier edit first at the same spot; R2 as a write-once carrier, encrypted on the device; checked against diamond-types 1.0 and a slow reference (decided 2026-10-18) | `PLAN-sync.md` |
+| iOS | GPUI through `gpui-mobile` (vendored and patched), bundle id `quest.pile` | This file, "iOS"; `vendor/README.md` |
+| Releases | Built, tested and benchmarked on this Mac; no CI runners (decided 2026-10-18) | Backlog bucket 9 |
+| Upstream | Patches stay vendored with their reasons in `vendor/README.md`; sending them upstream isn't a priority (decided 2026-10-18) | `vendor/README.md` |
 | Saving | Autosave, atomic, lossless, on a writer thread per open file; typing never waits on the disk | `PLAN-v0-core-flows.md` §5 |
 | Window model | Typora's: a window shows one document; files outside `~/Pile` open in a window for their folder | `PLAN-v0-core-flows.md` §3 |
 | Sandbox | Generous inside, firm at the edges: each thread's agent runs under a Seatbelt profile whose only writable folders are its workspace and scratch space; **network off by default** (decided 2026-10-12): an agent that reads your notes and can reach the network can send them anywhere, and a model provider's zero retention doesn't cover that. A thread gets network only when you grant it, per thread, as an allowlist of hosts through pile's proxy; secrets (keychain, `~/.ssh`, cloud credentials, other apps' data) unreadable; fail closed; skill and trigger declarations live where no sandboxed process can write | `research/sandboxing.md`, `research/extensibility/architectures.md` §6 |
@@ -236,7 +253,7 @@ Each step gets its own plan, grounded in the code at that time.
 | Caret | Steady, thin 2 px; in Vim's Normal mode a solid block pile paints over the character, styled as the page styles it | `PLAN-v0-core-flows.md` §4.3 |
 | Testing | Whole user flows through the real window, checked to fail when the behaviour breaks; fuzzing and property tests in the editor crates | `PLAN-editor.md` D20 |
 | Perf | Measured on the real input path; budgets are tripwires; baseline in `SPIKES.md` | `research/benchmarking.md` |
-| Platform | macOS arm64 first; nothing in pile-markdown is macOS-specific | |
+| Platform | macOS arm64 first, iOS in beta; nothing in pile-markdown or pile-merge is platform-specific | |
 
 ---
 
@@ -249,12 +266,14 @@ Each step gets its own plan, grounded in the code at that time.
 | Rich paste, spell check, multi-cursor UI | `PLAN-editor.md` (Scope: Out) | Each with its own plan (Vim keys are built: `PLAN-v0-core-flows.md` §4.3) |
 | Capture from other apps (append to today from the phone, the launcher, other agents) | `research/extensibility.md` §2, §4 (the inbound door) | With the agent platform, through the editor |
 | Command bar, global summon, tray | `archive/PLAN-shell-and-editor.md` §4.5 | When the agent needs it |
-| Linux, Windows, release pipeline | `archive/PLAN-roadmap-rev3.md` | After the core |
+| Linux, Windows | `archive/PLAN-roadmap-rev3.md` | After the core (the release pipeline is no longer parked: bucket 9) |
 
 ---
 
 ## Open questions
 
+- **Sync** (`PLAN-sync.md`, Open questions): how a review mark looks and resolves; joining a day page created on two
+  devices without rewriting frontmatter; the recovery phrase; a writer per thread.
 - **Threads** (`research/threads.md` §8): where pile's own agent writes by default (proposal or live); external
   agents in a per-thread workspace; ⌘Z for your edits only; comment mode in pages; the blame tint.
 - **Agent host:** which external agent is the default (fx, pi, or another ACP agent), and whether pile's own loop
