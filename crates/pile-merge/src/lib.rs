@@ -10,9 +10,15 @@
 //! copy decides the same way, and two passages appended to one day page read in the order they
 //! were written. Time never orders anything else; the parents do.
 //!
-//! [`reference`] is the slow, plain version the engine is checked against.
+//! [`Doc`] is the engine: Eg-walker over the edits a document has taken. [`reference`] is the
+//! slow, plain version it's checked against.
 
+mod doc;
+mod oplog;
 pub mod reference;
+mod walk;
+
+pub use doc::Doc;
 
 use std::fmt;
 
@@ -62,8 +68,17 @@ impl fmt::Display for EditId {
 /// What an edit changed, in UTF-8 byte offsets into the text at its parents' version.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
-    Insert { at: usize, text: String },
-    Delete { at: usize, len: usize },
+    Insert {
+        at: usize,
+        text: String,
+    },
+    /// Removes `text`, which is what the text held at `at`. Carrying it means every byte that
+    /// was ever in the document is known from some edit, and a delete that doesn't match what's
+    /// there is caught instead of merged.
+    Delete {
+        at: usize,
+        text: String,
+    },
 }
 
 impl Op {
@@ -71,8 +86,8 @@ impl Op {
     pub fn apply(&self, text: &mut String) {
         match self {
             Op::Insert { at, text: inserted } => text.insert_str(*at, inserted),
-            Op::Delete { at, len } => {
-                text.replace_range(*at..*at + *len, "");
+            Op::Delete { at, text: removed } => {
+                text.replace_range(*at..*at + removed.len(), "");
             }
         }
     }
@@ -82,9 +97,9 @@ impl Op {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Edit {
     pub id: EditId,
-    /// The latest edits the writer had when it made this one (no parent an ancestor of another);
-    /// empty at the document's start. A writer's own previous edit is always among them or their
-    /// ancestors.
+    /// The latest edits the writer had when it made this one, sorted, none an ancestor of
+    /// another; empty at the document's start. A writer's own previous edit is always among them
+    /// or their ancestors.
     pub parents: Vec<EditId>,
     /// When it was made, in milliseconds since the Unix epoch, as the writer's clock read. Only
     /// breaks ties between inserts at exactly the same spot.
@@ -112,6 +127,8 @@ pub enum Rejected {
     UnknownParent(EditId),
     /// A parent listed twice, or one that's an ancestor of another parent.
     RedundantParent(EditId),
+    /// Parents not in ascending order (a version has one spelling).
+    UnsortedParents(EditId),
     /// The writer's own previous edit isn't in the version this edit was typed on.
     OwnEditNotSeen(EditId),
     /// An insert of nothing or a delete of nothing.
@@ -120,6 +137,8 @@ pub enum Rejected {
     OutOfRange(EditId),
     /// A position inside a UTF-8 character.
     NotCharBoundary(EditId),
+    /// A delete whose text isn't what the text held there.
+    DeletedTextDiffers(EditId),
 }
 
 impl fmt::Display for Rejected {
@@ -134,12 +153,14 @@ impl fmt::Display for Rejected {
             Rejected::RedundantParent(id) => {
                 write!(f, "parent {id} is listed twice or already implied")
             }
+            Rejected::UnsortedParents(id) => write!(f, "{id}'s parents aren't in order"),
             Rejected::OwnEditNotSeen(id) => {
                 write!(f, "{id} doesn't follow its writer's previous edit")
             }
             Rejected::Empty(id) => write!(f, "{id} changes nothing"),
             Rejected::OutOfRange(id) => write!(f, "{id} is past the end of the text"),
             Rejected::NotCharBoundary(id) => write!(f, "{id} is inside a character"),
+            Rejected::DeletedTextDiffers(id) => write!(f, "{id} deletes text that isn't there"),
         }
     }
 }

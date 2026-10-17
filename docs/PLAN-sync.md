@@ -1,8 +1,9 @@
 # pile sync: write on every device, offline, and agree when they meet
 
-Status: **Decided 2026-10-18; Sync 0 built the same day** (`crates/pile-merge`: the reference and the harness; results
-under *Order*). Child of `PLAN-roadmap.md` (buckets 1 and 8). It changes the edit log
-(`PLAN-v0-edit-log.md`: per-writer logs, parents on every edit) and replaces the planned "external changes while open"
+Status: **Decided 2026-10-18; Sync 0 and Sync 1 built the same day** (`crates/pile-merge`: the reference, the harness
+and the engine; results under *Order*). Next: Sync 2, log v2. Child of `PLAN-roadmap.md` (buckets 1 and 8). It changes
+the edit log (`PLAN-v0-edit-log.md`: per-writer logs, parents on every edit, deletes carrying their text) and replaces
+the planned "external changes while open"
 banner (`PLAN-v0-core-flows.md` §5). The decisions came out of the conversation of 2026-10-16 → 10-18; the evidence is
 at the end.
 
@@ -74,9 +75,15 @@ core, and the check's job becomes capturing outside edits into the history.
 
 ### Log v2 (changes to `PLAN-v0-edit-log.md`)
 
-- `edit` records gain `w` (writer) and `p` (parents, as `[writer, seq]` pairs). `s` becomes the sequence number per
-  writer per document. A record without `p` means "after the previous record of this writer", so today's logs read
-  as a straight line.
+- `edit` records gain `w` (writer) and `p` (parents, as `[writer, seq]` pairs, sorted). `s` becomes the sequence
+  number per writer per document. A record without `p` means "after the previous record of this writer", so today's
+  logs read as a straight line.
+- **Deletes carry the text they remove** (decided 2026-10-18, with Sync 1): an op is an insert of text at a place or
+  a delete of the text at a place, and a replacement is both. Today's `[from, to, "text"]` doesn't say what was
+  removed; the writer has the old text when it diffs, so it costs nothing to keep. It means every byte that was ever
+  in a document is known from some edit, so incoming edits are checked against exactly what their writer saw
+  (character boundaries, and "deletes what it says it deletes"), and a forged or corrupted delete is refused instead
+  of merged. Old logs get it on migration by replaying their states.
 - **Layout**: `.pile/log/<doc-id>/<writer>/<date>.log`. Each file has exactly one writer anywhere.
 - **`merge` record**: when a device takes in other writers' edits, it appends the heads it now has and `h` of the
   merged text. Two devices with the same heads must have the same `h` (*Safety nets*).
@@ -105,8 +112,9 @@ core, and the check's job becomes capturing outside edits into the history.
 - **Output**: the remote edits as ops against the local text. In the editor they arrive as changes from elsewhere,
   the mechanism agent answers already use (`insert_from_elsewhere`, generalised from inserting to replacing): your
   caret, selection and undo stay put.
-- **Input checks**: unknown parents, cycles, duplicate ids, positions out of range or inside a character are rejected
-  before anything changes. Edits can come from the internet later.
+- **Input checks**: unknown parents, unsorted or redundant parents, a writer's edits out of order or not following
+  its previous one, empty edits, positions out of range or inside a character, and deletes whose text isn't what was
+  there are all refused before anything changes, the whole batch with them. Edits can come from the internet later.
 
 ## What you see
 
@@ -220,7 +228,7 @@ tripwire.
 | Step | What | Done when |
 |---|---|---|
 | **Sync 0** *(built 2026-10-18)* | The properties as tests; the slow reference; the diamond-types harness with the tie-break mapping; exhaustive small cases; property tests; fuzz targets | The reference passes every property and agrees with diamond-types on every generated history |
-| **Sync 1** | `pile-merge`: Eg-walker with runs and critical versions; benchmarks; the wasm32 build | Every layer above passes against the engine; budgets met |
+| **Sync 1** *(built 2026-10-18)* | `pile-merge`: Eg-walker with runs and critical versions; benchmarks; the wasm32 build | Every layer above passes against the engine; budgets met |
 | **Sync 2** | Log v2 (`w`, `p`, `merge`, per-writer layout), migration, real-log replay | Every real history replays to its hashes through the engine; migration leaves old logs readable |
 | **Sync 3** | Remote edits into an open page (changes from elsewhere, generalised), review marks, `merge` records | Flow tests: two simulated writers on one page, caret and undo untouched |
 | **Sync 4** | Edits from outside pile: detection, swap save, capture | The overwrite bug is gone; flow tests with another writer changing the file mid-typing |
@@ -245,6 +253,39 @@ tripwire.
   `tests/properties.proptest-regressions`).
 - Runs with the suite: the unit tests, the cases, 256 property cases and every history up to four steps (~2 s).
   `cargo-fuzz` needs a nightly at least as new as the workspace's `rust-version` (1.98).
+
+**Sync 1, as built** (2026-10-18):
+- `Doc` (`src/doc.rs`): `edit` (a local edit at the current version), `merge` (edits from elsewhere, all or nothing,
+  returning the ops that turn the old text into the new one, for the editor), `heads`, `edits`, `text_at`.
+- `src/oplog.rs`: the edits in arrival order with parents as indices, per-writer sequence checks, version diffs and
+  ancestry, inserted bytes numbered, and the critical versions a merge can start from (kept with the text's length
+  there, so no old text is needed).
+- `src/walk.rs`: Eg-walker. Edits that each follow everything before them (typing, catching up) are applied
+  directly; otherwise a list of spans from the last critical version, moved between versions in one pass per edit,
+  with typing runs kept as one span. Placeholder bytes become known from the old text and from the deletes that
+  removed them, so new edits are checked against exactly what their writer saw.
+- The harness runs the engine next to the reference at every step of every history: local edits through `Doc::edit`
+  (the same edit as the reference makes), synced edits as one batch (the returned ops must turn the old text into
+  the new), the text at every edit's version from nothing, three replay orders one by one and as one batch, and the
+  same acceptance or refusal, for the same reason, on arbitrary input. Four hand-made bugs in the engine (the
+  tie-break, the scanning rule, the right origin, applying an edit directly when a later one needs to step back
+  over it) each failed the suite.
+- After the speed-ups, again: every history up to six steps (1,844,101, engine and reference at every step), 100,000
+  property cases, and fuzzing (`merge` 58,670 runs in 5 min, `input` 334,349 in 3 min): no failure.
+- Benchmarks (`benches/merge.rs`, M-series Mac, release; tripwires in `bench/budgets.json`, run by `scripts/bench.sh`):
+
+  | Measure | Result | Tripwire |
+  |---|---|---|
+  | A local edit (keystroke batch) on a 25 KB page, p99 | 5–17 µs | 50 µs |
+  | A day apart (3,000 edits on the Mac, 300 on the phone), merged on the Mac | 1.8–3.0 ms | 8 ms |
+  | The same, merged on the phone | 3.2–4.2 ms | 8 ms |
+  | Catching up on 3,000 edits with no concurrency | 1.5–2.4 ms | — |
+  | A week apart (30,000 and 1,000) | 94–105 ms | — |
+  | The engine as a web page loads it (`crates/pile-merge/wasm`, opt-level s) | 91 KB, 40 KB gzipped | 200 KB |
+
+  The iPhone 13 isn't measured yet (it comes with Sync 3, in the app); at about half the Mac's speed a day apart
+  stays inside a frame [inferred]. Spans are a vector, so a long divergence is quadratic in what happened since; a
+  tree (as diamond-types has) is the next step if a week's merge matters.
 
 ## Open questions
 

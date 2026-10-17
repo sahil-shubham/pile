@@ -1,0 +1,24 @@
+[package]
+name = "pile-merge-wasm"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+# The engine as a web page would link it, built on its own so the tests' dependencies stay out:
+# `cargo build --release --target wasm32-unknown-unknown` here, then the size of
+# `target/wasm32-unknown-unknown/release/pile_merge_wasm.wasm`.
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pile-merge = { path = ".." }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+opt-level = "s"
+
+[workspace]
+members = ["."]

@@ -105,6 +105,9 @@ impl Reference {
                 .ok_or_else(|| Rejected::UnknownParent(p.clone()))?;
             parents.push(pi);
         }
+        if edit.parents.windows(2).any(|w| w[0] > w[1]) {
+            return Err(Rejected::UnsortedParents(id));
+        }
         let mut seen = Bits::default();
         for (n, &pi) in parents.iter().enumerate() {
             let implied = parents
@@ -138,16 +141,24 @@ impl Reference {
                     return Err(Rejected::NotCharBoundary(id));
                 }
             }
-            Op::Delete { at, len } => {
-                if *len == 0 {
+            Op::Delete { at, text } => {
+                if text.is_empty() {
                     return Err(Rejected::Empty(id));
                 }
-                let end = at.checked_add(*len).filter(|end| *end <= visible.len());
+                let end = at
+                    .checked_add(text.len())
+                    .filter(|end| *end <= visible.len());
                 let Some(end) = end else {
                     return Err(Rejected::OutOfRange(id));
                 };
                 if !boundary(*at) || !boundary(end) {
                     return Err(Rejected::NotCharBoundary(id));
+                }
+                let there = visible[*at..end]
+                    .iter()
+                    .map(|&p| self.items[self.order[p]].byte);
+                if !there.eq(text.bytes()) {
+                    return Err(Rejected::DeletedTextDiffers(id));
                 }
             }
         }
@@ -180,8 +191,8 @@ impl Reference {
                     left = Some(item);
                 }
             }
-            Op::Delete { at, len } => {
-                for &p in &visible[*at..at + len] {
+            Op::Delete { at, text } => {
+                for &p in &visible[*at..at + text.len()] {
                     self.deleted_by[self.order[p]].push(e);
                 }
             }
@@ -257,7 +268,7 @@ impl Reference {
         String::from_utf8(bytes).expect("the text at every version is UTF-8")
     }
 
-    /// The edits no other edit came after.
+    /// The edits no other edit came after, sorted (the spelling parents use).
     pub fn heads(&self) -> Vec<EditId> {
         let mut named = vec![false; self.edits.len()];
         for edit in &self.edits {
@@ -265,12 +276,15 @@ impl Reference {
                 named[self.by_id[p]] = true;
             }
         }
-        self.edits
+        let mut heads: Vec<EditId> = self
+            .edits
             .iter()
             .zip(named)
             .filter(|(_, named)| !named)
             .map(|(edit, _)| edit.id.clone())
-            .collect()
+            .collect();
+        heads.sort();
+        heads
     }
 
     /// The text with every edit in.
@@ -366,7 +380,7 @@ mod tests {
         let mut doc = Reference::new();
         doc.add(edit("a", 0, &[], 1, ins(0, "hello world")))
             .unwrap();
-        doc.add(edit("b", 0, &[("a", 0)], 2, Op::Delete { at: 0, len: 6 }))
+        doc.add(edit("b", 0, &[("a", 0)], 2, del(0, "hello ")))
             .unwrap();
         // Typed after "hello " by a writer who hadn't seen it deleted.
         doc.add(edit("a", 1, &[("a", 0)], 3, ins(6, "big ")))
@@ -378,52 +392,87 @@ mod tests {
         );
     }
 
+    fn del(at: usize, text: &str) -> Op {
+        Op::Delete {
+            at,
+            text: text.into(),
+        }
+    }
+
     #[test]
     fn malformed_edits_are_rejected_and_change_nothing() {
         let mut doc = Reference::new();
-        doc.add(edit("a", 0, &[], 1, ins(0, "é"))).unwrap();
+        doc.add(edit("a", 0, &[], 1, ins(0, "éa"))).unwrap();
+        doc.add(edit("c", 0, &[], 1, ins(0, "z"))).unwrap();
         let before = doc.text();
+        let b0 = || EditId::new(&Writer::new("b"), 0);
         let cases = [
-            (edit("a", 0, &[], 1, ins(0, "x")), "conflicting"),
-            (edit("a", 2, &[("a", 0)], 1, ins(0, "x")), "out of order"),
-            (edit("b", 0, &[("c", 0)], 1, ins(0, "x")), "unknown parent"),
+            (
+                edit("a", 0, &[], 1, ins(0, "x")),
+                Rejected::Conflicting(EditId::new(&Writer::new("a"), 0)),
+            ),
+            (
+                edit("a", 2, &[("a", 0)], 1, ins(0, "x")),
+                Rejected::OutOfOrder {
+                    id: EditId::new(&Writer::new("a"), 2),
+                    expected: 1,
+                },
+            ),
+            (
+                edit("b", 0, &[("x", 0)], 1, ins(0, "x")),
+                Rejected::UnknownParent(EditId::new(&Writer::new("x"), 0)),
+            ),
+            (
+                edit("b", 0, &[("c", 0), ("a", 0)], 1, ins(0, "x")),
+                Rejected::UnsortedParents(b0()),
+            ),
             (
                 edit("b", 0, &[("a", 0), ("a", 0)], 1, ins(0, "x")),
-                "redundant",
+                Rejected::RedundantParent(EditId::new(&Writer::new("a"), 0)),
             ),
-            (edit("a", 1, &[], 1, ins(0, "x")), "own edit not seen"),
-            (edit("b", 0, &[("a", 0)], 1, ins(0, "")), "empty insert"),
             (
-                edit("b", 0, &[("a", 0)], 1, Op::Delete { at: 0, len: 0 }),
-                "empty delete",
+                edit("a", 1, &[], 1, ins(0, "x")),
+                Rejected::OwnEditNotSeen(EditId::new(&Writer::new("a"), 1)),
             ),
-            (edit("b", 0, &[("a", 0)], 1, ins(3, "x")), "past the end"),
             (
-                edit(
-                    "b",
-                    0,
-                    &[("a", 0)],
-                    1,
-                    Op::Delete {
-                        at: 0,
-                        len: usize::MAX,
-                    },
-                ),
-                "overflow",
+                edit("b", 0, &[("a", 0)], 1, ins(0, "")),
+                Rejected::Empty(b0()),
             ),
-            (edit("b", 0, &[("a", 0)], 1, ins(1, "x")), "inside é"),
             (
-                edit("b", 0, &[("a", 0)], 1, Op::Delete { at: 0, len: 1 }),
-                "half of é",
+                edit("b", 0, &[("a", 0)], 1, del(0, "")),
+                Rejected::Empty(b0()),
             ),
-            (edit("", 0, &[], 1, ins(0, "x")), "empty writer"),
+            (
+                edit("b", 0, &[("a", 0)], 1, ins(4, "x")),
+                Rejected::OutOfRange(b0()),
+            ),
+            (
+                edit("b", 0, &[("a", 0)], 1, del(2, "ab")),
+                Rejected::OutOfRange(b0()),
+            ),
+            (
+                edit("b", 0, &[("a", 0)], 1, ins(1, "x")),
+                Rejected::NotCharBoundary(b0()),
+            ),
+            (
+                edit("b", 0, &[("a", 0)], 1, del(1, "x")),
+                Rejected::NotCharBoundary(b0()),
+            ),
+            (
+                edit("b", 0, &[("a", 0)], 1, del(2, "b")),
+                Rejected::DeletedTextDiffers(b0()),
+            ),
+            (
+                edit("", 0, &[], 1, ins(0, "x")),
+                Rejected::BadWriter(Writer::new("")),
+            ),
         ];
-        for (bad, what) in cases {
-            assert!(doc.add(bad).is_err(), "{what} is rejected");
-            assert_eq!(doc.text(), before, "{what} changed nothing");
+        for (bad, why) in cases {
+            assert_eq!(doc.add(bad), Err(why.clone()), "{why}");
+            assert_eq!(doc.text(), before, "{why}: nothing changed");
         }
         assert_eq!(
-            doc.add(edit("a", 0, &[], 1, ins(0, "é"))),
+            doc.add(edit("a", 0, &[], 1, ins(0, "éa"))),
             Ok(false),
             "a resend is a no-op"
         );

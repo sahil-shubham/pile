@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs pile's benchmarks against bench/budgets.json (tripwires; the baseline lives in docs/SPIKES.md).
 #
-#   scripts/bench.sh                    binary size, edit-log bench, headless frame bench
+#   scripts/bench.sh                    binary size, edit-log bench, headless frame bench, merge bench
 #   scripts/bench.sh --launch [N]       also N real launches of pile.app (default 20, +2 warm-ups discarded),
 #                                       opened through Launch Services like a click: each opens a focused
 #                                       window, types into it, idles, and quits. Takes the foreground.
@@ -25,6 +25,13 @@ printf '{"bench":"binary_size","value":%s,"unit":"MB","budget":%s,"over":%s}\n' 
 
 cargo bench -q -p pile-core --bench log 2>/dev/null || failed=1
 cargo bench -q -p pile --bench frame 2>/dev/null || failed=1
+cargo bench -q -p pile-merge --bench merge 2>/dev/null || failed=1
+# The merge engine as a web page would load it (crates/pile-merge/wasm).
+(cd crates/pile-merge/wasm && cargo build -q --release --target wasm32-unknown-unknown)
+wasm_kb=$(( $(stat -f %z crates/pile-merge/wasm/target/wasm32-unknown-unknown/release/pile_merge_wasm.wasm) / 1024 ))
+over=$( (( wasm_kb > $(budget merge_wasm_kb) )) && echo true || echo false)
+[[ $over == true ]] && failed=1
+printf '{"bench":"merge_wasm","value":%s,"unit":"KB","budget":%s,"over":%s}\n' "$wasm_kb" "$(budget merge_wasm_kb)" "$over"
 
 launch=false runs=20 pile_src="" open_rel=""
 while [[ $# -gt 0 ]]; do

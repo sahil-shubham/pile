@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use diamond_types::list::OpLog;
 use pile_merge::reference::Reference;
-use pile_merge::{Edit, EditId, Op, Writer};
+use pile_merge::{Doc, Edit, EditId, Op, Writer};
 
 /// One thing a writer does. Positions and lengths are taken modulo the writer's text and moved to
 /// character boundaries, so every step is valid whatever its numbers (shrinking and fuzzing stay
@@ -31,6 +31,8 @@ pub enum Step {
 pub struct Replica {
     pub writer: Writer,
     pub doc: Reference,
+    /// The engine, fed the same edits: local ones through `Doc::edit`, synced ones as one batch.
+    pub engine: Doc,
     /// Edits in the order they reached this writer (each after its parents).
     pub arrived: Vec<Edit>,
     own: u32,
@@ -54,6 +56,7 @@ impl Sim {
                 .map(|w| Replica {
                     writer: Writer::new(&format!("w{w}")),
                     doc: Reference::new(),
+                    engine: Doc::new(),
                     arrived: Vec::new(),
                     own: 0,
                 })
@@ -91,7 +94,8 @@ impl Sim {
                 }
                 let at = floor_boundary(&current, at % current.len());
                 let end = ceil_boundary(&current, at + 1 + len % (current.len() - at));
-                self.edit(writer % n, Op::Delete { at, len: end - at });
+                let text = current[at..end].to_string();
+                self.edit(writer % n, Op::Delete { at, text });
             }
             Step::Sync { from, to, upto } => {
                 let (from, to) = (from % n, to % n);
@@ -120,17 +124,47 @@ impl Sim {
         };
         r.own += 1;
         assert_eq!(r.doc.add(edit.clone()), Ok(true), "{edit:?}");
+        let made = r.engine.edit(&r.writer, time, edit.op.clone());
+        assert_eq!(made.as_ref(), Ok(&edit), "the engine makes the same edit");
+        assert_eq!(
+            r.engine.text(),
+            r.doc.text(),
+            "{}'s engine after its edit",
+            r.writer
+        );
         r.arrived.push(edit.clone());
         assert_eq!(self.all.add(edit), Ok(true));
     }
 
     fn receive(&mut self, to: usize, edits: &[Edit]) {
         let r = &mut self.replicas[to];
+        let mut batch = Vec::new();
         for edit in edits {
             if r.doc.add(edit.clone()).expect("a synced edit is valid") {
                 r.arrived.push(edit.clone());
+                batch.push(edit.clone());
             }
         }
+        let before = r.engine.text().to_string();
+        let ops = r
+            .engine
+            .merge(&batch)
+            .expect("the engine takes a valid batch");
+        let mut applied = before;
+        for op in &ops {
+            op.apply(&mut applied);
+        }
+        assert_eq!(
+            applied,
+            r.engine.text(),
+            "the ops turn the old text into the new"
+        );
+        assert_eq!(
+            r.engine.text(),
+            r.doc.text(),
+            "{}'s engine after a sync",
+            r.writer
+        );
     }
 
     /// Every writer gets every edit, each from the others in turn.
@@ -167,6 +201,18 @@ impl Sim {
         let text = synced.all.text();
         for r in &synced.replicas {
             assert_eq!(r.doc.text(), text, "{} converged", r.writer);
+            assert_eq!(r.engine.text(), text, "{}'s engine converged", r.writer);
+        }
+        // The engine from nothing at every edit's version, and at each writer's.
+        let engine = synced.replicas[0].engine.clone();
+        for edit in self.all.edits() {
+            let at = std::slice::from_ref(&edit.id);
+            assert_eq!(
+                engine.text_at(at).unwrap(),
+                self.all.text_at(at).unwrap(),
+                "the engine at {}",
+                edit.id
+            );
         }
         assert_eq!(
             oracle.text_at(&synced.all.heads()),
@@ -175,11 +221,26 @@ impl Sim {
         );
         // Other orders the same edits could have arrived in.
         for seed in 1..=3 {
+            let order = shuffled_causal_order(self.all.edits(), seed);
             let mut doc = Reference::new();
-            for edit in shuffled_causal_order(self.all.edits(), seed) {
-                assert_eq!(doc.add(edit), Ok(true));
+            let mut one_by_one = Doc::new();
+            for edit in &order {
+                assert_eq!(doc.add(edit.clone()), Ok(true));
+                one_by_one.merge(std::slice::from_ref(edit)).expect("valid");
             }
             assert_eq!(doc.text(), text, "replayed in order {seed}");
+            assert_eq!(
+                one_by_one.text(),
+                text,
+                "the engine, one by one in order {seed}"
+            );
+            let mut batch = Doc::new();
+            batch.merge(&order).expect("valid");
+            assert_eq!(
+                batch.text(),
+                text,
+                "the engine, in one batch in order {seed}"
+            );
         }
     }
 }
@@ -226,10 +287,10 @@ impl Oracle {
                 Op::Insert { at, text } => {
                     log.add_insert_at(agent, &parents, chars(&before, *at), text)
                 }
-                Op::Delete { at, len } => log.add_delete_at(
+                Op::Delete { at, text } => log.add_delete_at(
                     agent,
                     &parents,
-                    chars(&before, *at)..chars(&before, at + len),
+                    chars(&before, *at)..chars(&before, at + text.len()),
                 ),
             };
             times.insert(edit.id.clone(), last);

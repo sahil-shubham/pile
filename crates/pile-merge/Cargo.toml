@@ -14,3 +14,7 @@ license.workspace = true
 # (docs/PLAN-sync.md, "Dependability"). Exact pin: its results are what we compare against.
 diamond-types = "=1.0.0"
 proptest = "1"
+
+[[bench]]
+name = "merge"
+harness = false

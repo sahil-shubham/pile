@@ -7,7 +7,7 @@ mod common;
 
 use common::{PIECES, Sim, Step};
 use pile_merge::reference::Reference;
-use pile_merge::{Edit, EditId, Op, Writer};
+use pile_merge::{Doc, Edit, EditId, Op, Writer};
 use proptest::prelude::*;
 
 fn position() -> impl Strategy<Value = usize> {
@@ -49,28 +49,43 @@ proptest! {
     }
 
     /// Anything at all offered as an edit: taken whole or rejected with nothing changed, never a
-    /// panic, and whatever was taken still reads as UTF-8 at every version.
+    /// panic, and whatever was taken still reads as UTF-8 at every version. The engine takes and
+    /// refuses exactly what the reference does, for the same reason.
     #[test]
     fn arbitrary_input_is_taken_whole_or_rejected_with_nothing_changed(
         raw in prop::collection::vec((0u8..3, 0u32..4, prop::collection::vec((0u8..3, 0u32..4), 0..3), any::<u16>(), any::<u8>(), text()), 0..40)
     ) {
         let mut doc = Reference::new();
+        let mut engine = Doc::new();
         for (w, seq, parents, at, kind, text) in raw {
             let edit = Edit {
                 id: EditId::new(&Writer::new(&format!("w{w}")), seq),
                 parents: parents.into_iter().map(|(w, s)| EditId::new(&Writer::new(&format!("w{w}")), s)).collect(),
                 time: u64::from(at),
-                op: if kind % 2 == 0 {
-                    Op::Insert { at: usize::from(at % 16), text }
-                } else {
-                    Op::Delete { at: usize::from(at % 16), len: usize::from(kind % 6) }
+                op: match kind % 4 {
+                    0 | 2 => Op::Insert { at: usize::from(at % 16), text },
+                    1 => Op::Delete { at: usize::from(at % 16), text },
+                    _ => {
+                        // What the text holds there now: right at its own version sometimes.
+                        let now = doc.text();
+                        let from = usize::from(at) % (now.len() + 1);
+                        let to = (from + usize::from(kind % 6)).min(now.len());
+                        Op::Delete { at: from, text: now.get(from..to).unwrap_or_default().into() }
+                    }
                 },
             };
             let before = doc.clone();
-            if doc.add(edit).is_err() {
+            let engine_before = engine.clone();
+            let taken = doc.add(edit.clone()).map(|_| ());
+            let engine_taken = engine.merge(std::slice::from_ref(&edit)).map(|_| ());
+            prop_assert_eq!(&engine_taken, &taken, "{:?}", edit);
+            if taken.is_err() {
                 prop_assert_eq!(doc.text(), before.text());
                 prop_assert_eq!(doc.edits(), before.edits());
+                prop_assert_eq!(engine.text(), engine_before.text());
+                prop_assert!(engine.edits().eq(engine_before.edits()));
             }
+            prop_assert_eq!(engine.text(), doc.text());
         }
         common::check_history(&doc);
     }

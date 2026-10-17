@@ -8,5 +8,8 @@
   "keystroke_frame_p99_ms": 16,
   "launch_p50_ms": 300,
   "idle_cpu_pct": 0.5,
-  "idle_footprint_mb": 150
+  "idle_footprint_mb": 150,
+  "merge_local_edit_p99_us": 50,
+  "merge_day_ms": 8,
+  "merge_wasm_kb": 200
 }

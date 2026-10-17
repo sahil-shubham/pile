@@ -5,7 +5,7 @@ mod common;
 
 use common::{Oracle, check_history};
 use pile_merge::reference::Reference;
-use pile_merge::{Edit, EditId, Op, Writer};
+use pile_merge::{Doc, Edit, EditId, Op, Writer};
 
 /// A history built edit by edit; each writer's edits follow its own previous one.
 struct Story {
@@ -46,6 +46,11 @@ impl Story {
     fn text(&self) -> String {
         check_history(&self.doc);
         let merged = self.doc.text();
+        let mut engine = Doc::new();
+        engine
+            .merge(self.doc.edits())
+            .expect("the engine takes the same edits");
+        assert_eq!(engine.text(), merged, "the engine agrees");
         assert_eq!(
             Oracle::build(&self.doc).text_at(&self.doc.heads()),
             merged,
@@ -67,8 +72,11 @@ fn ins(at: usize, text: &str) -> Op {
     }
 }
 
-fn del(at: usize, len: usize) -> Op {
-    Op::Delete { at, len }
+fn del(at: usize, text: &str) -> Op {
+    Op::Delete {
+        at,
+        text: text.into(),
+    }
 }
 
 #[test]
@@ -99,7 +107,7 @@ fn the_same_words_changed_on_both_sides_keep_both_changes() {
     let mut s = Story::new();
     let base = s.edit("mac", &[], 1, ins(0, "buy milk"));
     s.edit("mac", &[&base], 10, ins(4, "oat "));
-    let gone = s.edit("phone", &[&base], 20, del(4, 4));
+    let gone = s.edit("phone", &[&base], 20, del(4, "milk"));
     s.edit("phone", &[&gone], 21, ins(4, "bread"));
     // Nothing either side typed is lost; review marks are the app's job.
     assert_eq!(s.text(), "buy oat bread");
@@ -109,7 +117,7 @@ fn the_same_words_changed_on_both_sides_keep_both_changes() {
 fn typing_inside_a_paragraph_someone_else_deleted_survives() {
     let mut s = Story::new();
     let base = s.edit("mac", &[], 1, ins(0, "keep\nold paragraph\nkeep"));
-    s.edit("phone", &[&base], 2, del(5, 14));
+    s.edit("phone", &[&base], 2, del(5, "old paragraph\n"));
     s.edit("mac", &[&base], 3, ins(9, "new "));
     assert_eq!(s.text(), "keep\nnew keep");
 }
@@ -118,8 +126,8 @@ fn typing_inside_a_paragraph_someone_else_deleted_survives() {
 fn overlapping_deletes_delete_once() {
     let mut s = Story::new();
     let base = s.edit("mac", &[], 1, ins(0, "abcdef"));
-    s.edit("mac", &[&base], 2, del(1, 3));
-    s.edit("phone", &[&base], 3, del(2, 3));
+    s.edit("mac", &[&base], 2, del(1, "bcd"));
+    s.edit("phone", &[&base], 3, del(2, "cde"));
     assert_eq!(s.text(), "af");
 }
 
@@ -140,7 +148,7 @@ fn a_paste_and_typing_at_the_same_spot_stay_whole() {
 fn multibyte_text_merges_on_character_boundaries() {
     let mut s = Story::new();
     let base = s.edit("mac", &[], 1, ins(0, "日本🙂"));
-    s.edit("mac", &[&base], 2, del(3, 3));
+    s.edit("mac", &[&base], 2, del(3, "本"));
     s.edit("phone", &[&base], 3, ins(6, "é"));
     s.edit("tablet", &[&base], 1, ins(6, "🙂"));
     assert_eq!(s.text(), "日🙂é🙂");
