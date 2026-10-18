@@ -1,6 +1,8 @@
 //! Which bucket a pile syncs through, with what keys: kept in the Keychain on each device, never
-//! in the pile (a copy of the pile mustn't carry them). A device joins with a link another made
-//! (`pile sync link`), which holds all of it, the encryption key included: treat it as a password.
+//! in the pile (a copy of the pile mustn't carry them), and on the iPhone only on that phone (not
+//! in its backups). A device joins with a link another made (`pile sync link`), which holds all
+//! of it, the encryption key included: treat it as a password. A bucket is reached over HTTPS
+//! only, so the token never travels in the clear.
 
 use std::io;
 
@@ -12,7 +14,7 @@ use crate::store::{FolderStore, S3Store, Store};
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Connection {
     /// `https://<account id>.r2.cloudflarestorage.com` for Cloudflare R2, any other
-    /// S3-compatible endpoint, or `file:///path` for a folder (one another program syncs, a
+    /// S3-compatible endpoint over HTTPS, or `file:///path` for a folder (one another program syncs, a
     /// disk, a test), where `bucket` and the token are unused.
     pub endpoint: String,
     pub bucket: String,
@@ -38,9 +40,21 @@ const LINK: &str = "pile-sync:";
 impl Connection {
     /// The bucket for R2, Cloudflare's account id given.
     pub fn r2(account: &str, bucket: &str, key_id: &str, secret: &str) -> io::Result<Connection> {
+        let account = account.trim();
+        // Part of a host name: anything else could make the URL name another host.
+        if account.is_empty()
+            || !account
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a Cloudflare account id is letters and digits",
+            ));
+        }
         let key = Keys::generate()?;
         Ok(Connection {
-            endpoint: format!("https://{}.r2.cloudflarestorage.com", account.trim()),
+            endpoint: format!("https://{account}.r2.cloudflarestorage.com"),
             bucket: bucket.trim().to_owned(),
             key_id: key_id.trim().to_owned(),
             secret: secret.trim().to_owned(),
@@ -48,7 +62,11 @@ impl Connection {
         })
     }
 
+    /// The bucket, if its endpoint is one pile reaches (`endpoint_ok`).
     pub fn store(&self) -> io::Result<Box<dyn Store>> {
+        if !endpoint_ok(&self.endpoint) {
+            return Err(not_https());
+        }
         match self.endpoint.strip_prefix("file://") {
             Some(path) => Ok(Box::new(FolderStore::new(path))),
             None => Ok(Box::new(S3Store::new(
@@ -60,21 +78,10 @@ impl Connection {
         }
     }
 
-    /// Writes, reads back and removes a probe, so a wrong account, bucket or token shows before
-    /// anything is kept.
+    /// Checks the bucket takes, gives back and removes a write (`check_store`), so a wrong
+    /// account, bucket, token or key shows before anything is kept.
     pub fn check(&self) -> io::Result<()> {
-        let store = self.store()?;
-        let mut nonce = [0u8; 8];
-        getrandom::getrandom(&mut nonce)
-            .map_err(|e| io::Error::other(format!("no randomness: {e}")))?;
-        let name = format!("probe/{}", to_hex(&nonce));
-        store.put_new(&name, b"pile")?;
-        let got = store.get(&name)?;
-        store.delete(&name)?;
-        match got {
-            Some(bytes) if bytes == b"pile" => Ok(()),
-            _ => Err(io::Error::other("what was written didn't read back")),
-        }
+        check_store(self.store()?.as_ref(), &self.keys()?)
     }
 
     /// Where it syncs, for people: the bucket, or the folder.
@@ -109,7 +116,11 @@ impl Connection {
         let bad = || io::Error::new(io::ErrorKind::InvalidInput, "that isn't a pile sync link");
         let hex = link.trim().strip_prefix(LINK).ok_or_else(bad)?;
         let json = from_hex(hex).ok_or_else(bad)?;
-        serde_json::from_slice(&json).map_err(|_| bad())
+        let connection: Connection = serde_json::from_slice(&json).map_err(|_| bad())?;
+        if !endpoint_ok(&connection.endpoint) {
+            return Err(not_https());
+        }
+        Ok(connection)
     }
 
     /// This device's connection for the pile whose id is `account` (its writer), from the
@@ -130,17 +141,89 @@ impl Connection {
     }
 }
 
+/// Writes a probe, reads it back, and removes it whatever happened. The probe is random bytes
+/// sealed with `keys` under an opaque name, like everything else pile writes: the bucket never
+/// holds anything readable, even if the check fails part way or the removal does. A failed
+/// check and a failed removal say which they were.
+pub fn check_store(store: &dyn Store, keys: &Keys) -> io::Result<()> {
+    let mut probe = [0u8; 32];
+    getrandom::getrandom(&mut probe)
+        .map_err(|e| io::Error::other(format!("no randomness: {e}")))?;
+    let name = format!("probe/{}", keys.name(&format!("probe/{}", to_hex(&probe))));
+    let sealed = keys.seal(&name, &probe)?;
+    let checked = (|| {
+        if !store.put_new(&name, &sealed)? {
+            return Err(io::Error::other("the bucket said a new name was taken"));
+        }
+        match store.get(&name)? {
+            Some(bytes) if keys.open(&name, &bytes).is_ok_and(|b| b == probe) => Ok(()),
+            _ => Err(io::Error::other("what was written didn't read back")),
+        }
+    })();
+    let removed = store.delete(&name);
+    match (checked, removed) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e), Ok(())) => Err(e),
+        (Err(e), Err(r)) => Err(io::Error::new(
+            e.kind(),
+            format!("{e}; and the test write couldn't be removed ({r})"),
+        )),
+        (Ok(()), Err(r)) => Err(io::Error::new(
+            r.kind(),
+            format!(
+                "the bucket took a test write but pile couldn't remove it ({r}); pile removes its \
+                 own old manifests, so the token needs to be allowed to delete"
+            ),
+        )),
+    }
+}
+
+/// An endpoint pile sends a token to: `https://<host>…`, or a folder, `file:///<path>`.
+fn endpoint_ok(endpoint: &str) -> bool {
+    match endpoint.strip_prefix("https://") {
+        Some(rest) => rest
+            .split(['/', '?', '#'])
+            .next()
+            .is_some_and(|host| !host.is_empty()),
+        None => endpoint
+            .strip_prefix("file://")
+            .is_some_and(|path| path.starts_with('/')),
+    }
+}
+
+fn not_https() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "a bucket is reached over https:// only (or a folder, file:///…)",
+    )
+}
+
 fn to_hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(DIGITS[usize::from(b >> 4)] as char);
+        out.push(DIGITS[usize::from(b & 15)] as char);
+    }
+    out
 }
 
 fn from_hex(hex: &str) -> Option<Vec<u8>> {
-    if !hex.len().is_multiple_of(2) {
+    fn digit(c: u8) -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    }
+    let (pairs, rest) = hex.as_bytes().as_chunks::<2>();
+    if !rest.is_empty() {
         return None;
     }
-    (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+    pairs
+        .iter()
+        .map(|&[high, low]| Some(digit(high)? << 4 | digit(low)?))
         .collect()
 }
 
@@ -168,9 +251,7 @@ pub fn device_name() -> String {
 mod keychain {
     use std::io;
 
-    use security_framework::passwords::{
-        delete_generic_password, get_generic_password, set_generic_password,
-    };
+    use security_framework::passwords::{delete_generic_password, get_generic_password};
 
     const NOT_FOUND: i32 = -25300; // errSecItemNotFound
 
@@ -182,9 +263,96 @@ mod keychain {
         }
     }
 
+    #[cfg(target_os = "macos")]
     pub fn set(service: &str, account: &str, bytes: &[u8]) -> io::Result<()> {
-        set_generic_password(service, account, bytes)
+        security_framework::passwords::set_generic_password(service, account, bytes)
             .map_err(|e| io::Error::other(format!("Keychain: {e}")))
+    }
+
+    /// On the iPhone the item is readable once the phone has been unlocked after starting (so a
+    /// sync while it's locked in a pocket works), and only on this phone: it never moves to
+    /// another through a backup or a restore. An existing item is updated in place, its
+    /// accessibility with it; never removed and added again, so a failure part way can't lose
+    /// it.
+    #[cfg(target_os = "ios")]
+    pub fn set(service: &str, account: &str, bytes: &[u8]) -> io::Result<()> {
+        use core_foundation::base::{CFType, TCFType};
+        use core_foundation::data::CFData;
+        use core_foundation::dictionary::CFDictionary;
+        use core_foundation::string::{CFString, CFStringRef};
+        use security_framework_sys::access_control::kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
+        use security_framework_sys::base::{errSecDuplicateItem, errSecSuccess};
+        use security_framework_sys::item::{
+            kSecAttrAccount, kSecAttrService, kSecClass, kSecClassGenericPassword, kSecValueData,
+        };
+        use security_framework_sys::keychain_item::{SecItemAdd, SecItemUpdate};
+
+        #[link(name = "Security", kind = "framework")]
+        unsafe extern "C" {
+            static kSecAttrAccessible: CFStringRef;
+        }
+        // SAFETY: the Security framework's constant strings live for the whole process.
+        let constant = |s: CFStringRef| unsafe { CFString::wrap_under_get_rule(s) };
+        let query: Vec<(CFString, CFType)> = unsafe {
+            vec![
+                (
+                    constant(kSecClass),
+                    constant(kSecClassGenericPassword).into_CFType(),
+                ),
+                (
+                    constant(kSecAttrService),
+                    CFString::new(service).into_CFType(),
+                ),
+                (
+                    constant(kSecAttrAccount),
+                    CFString::new(account).into_CFType(),
+                ),
+            ]
+        };
+        let attributes: Vec<(CFString, CFType)> = unsafe {
+            vec![
+                (
+                    constant(kSecValueData),
+                    CFData::from_buffer(bytes).into_CFType(),
+                ),
+                (
+                    constant(kSecAttrAccessible),
+                    constant(kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly).into_CFType(),
+                ),
+            ]
+        };
+        let update = || {
+            // SAFETY: both dictionaries are valid CFDictionaries for the call's duration.
+            unsafe {
+                SecItemUpdate(
+                    CFDictionary::from_CFType_pairs(&query).as_concrete_TypeRef(),
+                    CFDictionary::from_CFType_pairs(&attributes).as_concrete_TypeRef(),
+                )
+            }
+        };
+        let mut status = update();
+        if status == NOT_FOUND {
+            let all: Vec<(CFString, CFType)> = query.iter().chain(&attributes).cloned().collect();
+            // SAFETY: a valid CFDictionary; no result is asked for.
+            status = unsafe {
+                SecItemAdd(
+                    CFDictionary::from_CFType_pairs(&all).as_concrete_TypeRef(),
+                    std::ptr::null_mut(),
+                )
+            };
+            // Added by someone else in between: update theirs.
+            if status == errSecDuplicateItem {
+                status = update();
+            }
+        }
+        if status == errSecSuccess {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "Keychain: {}",
+                security_framework::base::Error::from_code(status)
+            )))
+        }
     }
 
     pub fn delete(service: &str, account: &str) -> io::Result<()> {
@@ -232,5 +400,49 @@ mod tests {
             !format!("{c:?}").contains("secret"),
             "secrets stay out of logs"
         );
+    }
+
+    #[test]
+    fn a_token_is_only_ever_sent_over_https() {
+        let at = |endpoint: &str| Connection {
+            endpoint: endpoint.into(),
+            bucket: "pile".into(),
+            key_id: "id".into(),
+            secret: "secret".into(),
+            key: "00".repeat(32),
+        };
+        for endpoint in [
+            "http://acct.r2.cloudflarestorage.com",
+            "HTTP://acct.r2.cloudflarestorage.com",
+            "ftp://host",
+            "acct.r2.cloudflarestorage.com",
+            "https://",
+            "https:///path",
+            "file://relative/path",
+            "",
+        ] {
+            let c = at(endpoint);
+            let err = Connection::from_link(&c.link()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{endpoint}");
+            assert!(c.store().is_err(), "{endpoint}");
+        }
+        assert!(Connection::from_link(&at("https://acct.r2.cloudflarestorage.com").link()).is_ok());
+        assert!(Connection::from_link(&at("file:///Users/x/bucket").link()).is_ok());
+        // An account id can't make the URL name another host.
+        for account in ["evil.com/", "x@evil.com", "a b", "", "acct:80"] {
+            assert!(Connection::r2(account, "b", "k", "s").is_err(), "{account}");
+        }
+        let c = Connection::r2(" acct-1 ", "b", "k", "s").unwrap();
+        assert_eq!(c.endpoint, "https://acct-1.r2.cloudflarestorage.com");
+    }
+
+    #[test]
+    fn hex_round_trips_and_refuses_what_isnt() {
+        let bytes: Vec<u8> = (0..=255).collect();
+        assert_eq!(from_hex(&to_hex(&bytes)).unwrap(), bytes);
+        assert_eq!(to_hex(&[0x0f, 0xa0]), "0fa0");
+        for bad in ["0", "zz", "0g", "é0"] {
+            assert_eq!(from_hex(bad), None, "{bad}");
+        }
     }
 }

@@ -44,6 +44,25 @@ pub enum Opened {
     Unmerged(String),
 }
 
+/// Other writers' edits merged but not yet taken in (`Doc::incoming`): nothing is recorded or
+/// written until `Doc::take` takes it, and only onto the text it was worked out from.
+#[derive(Debug)]
+pub struct Incoming {
+    /// The text it was worked out from.
+    base: String,
+    heads: Vec<log::LogId>,
+    ops: Vec<log::Op>,
+    next: String,
+    body_ops: Vec<log::Op>,
+}
+
+impl Incoming {
+    /// How the body changes, in order, for the editor to apply as changes from elsewhere.
+    pub fn body_ops(&self) -> &[log::Op] {
+        &self.body_ops
+    }
+}
+
 /// Reads a document's ages from its history (`Doc::ages_job`); `Send`, for a background thread.
 pub struct AgesJob {
     dir: Option<PathBuf>,
@@ -383,16 +402,28 @@ impl Doc {
     /// nothing, when this device's own text isn't what its history merges to
     /// (`ErrorKind::InvalidData`): your text is kept and nothing is merged.
     pub fn take_in(&mut self, now: &Zoned) -> io::Result<Vec<log::Op>> {
-        let Some(log) = &mut self.log else {
+        let Some(incoming) = self.incoming()? else {
             return Ok(Vec::new());
+        };
+        let body_ops = incoming.body_ops.clone();
+        self.take(incoming, now)?;
+        Ok(body_ops)
+    }
+
+    /// `take_in`'s first half: the merge worked out, nothing recorded or written. `None` when
+    /// there's nothing new. The editor applies `Incoming::body_ops` and then this `Doc` takes
+    /// it (`take`), or it's dropped and nothing happened.
+    pub fn incoming(&self) -> io::Result<Option<Incoming>> {
+        let Some(log) = &self.log else {
+            return Ok(None);
         };
         let doc = log.dir().parent().expect("log/<doc-id>/<writer>");
         if !edits::writer_names(doc)?.iter().any(|w| *w != self.writer) {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let history = edits::history(&self.private, log.doc_id())?;
         let Some(local) = history.latest.get(&self.writer) else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         let mine = history.closure(local);
         let (known, new): (Vec<_>, Vec<_>) = history
@@ -401,7 +432,7 @@ impl Doc {
             .cloned()
             .partition(|edit| mine.contains(&edit.id));
         if new.is_empty() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let refused = |why: pile_merge::Rejected| invalid(why.to_string());
         let mut merged = pile_merge::Doc::new();
@@ -411,21 +442,45 @@ impl Doc {
                 "this device's text isn't what its history merges to".into(),
             ));
         }
+        let base = merged.text().to_owned();
         let ops: Vec<log::Op> = merged
             .merge(&new)
             .map_err(refused)?
             .iter()
             .map(edits::log_op)
             .collect();
-        let mut v: Vec<log::LogId> = merged.heads().iter().map(|id| history.log_id(id)).collect();
-        v.sort();
+        let mut heads: Vec<log::LogId> =
+            merged.heads().iter().map(|id| history.log_id(id)).collect();
+        heads.sort();
         let next = merged.text().to_owned();
-        log.merged(v, ops.clone(), &next, now)?;
         let body_ops = self.body_ops(&ops, &next);
-        self.page = self.page_of(&next);
+        Ok(Some(Incoming {
+            base,
+            heads,
+            ops,
+            next,
+            body_ops,
+        }))
+    }
+
+    /// `take_in`'s second half: records the merge `incoming` worked out and saves. Fails,
+    /// changing nothing, when the text has changed since it was worked out
+    /// (`ErrorKind::InvalidData`); a failed save leaves the merge recorded and the page unsaved,
+    /// for the next save to retry.
+    pub fn take(&mut self, incoming: Incoming, now: &Zoned) -> io::Result<()> {
+        let Some(log) = &mut self.log else {
+            return Err(invalid("this page has no history to merge into".into()));
+        };
+        if log.text() != incoming.base {
+            return Err(invalid(
+                "the page changed since the merge was worked out".into(),
+            ));
+        }
+        log.merged(incoming.heads, incoming.ops, &incoming.next, now)?;
+        self.page = self.page_of(&incoming.next);
         self.unsaved = true;
         self.save(now)?;
-        Ok(body_ops)
+        Ok(())
     }
 
     /// `ops` (on the whole file, turning it into `next`) as ops on the body. A change that

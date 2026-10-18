@@ -109,9 +109,11 @@ text scrolled away no longer sit on the top line.
 2. **Pile is mine to set up and understand.** ~~Settings~~ (built 2026-10-18, `settings_page.rs`): one view, its own
    window on the Mac (⌘, or pile → Settings…), a sheet on the iPhone (Settings at the bottom of the panel). Sync
    (join with another device's link, or start with an R2 bucket's details, checked by a test write; then where it
-   syncs, the last sync, Sync now, Copy link, Disconnect), agent (any OpenRouter model id, flagged when no
-   zero-retention provider with tools runs it; the key kept in the keychain, now on the iPhone too; remove it),
-   and on the Mac the editor (Vim keys) and backup (folder, last backup, Back Up Now). Still to come in Settings: a
+   syncs, the last sync (with what it couldn't do, until a sync goes through clean), Sync now, Copy link,
+   Disconnect), agent (any OpenRouter model id, flagged as you type when no zero-retention provider with tools runs
+   it; the key kept in the keychain, now on the iPhone too, and reported saved or removed only once the keychain has
+   done it; remove it), and on the Mac the editor (Vim keys) and backup (folder, last backup, Back Up Now). Still to
+   come in Settings: a
    model on this Mac or a custom endpoint, testing the connection, sharing, your highlight colour (with
    `==highlights==`). Built-in help the agent reads (a `pile` skill compiled
    into the app, checked against the key bindings). The feedback tool: one entry per remark, no doubled "said

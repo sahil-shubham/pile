@@ -1,8 +1,10 @@
 //! Writing from another device arriving on a page that's open and being typed in
 //! (`PLAN-sync.md` Sync 3): it lands as changes from elsewhere, so the caret stays on your own
 //! text, ⌘Z takes back only what you typed here, nothing of it is logged as this device's, and
-//! both devices end with the same text. The other device is a second pile with its own writer,
-//! its history carried over as folders (what a carrier will do); through a real (headless) window.
+//! both devices end with the same text. It lands without the window waiting on the writer, and
+//! typing while it's on its way is kept, with the other device's writing landing after. The
+//! other device is a second pile with its own writer, its history carried over as folders (what
+//! a carrier will do); through a real (headless) window.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -118,16 +120,33 @@ impl App<'_> {
         self.cx.run_until_parked();
     }
 
-    fn take_in(&mut self) -> usize {
+    /// Asks for the other device's writing, as a sync or the window coming forward does.
+    fn ask_take_in(&mut self) {
         let pad = self.pad.clone();
-        let landed = self
-            .cx
+        self.cx
             .update_window(self.window, |_, window, cx| {
                 pad.update(cx, |pad, cx| pad.take_in_elsewhere(window, cx))
             })
             .unwrap();
-        self.cx.run_until_parked();
-        landed
+    }
+
+    /// Waits for what was asked for to land: the writer works it out on its own thread, and the
+    /// page looks for it on its clock.
+    fn land(&mut self) {
+        for _ in 0..1000 {
+            if !self.cx.update(|cx| self.pad.read(cx).taking_in()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            self.cx.executor().advance_clock(Duration::from_millis(100));
+            self.cx.run_until_parked();
+        }
+        panic!("the other device's writing never landed");
+    }
+
+    fn take_in(&mut self) {
+        self.ask_take_in();
+        self.land();
     }
 
     fn doc_id(&self) -> String {
@@ -197,7 +216,7 @@ fn the_phones_writing_lands_on_the_open_page_around_your_caret(cx: &mut TestAppC
         app.body()[..caret_text_before].to_string(),
         format!("{START}mac line")
     );
-    assert!(app.take_in() > 0);
+    app.take_in();
     let merged = "# Saturday, rain\n\nphone line\nshared start\nmac line";
     assert_eq!(app.body(), merged);
     assert_eq!(
@@ -226,5 +245,102 @@ fn the_phones_writing_lands_on_the_open_page_around_your_caret(cx: &mut TestAppC
     assert_eq!(phone.file(), merged);
 
     // Nothing new: nothing lands.
-    assert_eq!(app.take_in(), 0);
+    app.take_in();
+    assert_eq!(app.body(), merged);
+}
+
+#[gpui_kit::test]
+fn typing_while_the_phones_writing_is_on_its_way_keeps_both(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(cx, &dir.path().canonicalize().unwrap());
+    let phone = Phone::new();
+    let doc = app.doc_id();
+    app.place_caret(START.len());
+    app.input("mac line");
+    app.settle();
+    phone.write(|body| body.replace("# Saturday", "# Saturday, rain"));
+    carry(&phone.pile, &app.pile, &doc);
+
+    // Asked for; before the page looks at what the writer worked out, typing at the top moves
+    // everything the phone's change is about. The writer waits for the page meanwhile: if the
+    // page waited for the writer anywhere on this path, the test would never end.
+    app.place_caret(0);
+    app.ask_take_in();
+    app.input("Hi ");
+    assert_eq!(
+        app.body(),
+        format!("Hi {START}mac line"),
+        "nothing landed yet"
+    );
+    app.land();
+    let merged = "Hi # Saturday, rain\n\nshared start\nmac line";
+    assert_eq!(app.body(), merged);
+    assert_eq!(app.caret(), 3, "the caret is still after what you typed");
+    app.settle();
+    assert_eq!(fs::read_to_string(&app.note).unwrap(), merged, "saved");
+    assert_eq!(
+        app.typed_here(),
+        ["mac line", "Hi "],
+        "the phone's change isn't logged as this device's"
+    );
+
+    // Again, the typing still unsent when the page looks: the writer has worked it out (the
+    // real wait), and the page looks before its next save tick sends the typing.
+    carry(&app.pile, &phone.pile, &doc);
+    phone.write(|body| body.replace("shared start", "shared start, sunny"));
+    carry(&phone.pile, &app.pile, &doc);
+    app.place_caret(0);
+    app.ask_take_in();
+    std::thread::sleep(Duration::from_millis(200));
+    app.cx.executor().advance_clock(Duration::from_millis(50));
+    app.input("Oh ");
+    app.cx.executor().advance_clock(Duration::from_millis(50));
+    app.cx.run_until_parked();
+    app.land();
+    let merged = "Oh Hi # Saturday, rain\n\nshared start, sunny\nmac line";
+    assert_eq!(app.body(), merged);
+    app.settle();
+    assert_eq!(app.typed_here(), ["mac line", "Hi ", "Oh "]);
+
+    carry(&app.pile, &phone.pile, &doc);
+    phone.write(|body| body.to_owned());
+    assert_eq!(phone.file(), merged, "both agree");
+}
+
+#[gpui_kit::test]
+fn where_a_thread_sits_is_kept_as_soon_as_the_phones_writing_lands(cx: &mut TestAppContext) {
+    use pile::thread::{Meta, load_meta, quote_at, save_meta};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let private = PileDir::new(root.join("Pile"), MAC).private();
+    let about = START.find("shared start").unwrap();
+    let place = about..about + "shared start".len();
+    let meta = Meta {
+        about: Some("note.md".into()),
+        range: Some([place.start, place.end]),
+        quote: Some(quote_at(START, &place)),
+        ..Meta::default()
+    };
+    save_meta(&private, "thread", &meta).unwrap();
+    let mut app = launch(cx, &root);
+    let phone = Phone::new();
+    let doc = app.doc_id();
+    app.place_caret(START.len());
+    app.input("mac line");
+    app.settle();
+    phone.write(|body| body.replace("# Saturday", "# Saturday, rain"));
+    carry(&phone.pile, &app.pile, &doc);
+
+    app.take_in();
+    let moved = place.start + ", rain".len()..place.end + ", rain".len();
+    assert_eq!(
+        app.body()[moved.clone()].to_string(),
+        "shared start",
+        "the thread's text moved"
+    );
+    assert_eq!(
+        load_meta(&private, "thread").range,
+        Some([moved.start, moved.end]),
+        "kept on disk without waiting for a save"
+    );
 }

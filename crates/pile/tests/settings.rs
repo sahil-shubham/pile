@@ -1,16 +1,21 @@
 //! Settings, through a real (headless) window: ⌘, opens it on the Mac and Esc closes it; joining
 //! another device's sync with its link brings that device's pages; the agent's model and key are
-//! kept and the model flagged when no zero-retention provider runs it; on a phone it's a sheet
-//! over the page. Sync goes through a folder standing in for the bucket, and the connection is
-//! kept in memory (never the Keychain).
+//! kept and the model flagged when no zero-retention provider runs it, the flag following what's
+//! typed; a key is reported kept only once the keychain has it, and a relaunch reads it back; on
+//! a phone it's a sheet over the page. Sync goes through a folder standing in for the bucket, and
+//! the connection and key are kept in memory (never the Keychain).
 
+use std::cell::Cell;
 use std::fs;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
+use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext};
+use pile::agent::MemoryCredentials;
 use pile::settings::Settings;
 use pile::settings_page::SettingsPage;
+use pile_agent::endpoint::OPENROUTER;
 use pile_core::{Doc, PileDir, Src};
 use pile_sync::connection::Connection;
 use pile_sync::{FolderStore, Keys, Sync};
@@ -229,4 +234,133 @@ fn on_a_phone_settings_is_a_sheet_over_the_page(cx: &mut TestAppContext) {
     cx.simulate_keystrokes(main, "escape");
     cx.run_until_parked();
     assert!(cx.update(|cx| pad.read(cx).settings_page()).is_none());
+}
+
+#[gpui_kit::test]
+fn the_models_verdict_follows_each_edit(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let pile = PileDir::new(dir.path().canonicalize().unwrap().join("Pile"), MAC);
+    pile.ensure().unwrap();
+    let (main, _) = launch(cx, &pile, false);
+    cx.simulate_keystrokes(main, "cmd-,");
+    cx.run_until_parked();
+    let (window, page) = settings(cx);
+    cx.simulate_keystrokes(window, "tab tab tab tab tab tab");
+    // The page draws again only when it's told to: count each time it is.
+    let told = Rc::new(Cell::new(0));
+    cx.update(|cx| {
+        let told = told.clone();
+        cx.observe(&page, move |_, _| told.set(told.get() + 1))
+            .detach();
+    });
+    for (model, verdict) in [
+        ("z-ai/glm-5.3-flash", "A zero-retention provider runs it"),
+        ("some/chat-only", "none with tools"),
+        ("nobody/keeps-this", "No zero-retention provider runs it"),
+    ] {
+        let before = told.get();
+        cx.simulate_keystrokes(window, "cmd-a");
+        cx.simulate_input(window, model);
+        assert!(
+            told.get() > before,
+            "{model}: the page wasn't told to draw again"
+        );
+        assert!(text_of(cx, window).contains(verdict), "{model}");
+    }
+}
+
+fn credentials(cx: &mut TestAppContext) -> Rc<MemoryCredentials> {
+    let credentials = Rc::new(MemoryCredentials::default());
+    let kept = credentials.clone();
+    cx.update(|cx| pile::agent::use_credentials(kept, cx));
+    credentials
+}
+
+fn kept_key(credentials: &MemoryCredentials) -> Option<String> {
+    credentials
+        .kept(OPENROUTER)
+        .map(|k| String::from_utf8(k).unwrap())
+}
+
+fn key_in_use(cx: &mut TestAppContext) -> Option<String> {
+    cx.update(|cx| pile::agent::endpoint(cx))
+        .and_then(|e| e.key)
+}
+
+/// pile starting again on `pile`: the endpoint from its settings, the key from the keychain.
+fn relaunch(cx: &mut TestAppContext, pile: &PileDir) {
+    cx.update(|cx| pile::agent::init(pile, cx));
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_key_is_saved_only_once_the_keychain_has_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let pile = PileDir::new(dir.path().canonicalize().unwrap().join("Pile"), MAC);
+    pile.ensure().unwrap();
+    let keychain = credentials(cx);
+    let (main, _) = launch(cx, &pile, false);
+    cx.simulate_keystrokes(main, "cmd-,");
+    cx.run_until_parked();
+    let (window, page) = settings(cx);
+    cx.simulate_keystrokes(window, "tab tab tab tab tab tab cmd-a");
+    cx.simulate_input(window, "z-ai/glm-5.3-flash");
+    cx.simulate_keystrokes(window, "tab");
+    cx.simulate_input(window, "sk-one");
+    cx.simulate_keystrokes(window, "enter");
+    cx.run_until_parked();
+    assert!(text_of(cx, window).contains("Saved."));
+    assert_eq!(kept_key(&keychain).as_deref(), Some("sk-one"));
+    assert_eq!(key_in_use(cx).as_deref(), Some("sk-one"));
+
+    // The keychain refuses the next key: the one kept stays in use, and the page says why.
+    *keychain.fail.borrow_mut() = Some("the device is locked".into());
+    cx.simulate_input(window, "sk-two");
+    cx.simulate_keystrokes(window, "enter");
+    cx.run_until_parked();
+    let shown = text_of(cx, window);
+    assert!(
+        shown.contains("Couldn't keep the key in your keychain: the device is locked")
+            && !shown.contains("Saved."),
+        "{shown}"
+    );
+    assert_eq!(key_in_use(cx).as_deref(), Some("sk-one"));
+    assert_eq!(kept_key(&keychain).as_deref(), Some("sk-one"));
+    assert_eq!(
+        cx.update(settings_page_key_field),
+        "sk-two",
+        "the field keeps it, to try again"
+    );
+
+    // Nor will it let the key go: it's still in use, and still there after a relaunch.
+    let remove = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            page.update(cx, |page, cx| page.remove_key(window, cx))
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    remove(cx);
+    let shown = text_of(cx, window);
+    assert!(
+        shown.contains("Couldn't remove the key from your keychain: the device is locked")
+            && !shown.contains("Key removed"),
+        "{shown}"
+    );
+    assert_eq!(key_in_use(cx).as_deref(), Some("sk-one"));
+    *keychain.fail.borrow_mut() = None;
+    relaunch(cx, &pile);
+    assert_eq!(key_in_use(cx).as_deref(), Some("sk-one"), "read back");
+
+    // Once the keychain lets it go, it's gone after a relaunch too.
+    remove(cx);
+    assert!(text_of(cx, window).contains("Key removed"));
+    assert_eq!(key_in_use(cx), None);
+    relaunch(cx, &pile);
+    assert_eq!(key_in_use(cx), None);
+    assert_eq!(
+        Settings::load(&pile).agent.unwrap().model,
+        "z-ai/glm-5.3-flash",
+        "the model stays"
+    );
 }

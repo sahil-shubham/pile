@@ -35,7 +35,7 @@ use pile_core::ages::{Ages, Change};
 use pile_core::doc::AgesJob;
 use pile_core::pile::day_of;
 use pile_core::time::now;
-use pile_core::writer::{Event, Writer};
+use pile_core::writer::{Event, TakeIn, Writer};
 use pile_core::{Doc, Opened, PileDir, Src};
 use std::sync::{Arc, mpsc};
 
@@ -167,6 +167,13 @@ pub enum SaveState {
     Failed(SharedString),
 }
 
+/// A take-in of your other devices' writing the writer is working out (`Pad::take_in_elsewhere`).
+struct TakingIn {
+    take_in: TakeIn,
+    /// Updates sent when it was asked for: its changes fit the body as it was then.
+    sent: u64,
+}
+
 /// The UI side of saving: *when* to record, save and sync (on the UI's clock). The writer thread
 /// does the I/O, so typing never waits on the disk.
 pub struct Pad {
@@ -224,6 +231,13 @@ pub struct Pad {
     disk_events: Option<mpsc::Receiver<Event>>,
     /// A save was requested and its result hasn't come back yet.
     awaiting: bool,
+    /// Your other devices' writing on its way in (`take_in_elsewhere`).
+    taking_in: Option<TakingIn>,
+    /// Take in again once the one on its way is done, or once typing pauses after one was
+    /// called off.
+    take_in_again: bool,
+    /// The loop that lands take-ins is running.
+    take_in_polling: bool,
     paint_probe: Rc<RefCell<PaintProbe>>,
     /// A thread's card: this page holds no document of its own window, only a thread note.
     embedded: bool,
@@ -349,10 +363,8 @@ impl Pad {
                     } else {
                         this.take_in_elsewhere(window, cx);
                     }
-                    crate::sync::sync_now(cx);
                 } else {
                     this.flush_and_save(cx);
-                    crate::sync::sync_now(cx);
                 }
             }),
             cx.observe_window_bounds(window, |this, window, cx| {
@@ -480,6 +492,9 @@ impl Pad {
             ticking: false,
             disk_events: None,
             awaiting: false,
+            taking_in: None,
+            take_in_again: false,
+            take_in_polling: false,
             paint_probe: Rc::default(),
             embedded,
             thread: None,
@@ -586,7 +601,8 @@ impl Pad {
     }
 
     /// Blocks until everything sent to the disk so far is done and takes in its results. Tests and
-    /// benches use this to observe the end of a flow; the app itself never waits.
+    /// benches use this to observe the end of a flow; the app itself never waits. A take-in on its
+    /// way is called off, and asked for again.
     pub fn wait_for_disk(&mut self, cx: &mut Context<Self>) {
         if let Some(writer) = &self.writer {
             writer.settle();
@@ -1603,8 +1619,11 @@ impl Pad {
     }
 
     /// Sends what's left and waits for the writer to save, record the close and stop. Used when
-    /// quitting and when the day changes; nothing else waits on the disk.
+    /// quitting and when the day changes; nothing else waits on the disk. A take-in on its way is
+    /// called off: the page it was for is going.
     fn close_doc(&mut self, cx: &mut Context<Self>) {
+        self.taking_in = None;
+        self.take_in_again = false;
         self.flush(cx);
         self.save_page_threads(cx);
         if let Some(writer) = self.writer.take() {
@@ -1678,25 +1697,95 @@ impl Pad {
         cx.notify();
     }
 
-    /// Takes in what your other devices wrote on this page (`Doc::take_in`, `PLAN-sync.md`
-    /// Sync 3): typing not yet sent goes first, then the writer merges and the changes land as
+    /// Takes in what your other devices wrote on this page (`PLAN-sync.md` Sync 3) without the
+    /// UI waiting on the disk: typing not yet sent goes first, the writer works the merge out on
+    /// its thread, and the page lands it on its own clock (`land_take_in`). The changes land as
     /// changes from elsewhere: your caret, selection and undo stay on your own text, and none of
     /// it is logged as yours. Runs when the window becomes active, and when something knows new
-    /// edits arrived. Returns how many changes landed.
-    pub fn take_in_elsewhere(&mut self, window: &mut Window, cx: &mut Context<Self>) -> usize {
+    /// edits arrived; asked again while one is on its way, it runs once more after it.
+    pub fn take_in_elsewhere(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.taking_in.is_some() {
+            self.take_in_again = true;
+            return;
+        }
+        self.take_in_again = false;
         self.flush(cx);
         let Some(writer) = &self.writer else {
-            return 0;
+            return;
         };
-        let ops = match writer.take_in() {
-            Ok(ops) => ops,
-            Err(error) => {
-                self.notice = Some(unmerged_notice(&error.to_string()));
-                cx.notify();
-                return 0;
+        self.taking_in = Some(TakingIn {
+            take_in: writer.take_in(),
+            sent: self.sent,
+        });
+        if !self.take_in_polling {
+            self.take_in_polling = true;
+            cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(TICK).await;
+                    match this.update_in(cx, |pad, window, cx| pad.land_take_in(window, cx)) {
+                        Ok(true) => {}
+                        _ => break,
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// Whether your other devices' writing is on its way in, or to be asked for again.
+    pub fn taking_in(&self) -> bool {
+        self.taking_in.is_some() || self.take_in_again
+    }
+
+    /// Lands the take-in once the writer has worked it out, onto exactly the body it was worked
+    /// out for: typing since (sent or not) calls it off, and it's asked for again once typing
+    /// pauses. Returns whether to look again.
+    fn land_take_in(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match self.taking_in.as_ref().map(|t| t.take_in.try_ops()) {
+            None if self.take_in_again => {
+                let paused = self.batch.is_none()
+                    && cx
+                        .background_executor()
+                        .now()
+                        .duration_since(self.last_change)
+                        >= SAVE_AFTER;
+                if paused {
+                    self.take_in_elsewhere(window, cx);
+                }
             }
-        };
-        for op in &ops {
+            None | Some(None) => {}
+            Some(Some(result)) => {
+                let TakingIn { take_in, sent } = self.taking_in.take().expect("on its way");
+                match result {
+                    Err(error) => {
+                        self.notice = Some(unmerged_notice(&error.to_string()));
+                        cx.notify();
+                    }
+                    Ok(ops) if ops.is_empty() => {}
+                    Ok(ops) => {
+                        let unchanged =
+                            self.sent == sent && *self.editor.read(cx).value() == *self.last_body;
+                        if unchanged && take_in.apply() {
+                            self.apply_elsewhere(&ops, window, cx);
+                        } else {
+                            self.take_in_again = true;
+                        }
+                    }
+                }
+            }
+        }
+        self.take_in_polling = self.taking_in();
+        self.take_in_polling
+    }
+
+    /// Applies other devices' changes to the body the writer has, as changes from elsewhere.
+    fn apply_elsewhere(
+        &mut self,
+        ops: &[pile_core::log::Op],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for op in ops {
             let (from, to, inserted) = (op.from, op.to, op.text.len());
             self.elsewhere_events += 1;
             self.editor.update(cx, |editor, cx| {
@@ -1711,14 +1800,13 @@ impl Pad {
             self.map_answer_place(from, to, inserted);
             self.map_page_threads(from, to, inserted, cx);
         }
-        if !ops.is_empty() {
-            // What the writer now has, so the next typing is diffed against it and nothing here
-            // is logged as this device's.
-            self.last_body = self.editor.read(cx).value().to_string();
-            self.refresh_quote_marks(cx);
-            self.update_sidebar(cx);
-        }
-        ops.len()
+        // What the writer now has, so the next typing is diffed against it and nothing here is
+        // logged as this device's.
+        self.last_body = self.editor.read(cx).value().to_string();
+        // Where the threads now sit is kept at once, not at the next save.
+        self.save_page_threads(cx);
+        self.refresh_quote_marks(cx);
+        self.update_sidebar(cx);
     }
 
     // ---- writing aids: each is one ordinary, undoable edit, logged as `aid` ---------------

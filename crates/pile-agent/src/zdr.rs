@@ -3,7 +3,7 @@
 //! and this says which ones will.
 
 use std::collections::HashMap;
-use std::io;
+use std::io::{self, Read};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -67,7 +67,14 @@ impl ZeroRetention {
     }
 }
 
+/// The most of OpenRouter's list read. The list is a few hundred endpoints, well under 1 MiB; a
+/// longer answer is refused rather than held in memory.
+const LIMIT: u64 = 4 * 1024 * 1024;
+
 /// Asks OpenRouter which endpoints keep nothing. Blocking, at most 15 s; needs no key.
+///
+/// The answer only informs Settings and is unauthenticated; `Endpoint::request` pins every
+/// request to zero-retention endpoints whatever this says, and that is the enforcement.
 pub fn fetch() -> io::Result<ZeroRetention> {
     let failed = |error: ureq::Error| {
         io::Error::other(format!(
@@ -77,19 +84,42 @@ pub fn fetch() -> io::Result<ZeroRetention> {
     let http: ureq::Agent = ureq::Agent::config_builder()
         .tls_config(crate::session::tls())
         .timeout_global(Some(Duration::from_secs(15)))
+        .http_status_as_error(false)
         .build()
         .into();
     let mut response = http
         .get(format!("{OPENROUTER}/endpoints/zdr"))
         .call()
         .map_err(failed)?;
-    let body = response
-        .body_mut()
-        .with_config()
-        .limit(64 * 1024 * 1024)
-        .read_to_vec()
-        .map_err(failed)?;
-    ZeroRetention::parse(&body)
+    let status = response.status().as_u16();
+    answer(status, response.body_mut().as_reader())
+}
+
+/// Reads a response with `status` and `body`: a 200 of at most `LIMIT` bytes, parsed.
+fn answer(status: u16, body: impl Read) -> io::Result<ZeroRetention> {
+    if status != 200 {
+        return Err(io::Error::other(format!(
+            "OpenRouter answered {status} when asked for its zero-retention endpoints"
+        )));
+    }
+    let mut json = Vec::new();
+    body.take(LIMIT + 1)
+        .read_to_end(&mut json)
+        .map_err(|error| {
+            io::Error::other(format!(
+                "Couldn't get OpenRouter's list of zero-retention endpoints: {error}"
+            ))
+        })?;
+    if json.len() as u64 > LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "OpenRouter's list of zero-retention endpoints is over {} MiB",
+                LIMIT / 1024 / 1024
+            ),
+        ));
+    }
+    ZeroRetention::parse(&json)
 }
 
 #[cfg(test)]
@@ -141,6 +171,24 @@ mod tests {
             let error = ZeroRetention::parse(json.as_bytes()).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{json:?}");
         }
+    }
+
+    #[test]
+    fn only_a_bounded_successful_answer_is_read() {
+        assert_eq!(answer(200, FIXTURE.as_bytes()).unwrap(), fixture());
+        for status in [204, 301, 404, 429, 500] {
+            let error = answer(status, FIXTURE.as_bytes()).unwrap_err();
+            assert!(error.to_string().contains(&status.to_string()), "{error}");
+        }
+        // Valid JSON padded past the limit with whitespace: refused before parsing.
+        let mut big = FIXTURE.as_bytes().to_vec();
+        big.resize(LIMIT as usize + 1, b' ');
+        let error = answer(200, big.as_slice()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("over 4 MiB"), "{error}");
+        // Exactly the limit is fine.
+        big.truncate(LIMIT as usize);
+        assert_eq!(answer(200, big.as_slice()).unwrap(), fixture());
     }
 
     #[test]

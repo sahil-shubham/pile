@@ -1419,6 +1419,8 @@ impl<M: InputModeKind> InputBaseState<M> {
     /// stay on the text they were on (one inside the range lands at its start), the view follows
     /// the caret only if it was in view, and it is no undo step. A recorded edit inside the range
     /// can't be undone around it any more, so undo stops before it (`UndoManager::map_delete`).
+    /// A range that splits a character takes all of it. A composition the range takes all of
+    /// ends, as if committed; one it takes part of goes on composing the rest.
     /// Emits `InputEvent::Change` like any edit.
     pub fn delete_from_elsewhere(
         &mut self,
@@ -1441,8 +1443,10 @@ impl<M: InputModeKind> InputBaseState<M> {
             .is_some_and(|at| at.top() >= view.top() && at.bottom() <= view.bottom());
         let map = |selection: CursorSelection| selection.after_delete(start, end);
         let selections: Vec<CursorSelection> = self.selections.iter().copied().map(map).collect();
-        // A composition whose text went is ended rather than left marking nothing.
+        // A composition whose text went is ended rather than left marking nothing; one that lost
+        // only part of its text keeps composing on the rest.
         let marked = self.ime_marked_range.map(map).filter(|m| !m.is_empty());
+        let composition_gone = self.ime_marked_range.is_some() && marked.is_none();
         let last_selected = if caret_in_view {
             self.last_selected_range
         } else {
@@ -1459,6 +1463,11 @@ impl<M: InputModeKind> InputBaseState<M> {
             self.undo_manager.set_pending_intent(intent);
         }
         self.undo_manager.map_delete(start, end);
+        if composition_gone {
+            // Close the composition's bracket as `unmark_text` does: the platform sees no
+            // marked text now, so it won't, and later typing must not join the bracket.
+            self.undo_manager.commit_transaction();
+        }
 
         self.selections.replace_all(selections);
         self.ime_marked_range = marked;
@@ -7036,6 +7045,395 @@ mod tests {
                 assert_eq!(state.value(), "", "the typing after it still undoes");
                 state.undo(&Undo, window, cx);
                 assert_eq!(state.value(), "", "the typing inside it doesn't");
+            });
+        });
+    }
+
+    /// The selections as (start, end, reversed), in order.
+    fn selections_of<M: InputModeKind>(state: &InputBaseState<M>) -> Vec<(usize, usize, bool)> {
+        state
+            .selections
+            .iter()
+            .map(|s| (s.start, s.end, s.reversed))
+            .collect()
+    }
+
+    /// pile patch: text taken out before, after, inside or exactly over a recorded insertion.
+    /// Undo and redo replay the insertion where it now sits, or not at all once its text is cut.
+    #[gpui::test]
+    fn test_delete_from_elsewhere_around_a_recorded_insert(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| state);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                // Before: "abc" + "X", then "a" goes.
+                state.set_value("abc", window, cx);
+                state.set_selected_range(3..3, cx);
+                state.replace_text_in_range(None, "X", window, cx);
+                state.delete_from_elsewhere(0..1, window, cx);
+                assert_eq!(state.value(), "bcX");
+                assert_eq!(state.selected_range(), 3..3);
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "bc");
+                assert_eq!(state.selected_range(), 2..2);
+                state.redo(&Redo, window, cx);
+                assert_eq!(state.value(), "bcX");
+                assert_eq!(state.selected_range(), 3..3);
+
+                // After: "abc def" + "X" at 3, then "def" goes; and text touching the insert's
+                // end without overlapping it.
+                state.set_value("abc def", window, cx);
+                state.set_selected_range(3..3, cx);
+                state.replace_text_in_range(None, "X", window, cx);
+                state.delete_from_elsewhere(5..8, window, cx);
+                assert_eq!(state.value(), "abcX ");
+                state.delete_from_elsewhere(4..5, window, cx);
+                assert_eq!(state.value(), "abcX");
+                assert_eq!(state.selected_range(), 4..4);
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "abc");
+                assert_eq!(state.selected_range(), 3..3);
+                state.redo(&Redo, window, cx);
+                assert_eq!(state.value(), "abcX");
+                assert_eq!(state.selected_range(), 4..4);
+
+                // Inside: part of the typed "hello" goes. Undo can't take out text that is
+                // half gone, so it does nothing.
+                state.set_value("", window, cx);
+                state.replace_text_in_range(None, "hello", window, cx);
+                state.delete_from_elsewhere(1..3, window, cx);
+                assert_eq!(state.value(), "hlo");
+                assert_eq!(state.selected_range(), 3..3);
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "hlo");
+                state.redo(&Redo, window, cx);
+                assert_eq!(state.value(), "hlo");
+
+                // Exactly over it: the typed "XY" is what goes.
+                state.set_value("ab", window, cx);
+                state.set_selected_range(1..1, cx);
+                state.replace_text_in_range(None, "XY", window, cx);
+                state.delete_from_elsewhere(1..3, window, cx);
+                assert_eq!(state.value(), "ab");
+                assert_eq!(state.selected_range(), 1..1);
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "ab");
+                state.redo(&Redo, window, cx);
+                assert_eq!(state.value(), "ab");
+            });
+        });
+    }
+
+    /// pile patch: text taken out while an undo group is open (Vim's Insert session). The group
+    /// stays open; what it had recorded inside the removed text is given up, and what comes next
+    /// still joins it.
+    #[gpui::test]
+    fn test_delete_from_elsewhere_during_an_open_undo_group(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| state);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                // Overlapping the group's typing.
+                state.set_value("", window, cx);
+                state.begin_undo_group();
+                state.replace_text_in_range(None, "hello", window, cx);
+                state.delete_from_elsewhere(1..3, window, cx);
+                assert!(state.undo_manager.has_open_transaction());
+                state.replace_text_in_range(None, "!", window, cx);
+                state.end_undo_group();
+                assert_eq!(state.value(), "hlo!");
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "hlo", "only what came after undoes");
+                assert_eq!(state.selected_range(), 3..3);
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "hlo");
+                state.redo(&Redo, window, cx);
+                assert_eq!(state.value(), "hlo!");
+
+                // Clear of the group's typing: the whole group still undoes as one.
+                state.set_value("ab ", window, cx);
+                state.set_selected_range(3..3, cx);
+                state.begin_undo_group();
+                state.replace_text_in_range(None, "hi", window, cx);
+                state.delete_from_elsewhere(0..3, window, cx);
+                state.replace_text_in_range(None, "!", window, cx);
+                state.end_undo_group();
+                assert_eq!(state.value(), "hi!");
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "");
+                assert_eq!(state.selected_range(), 0..0);
+                state.redo(&Redo, window, cx);
+                assert_eq!(state.value(), "hi!");
+                assert_eq!(state.selected_range(), 3..3);
+            });
+        });
+    }
+
+    /// pile patch: an undone edit waiting to be redone is moved past text taken out clear of it,
+    /// and dropped when the text it would change is gone.
+    #[gpui::test]
+    fn test_delete_from_elsewhere_around_a_redo(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| state);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                // Clear of it, before and right up to it.
+                state.set_value("one two", window, cx);
+                state.set_selected_range(7..7, cx);
+                state.replace_text_in_range(None, "!", window, cx);
+                state.undo(&Undo, window, cx);
+                state.delete_from_elsewhere(0..4, window, cx);
+                assert_eq!(state.value(), "two");
+                state.delete_from_elsewhere(1..3, window, cx);
+                assert_eq!(state.value(), "t");
+                state.redo(&Redo, window, cx);
+                assert_eq!(state.value(), "t!");
+                assert_eq!(state.selected_range(), 2..2);
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "t");
+                assert_eq!(state.selected_range(), 1..1);
+
+                // Overlapping it: redoing the deletion of "two" would take out the wrong text.
+                state.set_value("one two", window, cx);
+                state.set_selected_range(4..7, cx);
+                state.replace_text_in_range(None, "", window, cx);
+                assert_eq!(state.value(), "one ");
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "one two");
+                state.delete_from_elsewhere(5..6, window, cx);
+                assert_eq!(state.value(), "one to");
+                state.redo(&Redo, window, cx);
+                assert_eq!(state.value(), "one to");
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "one to", "nothing older to undo either");
+
+                // An insertion to redo inside the removed text.
+                state.set_value("abcd", window, cx);
+                state.set_selected_range(2..2, cx);
+                state.replace_text_in_range(None, "X", window, cx);
+                state.undo(&Undo, window, cx);
+                state.delete_from_elsewhere(1..3, window, cx);
+                assert_eq!(state.value(), "ad");
+                state.redo(&Redo, window, cx);
+                assert_eq!(state.value(), "ad");
+            });
+        });
+    }
+
+    /// pile patch: every caret keeps its text when text goes before, between or around them, and
+    /// a multi-cursor edit undoes and redoes as one where it now sits.
+    #[gpui::test]
+    fn test_delete_from_elsewhere_with_several_cursors(cx: &mut TestAppContext) {
+        let view = multi_line(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        setup_cursors(&mut cx, &view.input, "one| two| three|");
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.replace_text_in_range(None, "!", window, cx);
+                // Before all of them, then between two of them.
+                state.delete_from_elsewhere(0..1, window, cx);
+                state.delete_from_elsewhere(4..5, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &view.input, "ne!| wo!| three!|");
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.undo(&Undo, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &view.input, "ne| wo| three|");
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.redo(&Redo, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &view.input, "ne!| wo!| three!|");
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                // Over the middle caret and its "!": the carets after it move back, the one in
+                // it lands at the start, and the edit that wrote there can't be undone.
+                state.delete_from_elsewhere(3..8, window, cx);
+                assert_eq!(selections_of(state), [(3, 3, false), (3, 3, false), (9, 9, false)]);
+                state.undo(&Undo, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &view.input, "ne!||three!|");
+    }
+
+    /// pile patch: a backwards selection stays backwards, its caret on the same text.
+    #[gpui::test]
+    fn test_delete_from_elsewhere_keeps_a_reversed_selection(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| state);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value("hello big world", window, cx);
+                let mut selection = CursorSelection::new(state.selections.generate_id(), 6, 15);
+                selection.reversed = true;
+                state.selections.replace_all(vec![selection]);
+                state.delete_from_elsewhere(0..6, window, cx);
+                assert_eq!(state.value(), "big world");
+                assert_eq!(selections_of(state), [(0, 9, true)]);
+                state.delete_from_elsewhere(3..4, window, cx);
+                assert_eq!(selections_of(state), [(0, 8, true)]);
+                assert_eq!(state.cursor(), 0);
+                // Over its caret end: the caret lands where the text was.
+                state.delete_from_elsewhere(0..3, window, cx);
+                assert_eq!(state.value(), "world");
+                assert_eq!(selections_of(state), [(0, 5, true)]);
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "world", "no undo step");
+            });
+        });
+    }
+
+    /// pile patch: a range that splits a character takes all of it, so the text stays UTF-8 and
+    /// carets stay on character boundaries.
+    #[gpui::test]
+    fn test_delete_from_elsewhere_takes_whole_characters(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| state);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                // "é" is bytes 1..3, "日" 4..7.
+                state.set_value("aé 日b", window, cx);
+                state.set_selected_range(8..8, cx);
+                state.replace_text_in_range(None, "!", window, cx);
+                // Inside "é" only.
+                state.delete_from_elsewhere(2..3, window, cx);
+                assert_eq!(state.value(), "a 日b!");
+                assert_eq!(state.selected_range(), 7..7);
+                // From the middle of "日" past its end.
+                state.delete_from_elsewhere(3..6, window, cx);
+                assert_eq!(state.value(), "a !");
+                assert_eq!(state.selected_range(), 3..3);
+                // Past the end is clipped to it.
+                state.delete_from_elsewhere(2..100, window, cx);
+                assert_eq!(state.value(), "a ");
+                assert_eq!(state.selected_range(), 2..2);
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "a ", "the typing went with the text");
+
+                state.set_value("é日", window, cx);
+                state.set_selected_range(5..5, cx);
+                state.replace_text_in_range(None, "x", window, cx);
+                state.delete_from_elsewhere(1..2, window, cx);
+                assert_eq!(state.value(), "日x");
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "日");
+                assert_eq!(state.selected_range(), 3..3);
+            });
+        });
+    }
+
+    /// pile patch: a pair just auto-closed here is still known after text before it goes, so
+    /// typing its closer steps over it; and undo and redo restore the pair where it now sits.
+    #[gpui::test]
+    fn test_delete_from_elsewhere_moves_auto_closed_pairs(cx: &mut TestAppContext) {
+        let view = InputView::<EditorMode>::new(cx);
+        let mut cx = VisualTestContext::from_window(view.window_handle.into(), cx);
+        setup_cursors(&mut cx, &view.input, "xy |");
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.replace_text_in_range(None, "(", window, cx);
+                state.delete_from_elsewhere(0..3, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &view.input, "(|)");
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.replace_text_in_range(None, ")", window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &view.input, "()|");
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.undo(&Undo, window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &view.input, "|");
+        cx.update(|window, cx| {
+            view.input.update(cx, |state, cx| {
+                state.redo(&Redo, window, cx);
+                state.replace_text_in_range(None, ")", window, cx);
+            });
+        });
+        assert_cursors(&mut cx, &view.input, "()|");
+    }
+
+    /// pile patch: text taken out from elsewhere that held a whole composition ends it: nothing is
+    /// marked, and typing afterwards is its own undo step rather than joining the composition's.
+    #[gpui::test]
+    fn test_delete_from_elsewhere_of_a_whole_composition_ends_it(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| state);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value("ab", window, cx);
+                state.set_selected_range(2..2, cx);
+                state.replace_and_mark_text_in_range(None, "n", None, window, cx);
+                state.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+                state.delete_from_elsewhere(1..4, window, cx);
+                assert_eq!(state.value(), "a");
+                assert_eq!(state.marked_text_range(window, cx), None);
+                assert!(!state.undo_manager.has_open_transaction());
+
+                // Two typing gestures, apart.
+                state.replace_text_in_range(None, "x", window, cx);
+                state.set_selected_range(0..0, cx);
+                state.replace_text_in_range(None, "y", window, cx);
+                assert_eq!(state.value(), "yax");
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "ax", "one undo takes back only the last typing");
+                assert_eq!(state.selected_range(), 0..0);
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "a");
+                state.redo(&Redo, window, cx);
+                state.redo(&Redo, window, cx);
+                assert_eq!(state.value(), "yax");
+            });
+        });
+    }
+
+    /// pile patch: text taken out from elsewhere over part of a composition leaves the rest
+    /// composing; committing it then replaces just what is left.
+    #[gpui::test]
+    fn test_delete_from_elsewhere_of_part_of_a_composition_keeps_composing(
+        cx: &mut TestAppContext,
+    ) {
+        let input_view = InputView::build(cx, |state| state);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value("ab", window, cx);
+                state.set_selected_range(2..2, cx);
+                state.replace_and_mark_text_in_range(None, "nihao", None, window, cx);
+                state.delete_from_elsewhere(2..4, window, cx);
+                assert_eq!(state.value(), "abhao");
+                assert_eq!(state.marked_text_range(window, cx), Some(2..5));
+                assert!(state.undo_manager.has_open_transaction());
+                state.replace_text_in_range(None, "你好", window, cx);
+                assert_eq!(state.value(), "ab你好");
+                assert_eq!(state.marked_text_range(window, cx), None);
+                assert!(!state.undo_manager.has_open_transaction());
+                // The composition's start went with the cut text; undo takes the commit back to
+                // what was left composing.
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "abhao");
             });
         });
     }

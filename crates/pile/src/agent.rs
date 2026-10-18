@@ -1,13 +1,18 @@
 //! The agent's endpoint, for the whole app, and the setup that connects one: the first ⌘↩ in a
 //! thread without a model asks for an OpenRouter key and a model, and Settings changes them
-//! (`set`, `remove_key`). The model goes to `.pile/settings.json`, the key to the keychain. (Other OpenAI-compatible endpoints work
-//! through `settings.json`'s `base_url`; the setup only offers OpenRouter for now.)
+//! (`set`, `remove_key`). The model goes to `.pile/settings.json`, the key to the keychain
+//! (`Credentials`); either changes here only once it's kept there. (Other OpenAI-compatible
+//! endpoints work through `settings.json`'s `base_url`; the setup only offers OpenRouter for now.)
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 
 use gpui_kit::base::input::{Input, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, Global, IntoElement,
-    MouseButton, Render, SharedString, Window, div, px,
+    MouseButton, Render, SharedString, Task, Window, div, px,
 };
 use pile_agent::endpoint::{Endpoint, OPENROUTER};
 use pile_core::PileDir;
@@ -22,6 +27,97 @@ const KEYCHAIN_USER: &str = "api-key";
 /// What the model field starts with; any OpenRouter model id works.
 pub const DEFAULT_MODEL: &str = "anthropic/claude-sonnet-4.5";
 
+/// Where the key is kept: the platform's keychain unless `use_credentials` says otherwise.
+pub trait Credentials {
+    fn read(&self, url: &str, cx: &mut App) -> Task<Result<Option<Vec<u8>>, String>>;
+    fn write(&self, url: &str, user: &str, secret: &[u8], cx: &mut App)
+    -> Task<Result<(), String>>;
+    fn delete(&self, url: &str, cx: &mut App) -> Task<Result<(), String>>;
+}
+
+/// The platform's keychain (`cx.read_credentials` and the rest).
+pub struct Keychain;
+
+impl Credentials for Keychain {
+    fn read(&self, url: &str, cx: &mut App) -> Task<Result<Option<Vec<u8>>, String>> {
+        let read = cx.read_credentials(url);
+        cx.spawn(async move |_| {
+            read.await
+                .map(|found| found.map(|(_, secret)| secret))
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn write(
+        &self,
+        url: &str,
+        user: &str,
+        secret: &[u8],
+        cx: &mut App,
+    ) -> Task<Result<(), String>> {
+        let write = cx.write_credentials(url, user, secret);
+        cx.spawn(async move |_| write.await.map_err(|e| e.to_string()))
+    }
+
+    fn delete(&self, url: &str, cx: &mut App) -> Task<Result<(), String>> {
+        let delete = cx.delete_credentials(url);
+        cx.spawn(async move |_| delete.await.map_err(|e| e.to_string()))
+    }
+}
+
+/// Credentials in memory, for tests: kept across a relaunch (`init` again) while the value is,
+/// and failing with `fail`'s error while it's set.
+#[derive(Default)]
+pub struct MemoryCredentials {
+    kept: RefCell<HashMap<String, Vec<u8>>>,
+    pub fail: RefCell<Option<String>>,
+}
+
+impl MemoryCredentials {
+    /// What's kept for `url`.
+    pub fn kept(&self, url: &str) -> Option<Vec<u8>> {
+        self.kept.borrow().get(url).cloned()
+    }
+
+    fn failed(&self) -> Result<(), String> {
+        self.fail.borrow().clone().map_or(Ok(()), Err)
+    }
+}
+
+impl Credentials for MemoryCredentials {
+    fn read(&self, url: &str, _: &mut App) -> Task<Result<Option<Vec<u8>>, String>> {
+        Task::ready(self.failed().map(|()| self.kept(url)))
+    }
+
+    fn write(&self, url: &str, _: &str, secret: &[u8], _: &mut App) -> Task<Result<(), String>> {
+        Task::ready(self.failed().map(|()| {
+            self.kept
+                .borrow_mut()
+                .insert(url.to_owned(), secret.to_vec());
+        }))
+    }
+
+    fn delete(&self, url: &str, _: &mut App) -> Task<Result<(), String>> {
+        Task::ready(self.failed().map(|()| {
+            self.kept.borrow_mut().remove(url);
+        }))
+    }
+}
+
+struct KeyStore(Rc<dyn Credentials>);
+impl Global for KeyStore {}
+
+/// Keeps the key in `credentials` from now on (tests: never the real keychain). Call before
+/// `init`.
+pub fn use_credentials(credentials: Rc<dyn Credentials>, cx: &mut App) {
+    cx.set_global(KeyStore(credentials));
+}
+
+fn credentials(cx: &App) -> Rc<dyn Credentials> {
+    cx.try_global::<KeyStore>()
+        .map_or_else(|| Rc::new(Keychain) as Rc<dyn Credentials>, |k| k.0.clone())
+}
+
 /// Where threads are sent, once set up; the key is read from the keychain in the background.
 pub struct AgentEndpoint(Option<Endpoint>);
 impl Global for AgentEndpoint {}
@@ -34,21 +130,21 @@ pub fn init(pile: &PileDir, cx: &mut App) {
         key: None,
     });
     if let Some(endpoint) = &endpoint {
-        let read = cx.read_credentials(&endpoint.base_url);
+        let read = credentials(cx).read(&endpoint.base_url, cx);
         let url = endpoint.base_url.clone();
-        cx.spawn(async move |cx| {
-            if let Ok(Some((_, key))) = read.await {
-                cx.update(|cx| {
-                    if let Some(endpoint) = cx
-                        .global_mut::<AgentEndpoint>()
-                        .0
-                        .as_mut()
-                        .filter(|e| e.base_url == url)
-                    {
-                        endpoint.key = String::from_utf8(key).ok();
-                    }
-                });
-            }
+        cx.spawn(async move |cx| match read.await {
+            Ok(Some(key)) => cx.update(|cx| {
+                if let Some(endpoint) = cx
+                    .global_mut::<AgentEndpoint>()
+                    .0
+                    .as_mut()
+                    .filter(|e| e.base_url == url)
+                {
+                    endpoint.key = String::from_utf8(key).ok();
+                }
+            }),
+            Ok(None) => {}
+            Err(error) => eprintln!("pile: couldn't read the agent's key: {error}"),
         })
         .detach();
     }
@@ -65,45 +161,73 @@ pub fn has_key(cx: &App) -> bool {
     endpoint(cx).is_some_and(|e| e.key.is_some())
 }
 
-/// Sets the model threads go to (OpenRouter), and the key when one is given: the model to the
-/// pile's settings, the key to the keychain. Nothing changes if the settings can't be saved.
-pub fn set(pile: &PileDir, model: &str, key: Option<String>, cx: &mut App) -> Result<(), String> {
-    let model = model.trim();
+/// Sets the model threads go to (OpenRouter), and the key when one is given: the key to the
+/// keychain first, then the model to the pile's settings. Nothing changes if the keychain
+/// doesn't take the key; the error says why. If the settings can't be saved after it did, the
+/// new key is used with the model as it was.
+pub fn set(
+    pile: &PileDir,
+    model: &str,
+    key: Option<String>,
+    cx: &mut App,
+) -> Task<Result<(), String>> {
+    let model = model.trim().to_owned();
     if model.is_empty() {
-        return Err("Choose a model".into());
+        return Task::ready(Err("Choose a model".into()));
     }
-    let key = key
+    let kept = endpoint(cx).and_then(|e| e.key);
+    let new_key = key
         .map(|k| k.trim().to_owned())
-        .filter(|k| !k.is_empty())
-        .or_else(|| endpoint(cx).and_then(|e| e.key));
-    let mut settings = Settings::load(pile);
-    settings.agent = Some(AgentSettings {
-        base_url: OPENROUTER.to_owned(),
-        model: model.to_owned(),
-    });
-    settings
-        .save(pile)
-        .map_err(|e| format!("Couldn't save settings: {e}"))?;
-    if let Some(key) = &key
-        && endpoint(cx).and_then(|e| e.key).as_ref() != Some(key)
-    {
-        cx.write_credentials(OPENROUTER, KEYCHAIN_USER, key.as_bytes())
-            .detach();
-    }
-    cx.set_global(AgentEndpoint(Some(Endpoint {
-        base_url: OPENROUTER.to_owned(),
-        model: model.to_owned(),
-        key,
-    })));
-    Ok(())
+        .filter(|k| !k.is_empty() && kept.as_ref() != Some(k));
+    let write = new_key
+        .as_ref()
+        .map(|key| credentials(cx).write(OPENROUTER, KEYCHAIN_USER, key.as_bytes(), cx));
+    let pile = pile.clone();
+    cx.spawn(async move |cx| {
+        if let Some(write) = write {
+            write
+                .await
+                .map_err(|e| format!("Couldn't keep the key in your keychain: {e}"))?;
+        }
+        cx.update(|cx| {
+            let key = new_key.or(kept);
+            let mut settings = Settings::load(&pile);
+            settings.agent = Some(AgentSettings {
+                base_url: OPENROUTER.to_owned(),
+                model: model.clone(),
+            });
+            if let Err(error) = settings.save(&pile) {
+                // The key is kept; the model stays as it was.
+                if let Some(endpoint) = cx.global_mut::<AgentEndpoint>().0.as_mut() {
+                    endpoint.key = key;
+                }
+                return Err(format!("Couldn't save settings: {error}"));
+            }
+            cx.set_global(AgentEndpoint(Some(Endpoint {
+                base_url: OPENROUTER.to_owned(),
+                model,
+                key,
+            })));
+            Ok(())
+        })
+    })
 }
 
-/// Removes the key from the keychain; threads ask for one again. The model stays.
-pub fn remove_key(cx: &mut App) {
-    cx.delete_credentials(OPENROUTER).detach();
-    if let Some(endpoint) = cx.global_mut::<AgentEndpoint>().0.as_mut() {
-        endpoint.key = None;
-    }
+/// Removes the key from the keychain; threads ask for one again. The model stays. The key stays
+/// too if the keychain doesn't let it go; the error says why.
+pub fn remove_key(cx: &mut App) -> Task<Result<(), String>> {
+    let delete = credentials(cx).delete(OPENROUTER, cx);
+    cx.spawn(async move |cx| {
+        delete
+            .await
+            .map_err(|e| format!("Couldn't remove the key from your keychain: {e}"))?;
+        cx.update(|cx| {
+            if let Some(endpoint) = cx.global_mut::<AgentEndpoint>().0.as_mut() {
+                endpoint.key = None;
+            }
+        });
+        Ok(())
+    })
 }
 
 /// Which OpenRouter models a zero-retention provider runs, once known: fetched the first time
@@ -186,21 +310,27 @@ impl Setup {
         self.error.as_deref()
     }
 
-    /// Saves the setup: endpoint and model to settings, the key to the keychain.
+    /// Saves the setup: the key to the keychain, endpoint and model to settings; connected once
+    /// both are kept.
     pub fn connect(&mut self, cx: &mut Context<Self>) {
         let model = self.model.read(cx).value().to_owned();
         let key = Some(self.key.read(cx).value().trim().to_owned()).filter(|k| !k.is_empty());
-        let result = match key {
-            None => Err("Paste your OpenRouter key".to_owned()),
+        let saving = match key {
+            None => Task::ready(Err("Paste your OpenRouter key".to_owned())),
             key => set(&self.pile, &model, key, cx),
         };
-        match result {
-            Ok(()) => cx.emit(SetupEvent::Connected),
-            Err(error) => {
-                self.error = Some(error.into());
-                cx.notify();
-            }
-        }
+        cx.spawn(async move |this, cx| {
+            let result = saving.await;
+            this.update(cx, |this, cx| match result {
+                Ok(()) => cx.emit(SetupEvent::Connected),
+                Err(error) => {
+                    this.error = Some(error.into());
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Tab or ⇧Tab: the other field.

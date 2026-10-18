@@ -1,7 +1,9 @@
 //! Syncing this pile with your other devices through a bucket (`pile_sync`, `PLAN-sync.md`
-//! Sync 5): every 30 seconds while pile is in front, when it comes to the front, and when it
-//! goes to the back. The network runs off the UI thread; pages open in a window take the new
-//! writing in through the window (`Pad::take_in_elsewhere`), others are updated on disk.
+//! Sync 5): when pile comes to the front, every 30 seconds while it stays there, and once as it
+//! goes to the back; never while it's in the back. Pile is in front while any of its windows is
+//! active (on the iPhone, while the app is). The network runs off the UI thread, one sync at a
+//! time; pages open in a window take the new writing in through the window
+//! (`Pad::take_in_elsewhere`), others are updated on disk.
 //!
 //! The connection (bucket, token, encryption key) is kept where `Secrets` says: the Keychain on
 //! a device, never in the pile. Settings connects and disconnects (`connect`, `disconnect`);
@@ -12,6 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use gpui_kit::{App, AppContext, Global, Task};
+use jiff::Zoned;
 use pile_core::PileDir;
 use pile_core::time::now;
 use pile_sync::Sync;
@@ -24,7 +27,7 @@ use crate::windows;
 fn account() -> String {
     std::env::var("PILE_SYNC_ACCOUNT").unwrap_or_else(|_| "default".into())
 }
-const EVERY: Duration = Duration::from_secs(30);
+pub const EVERY: Duration = Duration::from_secs(30);
 
 /// Where this device keeps its connection.
 pub trait Secrets: Send + std::marker::Sync {
@@ -70,17 +73,39 @@ impl Secrets for InMemory {
     }
 }
 
+/// One sync of `pile` through `connection`, as the device `name` (`pile_sync::Sync`; tests stand
+/// in their own).
+pub type Run =
+    dyn Fn(&PileDir, &Connection, &str) -> io::Result<pile_sync::Report> + Send + std::marker::Sync;
+
 pub struct State {
     secrets: Arc<dyn Secrets>,
+    run: Arc<Run>,
     connection: Option<Connection>,
+    /// Counts connecting and disconnecting, so a sync that started under an earlier connection
+    /// doesn't report on this one.
+    connected: u64,
     /// This device's name, for pages it moves aside (`pile_sync::Sync`).
     name: String,
     running: bool,
+    /// Another sync was asked for while one ran; it runs next.
     again: bool,
-    last: Option<Result<String, String>>,
-    lock: Arc<Mutex<()>>,
+    last: Option<Result<Synced, String>>,
+    /// Some window of pile's is active.
+    front: bool,
+    /// Syncs every 30 seconds while pile is in front; dropped, which stops it, as pile goes to
+    /// the back.
+    timer: Option<Task<()>>,
 }
 impl Global for State {}
+
+/// A sync that went through: when it finished, and what it couldn't do
+/// (`pile_sync::Report::problems`; the rest went on).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Synced {
+    pub at: Zoned,
+    pub problems: Vec<String>,
+}
 
 /// What Settings shows.
 #[derive(Clone, Debug, PartialEq)]
@@ -88,8 +113,8 @@ pub struct Status {
     /// Where it syncs (the bucket, or a folder); `None` when this device isn't connected.
     pub place: Option<String>,
     pub running: bool,
-    /// The last sync: when it finished (`HH:MM:SS`), or what stopped it.
-    pub last: Option<Result<String, String>>,
+    /// The last sync: what it did, or what stopped it.
+    pub last: Option<Result<Synced, String>>,
 }
 
 /// Starts syncing on this device, with its connection in the Keychain. The app calls this once,
@@ -98,9 +123,14 @@ pub fn start(name: Option<String>, cx: &mut App) {
     init(name, Arc::new(Keychain), cx);
 }
 
-/// Starts syncing with the connection kept in `secrets`: syncs every 30 seconds whenever this
-/// device is connected (now, or later from Settings).
+/// Starts syncing with the connection kept in `secrets`, whenever this device is connected (now,
+/// or later from Settings).
 pub fn init(name: Option<String>, secrets: Arc<dyn Secrets>, cx: &mut App) {
+    init_with(name, secrets, Arc::new(run), cx);
+}
+
+/// `init`, with `run` doing each sync.
+pub fn init_with(name: Option<String>, secrets: Arc<dyn Secrets>, run: Arc<Run>, cx: &mut App) {
     if crate::perf::bench_mode() {
         return;
     }
@@ -110,20 +140,60 @@ pub fn init(name: Option<String>, secrets: Arc<dyn Secrets>, cx: &mut App) {
     });
     cx.set_global(State {
         secrets,
+        run,
         connection,
+        connected: 0,
         name: name.unwrap_or_else(connection::device_name),
         running: false,
         again: false,
         last: None,
-        lock: Arc::default(),
+        front: false,
+        timer: None,
     });
-    cx.spawn(async move |cx| {
-        loop {
-            cx.update(sync_now);
-            cx.background_executor().timer(EVERY).await;
+    // Every window says when it becomes active or stops being active.
+    cx.observe_new::<gpui_kit::base::Root>(|_, window, cx| {
+        if let Some(window) = window {
+            cx.observe_window_activation(window, |_, _, cx| front_changed(cx))
+                .detach();
         }
     })
     .detach();
+    // A window may be in front before it says so.
+    front_changed(cx);
+}
+
+/// Looks again at whether pile is in front, once the activations on their way have all arrived:
+/// going from one of pile's windows to another arrives as one stopping being active and then the
+/// other becoming active, and pile stays in front throughout.
+fn front_changed(cx: &mut App) {
+    cx.spawn(async move |cx| cx.update(settle_front)).detach();
+}
+
+/// Coming to the front syncs and starts the timer; going to the back syncs once more and stops
+/// it. Nothing happens while pile stays where it was.
+fn settle_front(cx: &mut App) {
+    let front = cx.windows().into_iter().any(|w| {
+        w.update(cx, |_, window, _| window.is_window_active())
+            .unwrap_or(false)
+    });
+    if cx
+        .try_global::<State>()
+        .is_none_or(|state| state.front == front)
+    {
+        return;
+    }
+    let timer = front.then(|| {
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor().timer(EVERY).await;
+                cx.update(sync_now);
+            }
+        })
+    });
+    let state = cx.global_mut::<State>();
+    state.front = front;
+    state.timer = timer;
+    sync_now(cx);
 }
 
 pub fn status(cx: &App) -> Status {
@@ -160,23 +230,22 @@ pub fn connect(connection: Connection, cx: &mut App) -> Task<Result<(), String>>
         cx.background_spawn(async move {
             checked
                 .check()
-                .map_err(|e| format!("The bucket didn't take a test write: {e}"))?;
+                .map_err(|e| format!("The bucket failed pile's test: {e}"))?;
             secrets
                 .save(&checked)
                 .map_err(|e| format!("Couldn't keep the connection: {e}"))
         })
         .await?;
         cx.update(|cx| {
-            let state = cx.global_mut::<State>();
-            state.connection = Some(connection);
-            state.last = None;
+            keep(Some(connection), cx);
             sync_now(cx);
         });
         Ok(())
     })
 }
 
-/// Forgets this device's connection. Nothing in the bucket or the pile changes; syncing stops.
+/// Forgets this device's connection. Nothing in the bucket or the pile changes; syncing stops,
+/// and a sync still running says nothing when it ends.
 pub fn disconnect(cx: &mut App) -> Result<(), String> {
     let Some(state) = cx.try_global::<State>() else {
         return Ok(());
@@ -185,14 +254,19 @@ pub fn disconnect(cx: &mut App) -> Result<(), String> {
         .secrets
         .forget()
         .map_err(|e| format!("Couldn't remove the connection: {e}"))?;
-    let state = cx.global_mut::<State>();
-    state.connection = None;
-    state.last = None;
+    keep(None, cx);
     Ok(())
 }
 
+fn keep(connection: Option<Connection>, cx: &mut App) {
+    let state = cx.global_mut::<State>();
+    state.connection = connection;
+    state.connected += 1;
+    state.last = None;
+}
+
 /// Syncs now (on the background executor) if this device is connected; one at a time, a
-/// request during one runs after it.
+/// request during one runs after it (however many came).
 pub fn sync_now(cx: &mut App) {
     let Some(state) = cx.try_global::<State>() else {
         return;
@@ -204,18 +278,15 @@ pub fn sync_now(cx: &mut App) {
         cx.global_mut::<State>().again = true;
         return;
     }
-    let (lock, name) = (state.lock.clone(), state.name.clone());
+    let (run, name, connected) = (state.run.clone(), state.name.clone(), state.connected);
     cx.global_mut::<State>().running = true;
     let pile = windows::pile(cx);
     cx.spawn(async move |cx| {
         let result = cx
-            .background_spawn(async move {
-                let _one = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                run(&pile, &connection, &name)
-            })
+            .background_spawn(async move { run(&pile, &connection, &name) })
             .await;
         cx.update(|cx| {
-            let outcome = match result {
+            let last = match result {
                 Ok(report) => {
                     for problem in &report.problems {
                         eprintln!("pile sync: {problem}");
@@ -227,7 +298,10 @@ pub fn sync_now(cx: &mut App) {
                             pad.update(cx, |pad, window, cx| pad.take_in_elsewhere(window, cx));
                         }
                     }
-                    Ok(now().strftime("%H:%M:%S").to_string())
+                    Ok(Synced {
+                        at: now(),
+                        problems: report.problems,
+                    })
                 }
                 Err(error) => {
                     eprintln!("pile sync: {error}");
@@ -236,7 +310,9 @@ pub fn sync_now(cx: &mut App) {
             };
             let state = cx.global_mut::<State>();
             state.running = false;
-            state.last = Some(outcome);
+            if state.connected == connected {
+                state.last = Some(last);
+            }
             if std::mem::take(&mut state.again) {
                 sync_now(cx);
             }
@@ -251,30 +327,31 @@ fn run(pile: &PileDir, connection: &Connection, name: &str) -> io::Result<pile_s
     Sync::new(pile, store.as_ref(), &keys, name).run(&now())
 }
 
-/// A link another device wrote into this one's folder (`scripts/ios.sh device --sync`): kept,
-/// and the file removed. Call after `start`. Whether there was one.
+/// A link another device wrote into this one's folder (`scripts/ios.sh device --sync`): the file
+/// is removed as soon as it's read (it holds the key), then the link is kept. Call after
+/// `start`. Whether there was one.
 pub fn take_link_file(path: &std::path::Path, cx: &mut App) -> io::Result<bool> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
+    std::fs::remove_file(path)?;
     let connection = Connection::from_link(&text)?;
     if let Some(state) = cx.try_global::<State>() {
         state.secrets.save(&connection)?;
-        cx.global_mut::<State>().connection = Some(connection);
+        keep(Some(connection), cx);
     }
-    std::fs::remove_file(path)?;
     Ok(true)
 }
 
 // ---- `pile sync …` --------------------------------------------------------------------------
 
-const USAGE: &str = "usage: pile sync connect | link | join <link> | now | status | forget\n\
+const USAGE: &str = "usage: pile sync connect | link | join | now | status | forget\n\
 connect   ask for a bucket's details (Cloudflare R2: account id, bucket, an R2 API token's key id and secret), \
 check it, and keep it in the Keychain with a new encryption key\n\
 link      print this device's connection, for another device to join with (it holds the key: treat it as a password)\n\
-join      connect this device with a link another printed\n\
+join      connect this device with a link another printed (asked for, not typed after `join`)\n\
 now       sync this pile once and say what happened\n\
 status    say whether this device is connected, and where to\n\
 forget    remove this device's connection (nothing in the bucket or the pile changes)";
@@ -305,10 +382,16 @@ fn cli_run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("join") => {
-            let link = match args.get(1) {
-                Some(link) => link.clone(),
-                None => ask("link: ")?,
-            };
+            // A link holds the key and the token: never on a command line, where shell history
+            // and process listings keep it.
+            if args.len() > 1 {
+                return Err(
+                    "`pile sync join` asks for the link; don't type it after `join`, where your \
+                     shell's history keeps it"
+                        .into(),
+                );
+            }
+            let link = ask_secret("link: ")?;
             let connection = Connection::from_link(&link).map_err(|e| e.to_string())?;
             check(&connection)?;
             saved(&connection)?;
@@ -355,13 +438,13 @@ fn cli_run(args: &[String]) -> Result<(), String> {
 fn load() -> Result<Connection, String> {
     Connection::load(&account())
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| "not connected: `pile sync connect` or `pile sync join <link>`".into())
+        .ok_or_else(|| "not connected: `pile sync connect` or `pile sync join`".into())
 }
 
 fn check(connection: &Connection) -> Result<(), String> {
     connection
         .check()
-        .map_err(|e| format!("The bucket didn't take a test write: {e}"))
+        .map_err(|e| format!("The bucket failed pile's test: {e}"))
 }
 
 fn ask(prompt: &str) -> Result<String, String> {

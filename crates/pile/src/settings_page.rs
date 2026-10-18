@@ -3,7 +3,7 @@
 //! sheet over the page on the iPhone (Settings at the bottom of the panel). Everything applies
 //! as soon as it's set; nothing waits for a Save of the whole page.
 
-use gpui_kit::base::input::{Input, InputState};
+use gpui_kit::base::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
@@ -148,10 +148,17 @@ impl SettingsPage {
             })
         };
         let model = agent::endpoint(cx).map_or(agent::DEFAULT_MODEL.to_owned(), |e| e.model);
+        let model = field(agent::DEFAULT_MODEL, model, false, window, cx);
         let observe = vec![
             cx.observe_global::<sync::State>(|_, cx| cx.notify()),
             cx.observe_global::<agent::AgentEndpoint>(|_, cx| cx.notify()),
             cx.observe_global::<agent::Retention>(|_, cx| cx.notify()),
+            // The verdict under the model follows what's typed.
+            cx.subscribe(&model, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
         ];
         agent::check_retention(cx);
         let page = Self {
@@ -164,7 +171,7 @@ impl SettingsPage {
             key_id: field("Access Key ID", String::new(), false, window, cx),
             secret: field("Secret Access Key", String::new(), true, window, cx),
             sync_note: None,
-            model: field(agent::DEFAULT_MODEL, model, false, window, cx),
+            model,
             key: field(Self::key_placeholder(cx), String::new(), true, window, cx),
             agent_note: None,
             _observe: observe,
@@ -273,29 +280,52 @@ impl SettingsPage {
         let model = self.model.read(cx).value().to_string();
         let key = Some(self.key.read(cx).value().to_string()).filter(|k| !k.trim().is_empty());
         let had_key = agent::has_key(cx);
-        self.agent_note = Some(match agent::set(&self.pile, &model, key.clone(), cx) {
-            Ok(()) if key.is_none() && !had_key => Note::Problem(
-                "Saved the model. Threads need a key from openrouter.ai/keys too.".into(),
-            ),
-            Ok(()) => Note::Done("Saved.".into()),
-            Err(error) => Note::Problem(error.into()),
-        });
-        if key.is_some() {
-            self.key.update(cx, |input, cx| {
-                input.set_value("", window, cx);
-                input.set_placeholder(Self::key_placeholder(cx), window, cx);
-            });
-        }
+        let saving = agent::set(&self.pile, &model, key.clone(), cx);
+        self.agent_note = Some(Note::Busy("Saving…".into()));
         cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = saving.await;
+            this.update_in(cx, |this, window, cx| {
+                let saved = result.is_ok();
+                this.agent_note = Some(match result {
+                    Ok(()) if key.is_none() && !had_key => Note::Problem(
+                        "Saved the model. Threads need a key from openrouter.ai/keys too.".into(),
+                    ),
+                    Ok(()) => Note::Done("Saved.".into()),
+                    Err(error) => Note::Problem(error.into()),
+                });
+                // Kept: the field lets go of it. Not kept: it stays, to try again.
+                if saved && key.is_some() {
+                    this.key.update(cx, |input, cx| {
+                        input.set_value("", window, cx);
+                        input.set_placeholder(Self::key_placeholder(cx), window, cx);
+                    });
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
-    fn remove_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        agent::remove_key(cx);
-        self.key.update(cx, |input, cx| {
-            input.set_placeholder(Self::key_placeholder(cx), window, cx)
-        });
-        self.agent_note = Some(Note::Done("Key removed from your keychain.".into()));
-        cx.notify();
+    /// Remove key, as its button does: the note says whether the keychain let it go.
+    pub fn remove_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let removing = agent::remove_key(cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = removing.await;
+            this.update_in(cx, |this, window, cx| {
+                this.agent_note = Some(match result {
+                    Ok(()) => Note::Done("Key removed from your keychain.".into()),
+                    Err(error) => Note::Problem(error.into()),
+                });
+                this.key.update(cx, |input, cx| {
+                    input.set_placeholder(Self::key_placeholder(cx), window, cx)
+                });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     // ---- Keys -------------------------------------------------------------------------------
@@ -441,11 +471,25 @@ impl Render for SettingsPage {
 
 // ---- What it says -----------------------------------------------------------------------------
 
-/// The line under "Syncing through …": (text, whether it's a problem).
+/// The line under "Syncing through …": (text, whether it's a problem). A sync that skipped
+/// anything says so, with the first thing it skipped, until a later one goes through clean.
 fn sync_line(status: &sync::Status) -> (String, bool) {
     match (&status.last, status.running) {
         (_, true) => ("Syncing…".into(), false),
-        (Some(Ok(at)), _) => (format!("Synced at {at}."), false),
+        (Some(Ok(synced)), _) => {
+            let at = synced.at.strftime("%H:%M:%S");
+            match synced.problems.as_slice() {
+                [] => (format!("Synced at {at}."), false),
+                [only] => (format!("Synced at {at}, with a problem: {only}"), true),
+                [first, ..] => (
+                    format!(
+                        "Synced at {at}, with {} problems. The first: {first}",
+                        synced.problems.len()
+                    ),
+                    true,
+                ),
+            }
+        }
         (Some(Err(error)), _) => (format!("Couldn't sync: {error}"), true),
         (None, _) => ("Waiting for the first sync.".into(), false),
     }
@@ -501,8 +545,7 @@ impl SettingsPage {
         }
         out.extend(note_line(&self.sync_note).map(|n| n.0.to_string()));
         out.push("Agent".into());
-        let model = self.model.read(cx).value().trim().to_owned();
-        out.extend(verdict_line(&model, cx).map(|v| v.0));
+        out.extend(verdict_line(self.model.read(cx).value().trim(), cx).map(|v| v.0));
         out.extend(note_line(&self.agent_note).map(|n| n.0.to_string()));
         if !touch::enabled(cx) {
             out.extend(["Editor".into(), "Vim keys".into(), "Backup".into()]);
@@ -575,8 +618,7 @@ impl SettingsPage {
 
     fn agent_section(&self, style: &Style, cx: &mut Context<Self>) -> AnyElement {
         let p = style.palette;
-        let model = self.model.read(cx).value().trim().to_owned();
-        let verdict = verdict_line(&model, cx)
+        let verdict = verdict_line(self.model.read(cx).value().trim(), cx)
             .map(|(text, problem)| (text, if problem { p.danger } else { p.muted }));
         let has_key = agent::has_key(cx);
         section(style, "Agent", "Threads go to OpenRouter, and only to providers that keep nothing (zero data retention).")

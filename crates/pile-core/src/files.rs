@@ -75,6 +75,25 @@ pub fn walk(root: &Path, limit: usize) -> Vec<Entry> {
     out
 }
 
+/// Every file under `root`, as `walk` finds them, with no limit, and what couldn't be read
+/// (a folder pile may not list): for work that must reach every file, and know when it didn't.
+pub fn walk_all(root: &Path) -> (Vec<PathBuf>, Vec<String>) {
+    let (mut files, mut problems) = (Vec::new(), Vec::new());
+    for entry in walker(root) {
+        match entry {
+            Ok(entry) if entry.file_type().is_some_and(|t| t.is_file()) => {
+                if let Ok(path) = entry.path().strip_prefix(root) {
+                    files.push(path.to_path_buf());
+                }
+            }
+            Ok(_) => {}
+            Err(error) => problems.push(error.to_string()),
+        }
+    }
+    files.sort();
+    (files, problems)
+}
+
 /// The walk quick open and search share: ripgrep's rules (hidden entries and `.gitignore`d ones
 /// skipped, symlinks not followed) plus pile's build folders. The root itself is always walked,
 /// even if its name starts with a dot.

@@ -3,17 +3,21 @@
 //! The UI thread never waits on the disk. It sends commands (the text after a burst of typing, a
 //! request to save, to sync, to close) and gets results back as events. The thread runs commands
 //! strictly in order, so the write-ahead order holds: a change is appended to the log before any
-//! save that includes it, and the save record follows the atomic rename.
+//! save that includes it, and the save record follows the atomic rename. Taking in other devices'
+//! edits is the one place the thread waits on the UI instead: it works the merge out, and records
+//! it only once the editor has applied it to the body it last sent (`TakeIn`).
 //!
 //! This is the classic Unix arrangement for durable writes: a single writer owns the files, the
 //! log is append-only and `fsync`ed in batches (group commit), the page is replaced by
 //! write-to-temp + rename, and recovery on open is the normal path rather than a special case.
 //! *When* to save (debounce, sync interval) is the caller's policy; this module is the mechanism.
 
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread::JoinHandle;
 
 use jiff::Zoned;
+use parking_lot::{Condvar, Mutex};
 
 use crate::doc::Doc;
 use crate::log::{Op, Src};
@@ -28,8 +32,83 @@ enum Command {
     Sync,
     /// Reply once everything sent before has been carried out.
     Barrier(Sender<()>),
-    /// Take in other writers' edits (`Doc::take_in`) and reply with how the body changed.
-    TakeIn(Sender<std::io::Result<Vec<Op>>>),
+    /// Work out other writers' edits (`Doc::incoming`), reply with how the body would change,
+    /// and hold every later command until `decision` says whether the editor applied them.
+    TakeIn {
+        reply: Sender<std::io::Result<Vec<Op>>>,
+        decision: Arc<Decision>,
+    },
+}
+
+/// Whether the editor applied a take-in's changes. Decided once, by whoever comes first: the
+/// editor (`TakeIn::apply`, or dropping it) or the writer settling or stopping.
+#[derive(Default)]
+struct Decision {
+    applied: Mutex<Option<bool>>,
+    decided: Condvar,
+}
+
+impl Decision {
+    /// Decides `applied` unless it's decided already. Whether it's decided that way.
+    fn decide(&self, applied: bool) -> bool {
+        let mut state = self.applied.lock();
+        if state.is_none() {
+            *state = Some(applied);
+            self.decided.notify_all();
+        }
+        *state == Some(applied)
+    }
+
+    fn wait(&self) -> bool {
+        let mut state = self.applied.lock();
+        loop {
+            match *state {
+                Some(applied) => return applied,
+                None => self.decided.wait(&mut state),
+            }
+        }
+    }
+}
+
+/// A take-in the writer has been asked for (`Writer::take_in`). Until it's applied or dropped the
+/// writer carries out nothing sent after it; dropping it calls the take-in off.
+pub struct TakeIn {
+    reply: Receiver<std::io::Result<Vec<Op>>>,
+    decision: Arc<Decision>,
+}
+
+impl TakeIn {
+    /// How the body would change, once the writer has worked it out: `None` until then. Empty
+    /// when there's nothing new.
+    pub fn try_ops(&self) -> Option<std::io::Result<Vec<Op>>> {
+        match self.reply.try_recv() {
+            Ok(ops) => Some(ops),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err(stopped())),
+        }
+    }
+
+    /// `try_ops`, waiting for it.
+    pub fn ops(&self) -> std::io::Result<Vec<Op>> {
+        self.reply.recv().map_err(|_| stopped())?
+    }
+
+    /// Tells the writer the editor applies the ops now, onto the body it last sent: the merge is
+    /// recorded before anything sent afterwards. False when the take-in was already called off
+    /// (the writer settled or stopped meanwhile): then the editor must apply nothing.
+    pub fn apply(self) -> bool {
+        self.decision.decide(true)
+    }
+}
+
+impl Drop for TakeIn {
+    fn drop(&mut self) {
+        self.decision.decide(false);
+    }
+}
+
+fn stopped() -> std::io::Error {
+    std::io::Error::other("the writer has stopped")
 }
 
 /// What the writer reports back.
@@ -45,6 +124,9 @@ pub enum Event {
 pub struct Writer {
     commands: Sender<Command>,
     thread: Option<JoinHandle<()>>,
+    /// The latest take-in asked for, to call off if it's still undecided when this writer
+    /// settles or stops.
+    take_in: Mutex<Option<Arc<Decision>>>,
 }
 
 impl Writer {
@@ -58,6 +140,7 @@ impl Writer {
         Writer {
             commands,
             thread: Some(thread),
+            take_in: Mutex::new(None),
         }
     }
 
@@ -73,24 +156,43 @@ impl Writer {
         let _ = self.commands.send(Command::Sync);
     }
 
-    /// Blocks until every command sent so far has been carried out and its event delivered.
+    /// Blocks until every command sent so far has been carried out and its event delivered. A
+    /// take-in still waiting for the editor is called off first: the caller is the editor, so
+    /// waiting for it here would never end.
     pub fn settle(&self) {
+        self.call_off_take_in();
         let (done, wait) = mpsc::channel();
         if self.commands.send(Command::Barrier(done)).is_ok() {
             let _ = wait.recv();
         }
     }
 
-    /// Takes in what other writers wrote (`Doc::take_in`), after everything sent so far, and
-    /// returns how the body changed. Blocks until it's done: the caller sends no typing
-    /// meanwhile, so the changes apply to exactly the body it last sent.
-    pub fn take_in(&self) -> std::io::Result<Vec<Op>> {
-        let (reply, wait) = mpsc::channel();
-        self.commands
-            .send(Command::TakeIn(reply))
-            .map_err(|_| std::io::Error::other("the writer has stopped"))?;
-        wait.recv()
-            .map_err(|_| std::io::Error::other("the writer has stopped"))?
+    /// Takes in what other writers wrote (`Doc::incoming`, `Doc::take`), after everything sent
+    /// so far, without the caller waiting: the writer works out how the body would change
+    /// (`TakeIn::try_ops`), then carries out nothing more until the caller applies those
+    /// changes to exactly the body it last sent (`TakeIn::apply`) or drops the `TakeIn`, which
+    /// leaves the page as it was.
+    pub fn take_in(&self) -> TakeIn {
+        let (reply, ops) = mpsc::channel();
+        let decision = Arc::new(Decision::default());
+        if let Some(earlier) = self.take_in.lock().replace(decision.clone()) {
+            earlier.decide(false);
+        }
+        // A stopped writer drops `reply`, which `try_ops` reports.
+        let _ = self.commands.send(Command::TakeIn {
+            reply,
+            decision: decision.clone(),
+        });
+        TakeIn {
+            reply: ops,
+            decision,
+        }
+    }
+
+    fn call_off_take_in(&self) {
+        if let Some(decision) = self.take_in.lock().take() {
+            decision.decide(false);
+        }
     }
 
     /// Saves, records the close, syncs, and waits for the thread to finish.
@@ -102,6 +204,7 @@ impl Writer {
         let Some(thread) = self.thread.take() else {
             return;
         };
+        self.call_off_take_in();
         // Dropping the sender ends the thread's loop once the queue is drained.
         let (closed, _) = mpsc::channel();
         drop(std::mem::replace(&mut self.commands, closed));
@@ -145,14 +248,24 @@ fn run(mut doc: Doc, inbox: Receiver<Command>, mut events: impl FnMut(Event)) {
             Command::Barrier(done) => {
                 let _ = done.send(());
             }
-            Command::TakeIn(reply) => {
-                let at = now();
-                let taken = doc.take_in(&at);
-                if matches!(&taken, Ok(ops) if !ops.is_empty()) {
-                    events(Event::Saved { updates, at });
+            Command::TakeIn { reply, decision } => match doc.incoming() {
+                Ok(Some(incoming)) => {
+                    let ops = incoming.body_ops().to_vec();
+                    if reply.send(Ok(ops)).is_ok() && decision.wait() {
+                        let at = now();
+                        match doc.take(incoming, &at) {
+                            Ok(()) => events(Event::Saved { updates, at }),
+                            Err(error) => events(Event::Failed(error.to_string())),
+                        }
+                    }
                 }
-                let _ = reply.send(taken);
-            }
+                Ok(None) => {
+                    let _ = reply.send(Ok(Vec::new()));
+                }
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                }
+            },
         }
     }
     report(doc.close(&now()), &mut events);

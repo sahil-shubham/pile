@@ -1,13 +1,18 @@
 //! Two devices writing one page, their histories carried between them as folders (what a folder
 //! carrier or R2 will do, `docs/PLAN-sync.md` Sync 5): each takes in what the other wrote, on
-//! opening and while the page is open, and both end with the same text.
+//! opening and while the page is open, and both end with the same text. While the page is open
+//! its writer takes in in two steps, the merge worked out and then taken only onto the text it
+//! was worked out from, and an editor that typed meanwhile or went away loses nothing.
 
 use std::fs;
 use std::path::Path;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use jiff::Zoned;
 use pile_core::doc::Opened;
 use pile_core::log::{self, Record, Src};
+use pile_core::writer::Writer;
 use pile_core::{Doc, PileDir};
 
 const MAC: &str = "01J9ZK3Q6V8M2T4N7R1B5C0D9E";
@@ -163,4 +168,154 @@ fn a_history_that_doesnt_fit_is_refused_and_the_text_kept() {
     let (doc, opened) = mac.open();
     assert!(matches!(opened, Opened::Unmerged(_)), "{opened:?}");
     assert_eq!(doc.body(), "shared start\nphone\n", "the text is kept");
+}
+
+/// The Mac with the page open, and the phone's writing carried over: `(mac, doc, phone)`.
+fn open_with_the_phones_writing() -> (Device, Doc, Device) {
+    let start = "shared start\n";
+    let mac = Device::new(MAC, start);
+    let phone = Device::new(PHONE, start);
+    mac.write("shared start\nmac\n");
+    phone.receive(&mac);
+    phone.write("phone\nshared start\nmac\n");
+    let (doc, _) = mac.open();
+    mac.receive(&phone);
+    (mac, doc, phone)
+}
+
+/// The inserted text of each edit the Mac logged as its own.
+fn typed_on_the_mac(mac: &Device) -> Vec<String> {
+    log::history(&mac.pile.private(), MAC, &only_doc(&mac.pile))
+        .unwrap()
+        .into_iter()
+        .filter_map(|r| match r {
+            Record::Edit { ops, .. } => Some(ops[0].text.clone()),
+            _ => None,
+        })
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+fn merges(mac: &Device) -> usize {
+    log::history(&mac.pile.private(), MAC, &only_doc(&mac.pile))
+        .unwrap()
+        .iter()
+        .filter(|r| matches!(r, Record::Merge { .. }))
+        .count()
+}
+
+#[test]
+fn a_merge_is_taken_only_onto_the_text_it_was_worked_out_from() {
+    let (mac, mut doc, _phone) = open_with_the_phones_writing();
+    let incoming = doc.incoming().unwrap().expect("the phone's line is new");
+    assert_eq!(
+        mac.file(),
+        "shared start\nmac\n",
+        "working it out writes nothing"
+    );
+    // Typing lands between working the merge out and taking it.
+    doc.update("shared start\nmac, more\n", Src::Key, &now(), &now())
+        .unwrap();
+    let refused = doc.take(incoming, &now()).unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
+    assert_eq!(
+        doc.body(),
+        "shared start\nmac, more\n",
+        "the typing is kept"
+    );
+    assert_eq!(merges(&mac), 0);
+
+    // Worked out again, onto the typing, it's taken.
+    let incoming = doc.incoming().unwrap().unwrap();
+    let mut applied = doc.body().to_owned();
+    assert!(log::apply(&mut applied, incoming.body_ops()));
+    doc.take(incoming, &now()).unwrap();
+    assert_eq!(doc.body(), "phone\nshared start\nmac, more\n");
+    assert_eq!(applied, doc.body());
+    assert_eq!(merges(&mac), 1);
+}
+
+#[test]
+fn typing_sent_while_a_take_in_waits_is_recorded_after_the_merge_as_typing_alone() {
+    let (mac, doc, _phone) = open_with_the_phones_writing();
+    let writer = Writer::spawn(doc, |_| {});
+    let take_in = writer.take_in();
+    let ops = take_in.ops().unwrap();
+    let mut body = "shared start\nmac\n".to_owned();
+    assert!(log::apply(&mut body, &ops));
+    assert_eq!(body, "phone\nshared start\nmac\n");
+    // The editor applies the ops, then types; the typing reaches the writer after the merge.
+    assert!(take_in.apply());
+    writer.update(format!("{body}typed\n"), Src::Key, now());
+    writer.close();
+
+    assert_eq!(mac.file(), "phone\nshared start\nmac\ntyped\n");
+    assert_eq!(merges(&mac), 1);
+    assert_eq!(
+        typed_on_the_mac(&mac),
+        ["mac\n", "typed\n"],
+        "the phone's line isn't logged as the Mac's"
+    );
+}
+
+#[test]
+fn a_take_in_the_editor_drops_leaves_the_page_and_the_typing_sent_meanwhile() {
+    let (mac, doc, _phone) = open_with_the_phones_writing();
+    let writer = Writer::spawn(doc, |_| {});
+    let take_in = writer.take_in();
+    assert!(!take_in.ops().unwrap().is_empty());
+    // Typing went out before the ops came back: the editor calls the take-in off.
+    writer.update("shared start\nmac, typed\n".into(), Src::Key, now());
+    drop(take_in);
+    writer.save();
+    writer.settle();
+    assert_eq!(mac.file(), "shared start\nmac, typed\n");
+    assert_eq!(merges(&mac), 0);
+
+    // Asked again, it lands onto the typing.
+    let take_in = writer.take_in();
+    let mut body = "shared start\nmac, typed\n".to_owned();
+    assert!(log::apply(&mut body, &take_in.ops().unwrap()));
+    assert!(take_in.apply());
+    writer.close();
+    assert_eq!(body, "phone\nshared start\nmac, typed\n");
+    assert_eq!(mac.file(), body);
+    assert_eq!(merges(&mac), 1);
+    assert!(
+        typed_on_the_mac(&mac).iter().all(|t| !t.contains("phone")),
+        "{:?}",
+        typed_on_the_mac(&mac)
+    );
+}
+
+/// Runs `f` on its own thread; panics if it hasn't finished in 10 seconds.
+fn finishes<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (done, result) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(f());
+    });
+    result
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap_or_else(|_| panic!("{what} never finished"))
+}
+
+#[test]
+fn a_writer_closing_or_settling_while_a_take_in_waits_calls_it_off() {
+    let (mac, doc, _phone) = open_with_the_phones_writing();
+    let writer = Writer::spawn(doc, |_| {});
+    let take_in = writer.take_in();
+    assert!(!take_in.ops().unwrap().is_empty());
+    // The editor still holds the take-in, undecided; settling must not wait on it.
+    let writer = finishes("settling", move || {
+        writer.settle();
+        writer
+    });
+    assert!(!take_in.apply(), "called off: the editor applies nothing");
+
+    let take_in = writer.take_in();
+    assert!(!take_in.ops().unwrap().is_empty());
+    finishes("closing", move || writer.close());
+    assert!(!take_in.apply());
+    assert_eq!(mac.file(), "shared start\nmac\n");
+    assert_eq!(merges(&mac), 0);
 }

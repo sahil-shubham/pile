@@ -1,6 +1,8 @@
 //! pile on iOS, the first step (`docs/PLAN-roadmap.md`, "iOS"): the same page as on the Mac, today's,
 //! in one window, on GPUI through `gpui-mobile`. The pile lives in the app's Documents folder, so
-//! the Files app shows it and can put notes in. Nothing syncs yet.
+//! the Files app shows it and can put notes in. It syncs as the Mac does (`pile::sync`): coming to
+//! the front, every 30 seconds there, and once going to the back, which `gpui-mobile` reports as
+//! the window becoming active or not.
 //!
 //! The Xcode app in `ios/` calls `pile_ios_register` and then `gpui_ios_run_demo` (from
 //! `gpui-mobile`, which starts GPUI's run loop with what was registered); `scripts/ios.sh` builds
@@ -92,14 +94,31 @@ pub extern "C" fn pile_ios_register() {
 }
 
 /// This phone's writer id (`pile_core::device`), in `Library/Application Support/pile`, kept out
-/// of iCloud and computer backups: a phone restored from one must write as a new writer, not as
-/// the phone it was copied from.
+/// of iCloud and computer backups and bound to this phone (`identifierForVendor`): a phone
+/// restored from a backup, or given this one's files, writes as a new writer, never as this one.
 fn device_writer() -> std::io::Result<String> {
     use objc2::runtime::{AnyObject, Bool};
     use objc2::{class, msg_send};
     let state = pile_core::device::state_dir()
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "HOME is not set"))?;
-    let writer = pile_core::device::writer(&state)?;
+    // SAFETY: UIDevice's vendor id and its string, on the main thread at launch; either may be
+    // nil (then the id isn't bound to the phone).
+    let machine = unsafe {
+        let device: *mut AnyObject = msg_send![class!(UIDevice), currentDevice];
+        let vendor: *mut AnyObject = msg_send![device, identifierForVendor];
+        if vendor.is_null() {
+            None
+        } else {
+            let string: *mut AnyObject = msg_send![vendor, UUIDString];
+            let utf8: *const std::ffi::c_char = msg_send![string, UTF8String];
+            (!utf8.is_null()).then(|| {
+                std::ffi::CStr::from_ptr(utf8)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+        }
+    };
+    let writer = pile_core::device::writer(&state, machine.as_deref())?;
     let path = std::ffi::CString::new(state.join("writer").to_string_lossy().into_owned())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     unsafe extern "C" {

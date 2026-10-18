@@ -11,12 +11,13 @@ use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
 
 pub trait Store: Send + Sync {
     /// Writes `bytes` at `name` unless something is already there: `true` if this wrote it.
+    /// `false` says nothing about what's there: the caller reads it back to know.
     fn put_new(&self, name: &str, bytes: &[u8]) -> io::Result<bool>;
     /// The object at `name`, if there is one.
     fn get(&self, name: &str) -> io::Result<Option<Vec<u8>>>;
     /// Every name starting with `prefix`, sorted.
     fn list(&self, prefix: &str) -> io::Result<Vec<String>>;
-    /// Removes `name` (only ever a device's own superseded manifests).
+    /// Removes `name` (only ever a device's own superseded manifests, and a connection's probe).
     fn delete(&self, name: &str) -> io::Result<()>;
 }
 

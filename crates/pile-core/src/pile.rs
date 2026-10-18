@@ -36,7 +36,7 @@ impl PileDir {
         };
         let state = crate::device::state_dir()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
-        let writer = crate::device::writer(&state)?;
+        let writer = crate::device::writer(&state, crate::device::machine().as_deref())?;
         Ok(Self::new(root.canonicalize().unwrap_or(root), writer))
     }
 

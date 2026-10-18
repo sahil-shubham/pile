@@ -326,24 +326,37 @@ tripwire.
 **Sync 3, as built** (2026-10-18):
 - `Doc::take_in` (`pile-core`): when another writer has a folder in the document's history, it reads every writer's
   history (`edits::history`), merges what this device has (its `latest`) and checks the result is this device's own
-  text, then merges what's new and records a `merge` record (ops, the new version, `h`) and saves. Opening a page
-  takes in first; the writer thread does it on request (`Writer::take_in`, which blocks the caller until done, so
-  the changes apply to exactly the body it last sent). A device whose own text doesn't fit (another device writing
-  under the same id: a cloned disk) gets nothing merged, keeps its text, and the page says so (`Opened::Unmerged`).
-- The page (`Pad::take_in_elsewhere`): typing not yet sent goes first, then the changes land through the editor's
-  changes-from-elsewhere path, now with deletes (`delete_from_elsewhere`, `UndoManager::map_delete`: carets and
-  selections stay on their text; an undo step whose text was removed by someone else goes, with the older ones,
-  rather than undo putting text back in the wrong place). Nothing is logged as this device's; thread places and the
-  answer's place follow. It runs when the window becomes active; Sync 5 calls it when new edits arrive.
+  text, then merges what's new and records a `merge` record (ops, the new version, `h`) and saves. It's two halves:
+  `Doc::incoming` works the merge out and writes nothing, `Doc::take` records and saves it, and refuses if the text
+  changed since it was worked out. Opening a page takes in first. A device whose own text doesn't fit (another
+  device writing under the same id: a cloned disk) gets nothing merged, keeps its text, and the page says so
+  (`Opened::Unmerged`).
+- The writer thread takes in on request without the UI waiting (`Writer::take_in`, 2026-10-19): it works the merge
+  out after everything sent before, hands back how the body would change, and then carries out nothing more until
+  the page applies those changes (`TakeIn::apply`) or lets them go (dropping the `TakeIn`); settling or closing the
+  writer lets them go, so it never waits on a page that's gone or waiting itself.
+- The page (`Pad::take_in_elsewhere`): typing not yet sent goes first, then the page asks and looks for the answer
+  on its 100 ms clock. It applies the changes only if nothing was typed since it asked (no update sent, the editor
+  still reads what it sent); otherwise it lets them go, the typing reaches the writer, and it asks again once typing
+  pauses. The changes land through the editor's changes-from-elsewhere path, now with deletes
+  (`delete_from_elsewhere`, `UndoManager::map_delete`: carets and selections stay on their text; an undo step whose
+  text was removed by someone else goes, with the older ones, rather than undo putting text back in the wrong
+  place). Nothing is logged as this device's; thread places and the answer's place follow, and where the threads
+  sit is written at once (`.pile/threads`), not at the next save. It runs when the window becomes active; Sync 5
+  calls it when new edits arrive.
 - Line ages: text another writer wrote has no age on this device yet (its age is in the other writer's records);
   `pile history` shows a `merged` line naming the writers.
 - Tests: two devices, each a pile with its own writer, their folders carried across (`pile-core/tests/sync.rs`):
   each takes in the other's on opening and with the page open, the ops apply to the open body, reopening replays the
-  merge from the log alone, both end with the same text; a cloned writer's history is refused with the text kept.
-  Through the app (`pile/tests/devices.rs`): the phone's lines and a changed heading land on the open page, the
+  merge from the log alone, both end with the same text; a cloned writer's history is refused with the text kept; a
+  merge worked out before typing isn't taken onto it; typing sent while a take-in waits is recorded after the merge
+  as typing alone; a take-in let go leaves the page and the typing; settling or closing with one waiting doesn't
+  hang. Through the app (`pile/tests/devices.rs`): the phone's lines and a changed heading land on the open page, the
   caret stays after your typing, ⌘Z takes back only your typing, nothing of the phone's is logged as this device's,
-  and the phone, taking in the Mac's, agrees. In gpui-base: carets and undo around a delete from elsewhere, and an
-  undo step inside one dropped.
+  and the phone, taking in the Mac's, agrees; typing while the phone's writing is on its way (sent, or not yet) is
+  kept and the phone's lands after it, with the writer waiting on the page meanwhile; a thread's place is on disk as
+  soon as the merge lands. In gpui-base: carets and undo around a delete from elsewhere, and an undo step inside one
+  dropped.
 - The merge bench now runs the same writing on the iPhone (`scripts/ios.sh bench`, `PILE_BENCH_MERGE`, gated by
   `merge_day_ms` = 16 in `bench/budgets-ios.json`); the phone wasn't reachable to run it on 2026-10-18 (a debug
   build on the simulator: a day apart 19–23 ms, so the release build on the phone is what decides).
@@ -356,13 +369,14 @@ tripwire.
   ever overwritten; R2's `https://<account>.r2.cloudflarestorage.com`, region `auto`). `Keys`: one 32-byte key per
   connection; names are keyed BLAKE3 hashes, contents XChaCha20-Poly1305 with the logical name bound in.
 - Push: the bytes each of this device's segments gained (whole records only) as chunks, with the snapshots they name,
-  then a manifest of everything this device has published (document → path in the pile, chunks, snapshots), sealed;
-  a device keeps its last three. Only pages inside the pile go. The first sync opens every page once, so each has a
-  log v2 base and can be published. If the device's sync state is lost, the bucket's own latest manifest says what
-  was sent.
-- Pull: the latest manifest of every other device; chunks this device lacks are appended to its copy of that
-  device's segments, snapshots first, every object checked (a snapshot against its name, a chunk against its
-  length). Pages whose new bytes hold edits (not just another device's opening or saving, so two devices don't keep
+  then a manifest of everything this device has published (document → path in the pile, chunks, snapshots, a digest
+  per segment), sealed; a device keeps its last ten (2026-10-19; three before). Only pages inside the pile go. The
+  first sync opens every page once, so each has a log v2 base and can be published, and tries again on the next
+  sync until every page was reached and opened. If the device's sync state is lost, the bucket's own latest
+  manifest says what was sent, once this device's history is shown to hold it (*Sync 5, hardened*).
+- Pull: the newest manifest of every other device that opens and makes sense; chunks this device lacks are appended,
+  whole, to its copy of that device's segments, each after the snapshots its records name, every object checked (a
+  snapshot against its name, a chunk against its length). Pages whose new bytes hold edits (not just another device's opening or saving, so two devices don't keep
   answering each other) are landed: updated on disk through `Doc::open` (which takes in), made from the others'
   history if this device hasn't got them (`doc::create_from_elsewhere`: their merged text, and this device's
   history starting from their version), or left to the window that has them open. Names from another device that
@@ -372,11 +386,12 @@ tripwire.
   their writing merges into one page. Two pages for one path (day pages from before, started on both): the one
   started before ids came from the date wins over one with the date's id, then the earlier id; the other goes
   beside it as `<day>.<device>.md` (a stem of the day) on every device, its history moved with it (`doc::move_page`).
-- The app syncs every 30 s while in front, when it comes to the front and when it goes to the back, off the UI
-  thread; open pages take what came through their windows. `pile sync connect | link | join | now | status |
-  forget`; the connection (bucket, token, key) is in the Keychain, never in the pile. The iPhone joins with
-  `scripts/ios.sh device --sync`, which hands it this Mac's link through the app's own folder; the app moves it
-  into its Keychain and deletes it.
+- The app syncs every 30 s while in front (never in the back), when it comes to the front and when it goes to the
+  back, off the UI thread; open pages take what came through their windows. `pile sync connect | link | join | now |
+  status | forget` (`join` asks for the link with the typing hidden; never on the command line, where shell history
+  keeps it); the connection (bucket, token, key) is in the Keychain, never in the pile. The iPhone joins with
+  `scripts/ios.sh device --sync`, which hands it this Mac's link through the app's own folder; the app deletes the
+  file as soon as it's read, then keeps the link in its Keychain.
 - Tests (`crates/pile-sync/tests`): a pile travels from the Mac to an empty phone, writing on both merges and both
   go quiet afterwards, and the bucket holds nothing readable; today started on both is one page; pages started on
   both before day ids end up side by side; the day you were already writing in keeps its place; a page open on one
@@ -391,6 +406,70 @@ tripwire.
   (the others keep it); thread places (`.pile/threads`); two devices that both had the same plain file before
   syncing, with different text, get both texts in it; a busy first sync opening a page you open at that moment
   says it's busy; uploads are one at a time.
+
+**Sync 5, hardened** (2026-10-19, after `docs/reviews/review2-sync.md`):
+- **Threat model.** The bucket, and whatever carries it (R2, a synced folder, the network), isn't trusted: it sees
+  only sealed bytes under keyed names, and everything it returns is checked before it's used; it can withhold,
+  damage, replay or roll back, and the most that does is stop new writing arriving, which sync reports. Your own
+  devices are trusted: every device holding the key can read everything and could write as any other writer (forge
+  another's manifest or chunks). The checks below catch a device that does so by mistake (a copied disk or app data,
+  a restored pile), not one that means to.
+- **Write-once, verified.** A name that's taken when a device writes it (`put_new` says no) is read back: a chunk
+  must be this device's own earlier try, which its history starts with (a write that went through though its answer
+  was lost: the retry takes that chunk as it is and sends the rest after it); a snapshot must be the same bytes; a
+  manifest the same plaintext. Anything else stops sync with an error naming the causes (another device syncing as
+  this one, or this pile restored from an earlier copy); nothing that names the other bytes is published. A taken
+  manifest number is never skipped past.
+- **Own history checked.** Each segment's entry carries a digest of its chunks (`h = BLAKE3(h_prev ‖ chunk)`, from
+  32 zero bytes). Every push lists the device's own manifests (one LIST): if the bucket's newest is ahead of what the
+  device remembers, or it remembers nothing, the newest good one is the cursor only after the local segments are
+  shown to hold it (digest, or for segments published before digests, the chunks themselves) and every page it
+  names is here; otherwise nothing is sent. A segment whose file was replaced since it was last read (another inode)
+  is checked the same way. When the cursor is the device's own record, only the new bytes are read (a stat per
+  segment, a seek). If the bucket is behind the device (another bucket, or one rolled back), everything goes again,
+  landing on the chunks still there. Segments gone from here (history moved to another id when a page without
+  frontmatter was renamed elsewhere, or set aside as damaged) leave the manifest; others keep what they took.
+- **Manifests checked before use**: the writer is a writer id under its own keyed prefix, the number is the name's,
+  ids, segment names and snapshot ids are well formed, each segment's chunks tile it from 0 (nonzero, at most 32 MiB,
+  checked sums), counts bounded. Per other device the newest that passes is taken; damaged newer ones are reported.
+  Each device remembers the newest number it took from each other one: an older one later is a rollback, reported
+  and not taken; a device whose manifests are all gone is reported.
+- **Receive ledger**: per (writer, document, segment), the bytes taken in, always whole chunks. Sync is the only
+  writer of other devices' segments here, so a longer file is cut back to it; a shorter one, or one from before the
+  ledger, is checked against the bucket's chunks and cut after the last that matches, and the rest fetched again.
+  Folders made for a segment are synced into their parents, as is a new segment file.
+- **Snapshots per chunk**: only those the incoming chunk's records name and this device lacks are fetched.
+- **The sync state is per connection** (`.pile/sync/<writer>.<keyed hash>.json`), so moving to another bucket starts
+  over there. A device that doesn't move takes its own history with it: pages built on its writing can't be made on
+  a device that joins only the new bucket.
+- **Connections**: endpoints are `https://` or a folder (`file:///<absolute path>`), refused otherwise when a link is
+  read, a connection made or a bucket opened (`S3Store::new` itself takes any, for MinIO in the tests); an R2 account
+  id is letters, digits and `-`. The connection's check writes a random probe sealed with its key under an opaque
+  name, reads and opens it, and always removes it; a failed check and a failed removal are told apart
+  (`check_store`). On the iPhone the Keychain item is `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`: readable
+  once the phone has been unlocked after starting, never carried by a backup to another phone; it's updated in
+  place, never removed and added again. Master-key material isn't zeroed on drop (defence in depth, not taken).
+- **Decisions**: per-device signing keys (so one device can't write as another) and one-time, expiring invites
+  with scoped, non-delete tokens instead of a link that holds the bucket token and the key both need Cloudflare's
+  API (OAuth, minting tokens) and a place for a device's public key to be vouched for; deferred to the Cloudflare
+  connection (`PLAN-roadmap.md`). Until then: a link is a password (shown as one, never on a command line, the
+  iPhone's copy deleted as soon as it's read), and after a device joins, rolling the R2 token in Cloudflare and
+  connecting again cuts off an old link's bucket access (the key stays: the pile's data is sealed with it).
+  A device whose sync stopped because its history and the bucket's disagree needs a new writer id to sync again.
+- Tests (`crates/pile-sync/tests/faults.rs`, a store that fails on cue): a write that went through but was reported
+  failed (snapshot, chunk, manifest) converges on the retry with more written in between; a second device syncing as
+  the first is stopped at the chunk before any manifest names it, and next time against the first's manifest, on
+  the same page or others, and the first's writing reaches the phone whole; a damaged newest manifest gives way to
+  the one before; a rolled-back bucket is reported and nothing taken in is lost, and the device that published
+  re-sends; a page unreadable on the first sync goes on a later one; another device's segment cut short, added to,
+  or both, with or without the ledger, is put right and what comes next lands after it; a restored pile (history
+  replaced, sync state lost or kept) is refused and the bucket keeps the original; a page renamed outside pile isn't
+  held against a device that forgets what it sent; moving to another bucket sends everything there with no noise
+  about devices left behind; ten forged manifests (wrong prefix, overlapping, gapped, huge, too many chunks, empty
+  chunks, a path in a segment name, a bad snapshot id, no writer, wrong number) are each skipped and said; the probe
+  leaves nothing readable even when reading it back or removing it fails. In `crypto`: every cut or made-up envelope
+  is refused without a panic, 20 000 seals have 20 000 nonces, one kind of object never opens as another. In
+  `connection`: non-HTTPS endpoints refused in links, connections and stores.
 
 ## Open questions
 

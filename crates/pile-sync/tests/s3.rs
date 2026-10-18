@@ -6,7 +6,7 @@ mod common;
 
 use std::time::Duration;
 
-use pile_sync::{Keys, S3Store, Store};
+use pile_sync::{Keys, S3Store, Store, check_store};
 use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
 
 #[test]
@@ -45,6 +45,9 @@ fn a_pile_travels_through_a_real_bucket() {
     assert_eq!(store.get("probe/missing").unwrap(), None);
     store.delete("probe/x").unwrap();
     assert_eq!(store.list("probe/").unwrap(), Vec::<String>::new());
+    // A connection's check: written, read back, removed.
+    check_store(&store, &Keys::new(&[9; 32])).unwrap();
+    assert_eq!(store.list("").unwrap(), Vec::<String>::new());
 
     common::travels(&store, &Keys::new(&[9; 32]), || {
         store

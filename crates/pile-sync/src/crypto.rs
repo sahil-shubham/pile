@@ -122,4 +122,51 @@ mod tests {
         assert_eq!(keys.name("x"), keys.name("x"));
         assert_ne!(keys.name("x"), Keys::new(&[8; 32]).name("x"));
     }
+
+    #[test]
+    fn cut_short_or_made_up_envelopes_are_refused_without_a_panic() {
+        let keys = Keys::new(&[7; 32]);
+        let sealed = keys.seal("o/x", b"a snapshot").unwrap();
+        // Every cut of a real envelope, the header alone included.
+        for len in 0..sealed.len() {
+            assert!(keys.open("o/x", &sealed[..len]).is_err(), "cut at {len}");
+        }
+        let mut longer = sealed.clone();
+        longer.push(0);
+        assert!(keys.open("o/x", &longer).is_err());
+        // Made-up ones: no magic, magic and nothing, a nonce and no tag, noise.
+        let mut noise = vec![0u8; 4096];
+        getrandom::getrandom(&mut noise).unwrap();
+        for bytes in [
+            &b""[..],
+            b"pile",
+            b"pile1",
+            &[b"pile1".as_slice(), &[0; 24]].concat(),
+            &[b"pile1".as_slice(), &[0; 39]].concat(),
+            &[b"pile1".as_slice(), &noise].concat(),
+            &noise,
+        ] {
+            assert!(keys.open("o/x", bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn every_seal_has_its_own_nonce() {
+        let keys = Keys::new(&[7; 32]);
+        let mut nonces = std::collections::HashSet::new();
+        for _ in 0..20_000 {
+            let sealed = keys.seal("m/a/1", b"the same bytes").unwrap();
+            assert!(nonces.insert(sealed[MAGIC.len()..MAGIC.len() + 24].to_vec()));
+        }
+    }
+
+    #[test]
+    fn one_kind_of_object_never_opens_as_another() {
+        // A snapshot, a chunk and a manifest with the same id are three logical names.
+        let keys = Keys::new(&[7; 32]);
+        let sealed = keys.seal("o/b3:00", b"x").unwrap();
+        assert!(keys.open("l/b3:00", &sealed).is_err());
+        assert!(keys.open("m/b3:00", &sealed).is_err());
+        assert_ne!(keys.name("o/b3:00"), keys.name("l/b3:00"));
+    }
 }
