@@ -66,7 +66,10 @@ impl PadWindow {
 pub fn init(pile: PileDir, cx: &mut App) {
     // Paths are compared as the file system resolves them (the pile may be behind a symlink).
     // `PileDir::from_env` already resolves it; a pile handed in some other way may not be.
-    let pile = pile.root().canonicalize().map_or(pile, PileDir::new);
+    let pile = pile
+        .root()
+        .canonicalize()
+        .map_or_else(|_| pile.clone(), |root| pile.at(root));
     cx.set_global(crate::VimKeys(
         crate::settings::Settings::load(&pile).editor.vim,
     ));

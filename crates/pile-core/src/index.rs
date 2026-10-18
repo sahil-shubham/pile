@@ -73,7 +73,13 @@ pub(crate) fn note(private: &Path, doc_id: &str, path: &Path, h: &str) {
 /// that document's history to `doc_id` and returns the path it was last seen at.
 ///
 /// An empty file never adopts history: emptiness says nothing about which file it was.
-pub(crate) fn adopt(private: &Path, doc_id: &str, path: &Path, text: &str) -> Option<PathBuf> {
+pub(crate) fn adopt(
+    private: &Path,
+    writer: &str,
+    doc_id: &str,
+    path: &Path,
+    text: &str,
+) -> Option<PathBuf> {
     if text.is_empty() {
         return None;
     }
@@ -88,7 +94,7 @@ pub(crate) fn adopt(private: &Path, doc_id: &str, path: &Path, text: &str) -> Op
         .filter(|(id, entry)| *id != doc_id && entry.h == h && gone(&entry.path, path))
         .filter_map(|(id, _)| {
             // The log has the final say: the index may lag it.
-            let seen = log::last_seen(private, id).ok()??;
+            let seen = log::last_seen(private, writer, id).ok()??;
             (seen.h == h && gone(&seen.path, path)).then(|| (id.clone(), seen.path))
         });
     let (Some((from_id, from)), None) = (found.next(), found.next()) else {

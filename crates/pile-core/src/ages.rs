@@ -91,11 +91,11 @@ impl Ages {
                 Record::Edit { src, ops, .. } => {
                     let ages = ages.as_mut()?;
                     let change = record.timestamp().map(|at| Change { at, src: *src });
-                    for (from, to, insert) in ops {
-                        if from > to || *to > ages.len() {
+                    for op in ops {
+                        if op.from > op.to || op.to > ages.len() {
                             return None;
                         }
-                        ages.replace(*from..*to, insert.len(), change);
+                        ages.replace(op.from..op.to, op.text.len(), change);
                     }
                 }
                 Record::Save { .. }
@@ -239,6 +239,7 @@ impl Ages {
 
 #[cfg(test)]
 mod tests {
+    const W: &str = "01J9ZK3Q6V8M2T4N7R1B5C0D9E";
     use super::*;
     use crate::log::{DocLog, history};
     use jiff::Zoned;
@@ -273,7 +274,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (private, page) = (dir.path().join(".pile"), dir.path().join("p.md"));
         let monday = at("2026-10-05T09:00:00[Asia/Kolkata]");
-        let (mut log, _) = DocLog::open(&private, "doc", &page, &monday).unwrap();
+        let (mut log, _) = DocLog::open(&private, W, "doc", &page, &monday).unwrap();
         log.record("first line\n", Src::Key, &monday, &monday)
             .unwrap();
         // Wednesday: a new line under it, then the agent changes a word in the first.
@@ -290,7 +291,7 @@ mod tests {
         .unwrap();
         drop(log);
 
-        let ages = Ages::from_history(&history(&private, "doc").unwrap()).unwrap();
+        let ages = Ages::from_history(&history(&private, W, "doc").unwrap()).unwrap();
         assert_eq!(ages.len(), "first LINE\nsecond line\n".len());
         assert_eq!(
             ages.latest(0..10),
@@ -313,11 +314,11 @@ mod tests {
         let (private, page) = (dir.path().join(".pile"), dir.path().join("p.md"));
         std::fs::write(&page, "theirs\n").unwrap();
         let t = at("2026-10-05T09:00:00[Asia/Kolkata]");
-        let (mut log, _) = DocLog::open(&private, "doc", &page, &t).unwrap();
+        let (mut log, _) = DocLog::open(&private, W, "doc", &page, &t).unwrap();
         log.record("theirs\nmine\n", Src::Key, &t, &t).unwrap();
         drop(log);
 
-        let ages = Ages::from_history(&history(&private, "doc").unwrap()).unwrap();
+        let ages = Ages::from_history(&history(&private, W, "doc").unwrap()).unwrap();
         assert_eq!(ages.latest(0..6), None);
         assert_eq!(
             ages.latest(7..11),

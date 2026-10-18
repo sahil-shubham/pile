@@ -1,7 +1,8 @@
 # pile sync: write on every device, offline, and agree when they meet
 
-Status: **Decided 2026-10-18; Sync 0 and Sync 1 built the same day** (`crates/pile-merge`: the reference, the harness
-and the engine; results under *Order*). Next: Sync 2, log v2. Child of `PLAN-roadmap.md` (buckets 1 and 8). It changes
+Status: **Decided 2026-10-18; Sync 0, 1 and 2 built the same day** (`crates/pile-merge`: the reference, the harness and
+the engine; log v2 in `pile-core`; results under *Order*). Next: Sync 3, edits from elsewhere into an open page. Child
+of `PLAN-roadmap.md` (buckets 1 and 8). It changes
 the edit log (`PLAN-v0-edit-log.md`: per-writer logs, parents on every edit, deletes carrying their text) and replaces
 the planned "external changes while open"
 banner (`PLAN-v0-core-flows.md` §5). The decisions came out of the conversation of 2026-10-16 → 10-18; the evidence is
@@ -62,38 +63,51 @@ core, and the check's job becomes capturing outside edits into the history.
 
 ## The model
 
-- **Writer**: a random id per install (a ULID), kept outside the pile (`~/Library/Application Support/pile/` on the
-  Mac; the app's container on iOS, excluded from device backups so a restored phone gets a new one). The pile keeps a
-  name per writer for display ("MacBook", "iPhone") in `.pile/writers.json`. On first sync a device checks its id
-  isn't already writing elsewhere (a cloned disk).
-- **Edit**: id `(writer, seq)`, its parents (the edits it was typed after; empty at a document's start), the ops
-  `[from, to, "text"]` against the text at that version, `t`, `src`.
+- **Writer**: a random id per install (a ULID), kept outside the pile in `Library/Application Support/pile/writer`
+  (`pile_core::device`; under the app's container on iOS, excluded from backups so a restored phone gets a new one).
+  `PileDir` carries it, so everything that writes knows who writes. The pile will keep a name per writer for display
+  ("MacBook", "iPhone") in `.pile/writers.json`. On first sync a device checks its id isn't already writing elsewhere
+  (a cloned disk).
+- **Edit**: id `(writer, seq)`, its parents (the edits it was typed after; empty at a document's start), one op (an
+  insert, or a delete carrying what it removed) against the text at that version, `t0`, `src`.
 - **Version**: the set of latest edits (heads). The document at a version is a deterministic function of the edits in
   it.
 - **Merge**: given the local text at version A and edits from B, the engine returns ops that turn A's text into
   (A ∪ B)'s text. Every device that has A ∪ B gets the same bytes.
 
-### Log v2 (changes to `PLAN-v0-edit-log.md`)
+### Log v2 (built 2026-10-18, Sync 2; changes to `PLAN-v0-edit-log.md`)
 
-- `edit` records gain `w` (writer) and `p` (parents, as `[writer, seq]` pairs, sorted). `s` becomes the sequence
-  number per writer per document. A record without `p` means "after the previous record of this writer", so today's
-  logs read as a straight line.
-- **Deletes carry the text they remove** (decided 2026-10-18, with Sync 1): an op is an insert of text at a place or
-  a delete of the text at a place, and a replacement is both. Today's `[from, to, "text"]` doesn't say what was
-  removed; the writer has the old text when it diffs, so it costs nothing to keep. It means every byte that was ever
-  in a document is known from some edit, so incoming edits are checked against exactly what their writer saw
+- **Layout**: `.pile/log/<doc-id>/<writer>/<date>.log`. Each file has exactly one writer anywhere, and the folder
+  names it, so records don't repeat it.
+- **One op per `edit` record, and deletes carry their text**: an insert `[from, from, "text"]` or a delete
+  `[from, to, "", "removed"]`; a replacement is a delete record, then an insert record. Every byte that was ever in a
+  document is then known from some record, so incoming edits are checked against exactly what their writer saw
   (character boundaries, and "deletes what it says it deletes"), and a forged or corrupted delete is refused instead
-  of merged. Old logs get it on migration by replaying their states.
-- **Layout**: `.pile/log/<doc-id>/<writer>/<date>.log`. Each file has exactly one writer anywhere.
-- **`merge` record**: when a device takes in other writers' edits, it appends the heads it now has and `h` of the
-  merged text. Two devices with the same heads must have the same `h` (*Safety nets*).
-- `snap` records name their version (`v`, the heads) so replay can start from them on any writer's segment.
-- **Migration**: on first run of v2, `.pile/log/<doc-id>/*.log` move under this Mac's writer, unchanged. One rename
-  per document; nothing rewritten.
-- Ops are produced today by diffing the page against the last state on the writer thread. Merging is correct either
-  way; next to repeated text a diff can place an insert one character from where it was typed, and the merge follows
-  the diff. Feeding the editor's own changes (already the roadmap's choice for pile-editor) makes placement exact;
-  noted, not blocking.
+  of merged. `s` still counts the writer's edit records, one by one.
+- **`base` snap**: where a writer's mergeable history starts: a new document's first state, or, for history from
+  before v2, the state this device had when it first opened the document under v2. The writer's edit `s` is merge
+  edit `s - s0 - 1` (`s0` the base's `s`). A base with no version is what the writer found: one insert by a writer
+  named for the text's hash (`import-…`), so two devices that start from the same text start from the same edit.
+- **`p` on `edit` and `v` on `snap`** (`[writer, s]` pairs, sorted): the edits an edit came after, or the version a
+  snap's text is at, when it isn't just this writer's own history. Absent, an edit follows the writer's previous one
+  (or its base). Defined and read now (`pile_core::edits`); written from Sync 3, when a device takes in another's
+  edits.
+- **`pile_core::edits::merge_edits`** turns every writer's history of a document into the merge's edits, each after
+  its parents, refusing gaps, ops that aren't one insert or one delete, and parents nobody has; a writer whose edits
+  follow only its own is checked against every hash and snap it recorded.
+- **Moving older history**: history from before v2 sat in `log/<doc-id>/` itself. Opening a document under v2 writes
+  a `base` snap of where it ends, then moves its segments into this device's writer folder, file by file, never
+  replacing anything. Interrupted, it's done again (a second `base` is just a snap); until then readers see both
+  places. The old records stay exactly as they were, readable by `pile history`, ages and `--seq`; they're just not
+  merged.
+- **Not yet**: the `merge` record (the heads a device took in and the hash of the merged text; two devices with the
+  same heads must have the same hash, *Safety nets*) comes with Sync 3, which first writes it. Two devices that each
+  had the same document before sync started (two copies of a vault) start from different bases unless their texts
+  match; first sync of an already-filled pile picks one device's copy (Sync 5).
+- Ops are produced by diffing the page against the last state on the writer thread. Merging is correct either way;
+  next to repeated text a diff can place an insert one character from where it was typed, and the merge follows the
+  diff. Feeding the editor's own changes (already the roadmap's choice for pile-editor) makes placement exact; noted,
+  not blocking.
 
 ## The engine: `pile-merge`
 
@@ -229,8 +243,8 @@ tripwire.
 |---|---|---|
 | **Sync 0** *(built 2026-10-18)* | The properties as tests; the slow reference; the diamond-types harness with the tie-break mapping; exhaustive small cases; property tests; fuzz targets | The reference passes every property and agrees with diamond-types on every generated history |
 | **Sync 1** *(built 2026-10-18)* | `pile-merge`: Eg-walker with runs and critical versions; benchmarks; the wasm32 build | Every layer above passes against the engine; budgets met |
-| **Sync 2** | Log v2 (`w`, `p`, `merge`, per-writer layout), migration, real-log replay | Every real history replays to its hashes through the engine; migration leaves old logs readable |
-| **Sync 3** | Remote edits into an open page (changes from elsewhere, generalised), review marks, `merge` records | Flow tests: two simulated writers on one page, caret and undo untouched |
+| **Sync 2** *(built 2026-10-18)* | Log v2 (per-writer layout, one op per record with deletes carrying their text, `base` snaps, `p` and `v` read), moving older history, real-log replay | Every real history replays to its hashes through the engine; migration leaves old logs readable |
+| **Sync 3** | Remote edits into an open page (changes from elsewhere, generalised), review marks, `merge` records, writing `p` and `v` | Flow tests: two simulated writers on one page, caret and undo untouched |
 | **Sync 4** | Edits from outside pile: detection, swap save, capture | The overwrite bug is gone; flow tests with another writer changing the file mid-typing |
 | **Sync 5** | Transport: a folder carrier first, then R2 with encryption and the Cloudflare connection | Two piles on one Mac converge through a folder, then through R2 |
 | **Sync 6** | The iPhone | Write offline on both, reconnect, same text |
@@ -286,6 +300,24 @@ tripwire.
   The iPhone 13 isn't measured yet (it comes with Sync 3, in the app); at about half the Mac's speed a day apart
   stays inside a frame [inferred]. Spans are a vector, so a long divergence is quadratic in what happened since; a
   tree (as diamond-types has) is the next step if a week's merge matters.
+
+**Sync 2, as built** (2026-10-18):
+- `pile_core::device` (the writer id), `PileDir::writer`, `DocLog::open` as a writer, the readers (`history`,
+  `state_at`, `last_seen`) reading a writer's folder and anything from before v2, `pile_core::edits::merge_edits`. The
+  iPhone keeps its writer id out of backups (`crates/pile-ios`).
+- Tests: a page typed on one device merges to what it saved; history from before v2 moves under the writer, reads as
+  before (`--seq` included) and merges from its base, with one base however often it's reopened; two writers' logs
+  with `p` and `v` merge in any order; a gap in a writer's history is refused; the writer id is kept per device and
+  a damaged one replaced.
+- **Your pile, on a copy** (`crates/pile-core/tests/real_pile.rs`, `PILE_REAL_PILE=~/Pile`, `--ignored`): all 70
+  histories, 17,248 edits, replayed through the engine to every hash they record; 26 forked and continued by a
+  second writer converged in every arrival order (14 small enough to check against the reference, which agreed); every
+  page opened under v2 had its history moved, the old records read exactly as before, and the merge from its base
+  gave the page's text (51 documents; 20 histories belong to deleted threads or files outside the pile). The pile
+  itself was only read.
+- The edit log's budgets hold: a record 76 µs at p99 (1 ms), opening 5,000 edits 6.1 ms (100 ms).
+- On the next launch of this build, opening each page moves its history under this Mac's writer; the phone's pile
+  does the same under the phone's.
 
 ## Open questions
 

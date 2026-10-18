@@ -44,7 +44,8 @@ fn main() {
     let now = Zoned::now();
     let mut text = page();
     save::write_atomic(&file, text.as_bytes()).unwrap();
-    let (mut log, _) = DocLog::open(&private, "bench", &file, &now).unwrap();
+    let (mut log, _) =
+        DocLog::open(&private, "01J9ZK3Q6V8M2T4N7R1B5C0D9E", "bench", &file, &now).unwrap();
 
     // Typing near the end of the page, a few characters per 100 ms batch.
     let mut records = Vec::new();
@@ -81,7 +82,8 @@ fn main() {
     drop(log);
 
     let start = Instant::now();
-    let (log, _) = DocLog::open(&private, "bench", &file, &now).unwrap();
+    let (log, _) =
+        DocLog::open(&private, "01J9ZK3Q6V8M2T4N7R1B5C0D9E", "bench", &file, &now).unwrap();
     let open = start.elapsed();
     assert_eq!(log.text(), text);
     report(

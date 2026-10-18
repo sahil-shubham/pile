@@ -172,7 +172,10 @@ impl Phone<'_> {
 /// A pile with today's page (`today` in it), a note and an older day page.
 fn pile(today: &str) -> (tempfile::TempDir, PileDir) {
     let dir = tempfile::tempdir().unwrap();
-    let pile = PileDir::new(dir.path().canonicalize().unwrap());
+    let pile = PileDir::new(
+        dir.path().canonicalize().unwrap(),
+        "01J9ZK3Q6V8M2T4N7R1B5C0D9E",
+    );
     pile.ensure().unwrap();
     std::fs::write(pile.day_page(day_of(&now())), today).unwrap();
     let note = pile.root().join("notes/idea.md");

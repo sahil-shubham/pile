@@ -119,7 +119,7 @@ struct Disk {
 impl Disk {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let pile = PileDir::new(dir.path());
+        let pile = PileDir::new(dir.path(), "01J9ZK3Q6V8M2T4N7R1B5C0D9E");
         pile.ensure().unwrap();
         Disk { _dir: dir, pile }
     }
@@ -140,6 +140,7 @@ impl Disk {
         let page = self.page();
         history(
             &self.pile.private(),
+            self.pile.writer(),
             &doc_id(&page, &self.page_path(), &self.pile.private()),
         )
         .unwrap()
@@ -164,7 +165,9 @@ impl Disk {
         let private = self.pile.private();
         let records = self.records();
         let last = records.iter().map(Record::seq).max().unwrap();
-        let (_, latest) = state_at(&private, &id, Target::Seq(last)).unwrap().unwrap();
+        let (_, latest) = state_at(&private, self.pile.writer(), &id, Target::Seq(last))
+            .unwrap()
+            .unwrap();
         assert_eq!(
             latest,
             page.text(),
@@ -172,7 +175,9 @@ impl Disk {
         );
         for record in &records {
             if let Record::Save { s, h, .. } = record {
-                let (_, text) = state_at(&private, &id, Target::Seq(*s)).unwrap().unwrap();
+                let (_, text) = state_at(&private, self.pile.writer(), &id, Target::Seq(*s))
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(
                     &pile_core::log::state_hash(&text),
                     h,
@@ -535,9 +540,14 @@ fn clearing_the_page_leaves_an_empty_page_not_a_missing_one(cx: &mut TestAppCont
     let id = doc_id(&page, &disk.page_path(), &disk.pile.private());
     let seqs: Vec<u64> = disk.records().iter().map(Record::seq).collect();
     let earlier = seqs.iter().rev().nth(3).copied().unwrap();
-    let (_, then) = state_at(&disk.pile.private(), &id, Target::Seq(earlier))
-        .unwrap()
-        .unwrap();
+    let (_, then) = state_at(
+        &disk.pile.private(),
+        disk.pile.writer(),
+        &id,
+        Target::Seq(earlier),
+    )
+    .unwrap()
+    .unwrap();
     assert!(Page::parse(&then).body().contains("regret"));
 }
 

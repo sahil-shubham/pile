@@ -376,9 +376,8 @@ impl Pad {
         let quote = body[selection.clone()].to_owned();
         let at = now();
         let note = thread::new_note_path(self.pile.root(), &at);
-        let made = std::fs::create_dir_all(note.parent().expect("in threads/")).and_then(|()| {
-            Doc::create_page(&note, &self.pile.private(), &thread::opening(&quote), &at)
-        });
+        let made = std::fs::create_dir_all(note.parent().expect("in threads/"))
+            .and_then(|()| Doc::create_page(&note, &self.pile, &thread::opening(&quote), &at));
         let id = match made {
             Ok(Some(id)) => id,
             Ok(None) => return,

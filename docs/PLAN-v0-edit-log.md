@@ -31,10 +31,12 @@ kept forever rather than folded back in, and in being text.
 
 ```
 ~/Pile/.pile/
-  log/<doc-id>/2026-10-08.log        one segment per document per local day
-  objects/9f/2c41…                   snapshots, content-addressed by BLAKE3 (deduplicated)
-  docs.json                          where pile last saw each file it keys by path (see Doc identity)
-  log/<doc-id>/2026-10-07.log.zst    (planned) closed segments, zstd-compressed at day rollover
+  log/<doc-id>/<writer>/2026-10-08.log   one segment per document per writer per local day (log v2, 2026-10-18;
+                                         before, directly in log/<doc-id>/, moved under the device's writer on
+                                         first open: PLAN-sync.md "Log v2")
+  objects/9f/2c41…                       snapshots, content-addressed by BLAKE3 (deduplicated)
+  docs.json                              where pile last saw each file it keys by path (see Doc identity)
+  log/<doc-id>/<writer>/2026-10-07.log.zst  (planned) closed segments, zstd-compressed at day rollover
 ```
 
 - **Every segment starts with a `snap`.** Any segment replays on its own, and deleting old segments never

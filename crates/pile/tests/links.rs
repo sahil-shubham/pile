@@ -25,7 +25,7 @@ struct App<'a> {
 
 /// A pile with two notes and an older day page, opened as the app opens it (on today).
 fn launch<'a>(cx: &'a mut TestAppContext, dir: &Path) -> App<'a> {
-    let pile = PileDir::new(dir.join("Pile"));
+    let pile = PileDir::new(dir.join("Pile"), "01J9ZK3Q6V8M2T4N7R1B5C0D9E");
     pile.ensure().unwrap();
     for (rel, text) in [
         ("notes/Bio-Hackathon.md", "# Bio-Hackathon\n"),

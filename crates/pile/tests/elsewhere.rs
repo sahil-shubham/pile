@@ -22,7 +22,7 @@ struct App<'a> {
 }
 
 fn launch<'a>(cx: &'a mut TestAppContext, dir: &Path) -> App<'a> {
-    let pile = PileDir::new(dir.join("Pile"));
+    let pile = PileDir::new(dir.join("Pile"), "01J9ZK3Q6V8M2T4N7R1B5C0D9E");
     pile.ensure().unwrap();
     cx.update(pile::init);
     let main = cx.update(|cx| {
@@ -88,12 +88,12 @@ impl App<'_> {
         let path = self.pile.root().join(format!("days/{}.md", day_of(&now())));
         let text = std::fs::read_to_string(&path).unwrap();
         let id = pile_core::doc::doc_id(&Page::parse(&text), &path, &self.pile.private());
-        history(&self.pile.private(), &id)
+        history(&self.pile.private(), self.pile.writer(), &id)
             .unwrap()
             .into_iter()
             .filter_map(|record| match record {
                 Record::Edit { src, ops, .. } => {
-                    Some((src, ops.into_iter().map(|(_, _, text)| text).collect()))
+                    Some((src, ops.into_iter().map(|op| op.text).collect()))
                 }
                 _ => None,
             })

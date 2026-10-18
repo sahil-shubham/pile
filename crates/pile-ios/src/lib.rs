@@ -38,7 +38,18 @@ pub extern "C" fn pile_ios_register() {
     }
     gpui_mobile::ios::ffi::set_app_callback(Box::new(move |cx: &mut App| {
         mark("launched");
-        let pile = PileDir::new(documents().join(if bench { "bench" } else { "Pile" }));
+        let writer = match device_writer() {
+            Ok(writer) => writer,
+            Err(error) => {
+                // Nothing can be written without knowing who writes it.
+                nslog(&format!("pile: no writer id for this phone: {error}"));
+                std::process::exit(1);
+            }
+        };
+        let pile = PileDir::new(
+            documents().join(if bench { "bench" } else { "Pile" }),
+            writer,
+        );
         if bench && std::env::var_os("PILE_BENCH_FRESH").is_some() {
             let _ = std::fs::remove_dir_all(pile.root());
         }
@@ -63,6 +74,35 @@ pub extern "C" fn pile_ios_register() {
             println!("{}", device_state());
         }
     }));
+}
+
+/// This phone's writer id (`pile_core::device`), in `Library/Application Support/pile`, kept out
+/// of iCloud and computer backups: a phone restored from one must write as a new writer, not as
+/// the phone it was copied from.
+fn device_writer() -> std::io::Result<String> {
+    use objc2::runtime::{AnyObject, Bool};
+    use objc2::{class, msg_send};
+    let state = pile_core::device::state_dir()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "HOME is not set"))?;
+    let writer = pile_core::device::writer(&state)?;
+    let path = std::ffi::CString::new(state.join("writer").to_string_lossy().into_owned())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    unsafe extern "C" {
+        static NSURLIsExcludedFromBackupKey: *mut AnyObject;
+    }
+    // SAFETY: Foundation calls on valid objects: a file URL from a NUL-terminated path, a boxed
+    // YES, and Foundation's own key; the error out-parameter may be null.
+    let excluded: Bool = unsafe {
+        let path: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: path.as_ptr()];
+        let url: *mut AnyObject = msg_send![class!(NSURL), fileURLWithPath: path];
+        let yes: *mut AnyObject = msg_send![class!(NSNumber), numberWithBool: Bool::YES];
+        let none: *mut *mut AnyObject = std::ptr::null_mut();
+        msg_send![url, setResourceValue: yes, forKey: NSURLIsExcludedFromBackupKey, error: none]
+    };
+    if !excluded.as_bool() {
+        nslog("pile: couldn't keep the writer id out of backups");
+    }
+    Ok(writer)
 }
 
 /// What the phone was doing during a measured launch, so a hot or throttled phone shows in the

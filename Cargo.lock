@@ -5535,6 +5535,7 @@ dependencies = [
  "jiff",
  "libc",
  "parking_lot",
+ "pile-merge",
  "serde",
  "serde_json",
  "tempfile",

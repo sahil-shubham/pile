@@ -137,6 +137,8 @@ fn canonical(path: &Path) -> PathBuf {
 pub struct Doc {
     path: PathBuf,
     private: PathBuf,
+    /// Who this device writes as (`PileDir::writer`).
+    writer: String,
     page: Page,
     /// `None` for a day page before its first keystroke: nothing exists on disk yet.
     log: Option<DocLog>,
@@ -155,13 +157,13 @@ pub struct Doc {
 impl Doc {
     /// A day page: created as a pile page on its first keystroke.
     pub fn open_day(pile: &PileDir, date: Date, now: &Zoned) -> io::Result<(Doc, Opened)> {
-        Self::open_as(pile.day_page(date), pile.private(), true, now)
+        Self::open_as(pile.day_page(date), pile, true, now)
     }
 
     /// Any file. A missing one is created, plain, on its first keystroke. Fails with
     /// `io::ErrorKind::ResourceBusy` while another `Doc` has the file open.
-    pub fn open(path: PathBuf, private: PathBuf, now: &Zoned) -> io::Result<(Doc, Opened)> {
-        Self::open_as(path, private, false, now)
+    pub fn open(path: PathBuf, pile: &PileDir, now: &Zoned) -> io::Result<(Doc, Opened)> {
+        Self::open_as(path, pile, false, now)
     }
 
     /// Makes a new pile page at `path` (`id`, `created`, then `body`), written at once, so a link to
@@ -170,7 +172,7 @@ impl Doc {
     /// Fails with `io::ErrorKind::ResourceBusy` while a `Doc` has the missing path open.
     pub fn create_page(
         path: &Path,
-        private: &Path,
+        pile: &PileDir,
         body: &str,
         now: &Zoned,
     ) -> io::Result<Option<String>> {
@@ -184,7 +186,7 @@ impl Doc {
         let text = page.text() + body;
         // The log first, as for a day page's first keystroke: its history starts empty and the
         // frontmatter is pile's first edit.
-        let (mut log, _) = DocLog::open(private, &id, path, now)?;
+        let (mut log, _) = DocLog::open(&pile.private(), pile.writer(), &id, path, now)?;
         log.record(&text, Src::Meta, now, now)?;
         // Written without replacing anything, even a file that appeared since the check (its
         // history, under a fresh id, is then simply never used).
@@ -198,14 +200,15 @@ impl Doc {
 
     fn open_as(
         path: PathBuf,
-        private: PathBuf,
+        pile: &PileDir,
         new_page: bool,
         now: &Zoned,
     ) -> io::Result<(Doc, Opened)> {
         let _claim = Claim::take(&path)?;
         let mut doc = Doc {
             path,
-            private,
+            private: pile.private(),
+            writer: pile.writer().to_owned(),
             page: Page::whole(""),
             log: None,
             unsaved: false,
@@ -225,9 +228,9 @@ impl Doc {
         let id = doc_id(&parsed, &doc.path, &doc.private);
         let by_path = own_id(&parsed).is_none();
         let moved_from = by_path
-            .then(|| index::adopt(&doc.private, &id, &doc.path, &text))
+            .then(|| index::adopt(&doc.private, &doc.writer, &id, &doc.path, &text))
             .flatten();
-        let (mut log, recovery) = DocLog::open(&doc.private, &id, &doc.path, now)?;
+        let (mut log, recovery) = DocLog::open(&doc.private, &doc.writer, &id, &doc.path, now)?;
         if let Some(from) = &moved_from {
             log.moved(from, &doc.path, now)?;
         }
@@ -302,13 +305,19 @@ impl Doc {
             None if self.new_page => {
                 let id = Ulid::generate();
                 self.page = Page::new(id, now);
-                let (mut log, _) = DocLog::open(&self.private, &id.to_string(), &self.path, now)?;
+                let (mut log, _) = DocLog::open(
+                    &self.private,
+                    &self.writer,
+                    &id.to_string(),
+                    &self.path,
+                    now,
+                )?;
                 log.record(&self.page.text(), Src::Meta, now, now)?;
                 self.log.insert(log)
             }
             None => {
                 let id = path_id(&self.path, &self.private);
-                let (log, _) = DocLog::open(&self.private, &id, &self.path, now)?;
+                let (log, _) = DocLog::open(&self.private, &self.writer, &id, &self.path, now)?;
                 self.path_id = Some(id);
                 self.log.insert(log)
             }
@@ -405,6 +414,7 @@ pub fn doc_id(page: &Page, path: &Path, private: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    const W: &str = "01J9ZK3Q6V8M2T4N7R1B5C0D9E";
     use super::*;
     use crate::log::{Record, Target, has_history, history, state_at};
 
@@ -414,7 +424,7 @@ mod tests {
 
     fn setup() -> (tempfile::TempDir, PileDir, Date) {
         let dir = tempfile::tempdir().unwrap();
-        let pile = PileDir::new(dir.path());
+        let pile = PileDir::new(dir.path(), W);
         pile.ensure().unwrap();
         (dir, pile, "2026-10-08".parse().unwrap())
     }
@@ -452,18 +462,18 @@ mod tests {
         let (_dir, pile, _) = setup();
         let t = at("2026-10-14T09:00[Asia/Kolkata]");
         let path = pile.root().join("days/2026-10-14.work.md");
-        let made_id = Doc::create_page(&path, &pile.private(), "", &t).unwrap();
+        let made_id = Doc::create_page(&path, &pile, "", &t).unwrap();
         let made = std::fs::read_to_string(&path).unwrap();
         assert!(
             made.starts_with("---\nid: ") && made.ends_with("---\n\n"),
             "{made:?}"
         );
         // It opens as a pile page, empty, and its history begins with its making.
-        let (doc, _) = Doc::open(path.clone(), pile.private(), &t).unwrap();
+        let (doc, _) = Doc::open(path.clone(), &pile, &t).unwrap();
         assert_eq!(doc.body(), "");
         let id = doc_id(&Page::parse(&made), &path, &pile.private());
         assert_eq!(made_id.as_ref(), Some(&id));
-        let records = history(&pile.private(), &id).unwrap();
+        let records = history(&pile.private(), W, &id).unwrap();
         assert!(
             records
                 .iter()
@@ -471,18 +481,12 @@ mod tests {
         );
 
         // Asked again, or over a file someone else wrote: nothing changes.
-        assert_eq!(
-            Doc::create_page(&path, &pile.private(), "", &t).unwrap(),
-            None
-        );
+        assert_eq!(Doc::create_page(&path, &pile, "", &t).unwrap(), None);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), made);
         let theirs = pile.root().join("notes/Mine.md");
         std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
         std::fs::write(&theirs, "my words").unwrap();
-        assert_eq!(
-            Doc::create_page(&theirs, &pile.private(), "", &t).unwrap(),
-            None
-        );
+        assert_eq!(Doc::create_page(&theirs, &pile, "", &t).unwrap(), None);
         assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "my words");
         // No temporary files left behind.
         let left: Vec<_> = std::fs::read_dir(pile.root().join("notes"))
@@ -520,7 +524,7 @@ mod tests {
         let old = "---\nid: 01J9ZK3Q6V8M2T4N7R1B5C0D9E\ncreated: 2026-10-07T09:00:00+05:30\nupdated: 2026-10-07T09:00:00+05:30\n---\n\n";
         let yesterday = pile.day_page("2026-10-07".parse().unwrap());
         std::fs::write(&yesterday, format!("{old}one\n")).unwrap();
-        let (mut doc, _) = Doc::open(yesterday.clone(), pile.private(), &t1).unwrap();
+        let (mut doc, _) = Doc::open(yesterday.clone(), &pile, &t1).unwrap();
         assert_eq!(doc.body(), "one\n");
         doc.update("one\ntwo\n", Src::Key, &t2, &t2).unwrap();
         assert!(doc.save(&t2).unwrap());
@@ -530,7 +534,7 @@ mod tests {
             std::fs::read_to_string(&yesterday).unwrap(),
             format!("{old}one\ntwo\nthree\n")
         );
-        let sources: Vec<Src> = history(&pile.private(), "01J9ZK3Q6V8M2T4N7R1B5C0D9E")
+        let sources: Vec<Src> = history(&pile.private(), W, "01J9ZK3Q6V8M2T4N7R1B5C0D9E")
             .unwrap()
             .into_iter()
             .filter_map(|r| match r {
@@ -585,17 +589,17 @@ mod tests {
             .id()
             .unwrap()
             .to_owned();
-        let empty = state_at(&pile.private(), &id, Target::Seq(0))
+        let empty = state_at(&pile.private(), W, &id, Target::Seq(0))
             .unwrap()
             .unwrap()
             .1;
         assert_eq!(empty, "");
-        let with_front = state_at(&pile.private(), &id, Target::Seq(1))
+        let with_front = state_at(&pile.private(), W, &id, Target::Seq(1))
             .unwrap()
             .unwrap()
             .1;
         assert!(with_front.starts_with("---\nid: ") && Page::parse(&with_front).body().is_empty());
-        let a = state_at(&pile.private(), &id, Target::Seq(2))
+        let a = state_at(&pile.private(), W, &id, Target::Seq(2))
             .unwrap()
             .unwrap()
             .1;
@@ -610,7 +614,7 @@ mod tests {
         let skill = "---\nid: k3x9wq2bz7c1v0n8m4l5j6h\ncreated: 1696000000000\nupdated: 1696000000000\n---\n# Weekly\n";
         let path = dir.path().join("agent/skills/SKILL.md");
         std::fs::write(&path, skill).unwrap();
-        let (mut doc, _) = Doc::open(path.clone(), pile.private(), &now).unwrap();
+        let (mut doc, _) = Doc::open(path.clone(), &pile, &now).unwrap();
         assert_eq!(doc.body(), skill, "frontmatter is part of what you edit");
         let edited = skill.replace("# Weekly", "# Weekly review");
         doc.update(&edited, Src::Key, &now, &now).unwrap();
@@ -624,11 +628,11 @@ mod tests {
         // A missing file is created plain on the first keystroke, and reopens the same way.
         let new = dir.path().join("notes/idea.md");
         std::fs::create_dir_all(new.parent().unwrap()).unwrap();
-        let (mut doc, _) = Doc::open(new.clone(), pile.private(), &now).unwrap();
+        let (mut doc, _) = Doc::open(new.clone(), &pile, &now).unwrap();
         doc.update("an idea\n", Src::Key, &now, &now).unwrap();
         assert_eq!(std::fs::read_to_string(&new).unwrap(), "an idea\n");
         doc.close(&now).unwrap();
-        let (doc, opened) = Doc::open(new, pile.private(), &now).unwrap();
+        let (doc, opened) = Doc::open(new, &pile, &now).unwrap();
         assert_eq!((doc.body(), opened), ("an idea\n", Opened::Normal));
     }
 
@@ -640,24 +644,24 @@ mod tests {
         std::fs::write(&path, "words\n").unwrap();
         let busy = |result: io::Result<(Doc, Opened)>| matches!(result, Err(e) if e.kind() == io::ErrorKind::ResourceBusy);
 
-        let (doc, _) = Doc::open(path.clone(), pile.private(), &now).unwrap();
-        assert!(busy(Doc::open(path.clone(), pile.private(), &now)));
+        let (doc, _) = Doc::open(path.clone(), &pile, &now).unwrap();
+        assert!(busy(Doc::open(path.clone(), &pile, &now)));
         // However the path is spelled.
         let other = dir.path().join(".").join("note.md");
-        assert!(busy(Doc::open(other, pile.private(), &now)));
+        assert!(busy(Doc::open(other, &pile, &now)));
         // Closing lets it go.
         doc.close(&now).unwrap();
-        let (doc, _) = Doc::open(path.clone(), pile.private(), &now).unwrap();
+        let (doc, _) = Doc::open(path.clone(), &pile, &now).unwrap();
         assert_eq!(doc.body(), "words\n");
         drop(doc);
-        Doc::open(path, pile.private(), &now).unwrap();
+        Doc::open(path, &pile, &now).unwrap();
 
         // A day page not yet on disk is held as well: as a day, as a file, and from being made.
         let (_today, _) = Doc::open_day(&pile, day, &now).unwrap();
         assert!(busy(Doc::open_day(&pile, day, &now)));
-        assert!(busy(Doc::open(pile.day_page(day), pile.private(), &now)));
+        assert!(busy(Doc::open(pile.day_page(day), &pile, &now)));
         assert!(matches!(
-            Doc::create_page(&pile.day_page(day), &pile.private(), "", &now),
+            Doc::create_page(&pile.day_page(day), &pile, "", &now),
             Err(e) if e.kind() == io::ErrorKind::ResourceBusy
         ));
     }
@@ -670,7 +674,7 @@ mod tests {
         doc.update("morning\n", Src::Key, &now, &now).unwrap();
         doc.close(&now).unwrap();
         let before = Page::parse(&std::fs::read_to_string(pile.day_page(day)).unwrap());
-        let (mut doc, _) = Doc::open(pile.day_page(day), pile.private(), &now).unwrap();
+        let (mut doc, _) = Doc::open(pile.day_page(day), &pile, &now).unwrap();
         assert_eq!(doc.body(), "morning\n");
         doc.update("morning\nnoon\n", Src::Key, &now, &now).unwrap();
         doc.save(&at("2026-10-08T12:00[Asia/Kolkata]")).unwrap();
@@ -691,7 +695,7 @@ mod tests {
     /// A plain file: written, opened, edited once at `t`, closed.
     fn edited(pile: &PileDir, path: &Path, t: &Zoned) {
         write(path, "first\n");
-        let (mut doc, _) = Doc::open(path.to_owned(), pile.private(), t).unwrap();
+        let (mut doc, _) = Doc::open(path.to_owned(), pile, t).unwrap();
         doc.update("first\nsecond\n", Src::Key, t, t).unwrap();
         doc.close(t).unwrap();
     }
@@ -701,7 +705,7 @@ mod tests {
     }
 
     fn edits(pile: &PileDir, path: &Path) -> usize {
-        history(&pile.private(), &plain_id(pile, path))
+        history(&pile.private(), W, &plain_id(pile, path))
             .unwrap()
             .iter()
             .filter(|r| matches!(r, Record::Edit { .. }))
@@ -719,7 +723,7 @@ mod tests {
         let new = dir.path().join("archive/plan 2026.md");
         std::fs::create_dir_all(new.parent().unwrap()).unwrap();
         std::fs::rename(&old, &new).unwrap();
-        let (mut doc, opened) = Doc::open(new.clone(), pile.private(), &t2).unwrap();
+        let (mut doc, opened) = Doc::open(new.clone(), &pile, &t2).unwrap();
         assert_eq!((doc.body(), opened), ("first\nsecond\n", Opened::Normal));
         let ages = doc.ages_job().run();
         assert_eq!(ages.latest(0..5), None, "as pile first found it");
@@ -741,23 +745,23 @@ mod tests {
                 .collect()
         };
         let lossy = |p: &Path| p.to_string_lossy().into_owned();
-        let records = history(&pile.private(), &plain_id(&pile, &new)).unwrap();
+        let records = history(&pile.private(), W, &plain_id(&pile, &new)).unwrap();
         assert_eq!(moves(&records), [(lossy(&old), lossy(&new))]);
 
         // The new path finds it directly from now on, and it can move again.
-        let (doc, opened) = Doc::open(new.clone(), pile.private(), &t2).unwrap();
+        let (doc, opened) = Doc::open(new.clone(), &pile, &t2).unwrap();
         assert_eq!(
             (doc.body(), opened),
             ("first\nsecond\nthird\n", Opened::Normal)
         );
         drop(doc);
         assert_eq!(
-            moves(&history(&pile.private(), &plain_id(&pile, &new)).unwrap()).len(),
+            moves(&history(&pile.private(), W, &plain_id(&pile, &new)).unwrap()).len(),
             1
         );
         let again = dir.path().join("plan.md");
         std::fs::rename(&new, &again).unwrap();
-        let (doc, _) = Doc::open(again.clone(), pile.private(), &t2).unwrap();
+        let (doc, _) = Doc::open(again.clone(), &pile, &t2).unwrap();
         assert_eq!(doc.body(), "first\nsecond\nthird\n");
         assert_eq!(edits(&pile, &again), 2);
     }
@@ -770,7 +774,7 @@ mod tests {
         edited(&pile, &old, &t1);
         let new = dir.path().join("Plan.md");
         std::fs::rename(&old, &new).unwrap();
-        let (doc, _) = Doc::open(new.clone(), pile.private(), &t1).unwrap();
+        let (doc, _) = Doc::open(new.clone(), &pile, &t1).unwrap();
         assert_eq!(doc.body(), "first\nsecond\n");
         assert_eq!(edits(&pile, &new), 1);
     }
@@ -783,10 +787,10 @@ mod tests {
         edited(&pile, &original, &t1);
         let copy = dir.path().join("plan copy.md");
         std::fs::copy(&original, &copy).unwrap();
-        let (doc, opened) = Doc::open(copy.clone(), pile.private(), &t1).unwrap();
+        let (doc, opened) = Doc::open(copy.clone(), &pile, &t1).unwrap();
         assert_eq!((doc.body(), opened), ("first\nsecond\n", Opened::Normal));
         assert_eq!(edits(&pile, &copy), 0, "the copy starts fresh");
-        let (doc, _) = Doc::open(original.clone(), pile.private(), &t1).unwrap();
+        let (doc, _) = Doc::open(original.clone(), &pile, &t1).unwrap();
         assert_eq!(doc.body(), "first\nsecond\n");
         assert_eq!(edits(&pile, &original), 1, "the original keeps its history");
 
@@ -798,7 +802,7 @@ mod tests {
         std::fs::create_dir_all(a2.parent().unwrap()).unwrap();
         std::fs::rename(&a, &a2).unwrap();
         std::fs::rename(&b, &b2).unwrap();
-        let (doc, _) = Doc::open(a2.clone(), pile.private(), &t1).unwrap();
+        let (doc, _) = Doc::open(a2.clone(), &pile, &t1).unwrap();
         assert_eq!(doc.body(), "first\nsecond\n");
         assert_eq!(edits(&pile, &a2), 0);
         assert_eq!(edits(&pile, &a), 1, "nothing lost");
@@ -818,7 +822,7 @@ mod tests {
             }
             let new = dir.path().join("moved.md");
             std::fs::rename(&old, &new).unwrap();
-            let (mut doc, opened) = Doc::open(new.clone(), pile.private(), &t1).unwrap();
+            let (mut doc, opened) = Doc::open(new.clone(), &pile, &t1).unwrap();
             assert_eq!((doc.body(), opened), ("first\nsecond\n", Opened::Normal));
             assert_eq!(edits(&pile, &new), 0, "fresh history");
             assert_eq!(edits(&pile, &old), 1, "the old history is still there");
@@ -829,7 +833,7 @@ mod tests {
             doc.close(&t1).unwrap();
             let again = dir.path().join("again.md");
             std::fs::rename(&new, &again).unwrap();
-            let (doc, _) = Doc::open(again.clone(), pile.private(), &t1).unwrap();
+            let (doc, _) = Doc::open(again.clone(), &pile, &t1).unwrap();
             assert_eq!(doc.body(), "first\nsecond\nthird\n");
             assert_eq!(edits(&pile, &again), 1);
         }

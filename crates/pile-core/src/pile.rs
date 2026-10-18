@@ -6,18 +6,25 @@ use std::path::{Path, PathBuf};
 use jiff::Zoned;
 use jiff::civil::Date;
 
+/// A pile as this device opens it: the folder, and the writer this device writes it as
+/// (`device::writer`).
 #[derive(Clone, Debug)]
 pub struct PileDir {
     root: PathBuf,
+    writer: String,
 }
 
 impl PileDir {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+    pub fn new(root: impl Into<PathBuf>, writer: impl Into<String>) -> Self {
+        Self {
+            root: root.into(),
+            writer: writer.into(),
+        }
     }
 
     /// `$PILE_DIR` if set, else `~/Pile`, as the file system resolves it (the pile may be behind
-    /// a symlink), so paths inside it compare the same however it was reached.
+    /// a symlink), so paths inside it compare the same however it was reached; written as this
+    /// device's writer.
     pub fn from_env() -> io::Result<Self> {
         let root = match std::env::var_os("PILE_DIR") {
             Some(dir) => PathBuf::from(dir),
@@ -27,7 +34,20 @@ impl PileDir {
                 Path::new(&home).join("Pile")
             }
         };
-        Ok(Self::new(root.canonicalize().unwrap_or(root)))
+        let state = crate::device::state_dir()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "HOME is not set"))?;
+        let writer = crate::device::writer(&state)?;
+        Ok(Self::new(root.canonicalize().unwrap_or(root), writer))
+    }
+
+    /// The same pile reached by another path (resolved, say), written as the same writer.
+    pub fn at(&self, root: impl Into<PathBuf>) -> Self {
+        Self::new(root, self.writer.clone())
+    }
+
+    /// Who this device writes as.
+    pub fn writer(&self) -> &str {
+        &self.writer
     }
 
     pub fn root(&self) -> &Path {
@@ -98,7 +118,7 @@ mod tests {
     #[test]
     fn day_pages_are_found_by_name_in_days_only() {
         let dir = tempfile::tempdir().unwrap();
-        let pile = PileDir::new(dir.path());
+        let pile = PileDir::new(dir.path(), "01J9ZK3Q6V8M2T4N7R1B5C0D9E");
         pile.ensure().unwrap();
         for name in [
             "2026-10-09.md",

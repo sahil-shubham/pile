@@ -131,7 +131,7 @@ impl Disk {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
-        let pile = PileDir::new(base.join("Pile"));
+        let pile = PileDir::new(base.join("Pile"), "01J9ZK3Q6V8M2T4N7R1B5C0D9E");
         pile.ensure().unwrap();
         let outside = base.join("code");
         std::fs::create_dir_all(outside.join("docs")).unwrap();

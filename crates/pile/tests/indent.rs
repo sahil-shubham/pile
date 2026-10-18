@@ -57,7 +57,7 @@ fn launch(cx: &mut TestAppContext, pile: &PileDir) -> (AnyWindowHandle, Entity<P
 #[gpui_kit::test]
 fn a_wrapped_list_item_hangs_under_its_text(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let pile = PileDir::new(dir.path().join("Pile"));
+    let pile = PileDir::new(dir.path().join("Pile"), "01J9ZK3Q6V8M2T4N7R1B5C0D9E");
     std::fs::create_dir_all(pile.root()).unwrap();
     let (window, pad) = launch(cx, &pile);
 

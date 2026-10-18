@@ -76,12 +76,14 @@ fn execute(path: &Path, mode: Mode) -> Result<(), String> {
     let private = pile.private();
     let id = doc_id(&Page::parse(&text), &path, &private);
     match mode {
-        Mode::At(target) => match state_at(&private, &id, target).map_err(|e| e.to_string())? {
-            Some((_, text)) => print!("{text}"),
-            None => return Err("no history at that point".into()),
-        },
+        Mode::At(target) => {
+            match state_at(&private, pile.writer(), &id, target).map_err(|e| e.to_string())? {
+                Some((_, text)) => print!("{text}"),
+                None => return Err("no history at that point".into()),
+            }
+        }
         Mode::Timeline => {
-            let records = history(&private, &id).map_err(|e| e.to_string())?;
+            let records = history(&private, pile.writer(), &id).map_err(|e| e.to_string())?;
             if records.is_empty() {
                 return Err(format!("no history for {}", path.display()));
             }
@@ -99,8 +101,8 @@ fn line(record: &Record) -> String {
             format!("{t}  s={s:<6} snap   {why:?} ({len} bytes)")
         }
         Record::Edit { s, t, src, ops, .. } => {
-            let added: usize = ops.iter().map(|(_, _, text)| text.len()).sum();
-            let removed: usize = ops.iter().map(|(from, to, _)| to - from).sum();
+            let added: usize = ops.iter().map(|op| op.text.len()).sum();
+            let removed: usize = ops.iter().map(|op| op.to - op.from).sum();
             format!(
                 "{t}  s={s:<6} {:<6} +{added} -{removed}",
                 format!("{src:?}").to_lowercase()

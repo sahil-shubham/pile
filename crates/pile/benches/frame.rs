@@ -52,7 +52,7 @@ fn main() {
     };
 
     let dir = tempfile::tempdir().unwrap();
-    let pile = PileDir::new(dir.path());
+    let pile = PileDir::new(dir.path(), "01J9ZK3Q6V8M2T4N7R1B5C0D9E");
     pile.ensure().unwrap();
     let para = "Morning pages: what happened, what I'm thinking about, and what to do next. \
                 Some lines are short.\n- a list item\n- [ ] a task to come back to\n\n";

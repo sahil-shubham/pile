@@ -144,10 +144,10 @@ impl Disk {
 
     fn empty() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let pile = PileDir::new(dir.path());
+        let pile = PileDir::new(dir.path(), "01J9ZK3Q6V8M2T4N7R1B5C0D9E");
         pile.ensure().unwrap();
         // As the app resolves it, so paths compare equal.
-        let pile = PileDir::new(pile.root().canonicalize().unwrap());
+        let pile = pile.at(pile.root().canonicalize().unwrap());
         Disk { _dir: dir, pile }
     }
 
@@ -163,12 +163,12 @@ impl Disk {
     fn logged(&self, path: &std::path::Path) -> Vec<(Src, String)> {
         let text = std::fs::read_to_string(path).unwrap();
         let id = pile_core::doc::doc_id(&Page::parse(&text), path, &self.pile.private());
-        history(&self.pile.private(), &id)
+        history(&self.pile.private(), self.pile.writer(), &id)
             .unwrap()
             .into_iter()
             .filter_map(|record| match record {
                 Record::Edit { src, ops, .. } => {
-                    Some((src, ops.into_iter().map(|(_, _, text)| text).collect()))
+                    Some((src, ops.into_iter().map(|op| op.text).collect()))
                 }
                 _ => None,
             })

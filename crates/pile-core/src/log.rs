@@ -1,8 +1,11 @@
 //! The edit log: a write-ahead, append-only history that can rebuild a document at any moment.
-//! Format and rules: `docs/PLAN-v0-edit-log.md`.
+//! Format and rules: `docs/PLAN-v0-edit-log.md`; log v2 (writers, parents, deletes carrying their
+//! text): `docs/PLAN-sync.md`.
 //!
 //! Layout under the private folder (`~/Pile/.pile`):
-//! - `log/<doc-id>/<YYYY-MM-DD>.log`: one segment per document per local day; each starts with a `snap`.
+//! - `log/<doc-id>/<writer>/<YYYY-MM-DD>.log`: one segment per document per writer per local day;
+//!   each starts with a `snap`. Each file has one writer anywhere. Before log v2 the segments sat
+//!   in `log/<doc-id>/` itself; opening a document moves them under this device's writer.
 //! - `objects/<2 hex>/<62 hex>`: snapshot contents, addressed by BLAKE3.
 //!
 //! Each line is `<crc32c as 8 hex> <json>\n`.
@@ -18,8 +21,59 @@ use serde::{Deserialize, Serialize};
 use crate::save::{self, Saved};
 use crate::time::stamp;
 
-/// Replace UTF-8 byte range `from..to` with the text.
-pub type Op = (usize, usize, String);
+/// One change: replace UTF-8 byte range `from..to` with `text`.
+///
+/// Since log v2 an op is an insert (`from == to`) or a delete (`text` empty) that carries the
+/// text it `removed`; a replacement is a delete record, then an insert record. Every byte that
+/// was ever in a document is then known from some record, which merging needs. Records from
+/// before v2 are replacements without `removed`. On disk: `[from, to, "text"]`, or
+/// `[from, to, "", "removed"]`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(from = "OpWire", into = "OpWire")]
+pub struct Op {
+    pub from: usize,
+    pub to: usize,
+    pub text: String,
+    pub removed: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum OpWire {
+    Delete(usize, usize, String, String),
+    Replace(usize, usize, String),
+}
+
+impl From<OpWire> for Op {
+    fn from(wire: OpWire) -> Op {
+        match wire {
+            OpWire::Delete(from, to, text, removed) => Op {
+                from,
+                to,
+                text,
+                removed: Some(removed),
+            },
+            OpWire::Replace(from, to, text) => Op {
+                from,
+                to,
+                text,
+                removed: None,
+            },
+        }
+    }
+}
+
+impl From<Op> for OpWire {
+    fn from(op: Op) -> OpWire {
+        match op.removed {
+            Some(removed) => OpWire::Delete(op.from, op.to, op.text, removed),
+            None => OpWire::Replace(op.from, op.to, op.text),
+        }
+    }
+}
+
+/// An edit in log terms: a writer and its edit's sequence number (`s` of an `edit` record).
+pub type LogId = (String, u64);
 
 const SNAP_EVERY_EDITS: u32 = 2_000;
 const SNAP_EVERY_BYTES: usize = 256 * 1024;
@@ -45,6 +99,10 @@ pub enum SnapWhy {
     Every,
     Ext,
     Damaged,
+    /// Where a writer's mergeable history starts (log v2): a new document's first state, or the
+    /// state an older document was in when this device first opened it under v2. What came
+    /// before stays readable but isn't merged.
+    Base,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +121,10 @@ pub enum Record {
         obj: String,
         len: usize,
         why: SnapWhy,
+        /// The version the text is at, when it isn't just this writer's own edits: other
+        /// writers' edits it took in (sorted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        v: Option<Vec<LogId>>,
     },
     Edit {
         s: u64,
@@ -71,6 +133,10 @@ pub enum Record {
         src: Src,
         ops: Vec<Op>,
         h: String,
+        /// The edits it was typed after, when they aren't just this writer's previous one (or
+        /// its base): other writers' edits it had taken in (sorted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        p: Option<Vec<LogId>>,
     },
     Save {
         s: u64,
@@ -133,8 +199,8 @@ pub fn state_hash(text: &str) -> String {
     blake3::hash(text.as_bytes()).to_hex()[..16].to_owned()
 }
 
-/// The single replacement turning `old` into `new`, or `None` if they're equal. Ranges fall on
-/// character boundaries.
+/// The single replacement turning `old` into `new` (with what it removed), or `None` if they're
+/// equal. Ranges fall on character boundaries.
 pub fn diff(old: &str, new: &str) -> Option<Op> {
     if old == new {
         return None;
@@ -155,33 +221,39 @@ pub fn diff(old: &str, new: &str) -> Option<Op> {
     while !old.is_char_boundary(a.len() - suffix) || !new.is_char_boundary(b.len() - suffix) {
         suffix -= 1;
     }
-    Some((
-        prefix,
-        a.len() - suffix,
-        new[prefix..b.len() - suffix].to_owned(),
-    ))
+    let (from, to) = (prefix, a.len() - suffix);
+    Some(Op {
+        from,
+        to,
+        text: new[prefix..b.len() - suffix].to_owned(),
+        removed: (from < to).then(|| old[from..to].to_owned()),
+    })
 }
 
 /// Applies ops in order. Returns false (leaving `text` partly edited) on an out-of-range or
-/// non-boundary offset.
+/// non-boundary offset, or a delete whose `removed` isn't what's there.
 #[must_use]
 pub fn apply(text: &mut String, ops: &[Op]) -> bool {
-    for (from, to, insert) in ops {
-        let ok = from <= to
-            && *to <= text.len()
-            && text.is_char_boundary(*from)
-            && text.is_char_boundary(*to);
+    for op in ops {
+        let ok = op.from <= op.to
+            && op.to <= text.len()
+            && text.is_char_boundary(op.from)
+            && text.is_char_boundary(op.to)
+            && op
+                .removed
+                .as_deref()
+                .is_none_or(|removed| text[op.from..op.to] == *removed);
         if !ok {
             return false;
         }
-        text.replace_range(*from..*to, insert);
+        text.replace_range(op.from..op.to, &op.text);
     }
     true
 }
 
 // ---- line encoding --------------------------------------------------------------------------
 
-fn encode(record: &Record) -> Vec<u8> {
+pub(crate) fn encode(record: &Record) -> Vec<u8> {
     let json = serde_json::to_vec(record).expect("records always serialize");
     let mut line = format!("{:08x} ", crc32c::crc32c(&json)).into_bytes();
     line.extend_from_slice(&json);
@@ -207,14 +279,14 @@ enum Damage {
     Mid,
 }
 
-struct Scan {
-    records: Vec<Record>,
+pub(crate) struct Scan {
+    pub(crate) records: Vec<Record>,
     /// Byte length of the valid prefix.
     good_len: usize,
     damage: Damage,
 }
 
-fn scan(bytes: &[u8]) -> Scan {
+pub(crate) fn scan(bytes: &[u8]) -> Scan {
     let mut records = Vec::new();
     let mut offset = 0;
     while offset < bytes.len() {
@@ -257,7 +329,7 @@ fn object_path(objects: &Path, obj: &str) -> Option<PathBuf> {
     (hex.len() == 64).then(|| objects.join(&hex[..2]).join(&hex[2..]))
 }
 
-fn put_object(objects: &Path, text: &str) -> io::Result<String> {
+pub(crate) fn put_object(objects: &Path, text: &str) -> io::Result<String> {
     let obj = format!("b3:{}", blake3::hash(text.as_bytes()).to_hex());
     let path = object_path(objects, &obj).expect("well-formed object id");
     if !path.exists() {
@@ -266,7 +338,7 @@ fn put_object(objects: &Path, text: &str) -> io::Result<String> {
     Ok(obj)
 }
 
-fn get_object(objects: &Path, obj: &str, len: usize) -> Option<String> {
+pub(crate) fn get_object(objects: &Path, obj: &str, len: usize) -> Option<String> {
     let bytes = fs::read(object_path(objects, obj)?).ok()?;
     let text = String::from_utf8(bytes).ok()?;
     let ok = text.len() == len && format!("b3:{}", blake3::hash(text.as_bytes()).to_hex()) == obj;
@@ -353,7 +425,7 @@ fn replay_pass(
                 if ok {
                     state.seq = *s;
                     state.edits_since_snap += 1;
-                    state.bytes_since_snap += ops.iter().map(|(_, _, t)| t.len()).sum::<usize>();
+                    state.bytes_since_snap += ops.iter().map(|op| op.text.len()).sum::<usize>();
                 }
                 ok
             }
@@ -392,7 +464,7 @@ fn segment_date(path: &Path) -> Option<Date> {
         .ok()
 }
 
-/// Segment files, oldest first.
+/// Segment files directly in `dir`, oldest first.
 fn segments(dir: &Path) -> io::Result<Vec<PathBuf>> {
     let mut out: Vec<PathBuf> = match fs::read_dir(dir) {
         Ok(entries) => entries
@@ -404,6 +476,56 @@ fn segments(dir: &Path) -> io::Result<Vec<PathBuf>> {
     };
     out.sort();
     Ok(out)
+}
+
+/// A document's folder (`log/<doc-id>`) and one writer's folder in it.
+fn doc_dirs(private: &Path, writer: &str, doc_id: &str) -> (PathBuf, PathBuf) {
+    let doc = private.join("log").join(doc_id);
+    let writer = doc.join(writer);
+    (doc, writer)
+}
+
+/// A writer's segments, oldest first: those in its folder and any from before log v2 still
+/// directly in the document's folder (a move interrupted part way leaves some in each).
+fn writer_segments(doc: &Path, writer: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut out = segments(doc)?;
+    out.extend(segments(writer)?);
+    out.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    Ok(out)
+}
+
+/// Files a document's history kept directly in its folder before log v2: segments and
+/// set-aside segments.
+fn unmoved(doc: &Path) -> io::Result<Vec<PathBuf>> {
+    match fs::read_dir(doc) {
+        Ok(entries) => Ok(entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.contains(".log"))
+            })
+            .collect()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Moves a document's history from before log v2 into this device's writer folder, file by
+/// file, never replacing anything: a file whose name is taken there is set aside where it is.
+fn move_unmoved(doc: &Path, writer: &Path, files: Vec<PathBuf>) -> io::Result<()> {
+    fs::create_dir_all(writer)?;
+    for file in files {
+        let target = writer.join(file.file_name().expect("a file name"));
+        if target.try_exists()? {
+            set_aside(&file)?;
+        } else {
+            fs::rename(&file, &target)?;
+        }
+    }
+    File::open(writer)?.sync_all()?;
+    File::open(doc)?.sync_all()
 }
 
 fn set_aside(path: &Path) -> io::Result<()> {
@@ -449,14 +571,12 @@ pub struct DocLog {
 }
 
 impl DocLog {
-    fn paths(private: &Path, doc_id: &str) -> (PathBuf, PathBuf) {
-        (private.join("log").join(doc_id), private.join("objects"))
-    }
-
-    /// Opens a document's history and reconciles it with the file at `path` (absent is allowed:
-    /// a day page before its first keystroke).
+    /// Opens a document's history as `writer` (this device) and reconciles it with the file at
+    /// `path` (absent is allowed: a day page before its first keystroke). History from before
+    /// log v2 is moved under `writer`, after a `base` snap of where it ends.
     pub fn open(
         private: &Path,
+        writer: &str,
         doc_id: &str,
         path: &Path,
         now: &Zoned,
@@ -469,9 +589,11 @@ impl DocLog {
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        let (dir, objects) = Self::paths(private, doc_id);
+        let (doc, dir) = doc_dirs(private, writer, doc_id);
+        let objects = private.join("objects");
+        let before_v2 = !unmoved(&doc)?.is_empty();
 
-        let Some(mut log) = Self::load(&dir, &objects, now)? else {
+        let Some(mut log) = Self::load(&doc, &dir, &objects, now)? else {
             let mut log = DocLog {
                 dir,
                 objects,
@@ -480,12 +602,23 @@ impl DocLog {
                 state: State::default(),
             };
             log.state.text = file_text.clone().unwrap_or_default();
-            log.snap(SnapWhy::First, now)?;
+            log.snap(SnapWhy::Base, now)?;
             if file_text.is_some() {
                 log.saved(path, save::stat(path)?, By::Ext, now)?;
             }
+            if before_v2 {
+                log.sync()?;
+                move_unmoved(&doc, &log.dir, unmoved(&doc)?)?;
+            }
             return Ok((log, Recovery::Fresh));
         };
+        if before_v2 {
+            // Merging starts here; the move then makes the history this device's. Interrupted,
+            // it's done again: a second `base` is just a snap.
+            log.snap(SnapWhy::Base, now)?;
+            log.sync()?;
+            move_unmoved(&doc, &log.dir, unmoved(&doc)?)?;
+        }
 
         let l_hash = state_hash(&log.state.text);
         let l_is_saved = match &log.state.saved {
@@ -520,10 +653,10 @@ impl DocLog {
         Ok((log, recovery))
     }
 
-    /// Loads the newest usable segment. Truncates a torn tail; sets aside mid-file damage and
-    /// continues from the last verified state in a fresh segment.
-    fn load(dir: &Path, objects: &Path, now: &Zoned) -> io::Result<Option<DocLog>> {
-        for path in segments(dir)?.into_iter().rev() {
+    /// Loads the writer's newest usable segment. Truncates a torn tail; sets aside mid-file
+    /// damage and continues from the last verified state in a fresh segment.
+    fn load(doc: &Path, dir: &Path, objects: &Path, now: &Zoned) -> io::Result<Option<DocLog>> {
+        for path in writer_segments(doc, dir)?.into_iter().rev() {
             let bytes = fs::read(&path)?;
             let scan = scan(&bytes);
             let Some((state, applied)) = replay(objects, &scan.records, |_| false) else {
@@ -615,6 +748,7 @@ impl DocLog {
             obj,
             len: self.state.text.len(),
             why,
+            v: None,
         };
         self.write(&record)?;
         self.state.edits_since_snap = 0;
@@ -630,28 +764,46 @@ impl DocLog {
         self.write_snap(now, why)
     }
 
-    /// Records the change from the current state to `next`. `t0` is when the batch began.
-    /// Returns false if nothing changed.
+    /// Records the change from the current state to `next`: an insert, a delete, or a delete and
+    /// then an insert. `t0` is when the batch began. Returns false if nothing changed.
     pub fn record(&mut self, next: &str, src: Src, t0: &Zoned, now: &Zoned) -> io::Result<bool> {
         let Some(op) = diff(&self.state.text, next) else {
             return Ok(false);
         };
         self.roll(now, SnapWhy::Segment)?;
-        let inserted = op.2.len();
-        let record = Record::Edit {
-            s: self.state.seq + 1,
-            t: stamp(now),
-            t0: stamp(t0),
-            src,
-            ops: vec![op],
-            h: state_hash(next),
-        };
-        self.write(&record)?;
-        self.state.seq += 1;
-        self.state.text.clear();
-        self.state.text.push_str(next);
-        self.state.edits_since_snap += 1;
-        self.state.bytes_since_snap += inserted;
+        let (t, t0) = (stamp(now), stamp(t0));
+        let delete = op.removed.map(|removed| Op {
+            from: op.from,
+            to: op.to,
+            text: String::new(),
+            removed: Some(removed),
+        });
+        let insert = (!op.text.is_empty()).then_some(Op {
+            from: op.from,
+            to: op.from,
+            text: op.text,
+            removed: None,
+        });
+        for op in delete.into_iter().chain(insert) {
+            let mut after = self.state.text.clone();
+            after.replace_range(op.from..op.to, &op.text);
+            let inserted = op.text.len();
+            let record = Record::Edit {
+                s: self.state.seq + 1,
+                t: t.clone(),
+                t0: t0.clone(),
+                src,
+                h: state_hash(&after),
+                ops: vec![op],
+                p: None,
+            };
+            self.write(&record)?;
+            self.state.text = after;
+            self.state.seq += 1;
+            self.state.edits_since_snap += 1;
+            self.state.bytes_since_snap += inserted;
+        }
+        debug_assert_eq!(self.state.text, next);
         if self.state.edits_since_snap >= SNAP_EVERY_EDITS
             || self.state.bytes_since_snap >= SNAP_EVERY_BYTES
         {
@@ -727,14 +879,20 @@ pub enum Target {
     Time(Timestamp),
 }
 
-/// All verifiable records of a document, oldest first. Damaged lines end their segment's reading.
-pub fn history(private: &Path, doc_id: &str) -> io::Result<Vec<Record>> {
-    read_history(&DocLog::paths(private, doc_id).0)
+/// All verifiable records of what `writer` (this device) recorded of a document, oldest first,
+/// including what it recorded before log v2. Damaged lines end their segment's reading.
+pub fn history(private: &Path, writer: &str, doc_id: &str) -> io::Result<Vec<Record>> {
+    let (doc, dir) = doc_dirs(private, writer, doc_id);
+    read_segments(writer_segments(&doc, &dir)?)
 }
 
 pub(crate) fn read_history(dir: &Path) -> io::Result<Vec<Record>> {
+    read_segments(segments(dir)?)
+}
+
+fn read_segments(paths: Vec<PathBuf>) -> io::Result<Vec<Record>> {
     let mut out = Vec::new();
-    for path in segments(dir)? {
+    for path in paths {
         out.extend(scan(&fs::read(path)?).records);
     }
     Ok(out)
@@ -742,8 +900,9 @@ pub(crate) fn read_history(dir: &Path) -> io::Result<Vec<Record>> {
 
 /// Whether a document has a history folder (even one holding only set-aside segments).
 pub fn has_history(private: &Path, doc_id: &str) -> bool {
-    DocLog::paths(private, doc_id)
-        .0
+    private
+        .join("log")
+        .join(doc_id)
         .try_exists()
         .unwrap_or(true)
 }
@@ -757,13 +916,12 @@ pub struct LastSeen {
     pub path: PathBuf,
 }
 
-/// Reads segments newest first until the latest `save`. `None` if nothing was ever saved.
-pub fn last_seen(private: &Path, doc_id: &str) -> io::Result<Option<LastSeen>> {
+/// Reads `writer`'s segments newest first until the latest `save`. `None` if nothing was ever
+/// saved.
+pub fn last_seen(private: &Path, writer: &str, doc_id: &str) -> io::Result<Option<LastSeen>> {
     let mut moved_to = None;
-    for segment in segments(&DocLog::paths(private, doc_id).0)?
-        .into_iter()
-        .rev()
-    {
+    let (doc, dir) = doc_dirs(private, writer, doc_id);
+    for segment in writer_segments(&doc, &dir)?.into_iter().rev() {
         for record in scan(&fs::read(&segment)?).records.into_iter().rev() {
             match record {
                 Record::Move { to, .. } => {
@@ -780,10 +938,11 @@ pub fn last_seen(private: &Path, doc_id: &str) -> io::Result<Option<LastSeen>> {
     Ok(None)
 }
 
-/// Moves a document's whole history to another id. Fails if `to` already has history.
+/// Moves a document's whole history (every writer's) to another id. Fails if `to` already has
+/// history.
 pub fn rename_history(private: &Path, from: &str, to: &str) -> io::Result<()> {
-    let (from, _) = DocLog::paths(private, from);
-    let (to, _) = DocLog::paths(private, to);
+    let from = private.join("log").join(from);
+    let to = private.join("log").join(to);
     if to.try_exists()? {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
@@ -794,16 +953,22 @@ pub fn rename_history(private: &Path, from: &str, to: &str) -> io::Result<()> {
     File::open(private.join("log"))?.sync_all()
 }
 
-/// The document as it was at `target`: (sequence number, text). `None` if the target is before
-/// any history.
-pub fn state_at(private: &Path, doc_id: &str, target: Target) -> io::Result<Option<(u64, String)>> {
-    let (dir, objects) = DocLog::paths(private, doc_id);
+/// The document as `writer` had it at `target`: (sequence number, text). `None` if the target is
+/// before any history.
+pub fn state_at(
+    private: &Path,
+    writer: &str,
+    doc_id: &str,
+    target: Target,
+) -> io::Result<Option<(u64, String)>> {
+    let (doc, dir) = doc_dirs(private, writer, doc_id);
+    let objects = private.join("objects");
     let after = |record: &Record| match target {
         Target::Seq(n) => record.seq() > n,
         Target::Time(at) => record.timestamp().is_none_or(|t| t > at),
     };
     let mut best = None;
-    for path in segments(&dir)? {
+    for path in writer_segments(&doc, &dir)? {
         let records = scan(&fs::read(&path)?).records;
         match records.first() {
             Some(first) if !after(first) => best = Some(records),
@@ -819,6 +984,8 @@ pub fn state_at(private: &Path, doc_id: &str, target: Target) -> io::Result<Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const W: &str = "01J9ZK3Q6V8M2T4N7R1B5C0D9E";
 
     fn at(s: &str) -> Zoned {
         s.parse().unwrap()
@@ -875,7 +1042,7 @@ mod tests {
     }
 
     fn segment(f: &Fixture, day: &str) -> PathBuf {
-        f.private.join("log/doc").join(format!("{day}.log"))
+        f.private.join("log/doc").join(W).join(format!("{day}.log"))
     }
 
     #[test]
@@ -896,7 +1063,7 @@ mod tests {
     #[test]
     fn hash_chain_replays_every_recorded_state() {
         let f = fixture();
-        let (mut log, recovery) = DocLog::open(&f.private, "doc", &f.page, &day1(9, 0)).unwrap();
+        let (mut log, recovery) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 0)).unwrap();
         assert_eq!(recovery, Recovery::Fresh);
         let mut rng = Rng(42);
         let mut states = vec![(0, String::new())];
@@ -912,7 +1079,7 @@ mod tests {
         }
         drop(log);
         for (seq, expected) in states {
-            let (got_seq, got) = state_at(&f.private, "doc", Target::Seq(seq))
+            let (got_seq, got) = state_at(&f.private, W, "doc", Target::Seq(seq))
                 .unwrap()
                 .unwrap();
             assert_eq!((got_seq, got), (seq, expected));
@@ -922,14 +1089,14 @@ mod tests {
     #[test]
     fn state_at_time_picks_the_last_edit_before_it() {
         let f = fixture();
-        let (mut log, _) = DocLog::open(&f.private, "doc", &f.page, &day1(9, 0)).unwrap();
+        let (mut log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 0)).unwrap();
         log.record("one", Src::Key, &day1(9, 10), &day1(9, 10))
             .unwrap();
         log.record("one two", Src::Key, &day1(11, 0), &day1(11, 0))
             .unwrap();
         let noon_minus = day1(10, 59).timestamp();
         assert_eq!(
-            state_at(&f.private, "doc", Target::Time(noon_minus))
+            state_at(&f.private, W, "doc", Target::Time(noon_minus))
                 .unwrap()
                 .unwrap()
                 .1,
@@ -937,7 +1104,7 @@ mod tests {
         );
         let before = day1(8, 0).timestamp();
         assert_eq!(
-            state_at(&f.private, "doc", Target::Time(before)).unwrap(),
+            state_at(&f.private, W, "doc", Target::Time(before)).unwrap(),
             None
         );
     }
@@ -945,7 +1112,7 @@ mod tests {
     #[test]
     fn torn_tail_at_every_offset_recovers_the_previous_record() {
         let f = fixture();
-        let (mut log, _) = DocLog::open(&f.private, "doc", &f.page, &day1(9, 0)).unwrap();
+        let (mut log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 0)).unwrap();
         log.record("abc", Src::Key, &day1(9, 1), &day1(9, 1))
             .unwrap();
         log.record("abcdef", Src::Key, &day1(9, 2), &day1(9, 2))
@@ -960,7 +1127,7 @@ mod tests {
             + 1;
         for cut in last_start..full.len() {
             fs::write(&path, &full[..cut]).unwrap();
-            let (log, _) = DocLog::open(&f.private, "doc", &f.page, &day1(9, 3)).unwrap();
+            let (log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 3)).unwrap();
             assert_eq!(log.text(), "abc", "cut at {cut}");
             assert_eq!(
                 fs::read(&path).unwrap(),
@@ -973,7 +1140,7 @@ mod tests {
     #[test]
     fn an_edit_that_does_not_reproduce_its_hash_stops_replay_just_before_it() {
         let f = fixture();
-        let (mut log, _) = DocLog::open(&f.private, "doc", &f.page, &day1(9, 0)).unwrap();
+        let (mut log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 0)).unwrap();
         for text in ["a", "ab", "abc", "abcd"] {
             log.record(text, Src::Key, &day1(9, 1), &day1(9, 1))
                 .unwrap();
@@ -982,11 +1149,11 @@ mod tests {
         let path = segment(&f, "2026-10-08");
         let mut records = scan(&fs::read(&path).unwrap()).records;
         if let Record::Edit { ops, .. } = &mut records[3] {
-            ops[0].2 = "x".into(); // a well-formed, checksummed line whose edit is wrong
+            ops[0].text = "x".into(); // a well-formed, checksummed line whose edit is wrong
         }
         fs::write(&path, records.iter().flat_map(encode).collect::<Vec<u8>>()).unwrap();
 
-        let (log, _) = DocLog::open(&f.private, "doc", &f.page, &day1(9, 5)).unwrap();
+        let (log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 5)).unwrap();
         assert_eq!(log.text(), "ab");
         assert!(path.with_extension("log.damaged").exists());
     }
@@ -994,7 +1161,7 @@ mod tests {
     #[test]
     fn mid_file_damage_is_set_aside_and_never_deleted() {
         let f = fixture();
-        let (mut log, _) = DocLog::open(&f.private, "doc", &f.page, &day1(9, 0)).unwrap();
+        let (mut log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 0)).unwrap();
         for text in ["a", "ab", "abc", "abcd"] {
             log.record(text, Src::Key, &day1(9, 1), &day1(9, 1))
                 .unwrap();
@@ -1011,11 +1178,11 @@ mod tests {
         bytes[lines[2] + 5] ^= 0x20; // corrupt the 4th line ("abc"), leaving "abcd" after it
         fs::write(&path, &bytes).unwrap();
 
-        let (log, _) = DocLog::open(&f.private, "doc", &f.page, &day1(9, 5)).unwrap();
+        let (log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 5)).unwrap();
         assert_eq!(log.text(), "ab");
         assert_eq!(fs::read(path.with_extension("log.damaged")).unwrap(), bytes);
         drop(log);
-        let (log, _) = DocLog::open(&f.private, "doc", &f.page, &day1(9, 6)).unwrap();
+        let (log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 6)).unwrap();
         assert_eq!(log.text(), "ab", "the fresh segment replays on its own");
     }
 
@@ -1027,7 +1194,7 @@ mod tests {
     #[test]
     fn crash_between_log_and_file_write_recovers_the_typing() {
         let f = fixture();
-        let (mut log, _) = DocLog::open(&f.private, "doc", &f.page, &day1(9, 0)).unwrap();
+        let (mut log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 0)).unwrap();
         log.record("saved", Src::Key, &day1(9, 1), &day1(9, 1))
             .unwrap();
         save(&mut log, &f.page, &day1(9, 1));
@@ -1035,7 +1202,7 @@ mod tests {
             .unwrap();
         drop(log); // crash: file still says "saved"
 
-        let (log, recovery) = DocLog::open(&f.private, "doc", &f.page, &day1(9, 3)).unwrap();
+        let (log, recovery) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 3)).unwrap();
         assert_eq!(recovery, Recovery::Unsaved { saved_seq: Some(1) });
         assert_eq!(log.text(), "saved and typed");
     }
@@ -1043,27 +1210,27 @@ mod tests {
     #[test]
     fn crash_between_rename_and_save_record_is_clean() {
         let f = fixture();
-        let (mut log, _) = DocLog::open(&f.private, "doc", &f.page, &day1(9, 0)).unwrap();
+        let (mut log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 0)).unwrap();
         log.record("typed", Src::Key, &day1(9, 1), &day1(9, 1))
             .unwrap();
         save::write_atomic(&f.page, b"typed").unwrap();
         drop(log); // crash before the save record
 
-        let (_, recovery) = DocLog::open(&f.private, "doc", &f.page, &day1(9, 2)).unwrap();
+        let (_, recovery) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 2)).unwrap();
         assert_eq!(recovery, Recovery::Clean);
     }
 
     #[test]
     fn day_page_that_was_never_written_is_clean_or_unsaved() {
         let f = fixture();
-        let (log, _) = DocLog::open(&f.private, "doc", &f.page, &day1(9, 0)).unwrap();
+        let (log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 0)).unwrap();
         drop(log);
-        let (mut log, recovery) = DocLog::open(&f.private, "doc", &f.page, &day1(9, 1)).unwrap();
+        let (mut log, recovery) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 1)).unwrap();
         assert_eq!(recovery, Recovery::Clean);
         log.record("first words", Src::Key, &day1(9, 2), &day1(9, 2))
             .unwrap();
         drop(log);
-        let (log, recovery) = DocLog::open(&f.private, "doc", &f.page, &day1(9, 3)).unwrap();
+        let (log, recovery) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 3)).unwrap();
         assert_eq!(recovery, Recovery::Unsaved { saved_seq: None });
         assert_eq!(log.text(), "first words");
     }
@@ -1071,14 +1238,14 @@ mod tests {
     #[test]
     fn external_change_while_closed_is_folded_in() {
         let f = fixture();
-        let (mut log, _) = DocLog::open(&f.private, "doc", &f.page, &day1(9, 0)).unwrap();
+        let (mut log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 0)).unwrap();
         log.record("mine", Src::Key, &day1(9, 1), &day1(9, 1))
             .unwrap();
         save(&mut log, &f.page, &day1(9, 1));
         drop(log);
         fs::write(&f.page, "mine, edited elsewhere").unwrap();
 
-        let (log, recovery) = DocLog::open(&f.private, "doc", &f.page, &day1(10, 0)).unwrap();
+        let (log, recovery) = DocLog::open(&f.private, W, "doc", &f.page, &day1(10, 0)).unwrap();
         assert_eq!(recovery, Recovery::External);
         assert_eq!(log.text(), "mine, edited elsewhere");
         assert_eq!(
@@ -1086,14 +1253,14 @@ mod tests {
             state_hash("mine, edited elsewhere")
         );
         drop(log);
-        let (_, recovery) = DocLog::open(&f.private, "doc", &f.page, &day1(10, 1)).unwrap();
+        let (_, recovery) = DocLog::open(&f.private, W, "doc", &f.page, &day1(10, 1)).unwrap();
         assert_eq!(recovery, Recovery::Clean);
     }
 
     #[test]
     fn external_change_with_unsaved_typing_keeps_both() {
         let f = fixture();
-        let (mut log, _) = DocLog::open(&f.private, "doc", &f.page, &day1(9, 0)).unwrap();
+        let (mut log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 0)).unwrap();
         log.record("mine", Src::Key, &day1(9, 1), &day1(9, 1))
             .unwrap();
         save(&mut log, &f.page, &day1(9, 1));
@@ -1102,11 +1269,11 @@ mod tests {
         drop(log);
         fs::write(&f.page, "theirs").unwrap();
 
-        let (log, recovery) = DocLog::open(&f.private, "doc", &f.page, &day1(10, 0)).unwrap();
+        let (log, recovery) = DocLog::open(&f.private, W, "doc", &f.page, &day1(10, 0)).unwrap();
         assert_eq!(recovery, Recovery::Both { unsaved_seq: 2 });
         assert_eq!(log.text(), "theirs");
         drop(log);
-        let kept = state_at(&f.private, "doc", Target::Seq(2))
+        let kept = state_at(&f.private, W, "doc", Target::Seq(2))
             .unwrap()
             .unwrap()
             .1;
@@ -1116,7 +1283,7 @@ mod tests {
     #[test]
     fn every_save_record_matches_the_bytes_written() {
         let f = fixture();
-        let (mut log, _) = DocLog::open(&f.private, "doc", &f.page, &day1(9, 0)).unwrap();
+        let (mut log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 0)).unwrap();
         let mut rng = Rng(3);
         let mut text = String::new();
         let mut written = Vec::new();
@@ -1132,7 +1299,7 @@ mod tests {
         drop(log);
         for (seq, bytes) in written {
             assert_eq!(
-                state_at(&f.private, "doc", Target::Seq(seq))
+                state_at(&f.private, W, "doc", Target::Seq(seq))
                     .unwrap()
                     .unwrap()
                     .1,
@@ -1144,7 +1311,7 @@ mod tests {
     #[test]
     fn segments_roll_daily_and_replay_independently() {
         let f = fixture();
-        let (mut log, _) = DocLog::open(&f.private, "doc", &f.page, &day1(23, 58)).unwrap();
+        let (mut log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(23, 58)).unwrap();
         log.record("late", Src::Key, &day1(23, 59), &day1(23, 59))
             .unwrap();
         let next_day = at("2026-10-09T00:01:00[Asia/Kolkata]");
@@ -1153,7 +1320,7 @@ mod tests {
         drop(log);
 
         fs::remove_file(segment(&f, "2026-10-08")).unwrap();
-        let (log, _) = DocLog::open(&f.private, "doc", &f.page, &next_day).unwrap();
+        let (log, _) = DocLog::open(&f.private, W, "doc", &f.page, &next_day).unwrap();
         assert_eq!(log.text(), "late, then early");
         assert_eq!(log.seq(), 2);
     }
@@ -1161,7 +1328,7 @@ mod tests {
     #[test]
     fn periodic_snaps_bound_replay() {
         let f = fixture();
-        let (mut log, _) = DocLog::open(&f.private, "doc", &f.page, &day1(9, 0)).unwrap();
+        let (mut log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 0)).unwrap();
         let mut text = String::new();
         for _ in 0..(SNAP_EVERY_EDITS + 5) {
             text.push('x');
@@ -1169,7 +1336,7 @@ mod tests {
                 .unwrap();
         }
         drop(log);
-        let snaps = history(&f.private, "doc")
+        let snaps = history(&f.private, W, "doc")
             .unwrap()
             .into_iter()
             .filter(|r| {
@@ -1183,7 +1350,7 @@ mod tests {
             })
             .count();
         assert_eq!(snaps, 1);
-        let (log, _) = DocLog::open(&f.private, "doc", &f.page, &day1(9, 2)).unwrap();
+        let (log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 2)).unwrap();
         assert_eq!(log.text(), text);
     }
 }

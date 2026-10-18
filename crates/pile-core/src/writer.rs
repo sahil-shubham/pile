@@ -148,7 +148,7 @@ mod tests {
 
     fn setup() -> (tempfile::TempDir, PileDir) {
         let dir = tempfile::tempdir().unwrap();
-        let pile = PileDir::new(dir.path());
+        let pile = PileDir::new(dir.path(), "01J9ZK3Q6V8M2T4N7R1B5C0D9E");
         pile.ensure().unwrap();
         (dir, pile)
     }

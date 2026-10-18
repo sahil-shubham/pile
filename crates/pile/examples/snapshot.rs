@@ -36,7 +36,7 @@ fn main() {
     let pile = PileDir::from_env()
         .ok()
         .filter(|_| std::env::var_os("PILE_DIR").is_some())
-        .unwrap_or_else(|| PileDir::new(scratch.path()));
+        .unwrap_or_else(|| PileDir::new(scratch.path(), "01J9ZK3Q6V8M2T4N7R1B5C0D9E"));
     pile.ensure().unwrap();
     let question = std::env::var("PILE_SNAPSHOT_ASK").ok();
     let _model = question.as_ref().map(|_| {

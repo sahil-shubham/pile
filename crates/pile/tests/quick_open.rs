@@ -127,7 +127,10 @@ impl Disk {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         // Canonical, so paths compare equal to what the walk produces (macOS: /var → /private/var).
-        let pile = PileDir::new(dir.path().canonicalize().unwrap());
+        let pile = PileDir::new(
+            dir.path().canonicalize().unwrap(),
+            "01J9ZK3Q6V8M2T4N7R1B5C0D9E",
+        );
         pile.ensure().unwrap();
         let disk = Disk { _dir: dir, pile };
         let minutes = |m: u64| Duration::from_secs(m * 60);

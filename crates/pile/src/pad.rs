@@ -751,7 +751,7 @@ impl Pad {
                     );
                     (None, Some(notice.into()))
                 } else {
-                    match Doc::open(path.clone(), self.pile.private(), &at) {
+                    match Doc::open(path.clone(), &self.pile, &at) {
                         Ok((doc, opened)) => (Some(doc), opened_notice(opened, path)),
                         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
                             self.card = Some(Card {
@@ -1221,7 +1221,13 @@ impl Pad {
             return;
         }
         let body = self.editor.read(cx).value().to_string();
-        let Some((from, to, inserted)) = pile_core::log::diff(&self.last_body, &body) else {
+        let Some(pile_core::log::Op {
+            from,
+            to,
+            text: inserted,
+            ..
+        }) = pile_core::log::diff(&self.last_body, &body)
+        else {
             return;
         };
         let change = Change {

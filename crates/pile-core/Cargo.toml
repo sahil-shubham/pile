@@ -17,6 +17,7 @@ jiff = "0.2.38"
 # builds for iOS on it. Move on once a later libc has them back.
 libc = "0.2.189"
 parking_lot = "0.12"
+pile-merge = { path = "../pile-merge" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 ulid = "3.0.0"
