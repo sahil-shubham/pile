@@ -152,10 +152,26 @@ fn main() {
         }
     }
     // Stand still long enough for the caret's line to show its age.
+    // PILE_SNAPSHOT_SETTINGS=1: the Settings window instead (sync not connected, the agent's
+    // zero-retention list a small fixture, so nothing goes over the network).
+    let settings = std::env::var_os("PILE_SNAPSHOT_SETTINGS").is_some();
+    if settings {
+        cx.update(|cx| {
+            pile::sync::init(Some("Mac".into()), Arc::new(pile::sync::InMemory::default()), cx);
+            let zdr = br#"{"data": [{"model_id": "anthropic/claude-sonnet-4.5", "supported_parameters": ["tools"]}]}"#;
+            pile::agent::set_retention(pile_agent::zdr::ZeroRetention::parse(zdr).unwrap(), cx);
+            pile::settings_page::open(cx);
+        });
+    }
     for _ in 0..12 {
         cx.advance_clock(std::time::Duration::from_millis(100));
         cx.run_until_parked();
     }
+    let handle = if settings {
+        cx.update(|cx| pile::settings_page::window(cx)).unwrap().0
+    } else {
+        handle
+    };
     // The window reports the system appearance when it opens; override it afterwards.
     if std::env::var("PILE_APPEARANCE").as_deref() == Ok("dark") {
         cx.update(|cx| pile::style::set(pile::style::Appearance::Dark, cx));

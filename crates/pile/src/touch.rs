@@ -40,3 +40,7 @@ pub const ROW: Pixels = px(44.);
 pub fn panel_width(width: Pixels) -> Pixels {
     (width * 0.85).min(px(360.))
 }
+
+/// Room at the bottom of the screen for the home indicator, when nothing (the keyboard) covers
+/// it: every iPhone with Face ID keeps 34 points there.
+pub const HOME: Pixels = px(34.);

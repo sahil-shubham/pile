@@ -70,6 +70,23 @@ final class PileUITests: XCTestCase {
         XCTAssertTrue(keyboard.waitForExistence(timeout: 10), "the panel is still out")
     }
 
+    func testSettingsOpensFromThePanelAndDoneClosesIt() throws {
+        at(0.005, 0.3).press(forDuration: 0.05, thenDragTo: at(0.7, 0.3))
+        sleep(1)
+        // Settings is the panel's last row, above the home indicator.
+        at(0.15, 1).withOffset(CGVector(dx: 0, dy: -34 - 22)).tap()
+        sleep(1)
+        screenshot("settings")
+        // A field takes a tap and the keyboard: the link another device copied goes here.
+        point(120, 337).tap()
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 10), "no keyboard in Settings")
+        screenshot("settings typing")
+        // Done, top right, closes it; the page is back under the finger.
+        at(1, 0).withOffset(CGVector(dx: -50, dy: 62 + 26)).tap()
+        sleep(1)
+        screenshot("settings closed")
+    }
+
     func testPullingDownFromTheTopBringsUpThePickerWithTheKeyboard() throws {
         XCTAssertFalse(keyboard.exists)
         // A long page opens at its end: pulls scroll it back to the top before one opens the picker.

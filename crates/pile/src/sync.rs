@@ -3,18 +3,19 @@
 //! goes to the back. The network runs off the UI thread; pages open in a window take the new
 //! writing in through the window (`Pad::take_in_elsewhere`), others are updated on disk.
 //!
-//! The connection (bucket, keys) is in the Keychain: `pile sync connect` makes one,
-//! `pile sync link` prints it for another device, `pile sync join <link>` takes one.
+//! The connection (bucket, token, encryption key) is kept where `Secrets` says: the Keychain on
+//! a device, never in the pile. Settings connects and disconnects (`connect`, `disconnect`);
+//! `pile sync …` does the same from a terminal.
 
 use std::io::{self, BufRead, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use gpui_kit::{App, AppContext, Global};
+use gpui_kit::{App, AppContext, Global, Task};
 use pile_core::PileDir;
 use pile_core::time::now;
+use pile_sync::Sync;
 use pile_sync::connection::{self, Connection};
-use pile_sync::{Keys, Sync};
 
 use crate::windows;
 
@@ -25,28 +26,97 @@ fn account() -> String {
 }
 const EVERY: Duration = Duration::from_secs(30);
 
+/// Where this device keeps its connection.
+pub trait Secrets: Send + std::marker::Sync {
+    fn load(&self) -> io::Result<Option<Connection>>;
+    fn save(&self, connection: &Connection) -> io::Result<()>;
+    fn forget(&self) -> io::Result<()>;
+}
+
+/// The Keychain (macOS and iOS).
+pub struct Keychain;
+
+impl Secrets for Keychain {
+    fn load(&self) -> io::Result<Option<Connection>> {
+        Connection::load(&account())
+    }
+    fn save(&self, connection: &Connection) -> io::Result<()> {
+        connection.save(&account())
+    }
+    fn forget(&self) -> io::Result<()> {
+        Connection::forget(&account())
+    }
+}
+
+/// Memory only: for tests, which mustn't touch the Keychain.
 #[derive(Default)]
-struct Schedule {
+pub struct InMemory(Mutex<Option<Connection>>);
+
+impl Secrets for InMemory {
+    fn load(&self) -> io::Result<Option<Connection>> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone())
+    }
+    fn save(&self, connection: &Connection) -> io::Result<()> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(connection.clone());
+        Ok(())
+    }
+    fn forget(&self) -> io::Result<()> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        Ok(())
+    }
+}
+
+pub struct State {
+    secrets: Arc<dyn Secrets>,
+    connection: Option<Connection>,
+    /// This device's name, for pages it moves aside (`pile_sync::Sync`).
+    name: String,
     running: bool,
     again: bool,
-    /// The last sync's outcome, for `last` (`Ok(when)`, or what went wrong).
     last: Option<Result<String, String>>,
     lock: Arc<Mutex<()>>,
 }
-impl Global for Schedule {}
+impl Global for State {}
 
-/// The device's name for pages it moves aside (`pile_sync::Sync`).
-struct DeviceName(String);
-impl Global for DeviceName {}
+/// What Settings shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Status {
+    /// Where it syncs (the bucket, or a folder); `None` when this device isn't connected.
+    pub place: Option<String>,
+    pub running: bool,
+    /// The last sync: when it finished (`HH:MM:SS`), or what stopped it.
+    pub last: Option<Result<String, String>>,
+}
 
-/// Starts syncing if this device is connected. The app calls this once, after `windows::init`;
-/// iOS passes its own device name.
+/// Starts syncing on this device, with its connection in the Keychain. The app calls this once,
+/// after `windows::init`; iOS passes its own name for the device.
 pub fn start(name: Option<String>, cx: &mut App) {
-    if crate::perf::bench_mode() || !connected() {
+    init(name, Arc::new(Keychain), cx);
+}
+
+/// Starts syncing with the connection kept in `secrets`: syncs every 30 seconds whenever this
+/// device is connected (now, or later from Settings).
+pub fn init(name: Option<String>, secrets: Arc<dyn Secrets>, cx: &mut App) {
+    if crate::perf::bench_mode() {
         return;
     }
-    cx.set_global(DeviceName(name.unwrap_or_else(connection::device_name)));
-    cx.default_global::<Schedule>();
+    let connection = secrets.load().unwrap_or_else(|error| {
+        eprintln!("pile sync: {error}");
+        None
+    });
+    cx.set_global(State {
+        secrets,
+        connection,
+        name: name.unwrap_or_else(connection::device_name),
+        running: false,
+        again: false,
+        last: None,
+        lock: Arc::default(),
+    });
     cx.spawn(async move |cx| {
         loop {
             cx.update(sync_now);
@@ -56,34 +126,92 @@ pub fn start(name: Option<String>, cx: &mut App) {
     .detach();
 }
 
-/// Whether this device has a connection (asked once per call: the Keychain).
-pub fn connected() -> bool {
-    Connection::load(&account()).ok().flatten().is_some()
+pub fn status(cx: &App) -> Status {
+    match cx.try_global::<State>() {
+        Some(state) => Status {
+            place: state.connection.as_ref().map(Connection::place),
+            running: state.running,
+            last: state.last.clone(),
+        },
+        None => Status {
+            place: None,
+            running: false,
+            last: None,
+        },
+    }
 }
 
-/// The last sync's outcome: when it finished, or what stopped it.
-pub fn last(cx: &App) -> Option<Result<String, String>> {
-    cx.try_global::<Schedule>()?.last.clone()
+/// This device's connection as a link another device joins with (it holds the key).
+pub fn link(cx: &App) -> Option<String> {
+    cx.try_global::<State>()?
+        .connection
+        .as_ref()
+        .map(Connection::link)
 }
 
-/// Syncs now (on the background executor); one at a time, a request during one runs after it.
+/// Checks `connection` (a test write, off the UI thread), keeps it, and syncs. The error says
+/// what went wrong, for Settings to show; nothing is kept then.
+pub fn connect(connection: Connection, cx: &mut App) -> Task<Result<(), String>> {
+    let Some(secrets) = cx.try_global::<State>().map(|s| s.secrets.clone()) else {
+        return Task::ready(Err("sync isn't running in this app".into()));
+    };
+    cx.spawn(async move |cx| {
+        let checked = connection.clone();
+        cx.background_spawn(async move {
+            checked
+                .check()
+                .map_err(|e| format!("The bucket didn't take a test write: {e}"))?;
+            secrets
+                .save(&checked)
+                .map_err(|e| format!("Couldn't keep the connection: {e}"))
+        })
+        .await?;
+        cx.update(|cx| {
+            let state = cx.global_mut::<State>();
+            state.connection = Some(connection);
+            state.last = None;
+            sync_now(cx);
+        });
+        Ok(())
+    })
+}
+
+/// Forgets this device's connection. Nothing in the bucket or the pile changes; syncing stops.
+pub fn disconnect(cx: &mut App) -> Result<(), String> {
+    let Some(state) = cx.try_global::<State>() else {
+        return Ok(());
+    };
+    state
+        .secrets
+        .forget()
+        .map_err(|e| format!("Couldn't remove the connection: {e}"))?;
+    let state = cx.global_mut::<State>();
+    state.connection = None;
+    state.last = None;
+    Ok(())
+}
+
+/// Syncs now (on the background executor) if this device is connected; one at a time, a
+/// request during one runs after it.
 pub fn sync_now(cx: &mut App) {
-    let Some(schedule) = cx.try_global::<Schedule>() else {
+    let Some(state) = cx.try_global::<State>() else {
         return;
     };
-    if schedule.running {
-        cx.global_mut::<Schedule>().again = true;
+    let Some(connection) = state.connection.clone() else {
+        return;
+    };
+    if state.running {
+        cx.global_mut::<State>().again = true;
         return;
     }
-    let lock = schedule.lock.clone();
-    cx.global_mut::<Schedule>().running = true;
+    let (lock, name) = (state.lock.clone(), state.name.clone());
+    cx.global_mut::<State>().running = true;
     let pile = windows::pile(cx);
-    let name = cx.global::<DeviceName>().0.clone();
     cx.spawn(async move |cx| {
         let result = cx
             .background_spawn(async move {
                 let _one = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                run(&pile, &name)
+                run(&pile, &connection, &name)
             })
             .await;
         cx.update(|cx| {
@@ -106,10 +234,10 @@ pub fn sync_now(cx: &mut App) {
                     Err(error.to_string())
                 }
             };
-            let schedule = cx.global_mut::<Schedule>();
-            schedule.running = false;
-            schedule.last = Some(outcome);
-            if std::mem::take(&mut schedule.again) {
+            let state = cx.global_mut::<State>();
+            state.running = false;
+            state.last = Some(outcome);
+            if std::mem::take(&mut state.again) {
                 sync_now(cx);
             }
         });
@@ -117,24 +245,25 @@ pub fn sync_now(cx: &mut App) {
     .detach();
 }
 
-fn run(pile: &PileDir, name: &str) -> io::Result<pile_sync::Report> {
-    let connection = Connection::load(&account())?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "not connected"))?;
+fn run(pile: &PileDir, connection: &Connection, name: &str) -> io::Result<pile_sync::Report> {
     let store = connection.store()?;
     let keys = connection.keys()?;
-    Sync::new(pile, &store, &keys, name).run(&now())
+    Sync::new(pile, store.as_ref(), &keys, name).run(&now())
 }
 
-/// A link another device wrote into this one's folder (`scripts/ios.sh device --sync`): taken
-/// into the Keychain, and the file removed. Whether there was one.
-pub fn take_link_file(path: &std::path::Path) -> io::Result<bool> {
+/// A link another device wrote into this one's folder (`scripts/ios.sh device --sync`): kept,
+/// and the file removed. Call after `start`. Whether there was one.
+pub fn take_link_file(path: &std::path::Path, cx: &mut App) -> io::Result<bool> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
     let connection = Connection::from_link(&text)?;
-    connection.save(&account())?;
+    if let Some(state) = cx.try_global::<State>() {
+        state.secrets.save(&connection)?;
+        cx.global_mut::<State>().connection = Some(connection);
+    }
     std::fs::remove_file(path)?;
     Ok(true)
 }
@@ -168,14 +297,8 @@ fn cli_run(args: &[String]) -> Result<(), String> {
             let bucket = ask("R2 bucket: ")?;
             let key_id = ask("R2 API token: Access Key ID: ")?;
             let secret = ask_secret("R2 API token: Secret Access Key: ")?;
-            let key = Keys::generate().map_err(|e| e.to_string())?;
-            let connection = Connection {
-                endpoint: format!("https://{account}.r2.cloudflarestorage.com"),
-                bucket,
-                key_id,
-                secret,
-                key: key.iter().map(|b| format!("{b:02x}")).collect(),
-            };
+            let connection =
+                Connection::r2(&account, &bucket, &key_id, &secret).map_err(|e| e.to_string())?;
             check(&connection)?;
             saved(&connection)?;
             println!("Connected. `pile sync link` prints the link your other devices join with.");
@@ -199,7 +322,8 @@ fn cli_run(args: &[String]) -> Result<(), String> {
         }
         Some("now") => {
             let pile = PileDir::from_env().map_err(|e| e.to_string())?;
-            let report = run(&pile, &connection::device_name()).map_err(|e| e.to_string())?;
+            let report =
+                run(&pile, &load()?, &connection::device_name()).map_err(|e| e.to_string())?;
             println!(
                 "sent {} chunks; updated {}, made {}, moved aside {}; {} open in a window",
                 report.sent,
@@ -234,20 +358,9 @@ fn load() -> Result<Connection, String> {
         .ok_or_else(|| "not connected: `pile sync connect` or `pile sync join <link>`".into())
 }
 
-/// Writes and reads back a probe, so a wrong account, bucket or token shows now.
 fn check(connection: &Connection) -> Result<(), String> {
-    use pile_sync::Store;
-    let store = connection.store().map_err(|e| e.to_string())?;
-    let name = format!("probe/{}", std::process::id());
-    store
-        .put_new(&name, b"pile")
-        .and_then(|_| store.get(&name))
-        .and_then(|got| {
-            store.delete(&name)?;
-            got.filter(|g| g == b"pile")
-                .map(|_| ())
-                .ok_or_else(|| io::Error::other("what was written didn't read back"))
-        })
+    connection
+        .check()
         .map_err(|e| format!("The bucket didn't take a test write: {e}"))
 }
 

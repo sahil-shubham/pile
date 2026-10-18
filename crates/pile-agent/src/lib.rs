@@ -7,6 +7,7 @@
 //! - `run`: the loop as a state machine that does no I/O.
 //! - `tools`: what the agent can do.
 //! - `session`: one conversation on its own thread, driving the run with real I/O.
+//! - `zdr`: which OpenRouter models have a zero-retention endpoint with tools.
 
 pub mod endpoint;
 #[cfg(feature = "test-support")]
@@ -17,6 +18,7 @@ pub mod session;
 pub mod sse;
 pub mod store;
 pub mod tools;
+pub mod zdr;
 
 pub use endpoint::Endpoint;
 pub use message::{Message, ToolCall};

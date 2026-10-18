@@ -13,6 +13,7 @@ mod display;
 mod document_picker;
 mod events;
 pub mod ffi;
+mod keychain;
 mod platform;
 pub mod platform_view;
 mod text_input;

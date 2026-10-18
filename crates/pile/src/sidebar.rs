@@ -635,5 +635,26 @@ impl Render for Sidebar {
                             .child(Scrollbar::vertical(&scroll)),
                     )
             })
+            // On a phone there's no menu bar: Settings is at the bottom of the panel.
+            .when(touch, |d| {
+                d.child(
+                    div()
+                        .id("panel-settings")
+                        .flex_none()
+                        .h(touch::ROW + touch::HOME)
+                        .pb(touch::HOME)
+                        .px(style.space.chrome)
+                        .flex()
+                        .items_center()
+                        .border_t_1()
+                        .border_color(p.faint.opacity(0.5))
+                        .text_color(p.muted)
+                        .cursor_pointer()
+                        .child("Settings")
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(crate::settings_page::OpenSettings), cx)
+                        }),
+                )
+            })
     }
 }

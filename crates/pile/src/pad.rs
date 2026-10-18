@@ -185,6 +185,8 @@ pub struct Pad {
     sidebar: Option<Entity<Sidebar>>,
     sidebar_open: bool,
     quick_open: Option<Entity<QuickOpen>>,
+    /// Settings, as a sheet over the page (touch mode; the Mac opens it in its own window).
+    settings: Option<Entity<crate::settings_page::SettingsPage>>,
     /// A finger on the page in touch mode, the panel sliding, the page settling after a pull.
     gestures: gestures::Gestures,
     bounds: Option<[f32; 4]>,
@@ -452,6 +454,7 @@ impl Pad {
             sidebar: None,
             sidebar_open: false,
             quick_open: None,
+            settings: None,
             gestures: Default::default(),
             bounds: None,
             focus: cx.focus_handle(),
@@ -1645,6 +1648,36 @@ impl Pad {
         added
     }
 
+    /// Settings over the page, while it's open (touch mode).
+    pub fn settings_page(&self) -> Option<Entity<crate::settings_page::SettingsPage>> {
+        self.settings.clone()
+    }
+
+    /// Settings over the page, on a phone (`settings_page::open`): the panel goes, and Done or
+    /// Esc brings the page back.
+    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_open {
+            self.close_panel(cx);
+        }
+        if self.settings.is_some() {
+            return;
+        }
+        let page =
+            cx.new(|cx| crate::settings_page::SettingsPage::new(self.pile.clone(), window, cx));
+        cx.subscribe_in(
+            &page,
+            window,
+            |this, _, _: &crate::settings_page::SettingsEvent, window, cx| {
+                this.settings = None;
+                this.back_to_page(window, cx);
+                cx.notify();
+            },
+        )
+        .detach();
+        self.settings = Some(page);
+        cx.notify();
+    }
+
     /// Takes in what your other devices wrote on this page (`Doc::take_in`, `PLAN-sync.md`
     /// Sync 3): typing not yet sent goes first, then the writer merges and the changes land as
     /// changes from elsewhere: your caret, selection and undo stay on your own text, and none of
@@ -2517,6 +2550,13 @@ impl Render for Pad {
             }))
             .on_action(cx.listener(|_, _: &OpenFile, _, cx| cx.defer(windows::prompt_open)))
             // ⌘W: the window's file is let go of at once, free for another window to open.
+            .when(touch, |d| {
+                d.on_action(cx.listener(
+                    |this, _: &crate::settings_page::OpenSettings, window, cx| {
+                        this.open_settings(window, cx)
+                    },
+                ))
+            })
             .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
                 this.close_doc(cx);
                 this.close_cards(cx);
@@ -2659,6 +2699,14 @@ impl Render for Pad {
                     .flex()
                     .justify_center()
                     .child(panel)
+            }))
+            .children(self.settings.clone().map(|page| {
+                div()
+                    .id("settings-sheet")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .child(page)
             }))
             .children(self.paint_probe.borrow().is_armed().then(|| {
                 // Painted after the page, so its paint time is when the frame with the change

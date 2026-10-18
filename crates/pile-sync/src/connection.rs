@@ -7,11 +7,13 @@ use std::io;
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::Keys;
-use crate::store::S3Store;
+use crate::store::{FolderStore, S3Store, Store};
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct Connection {
-    /// `https://<account id>.r2.cloudflarestorage.com` for Cloudflare R2.
+    /// `https://<account id>.r2.cloudflarestorage.com` for Cloudflare R2, any other
+    /// S3-compatible endpoint, or `file:///path` for a folder (one another program syncs, a
+    /// disk, a test), where `bucket` and the token are unused.
     pub endpoint: String,
     pub bucket: String,
     pub key_id: String,
@@ -34,8 +36,53 @@ const SERVICE: &str = "quest.pile.sync";
 const LINK: &str = "pile-sync:";
 
 impl Connection {
-    pub fn store(&self) -> io::Result<S3Store> {
-        S3Store::new(&self.endpoint, &self.bucket, &self.key_id, &self.secret)
+    /// The bucket for R2, Cloudflare's account id given.
+    pub fn r2(account: &str, bucket: &str, key_id: &str, secret: &str) -> io::Result<Connection> {
+        let key = Keys::generate()?;
+        Ok(Connection {
+            endpoint: format!("https://{}.r2.cloudflarestorage.com", account.trim()),
+            bucket: bucket.trim().to_owned(),
+            key_id: key_id.trim().to_owned(),
+            secret: secret.trim().to_owned(),
+            key: to_hex(&key),
+        })
+    }
+
+    pub fn store(&self) -> io::Result<Box<dyn Store>> {
+        match self.endpoint.strip_prefix("file://") {
+            Some(path) => Ok(Box::new(FolderStore::new(path))),
+            None => Ok(Box::new(S3Store::new(
+                &self.endpoint,
+                &self.bucket,
+                &self.key_id,
+                &self.secret,
+            )?)),
+        }
+    }
+
+    /// Writes, reads back and removes a probe, so a wrong account, bucket or token shows before
+    /// anything is kept.
+    pub fn check(&self) -> io::Result<()> {
+        let store = self.store()?;
+        let mut nonce = [0u8; 8];
+        getrandom::getrandom(&mut nonce)
+            .map_err(|e| io::Error::other(format!("no randomness: {e}")))?;
+        let name = format!("probe/{}", to_hex(&nonce));
+        store.put_new(&name, b"pile")?;
+        let got = store.get(&name)?;
+        store.delete(&name)?;
+        match got {
+            Some(bytes) if bytes == b"pile" => Ok(()),
+            _ => Err(io::Error::other("what was written didn't read back")),
+        }
+    }
+
+    /// Where it syncs, for people: the bucket, or the folder.
+    pub fn place(&self) -> String {
+        match self.endpoint.strip_prefix("file://") {
+            Some(path) => path.to_owned(),
+            None => self.bucket.clone(),
+        }
     }
 
     pub fn keys(&self) -> io::Result<Keys> {

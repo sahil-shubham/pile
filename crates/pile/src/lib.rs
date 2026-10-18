@@ -11,6 +11,7 @@ pub mod perf;
 pub mod quick_open;
 pub mod routes;
 pub mod settings;
+pub mod settings_page;
 pub mod sidebar;
 pub mod snapshots_cli;
 pub mod style;
@@ -95,6 +96,19 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-.", StopAnswer, Some(EDITOR)),
         KeyBinding::new("cmd-enter", SendQuestion, Some(EDITOR)),
         KeyBinding::new("cmd-o", OpenFile, None),
+        KeyBinding::new("cmd-,", settings_page::OpenSettings, None),
+        KeyBinding::new("cmd-,", settings_page::OpenSettings, Some(EDITOR)),
+        KeyBinding::new(
+            "escape",
+            settings_page::CloseSettings,
+            Some(settings_page::CONTEXT),
+        ),
+        // Over the field's own Esc: in Settings, Esc closes it from anywhere.
+        KeyBinding::new(
+            "escape",
+            settings_page::CloseSettings,
+            Some("Settings > Input"),
+        ),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-shift-l", ToggleSidebar, None),
         KeyBinding::new("ctrl-cmd-1", ShowFiles, None),
@@ -118,6 +132,7 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &ToggleVim, cx| toggle_vim(cx));
     cx.on_action(|_: &ChooseBackupFolder, cx| backup::choose_folder(cx));
     cx.on_action(|_: &BackUpNow, cx| backup::back_up_now(cx));
+    cx.on_action(|_: &settings_page::OpenSettings, cx| settings_page::open(cx));
 }
 
 /// Whether the page takes Vim keys (`editor.vim` in `.pile/settings.json`), for every window.
@@ -128,7 +143,7 @@ pub fn vim_keys(cx: &App) -> bool {
     cx.try_global::<VimKeys>().is_some_and(|keys| keys.0)
 }
 
-fn toggle_vim(cx: &mut App) {
+pub(crate) fn toggle_vim(cx: &mut App) {
     let on = !vim_keys(cx);
     cx.set_global(VimKeys(on));
     let pile = windows::pile(cx);
@@ -144,6 +159,8 @@ fn toggle_vim(cx: &mut App) {
 pub fn set_menus(cx: &mut App) {
     let vim = vim_keys(cx);
     cx.set_menus([Menu::new("pile").items([
+        MenuItem::action("Settings…", settings_page::OpenSettings),
+        MenuItem::separator(),
         MenuItem::action("Vim Keys", ToggleVim).checked(vim),
         MenuItem::separator(),
         MenuItem::action("Backup Folder…", ChooseBackupFolder),

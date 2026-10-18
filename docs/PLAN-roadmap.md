@@ -106,10 +106,14 @@ text scrolled away no longer sit on the top line.
    (`Doc::update`): commit the page only after the record. Sync parent directories of new log segments and the
    pile id. Backups: verify objects a manifest names instead of trusting the last manifest, hash every file instead
    of trusting size and mtime, restore into a staging folder. **Encrypted backups to R2** (below).
-2. **Pile is mine to set up and understand.** A Settings window (⌘,): agent (OpenRouter, a model on this Mac, a
-   custom endpoint; any model id, e.g. `z-ai/glm-5.3-flash`, flagged when OpenRouter has no zero-retention provider
-   for it; replace or remove the key; test the connection), backup (folder or R2, last backup, errors, Back Up
-   Now), sharing, editor (Vim keys, your highlight colour). Built-in help the agent reads (a `pile` skill compiled
+2. **Pile is mine to set up and understand.** ~~Settings~~ (built 2026-10-18, `settings_page.rs`): one view, its own
+   window on the Mac (⌘, or pile → Settings…), a sheet on the iPhone (Settings at the bottom of the panel). Sync
+   (join with another device's link, or start with an R2 bucket's details, checked by a test write; then where it
+   syncs, the last sync, Sync now, Copy link, Disconnect), agent (any OpenRouter model id, flagged when no
+   zero-retention provider with tools runs it; the key kept in the keychain, now on the iPhone too; remove it),
+   and on the Mac the editor (Vim keys) and backup (folder, last backup, Back Up Now). Still to come in Settings: a
+   model on this Mac or a custom endpoint, testing the connection, sharing, your highlight colour (with
+   `==highlights==`). Built-in help the agent reads (a `pile` skill compiled
    into the app, checked against the key bindings). The feedback tool: one entry per remark, no doubled "said
    while in".
 3. **My notes leave only when I say so.** Check secret-file rules before a thread is sent, not only in tools; deny

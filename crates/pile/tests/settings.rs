@@ -1,0 +1,232 @@
+//! Settings, through a real (headless) window: ⌘, opens it on the Mac and Esc closes it; joining
+//! another device's sync with its link brings that device's pages; the agent's model and key are
+//! kept and the model flagged when no zero-retention provider runs it; on a phone it's a sheet
+//! over the page. Sync goes through a folder standing in for the bucket, and the connection is
+//! kept in memory (never the Keychain).
+
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+
+use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
+use pile::settings::Settings;
+use pile::settings_page::SettingsPage;
+use pile_core::{Doc, PileDir, Src};
+use pile_sync::connection::Connection;
+use pile_sync::{FolderStore, Keys, Sync};
+
+const MAC: &str = "01J9ZK3Q6V8M2T4N7R1B5C0D9E";
+const PHONE: &str = "01JA0000000000000000000001";
+
+/// Which models keep nothing, as OpenRouter lists them, cut down.
+const ZDR: &str = r#"{"data": [
+    {"model_id": "z-ai/glm-5.3-flash", "supported_parameters": ["tools", "temperature"]},
+    {"model_id": "some/chat-only", "supported_parameters": ["temperature"]}
+]}"#;
+
+fn launch(
+    cx: &mut TestAppContext,
+    pile: &PileDir,
+    touch: bool,
+) -> (AnyWindowHandle, Entity<pile::pad::Pad>) {
+    cx.update(|cx| {
+        pile::init(cx);
+        if touch {
+            pile::touch::enable(cx);
+        }
+        pile::agent::set_retention(
+            pile_agent::zdr::ZeroRetention::parse(ZDR.as_bytes()).unwrap(),
+            cx,
+        );
+    });
+    let pile = pile.clone();
+    let main = cx.update(|cx| {
+        pile::windows::init(pile, cx);
+        pile::sync::init(
+            Some("Mac".into()),
+            Arc::new(pile::sync::InMemory::default()),
+            cx,
+        );
+        pile::windows::open_main(cx)
+    });
+    cx.run_until_parked();
+    (main.window, main.pad)
+}
+
+fn settings(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<SettingsPage>) {
+    cx.update(|cx| pile::settings_page::window(cx))
+        .expect("Settings is open")
+}
+
+fn text_of(cx: &mut TestAppContext, window: AnyWindowHandle) -> String {
+    let _ = window;
+    cx.update(|cx| {
+        let (_, page) = pile::settings_page::window(cx).unwrap();
+        page.read(cx).visible_text(cx)
+    })
+}
+
+fn settings_page_key_field(cx: &mut gpui_kit::App) -> String {
+    let (_, page) = pile::settings_page::window(cx).unwrap();
+    page.read(cx).key_field(cx)
+}
+
+/// The phone: its own pile, writer and page, published to `bucket`.
+fn phone_publishes(bucket: &Path, key: &[u8; 32]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let pile = PileDir::new(dir.path().canonicalize().unwrap(), PHONE);
+    pile.ensure().unwrap();
+    let now = pile_core::time::now();
+    let path = pile.root().join("from-the-phone.md");
+    let (mut doc, _) = Doc::open(path, &pile, &now).unwrap();
+    doc.update("Written on the phone.\n", Src::Key, &now, &now)
+        .unwrap();
+    doc.close(&now).unwrap();
+    let store = FolderStore::new(bucket);
+    Sync::new(&pile, &store, &Keys::new(key), "iPhone")
+        .run(&now)
+        .unwrap();
+    dir
+}
+
+#[gpui_kit::test]
+fn joining_with_a_link_brings_the_other_devices_pages(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let pile = PileDir::new(dir.path().canonicalize().unwrap().join("Pile"), MAC);
+    pile.ensure().unwrap();
+    let bucket = tempfile::tempdir().unwrap();
+    let key = [5u8; 32];
+    let _phone = phone_publishes(bucket.path(), &key);
+    let link = Connection {
+        endpoint: format!("file://{}", bucket.path().display()),
+        bucket: String::new(),
+        key_id: String::new(),
+        secret: String::new(),
+        key: key.iter().map(|b| format!("{b:02x}")).collect(),
+    }
+    .link();
+
+    let (main, _) = launch(cx, &pile, false);
+    cx.simulate_keystrokes(main, "cmd-,");
+    cx.run_until_parked();
+    let (window, _) = settings(cx);
+    assert!(text_of(cx, window).contains("Join your other device"));
+
+    // A wrong link says so and keeps nothing.
+    cx.simulate_keystrokes(window, "tab");
+    cx.simulate_input(window, "not a link");
+    cx.simulate_keystrokes(window, "enter");
+    cx.run_until_parked();
+    assert!(text_of(cx, window).contains("That isn't a sync link"));
+    assert_eq!(cx.update(|cx| pile::sync::status(cx)).place, None);
+
+    // The phone's link: joined, synced, and its page is here.
+    cx.simulate_keystrokes(window, "cmd-a");
+    cx.simulate_input(window, &link);
+    cx.simulate_keystrokes(window, "enter");
+    cx.run_until_parked();
+    let status = cx.update(|cx| pile::sync::status(cx));
+    assert_eq!(
+        status.place.as_deref(),
+        Some(bucket.path().to_str().unwrap())
+    );
+    assert!(matches!(status.last, Some(Ok(_))), "{status:?}");
+    assert_eq!(
+        fs::read_to_string(pile.root().join("from-the-phone.md")).unwrap(),
+        "Written on the phone.\n"
+    );
+    let shown = text_of(cx, window);
+    assert!(
+        shown.contains("Syncing through") && shown.contains("Synced at"),
+        "{shown}"
+    );
+    assert_eq!(
+        cx.update(|cx| pile::sync::link(cx)).as_deref(),
+        Some(link.as_str()),
+        "the link to pass on"
+    );
+
+    // Esc closes it; ⌘, opens it again, still connected.
+    cx.simulate_keystrokes(window, "escape");
+    cx.run_until_parked();
+    assert!(cx.update(|cx| pile::settings_page::window(cx)).is_none());
+    cx.simulate_keystrokes(main, "cmd-,");
+    cx.run_until_parked();
+    let (window, _) = settings(cx);
+    assert!(text_of(cx, window).contains("Syncing through"));
+}
+
+#[gpui_kit::test]
+fn the_agents_model_and_key_are_kept_and_a_model_without_zero_retention_flagged(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let pile = PileDir::new(dir.path().canonicalize().unwrap().join("Pile"), MAC);
+    pile.ensure().unwrap();
+    let (main, _) = launch(cx, &pile, false);
+    cx.simulate_keystrokes(main, "cmd-,");
+    cx.run_until_parked();
+    let (window, _) = settings(cx);
+    // Past the five sync fields to the model.
+    cx.simulate_keystrokes(window, "tab tab tab tab tab tab cmd-a");
+    cx.simulate_input(window, "some/chat-only");
+    cx.run_until_parked();
+    assert!(text_of(cx, window).contains("none with tools"));
+    cx.simulate_keystrokes(window, "cmd-a");
+    cx.simulate_input(window, "nobody/keeps-this");
+    cx.run_until_parked();
+    assert!(text_of(cx, window).contains("No zero-retention provider runs it"));
+    cx.simulate_keystrokes(window, "cmd-a");
+    cx.simulate_input(window, "z-ai/glm-5.3-flash");
+    cx.run_until_parked();
+    assert!(text_of(cx, window).contains("A zero-retention provider runs it"));
+
+    // Saved without a key: kept, and it says threads need one.
+    cx.simulate_keystrokes(window, "enter");
+    cx.run_until_parked();
+    assert_eq!(
+        Settings::load(&pile).agent.unwrap().model,
+        "z-ai/glm-5.3-flash"
+    );
+    assert!(text_of(cx, window).contains("Threads need a key"));
+
+    // A key: to the keychain, and the field doesn't keep it.
+    cx.simulate_keystrokes(window, "tab");
+    cx.simulate_input(window, "sk-or-test");
+    cx.simulate_keystrokes(window, "enter");
+    cx.run_until_parked();
+    let endpoint = cx.update(|cx| pile::agent::endpoint(cx)).unwrap();
+    assert_eq!(
+        (endpoint.model.as_str(), endpoint.key.as_deref()),
+        ("z-ai/glm-5.3-flash", Some("sk-or-test"))
+    );
+    assert!(text_of(cx, window).contains("Saved."));
+    let field = cx.update(settings_page_key_field);
+    assert_eq!(field, "", "the field doesn't keep the key");
+}
+
+#[gpui_kit::test]
+fn on_a_phone_settings_is_a_sheet_over_the_page(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let pile = PileDir::new(dir.path().canonicalize().unwrap().join("Pile"), MAC);
+    pile.ensure().unwrap();
+    let (main, pad) = launch(cx, &pile, true);
+    cx.dispatch_action(main, pile::settings_page::OpenSettings);
+    cx.run_until_parked();
+    assert!(
+        cx.update(|cx| pile::settings_page::window(cx)).is_none(),
+        "no second window"
+    );
+    let page = cx
+        .update(|cx| pad.read(cx).settings_page())
+        .expect("the sheet is up");
+    let shown = cx.update(|cx| page.read(cx).visible_text(cx));
+    assert!(shown.contains("Sync") && shown.contains("Agent"));
+    assert!(
+        !shown.contains("Vim keys") && !shown.contains("Backup"),
+        "Mac-only sections stay off the phone"
+    );
+    cx.simulate_keystrokes(main, "escape");
+    cx.run_until_parked();
+    assert!(cx.update(|cx| pad.read(cx).settings_page()).is_none());
+}

@@ -382,8 +382,11 @@ tripwire.
   both before day ids end up side by side; the day you were already writing in keeps its place; a page open on one
   device is left to its window. The same scenario passes through MinIO (`tests/s3.rs`, `PILE_S3`, `--ignored`),
   write-once included; the CLI joined, synced, printed its link and forgot its connection against it.
-- Not yet: connecting Cloudflare from pile (today: make a bucket and an R2 API token in the dashboard, then
-  `pile sync connect`); a recovery phrase for the key (lose every device and the bucket can't be read; the piles
+- Settings connects a device (2026-10-18, `crates/pile/src/settings_page.rs`): paste another device's link (Copy
+  link on that one; the phone and the Mac share a clipboard), or an R2 bucket's details, checked with a test
+  write before anything is kept; `pile sync …` and `scripts/ios.sh device --sync` remain for a terminal. A
+  connection can also be a folder (`file://…`), which the tests use. Not yet: making the bucket and token from
+  pile (Cloudflare's OAuth); a recovery phrase for the key (lose every device and the bucket can't be read; the piles
   on the devices are the copies that matter); images and other files in the pile; deleting a page on one device
   (the others keep it); thread places (`.pile/threads`); two devices that both had the same plain file before
   syncing, with different text, get both texts in it; a busy first sync opening a page you open at that moment

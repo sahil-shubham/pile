@@ -64,19 +64,20 @@ pub extern "C" fn pile_ios_register() {
         }
         pile::init(cx);
         pile::touch::enable(cx);
-        // A sync link the Mac left here (`scripts/ios.sh device --sync`) goes to the Keychain.
-        if let Some(state) = pile_core::device::state_dir() {
-            match pile::sync::take_link_file(&state.join("sync-link")) {
-                Ok(true) => nslog("pile: joined the Mac's sync"),
-                Ok(false) => {}
-                Err(error) => nslog(&format!("pile: couldn't take the sync link: {error}")),
-            }
-        }
+
         mark("init");
         let private = pile.private();
         pile::windows::init(pile, cx);
         if !bench {
             pile::sync::start(Some("iPhone".into()), cx);
+            // A sync link the Mac left here (`scripts/ios.sh device --sync`) goes to the Keychain.
+            if let Some(state) = pile_core::device::state_dir() {
+                match pile::sync::take_link_file(&state.join("sync-link"), cx) {
+                    Ok(true) => nslog("pile: joined the Mac's sync"),
+                    Ok(false) => {}
+                    Err(error) => nslog(&format!("pile: couldn't take the sync link: {error}")),
+                }
+            }
         }
         let first = pile::windows::open_main(cx);
         mark("first_draw");

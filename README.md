@@ -25,7 +25,7 @@ scripts/ios.sh sim [--screenshot out.png]     # iOS: build crates/pile-ios and r
 scripts/ios.sh test                           # iOS: XCUITest on the simulator (typing, Return, the panel, the picker)
 scripts/ios.sh device [--sync]                # iOS: on a paired iPhone (release; signed with the Xcode account); --sync joins this Mac's sync
 scripts/ios.sh bench [N] [--pile DIR]         # iOS: perf on the iPhone against bench/budgets-ios.json (unlocked, Auto-Lock off)
-pile sync connect | link | join | now | status | forget   # sync this pile with your other devices through an R2 bucket
+pile sync connect | link | join | now | status | forget   # Settings' sync, from a terminal
 ```
 
 iOS needs `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`, `brew install xcodegen` and, for `sim`,
@@ -39,11 +39,11 @@ edits (in a checkout at `target/install-tree`, sharing `target/`); `scripts/bund
 the working tree. `PILE_INSTALL_DRY=1 scripts/install-latest.sh` builds without installing. Builds log to
 `target/install.log`.
 
-Sync (`docs/PLAN-sync.md`): every device writes offline and their writing merges. Make an R2 bucket and an R2 API
-token (Object Read & Write, that bucket) in the Cloudflare dashboard, run `pile sync connect` once, then
-`scripts/ios.sh device --sync` for the iPhone. Everything is encrypted on the device; the bucket, token and key
-live in each device's Keychain. pile syncs every 30 seconds while it's in front, and when you switch to or away
-from it.
+Settings: ⌘, on the Mac, Settings at the bottom of the panel on the iPhone. Sync (`docs/PLAN-sync.md`): every
+device writes offline and their writing merges. Make an R2 bucket and an R2 API token (Object Read & Write, that
+bucket) in the Cloudflare dashboard and give them to Settings on one device; on the others, paste that device's
+link (Settings → Copy link). Everything is encrypted on the device; the bucket, token and key live in each
+device's Keychain. pile syncs every 30 seconds while it's in front, and when you switch to or away from it.
 
 The first ⌘L asks for a model: OpenRouter (requests only go to providers that keep nothing), a model on this Mac
 (Ollama `http://localhost:11434/v1`, LM Studio `http://localhost:1234/v1`) or any OpenAI-compatible endpoint. The

@@ -137,6 +137,14 @@ impl Drop for Session {
     }
 }
 
+/// macOS's own TLS and trust store, for every request to a model server or OpenRouter.
+pub(crate) fn tls() -> ureq::tls::TlsConfig {
+    ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build()
+}
+
 struct Worker<F> {
     config: Config,
     stop: Arc<AtomicBool>,
@@ -147,12 +155,8 @@ struct Worker<F> {
 
 impl<F: FnMut(Event)> Worker<F> {
     fn new(config: Config, stop: Arc<AtomicBool>, events: F) -> Self {
-        let tls = ureq::tls::TlsConfig::builder()
-            .provider(ureq::tls::TlsProvider::NativeTls)
-            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-            .build();
         let http = ureq::Agent::config_builder()
-            .tls_config(tls)
+            .tls_config(tls())
             .http_status_as_error(false)
             .timeout_connect(Some(Duration::from_secs(10)))
             .timeout_recv_response(Some(Duration::from_secs(120)))

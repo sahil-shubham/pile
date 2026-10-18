@@ -1,13 +1,13 @@
 //! The agent's endpoint, for the whole app, and the setup that connects one: the first ⌘↩ in a
-//! thread without a model asks for an OpenRouter key and a model. The model goes to
-//! `.pile/settings.json`, the key to the macOS keychain. (Other OpenAI-compatible endpoints work
+//! thread without a model asks for an OpenRouter key and a model, and Settings changes them
+//! (`set`, `remove_key`). The model goes to `.pile/settings.json`, the key to the keychain. (Other OpenAI-compatible endpoints work
 //! through `settings.json`'s `base_url`; the setup only offers OpenRouter for now.)
 
 use gpui_kit::base::input::{Input, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, Global, IntoElement, MouseButton,
-    Render, SharedString, Window, div, px,
+    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, Global, IntoElement,
+    MouseButton, Render, SharedString, Window, div, px,
 };
 use pile_agent::endpoint::{Endpoint, OPENROUTER};
 use pile_core::PileDir;
@@ -20,10 +20,10 @@ use crate::{IndentItem, NewLine, OutdentItem};
 pub const CONTEXT: &str = "AgentSetup";
 const KEYCHAIN_USER: &str = "api-key";
 /// What the model field starts with; any OpenRouter model id works.
-const DEFAULT_MODEL: &str = "anthropic/claude-sonnet-4.5";
+pub const DEFAULT_MODEL: &str = "anthropic/claude-sonnet-4.5";
 
 /// Where threads are sent, once set up; the key is read from the keychain in the background.
-struct AgentEndpoint(Option<Endpoint>);
+pub struct AgentEndpoint(Option<Endpoint>);
 impl Global for AgentEndpoint {}
 
 /// Reads the endpoint from the pile's settings, and its key from the keychain.
@@ -58,6 +58,83 @@ pub fn init(pile: &PileDir, cx: &mut App) {
 /// The endpoint threads go to, if one is set up.
 pub fn endpoint(cx: &App) -> Option<Endpoint> {
     cx.try_global::<AgentEndpoint>().and_then(|e| e.0.clone())
+}
+
+/// Whether a key is kept for the endpoint (read from the keychain at launch, in the background).
+pub fn has_key(cx: &App) -> bool {
+    endpoint(cx).is_some_and(|e| e.key.is_some())
+}
+
+/// Sets the model threads go to (OpenRouter), and the key when one is given: the model to the
+/// pile's settings, the key to the keychain. Nothing changes if the settings can't be saved.
+pub fn set(pile: &PileDir, model: &str, key: Option<String>, cx: &mut App) -> Result<(), String> {
+    let model = model.trim();
+    if model.is_empty() {
+        return Err("Choose a model".into());
+    }
+    let key = key
+        .map(|k| k.trim().to_owned())
+        .filter(|k| !k.is_empty())
+        .or_else(|| endpoint(cx).and_then(|e| e.key));
+    let mut settings = Settings::load(pile);
+    settings.agent = Some(AgentSettings {
+        base_url: OPENROUTER.to_owned(),
+        model: model.to_owned(),
+    });
+    settings
+        .save(pile)
+        .map_err(|e| format!("Couldn't save settings: {e}"))?;
+    if let Some(key) = &key
+        && endpoint(cx).and_then(|e| e.key).as_ref() != Some(key)
+    {
+        cx.write_credentials(OPENROUTER, KEYCHAIN_USER, key.as_bytes())
+            .detach();
+    }
+    cx.set_global(AgentEndpoint(Some(Endpoint {
+        base_url: OPENROUTER.to_owned(),
+        model: model.to_owned(),
+        key,
+    })));
+    Ok(())
+}
+
+/// Removes the key from the keychain; threads ask for one again. The model stays.
+pub fn remove_key(cx: &mut App) {
+    cx.delete_credentials(OPENROUTER).detach();
+    if let Some(endpoint) = cx.global_mut::<AgentEndpoint>().0.as_mut() {
+        endpoint.key = None;
+    }
+}
+
+/// Which OpenRouter models a zero-retention provider runs, once known: fetched the first time
+/// Settings opens (`check_retention`), or set (`set_retention`).
+pub struct Retention(pub Option<Result<pile_agent::zdr::ZeroRetention, String>>);
+impl Global for Retention {}
+
+pub fn retention(cx: &App) -> Option<&Result<pile_agent::zdr::ZeroRetention, String>> {
+    cx.try_global::<Retention>()?.0.as_ref()
+}
+
+/// Asks OpenRouter which models keep nothing, off the UI thread, unless that's known already or
+/// being asked.
+pub fn check_retention(cx: &mut App) {
+    if cx.has_global::<Retention>() {
+        return;
+    }
+    cx.set_global(Retention(None));
+    cx.spawn(async move |cx| {
+        let fetched = cx
+            .background_spawn(async move { pile_agent::zdr::fetch() })
+            .await
+            .map_err(|e| e.to_string());
+        cx.update(|cx| cx.set_global(Retention(Some(fetched))));
+    })
+    .detach();
+}
+
+/// What's known of which models keep nothing, without asking OpenRouter (tests, a list at hand).
+pub fn set_retention(known: pile_agent::zdr::ZeroRetention, cx: &mut App) {
+    cx.set_global(Retention(Some(Ok(known))));
 }
 
 pub enum SetupEvent {
@@ -111,38 +188,19 @@ impl Setup {
 
     /// Saves the setup: endpoint and model to settings, the key to the keychain.
     pub fn connect(&mut self, cx: &mut Context<Self>) {
-        let model = self.model.read(cx).value().trim().to_owned();
+        let model = self.model.read(cx).value().to_owned();
         let key = Some(self.key.read(cx).value().trim().to_owned()).filter(|k| !k.is_empty());
-        let error = if key.is_none() {
-            Some("Paste your OpenRouter key".to_owned())
-        } else if model.is_empty() {
-            Some("Choose a model".to_owned())
-        } else {
-            let mut settings = Settings::load(&self.pile);
-            settings.agent = Some(AgentSettings {
-                base_url: OPENROUTER.to_owned(),
-                model: model.clone(),
-            });
-            settings
-                .save(&self.pile)
-                .err()
-                .map(|e| format!("Couldn't save settings: {e}"))
+        let result = match key {
+            None => Err("Paste your OpenRouter key".to_owned()),
+            key => set(&self.pile, &model, key, cx),
         };
-        if let Some(error) = error {
-            self.error = Some(error.into());
-            cx.notify();
-            return;
+        match result {
+            Ok(()) => cx.emit(SetupEvent::Connected),
+            Err(error) => {
+                self.error = Some(error.into());
+                cx.notify();
+            }
         }
-        if let Some(key) = &key {
-            cx.write_credentials(OPENROUTER, KEYCHAIN_USER, key.as_bytes())
-                .detach();
-        }
-        cx.set_global(AgentEndpoint(Some(Endpoint {
-            base_url: OPENROUTER.to_owned(),
-            model,
-            key,
-        })));
-        cx.emit(SetupEvent::Connected);
     }
 
     /// Tab or ⇧Tab: the other field.
