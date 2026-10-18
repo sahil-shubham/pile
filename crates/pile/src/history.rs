@@ -108,6 +108,16 @@ fn line(record: &Record) -> String {
                 format!("{src:?}").to_lowercase()
             )
         }
+        Record::Merge { s, t, v, ops, .. } => {
+            let added: usize = ops.iter().map(|op| op.text.len()).sum();
+            let removed: usize = ops.iter().map(|op| op.to - op.from).sum();
+            let writers: std::collections::BTreeSet<&str> =
+                v.iter().map(|(w, _)| w.as_str()).collect();
+            format!(
+                "{t}  s={s:<6} merged +{added} -{removed} from {}",
+                writers.into_iter().collect::<Vec<_>>().join(", ")
+            )
+        }
         Record::Save { s, t, by, .. } => format!("{t}  s={s:<6} saved  by {by:?}"),
         Record::Open { s, t, .. } => format!("{t}  s={s:<6} opened"),
         Record::Close { s, t, .. } => format!("{t}  s={s:<6} closed"),

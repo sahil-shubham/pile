@@ -120,6 +120,23 @@ impl CursorSelection {
         }
         self
     }
+
+    /// pile patch: this selection once `start..end` was taken out by someone else. An end inside
+    /// it lands at `start`; after it, it moves back by its length.
+    pub(super) fn after_delete(mut self, start: usize, end: usize) -> Self {
+        let map = |offset: usize| {
+            if offset <= start {
+                offset
+            } else if offset >= end {
+                offset - (end - start)
+            } else {
+                start
+            }
+        };
+        self.start = map(self.start);
+        self.end = map(self.end);
+        self
+    }
 }
 
 impl From<Range<usize>> for CursorSelection {

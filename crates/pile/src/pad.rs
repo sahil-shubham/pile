@@ -344,6 +344,8 @@ impl Pad {
                 if window.is_window_active() {
                     if this.follows_today && this.shown != Some(Shown::Day(day_of(&now()))) {
                         this.go_today(window, cx);
+                    } else {
+                        this.take_in_elsewhere(window, cx);
                     }
                 } else {
                     this.flush_and_save(cx);
@@ -1641,6 +1643,49 @@ impl Pad {
         added
     }
 
+    /// Takes in what your other devices wrote on this page (`Doc::take_in`, `PLAN-sync.md`
+    /// Sync 3): typing not yet sent goes first, then the writer merges and the changes land as
+    /// changes from elsewhere: your caret, selection and undo stay on your own text, and none of
+    /// it is logged as yours. Runs when the window becomes active, and when something knows new
+    /// edits arrived. Returns how many changes landed.
+    pub fn take_in_elsewhere(&mut self, window: &mut Window, cx: &mut Context<Self>) -> usize {
+        self.flush(cx);
+        let Some(writer) = &self.writer else {
+            return 0;
+        };
+        let ops = match writer.take_in() {
+            Ok(ops) => ops,
+            Err(error) => {
+                self.notice = Some(unmerged_notice(&error.to_string()));
+                cx.notify();
+                return 0;
+            }
+        };
+        for op in &ops {
+            let (from, to, inserted) = (op.from, op.to, op.text.len());
+            self.elsewhere_events += 1;
+            self.editor.update(cx, |editor, cx| {
+                if to > from {
+                    editor.delete_from_elsewhere(from..to, window, cx);
+                } else {
+                    editor.insert_from_elsewhere(from, &op.text, window, cx);
+                }
+            });
+            // Someone else's text: no age here yet (it's in their history, not this device's).
+            self.ages.replace(from..to, inserted, None);
+            self.map_answer_place(from, to, inserted);
+            self.map_page_threads(from, to, inserted, cx);
+        }
+        if !ops.is_empty() {
+            // What the writer now has, so the next typing is diffed against it and nothing here
+            // is logged as this device's.
+            self.last_body = self.editor.read(cx).value().to_string();
+            self.refresh_quote_marks(cx);
+            self.update_sidebar(cx);
+        }
+        ops.len()
+    }
+
     // ---- writing aids: each is one ordinary, undoable edit, logged as `aid` ---------------
 
     /// The editor's text, the byte range of the caret's line, and the caret.
@@ -2064,7 +2109,14 @@ fn opened_notice(opened: Opened, path: &Path) -> Option<SharedString> {
             )
             .into(),
         ),
+        Opened::Unmerged(why) => Some(unmerged_notice(&why)),
     }
+}
+
+/// When your other devices' writing couldn't be merged into this page.
+fn unmerged_notice(why: &str) -> SharedString {
+    format!("Writing from your other devices wasn't merged: {why}. This device's text is kept.")
+        .into()
 }
 
 pub(crate) fn human_size(bytes: u64) -> String {

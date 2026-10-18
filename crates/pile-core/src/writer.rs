@@ -16,7 +16,7 @@ use std::thread::JoinHandle;
 use jiff::Zoned;
 
 use crate::doc::Doc;
-use crate::log::Src;
+use crate::log::{Op, Src};
 use crate::time::now;
 
 enum Command {
@@ -28,6 +28,8 @@ enum Command {
     Sync,
     /// Reply once everything sent before has been carried out.
     Barrier(Sender<()>),
+    /// Take in other writers' edits (`Doc::take_in`) and reply with how the body changed.
+    TakeIn(Sender<std::io::Result<Vec<Op>>>),
 }
 
 /// What the writer reports back.
@@ -77,6 +79,18 @@ impl Writer {
         if self.commands.send(Command::Barrier(done)).is_ok() {
             let _ = wait.recv();
         }
+    }
+
+    /// Takes in what other writers wrote (`Doc::take_in`), after everything sent so far, and
+    /// returns how the body changed. Blocks until it's done: the caller sends no typing
+    /// meanwhile, so the changes apply to exactly the body it last sent.
+    pub fn take_in(&self) -> std::io::Result<Vec<Op>> {
+        let (reply, wait) = mpsc::channel();
+        self.commands
+            .send(Command::TakeIn(reply))
+            .map_err(|_| std::io::Error::other("the writer has stopped"))?;
+        wait.recv()
+            .map_err(|_| std::io::Error::other("the writer has stopped"))?
     }
 
     /// Saves, records the close, syncs, and waits for the thread to finish.
@@ -130,6 +144,14 @@ fn run(mut doc: Doc, inbox: Receiver<Command>, mut events: impl FnMut(Event)) {
             Command::Sync => report(doc.sync(), &mut events),
             Command::Barrier(done) => {
                 let _ = done.send(());
+            }
+            Command::TakeIn(reply) => {
+                let at = now();
+                let taken = doc.take_in(&at);
+                if matches!(&taken, Ok(ops) if !ops.is_empty()) {
+                    events(Event::Saved { updates, at });
+                }
+                let _ = reply.send(taken);
             }
         }
     }

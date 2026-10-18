@@ -88,9 +88,16 @@ impl Ages {
                         ages = Some(Ages::unknown(*len));
                     }
                 }
-                Record::Edit { src, ops, .. } => {
+                Record::Edit { ops, .. } | Record::Merge { ops, .. } => {
                     let ages = ages.as_mut()?;
-                    let change = record.timestamp().map(|at| Change { at, src: *src });
+                    // Another writer's text has the age its writer gave it, which this writer's
+                    // records don't hold: it has none here until ages read every writer.
+                    let change = match record {
+                        Record::Edit { src, .. } => {
+                            record.timestamp().map(|at| Change { at, src: *src })
+                        }
+                        _ => None,
+                    };
                     for op in ops {
                         if op.from > op.to || op.to > ages.len() {
                             return None;

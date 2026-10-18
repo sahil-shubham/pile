@@ -16,6 +16,8 @@
 mod doc;
 mod oplog;
 pub mod reference;
+#[doc(hidden)]
+pub mod scenario;
 mod walk;
 
 pub use doc::Doc;

@@ -133,10 +133,17 @@ pub enum Record {
         src: Src,
         ops: Vec<Op>,
         h: String,
-        /// The edits it was typed after, when they aren't just this writer's previous one (or
-        /// its base): other writers' edits it had taken in (sorted).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        p: Option<Vec<LogId>>,
+    },
+    /// Other writers' edits taken in (log v2, `docs/PLAN-sync.md`): the text went from this
+    /// writer's state by `ops` (inserts, and deletes carrying their text) to the state with hash
+    /// `h`, which is the version `v` (sorted heads: `[writer, s]`, an import as `[import-…, 0]`).
+    /// This writer's next edit comes after `v`. `s` stays this writer's last edit's.
+    Merge {
+        s: u64,
+        t: String,
+        v: Vec<LogId>,
+        ops: Vec<Op>,
+        h: String,
     },
     Save {
         s: u64,
@@ -171,6 +178,7 @@ impl Record {
         match self {
             Record::Snap { s, .. }
             | Record::Edit { s, .. }
+            | Record::Merge { s, .. }
             | Record::Save { s, .. }
             | Record::Open { s, .. }
             | Record::Close { s, .. }
@@ -182,6 +190,7 @@ impl Record {
         match self {
             Record::Snap { t, .. }
             | Record::Edit { t, .. }
+            | Record::Merge { t, .. }
             | Record::Save { t, .. }
             | Record::Open { t, .. }
             | Record::Close { t, .. }
@@ -425,6 +434,15 @@ fn replay_pass(
                 if ok {
                     state.seq = *s;
                     state.edits_since_snap += 1;
+                    state.bytes_since_snap += ops.iter().map(|op| op.text.len()).sum::<usize>();
+                }
+                ok
+            }
+            Record::Merge { s, ops, h, .. } => {
+                let mut next = state.text.clone();
+                let ok = *s == state.seq && apply(&mut next, ops) && state_hash(&next) == *h;
+                if ok {
+                    state.text = next;
                     state.bytes_since_snap += ops.iter().map(|op| op.text.len()).sum::<usize>();
                 }
                 ok
@@ -705,9 +723,18 @@ impl DocLog {
         read_history(&self.dir)
     }
 
-    /// The folder holding this document's history.
+    /// The folder holding this writer's history of the document (`log/<doc-id>/<writer>`).
     pub(crate) fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// The document's id, as its history folder is named.
+    pub fn doc_id(&self) -> &str {
+        self.dir
+            .parent()
+            .and_then(|doc| doc.file_name())
+            .and_then(|name| name.to_str())
+            .expect("log/<doc-id>/<writer>")
     }
 
     fn write(&mut self, record: &Record) -> io::Result<()> {
@@ -795,7 +822,6 @@ impl DocLog {
                 src,
                 h: state_hash(&after),
                 ops: vec![op],
-                p: None,
             };
             self.write(&record)?;
             self.state.text = after;
@@ -848,6 +874,32 @@ impl DocLog {
             h: state_hash(&self.state.text),
         };
         self.write(&record)
+    }
+
+    /// Records that other writers' edits were taken in: `ops` turn the current state into
+    /// `next`, the text at version `v` (`Record::Merge`).
+    pub fn merged(
+        &mut self,
+        v: Vec<LogId>,
+        ops: Vec<Op>,
+        next: &str,
+        now: &Zoned,
+    ) -> io::Result<()> {
+        self.roll(now, SnapWhy::Segment)?;
+        let record = Record::Merge {
+            s: self.state.seq,
+            t: stamp(now),
+            v,
+            h: state_hash(next),
+            ops,
+        };
+        self.write(&record)?;
+        if let Record::Merge { ops, .. } = &record {
+            self.state.bytes_since_snap += ops.iter().map(|op| op.text.len()).sum::<usize>();
+        }
+        self.state.text.clear();
+        self.state.text.push_str(next);
+        Ok(())
     }
 
     /// Records that the file is now at `to`; pile last knew it at `from`.

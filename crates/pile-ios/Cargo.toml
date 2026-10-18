@@ -13,6 +13,7 @@ crate-type = ["staticlib", "rlib"]
 [target.'cfg(target_os = "ios")'.dependencies]
 pile = { path = "../pile" }
 pile-core.workspace = true
+pile-merge = { path = "../pile-merge" }
 gpui-kit.workspace = true
 # iOS for gpui-pre 0.3.9 (the same snapshot as gpui-kit 0.7.3). Pinned to one commit: it moves
 # fast and isn't published for 0.3.9. Only its platform layer, plus `camera` and `video_player`,

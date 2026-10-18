@@ -404,6 +404,71 @@ impl UndoManager {
         }
     }
 
+    /// pile patch: `start..end` was taken out without being recorded (another writer's edits
+    /// merged in). Every change and cursor snapshot in the history is moved past it, so undo and
+    /// redo replay exactly the recorded edits around it. A recorded change that wrote inside the
+    /// removed text can't be undone faithfully any more: it goes, with every older one (they
+    /// apply to the document it made). A redo it would overlap is dropped with the redo history.
+    pub(super) fn map_delete(&mut self, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        let mut range = Some((start, end));
+        if let Some(pending) = self.pending.as_mut() {
+            let (s, e) = range.expect("set above");
+            map_selections_delete(pending.selections_after.as_mut(), s, e);
+            map_pairs_delete(pending.auto_closed_pairs_after.as_mut(), s, e);
+            range = map_changes_back_delete(&mut pending.changes, s, e);
+            match range {
+                Some((s, e)) => {
+                    map_selections_delete(pending.selections_before.as_mut(), s, e);
+                    map_pairs_delete(pending.auto_closed_pairs_before.as_mut(), s, e);
+                }
+                None => {
+                    // The open bracket keeps going; what it had recorded can't be undone.
+                    pending.changes.clear();
+                    pending.selections_before = None;
+                    pending.auto_closed_pairs_before = None;
+                }
+            }
+        }
+        let mut dropped = range.is_none().then_some(self.undo_transactions.len());
+        for (i, transaction) in self.undo_transactions.iter_mut().enumerate().rev() {
+            let Some((s, e)) = range else {
+                break;
+            };
+            map_selections_delete(transaction.selections_after.as_mut(), s, e);
+            map_pairs_delete(transaction.auto_closed_pairs_after.as_mut(), s, e);
+            range = map_changes_back_delete(&mut transaction.changes, s, e);
+            match range {
+                Some((s, e)) => {
+                    map_selections_delete(transaction.selections_before.as_mut(), s, e);
+                    map_pairs_delete(transaction.auto_closed_pairs_before.as_mut(), s, e);
+                }
+                None => dropped = Some(i + 1),
+            }
+        }
+        if let Some(n) = dropped {
+            self.undo_transactions.drain(..n);
+        }
+
+        // Forward through what's undone, the next redo first.
+        let (mut s, mut e) = (start, end);
+        for transaction in self.redo_transactions.iter_mut().rev() {
+            map_selections_delete(transaction.selections_before.as_mut(), s, e);
+            map_pairs_delete(transaction.auto_closed_pairs_before.as_mut(), s, e);
+            match map_changes_forward_delete(&mut transaction.changes, s, e) {
+                Some(after) => (s, e) = after,
+                None => {
+                    self.redo_transactions.clear();
+                    return;
+                }
+            }
+            map_selections_delete(transaction.selections_after.as_mut(), s, e);
+            map_pairs_delete(transaction.auto_closed_pairs_after.as_mut(), s, e);
+        }
+    }
+
     pub(super) fn set_ignoring(&mut self, ignoring: bool) {
         self.ignoring = ignoring;
         if ignoring {
@@ -476,6 +541,55 @@ fn map_pairs(pairs: Option<&mut AutoClosedPairs>, at: usize, len: usize) {
     if let Some(pairs) = pairs {
         pairs.adjust(&(at..at), len);
     }
+}
+
+fn map_selections_delete(selections: Option<&mut Vec<CursorSelection>>, start: usize, end: usize) {
+    for selection in selections.into_iter().flatten() {
+        *selection = selection.after_delete(start, end);
+    }
+}
+
+fn map_pairs_delete(pairs: Option<&mut AutoClosedPairs>, start: usize, end: usize) {
+    if let Some(pairs) = pairs {
+        pairs.adjust(&(start..end), 0);
+    }
+}
+
+/// Moves `changes` (applied in order, ending in the document `start..end` is taken out of) past
+/// the removal, and says where the removed text sits in the document before them. `None` when a
+/// change wrote inside it (or deleted from within it): that change can't be undone around it.
+fn map_changes_back_delete(changes: &mut [Change], mut start: usize, mut end: usize) -> Option<(usize, usize)> {
+    let len = end - start;
+    for change in changes.iter_mut().rev() {
+        let (new, old) = (change.new_range, change.old_range);
+        if end <= new.start {
+            *change = change.shifted(-(len as isize));
+        } else if start >= new.end {
+            start = start - new.len() + old.len();
+            end = end - new.len() + old.len();
+        } else {
+            return None;
+        }
+    }
+    Some((start, end))
+}
+
+/// Moves `changes` (applied in order, starting from the document `start..end` was taken out of)
+/// past the removal, and says where it sits after them. `None` when a change touches it.
+fn map_changes_forward_delete(changes: &mut [Change], mut start: usize, mut end: usize) -> Option<(usize, usize)> {
+    let len = end - start;
+    for change in changes.iter_mut() {
+        let (old, new) = (change.old_range, change.new_range);
+        if end <= old.start {
+            *change = change.shifted(-(len as isize));
+        } else if start >= old.end {
+            start = start + new.len() - old.len();
+            end = end + new.len() - old.len();
+        } else {
+            return None;
+        }
+    }
+    Some((start, end))
 }
 
 /// Moves `changes` (applied in order, ending in the document where `len` bytes go in at `at`)

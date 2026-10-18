@@ -27,6 +27,9 @@ pub extern "C" fn pile_ios_register() {
     mark("uikit");
     std::panic::set_hook(Box::new(|info| nslog(&format!("pile panicked: {info}"))));
     let _ = log::set_logger(&NsLog).map(|()| log::set_max_level(log::LevelFilter::Info));
+    if std::env::var_os("PILE_BENCH_MERGE").is_some() {
+        bench_merge();
+    }
     let bench = pile::perf::bench_mode();
     if bench {
         // A measured launch must end, even if the page never takes typing.
@@ -103,6 +106,49 @@ fn device_writer() -> std::io::Result<String> {
         nslog("pile: couldn't keep the writer id out of backups");
     }
     Ok(writer)
+}
+
+/// Merging on this phone, as `cargo bench -p pile-merge --bench merge` measures it on the Mac
+/// (`pile_merge::scenario`): JSON lines on stdout, then the process ends. `scripts/ios.sh bench`.
+fn bench_merge() -> ! {
+    use std::time::Instant;
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+    let report = |name: &str, value: f64, unit: &str| {
+        println!(r#"{{"bench":"{name}","value":{value:.3},"unit":"{unit}"}}"#);
+    };
+    let ((mac, mac_edits), (phone, phone_edits)) = pile_merge::scenario::day_apart();
+    let (mut into_mac, mut into_phone) = (Vec::new(), Vec::new());
+    for _ in 0..5 {
+        let mut doc = mac.clone();
+        let t = Instant::now();
+        doc.merge(&phone_edits).expect("a valid day");
+        into_mac.push(ms(t));
+        let mut doc = phone.clone();
+        let t = Instant::now();
+        doc.merge(&mac_edits).expect("a valid day");
+        into_phone.push(ms(t));
+    }
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    report("merge_day_into_mac", median(into_mac), "ms");
+    report("merge_day_into_phone", median(into_phone), "ms");
+    let mut typist = pile_merge::scenario::Typist::new(pile_merge::scenario::page(), "phone", 7);
+    let mut per: Vec<f64> = (0..3000)
+        .map(|_| {
+            let t = Instant::now();
+            typist.step();
+            t.elapsed().as_secs_f64() * 1e6
+        })
+        .collect();
+    per.sort_by(f64::total_cmp);
+    report("merge_local_edit_p99", per[per.len() * 99 / 100], "us");
+    let ((mut week, _), (_, phone_week)) = pile_merge::scenario::apart(30_000, 1000, 31, 37);
+    let t = Instant::now();
+    week.merge(&phone_week).expect("a valid week");
+    report("merge_week_into_mac", ms(t), "ms");
+    std::process::exit(0);
 }
 
 /// What the phone was doing during a measured launch, so a hot or throttled phone shows in the

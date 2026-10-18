@@ -22,8 +22,9 @@ use jiff::civil::Date;
 use ulid::Ulid;
 
 use crate::ages::Ages;
+use crate::edits;
 use crate::index;
-use crate::log::{By, DocLog, Recovery, Src, state_hash};
+use crate::log::{self, By, DocLog, Recovery, Src, state_hash};
 use crate::page::Page;
 use crate::pile::PileDir;
 use crate::save;
@@ -38,6 +39,9 @@ pub enum Opened {
     /// The file changed elsewhere while there was unsaved typing here; that typing is kept in the
     /// history at `unsaved_seq`.
     Conflict { unsaved_seq: u64 },
+    /// Edits from other devices couldn't be taken in: this device's own history doesn't fit
+    /// what they merge to (`Doc::take_in`). Its text is kept as it was; nothing was merged.
+    Unmerged(String),
 }
 
 /// Reads a document's ages from its history (`Doc::ages_job`); `Send`, for a background thread.
@@ -252,6 +256,15 @@ impl Doc {
             // The file now holds the latest state, whichever way opening went.
             index::note(&doc.private, id, &doc.path, &state_hash(log.text()));
         }
+        // What other devices wrote while this one wasn't looking.
+        let opened = match doc.take_in(now) {
+            Ok(_) => opened,
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => match opened {
+                Opened::Normal => Opened::Unmerged(error.to_string()),
+                other => other,
+            },
+            Err(error) => return Err(error),
+        };
         Ok((doc, opened))
     }
 
@@ -349,6 +362,106 @@ impl Doc {
         Ok(true)
     }
 
+    /// Edits other writers made to this page that this device hasn't taken in yet (their
+    /// folders in `log/<doc-id>/`, `docs/PLAN-sync.md` Sync 3): merged into the text, recorded
+    /// (a `merge` record) and saved. Returns how the body changed, in order, for the editor to
+    /// apply as changes from elsewhere; empty when there was nothing new. Fails, changing
+    /// nothing, when this device's own text isn't what its history merges to
+    /// (`ErrorKind::InvalidData`): your text is kept and nothing is merged.
+    pub fn take_in(&mut self, now: &Zoned) -> io::Result<Vec<log::Op>> {
+        let Some(log) = &mut self.log else {
+            return Ok(Vec::new());
+        };
+        let doc = log.dir().parent().expect("log/<doc-id>/<writer>");
+        if !edits::writer_names(doc)?.iter().any(|w| *w != self.writer) {
+            return Ok(Vec::new());
+        }
+        let history = edits::history(&self.private, log.doc_id())?;
+        let Some(local) = history.latest.get(&self.writer) else {
+            return Ok(Vec::new());
+        };
+        let mine = history.closure(local);
+        let (known, new): (Vec<_>, Vec<_>) = history
+            .edits
+            .iter()
+            .cloned()
+            .partition(|edit| mine.contains(&edit.id));
+        if new.is_empty() {
+            return Ok(Vec::new());
+        }
+        let refused = |why: pile_merge::Rejected| invalid(why.to_string());
+        let mut merged = pile_merge::Doc::new();
+        merged.merge(&known).map_err(refused)?;
+        if merged.text() != log.text() {
+            return Err(invalid(
+                "this device's text isn't what its history merges to".into(),
+            ));
+        }
+        let ops: Vec<log::Op> = merged
+            .merge(&new)
+            .map_err(refused)?
+            .iter()
+            .map(edits::log_op)
+            .collect();
+        let mut v: Vec<log::LogId> = merged.heads().iter().map(|id| history.log_id(id)).collect();
+        v.sort();
+        let next = merged.text().to_owned();
+        log.merged(v, ops.clone(), &next, now)?;
+        let body_ops = self.body_ops(&ops, &next);
+        self.page = self.page_of(&next);
+        self.unsaved = true;
+        self.save(now)?;
+        Ok(body_ops)
+    }
+
+    /// `ops` (on the whole file, turning it into `next`) as ops on the body. A change that
+    /// reaches into a pile page's frontmatter, which the editor doesn't show, comes out as the
+    /// whole body replaced.
+    fn body_ops(&self, ops: &[log::Op], next: &str) -> Vec<log::Op> {
+        let old = self.page.body();
+        let new = self.page_of(next);
+        let whole = || {
+            let mut out = Vec::new();
+            if !old.is_empty() {
+                out.push(log::Op {
+                    from: 0,
+                    to: old.len(),
+                    text: String::new(),
+                    removed: Some(old.to_owned()),
+                });
+            }
+            if !new.body().is_empty() {
+                out.push(log::Op {
+                    from: 0,
+                    to: 0,
+                    text: new.body().to_owned(),
+                    removed: None,
+                });
+            }
+            out
+        };
+        let mut front = self.page.text().len() - old.len();
+        let mut out = Vec::with_capacity(ops.len());
+        for op in ops {
+            if op.from >= front {
+                out.push(log::Op {
+                    from: op.from - front,
+                    to: op.to - front,
+                    ..op.clone()
+                });
+            } else if op.to <= front {
+                front = front + op.text.len() - (op.to - op.from);
+            } else {
+                return whole();
+            }
+        }
+        let mut body = old.to_owned();
+        let fits = new.text().len() - new.body().len() == front
+            && log::apply(&mut body, &out)
+            && body == new.body();
+        if fits { out } else { whole() }
+    }
+
     /// Forces the log to stable storage.
     pub fn sync(&self) -> io::Result<()> {
         self.log.as_ref().map_or(Ok(()), DocLog::sync)
@@ -363,6 +476,10 @@ impl Doc {
         }
         Ok(())
     }
+}
+
+fn invalid(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 /// Whether pile manages this page's frontmatter: a ULID `id` and a `created`, as pile writes them.

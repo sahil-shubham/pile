@@ -1414,6 +1414,58 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.notify();
     }
 
+    /// pile patch: takes out the text at byte `range` as a change from elsewhere (another
+    /// writer's edits merged in), as `insert_from_elsewhere` puts text in: carets and selections
+    /// stay on the text they were on (one inside the range lands at its start), the view follows
+    /// the caret only if it was in view, and it is no undo step. A recorded edit inside the range
+    /// can't be undone around it any more, so undo stops before it (`UndoManager::map_delete`).
+    /// Emits `InputEvent::Change` like any edit.
+    pub fn delete_from_elsewhere(
+        &mut self,
+        range: std::ops::Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let len = self.text.len();
+        let start = self.text.clip_offset(range.start.min(len), Bias::Left);
+        let end = self.text.clip_offset(range.end.min(len), Bias::Right);
+        if start >= end {
+            return;
+        }
+        let laid_out = self
+            .last_selected_range
+            .map_or(self.cursor(), |s| s.cursor_offset());
+        let view = self.input_bounds();
+        let caret_in_view = self
+            .range_to_bounds(&(laid_out..laid_out))
+            .is_some_and(|at| at.top() >= view.top() && at.bottom() <= view.bottom());
+        let map = |selection: CursorSelection| selection.after_delete(start, end);
+        let selections: Vec<CursorSelection> = self.selections.iter().copied().map(map).collect();
+        // A composition whose text went is ended rather than left marking nothing.
+        let marked = self.ime_marked_range.map(map).filter(|m| !m.is_empty());
+        let last_selected = if caret_in_view {
+            self.last_selected_range
+        } else {
+            self.last_selected_range.map(map)
+        };
+
+        let intent = self.undo_manager.take_pending_intent();
+        self.undo_manager.set_suspended(true);
+        self.with_edits_allowed(|this| {
+            this.replace_text_in_ranges(&[(start..end, String::new())], window, cx)
+        });
+        self.undo_manager.set_suspended(false);
+        if let Some(intent) = intent {
+            self.undo_manager.set_pending_intent(intent);
+        }
+        self.undo_manager.map_delete(start, end);
+
+        self.selections.replace_all(selections);
+        self.ime_marked_range = marked;
+        self.last_selected_range = last_selected;
+        cx.notify();
+    }
+
     /// The caret's painted width (default 1.5 px on macOS, 2 px elsewhere). A wide caret can mark a
     /// mode, as a block cursor does.
     pub fn set_cursor_width(&mut self, width: Pixels, cx: &mut Context<Self>) {
@@ -6932,6 +6984,58 @@ mod tests {
 
                 state.undo(&Undo, window, cx);
                 assert_eq!(state.value(), "");
+            });
+        });
+    }
+
+    /// pile patch: text taken out from elsewhere leaves the caret on its text, adds no undo step,
+    /// and undo still takes back the edits made here around it.
+    #[gpui::test]
+    fn test_delete_from_elsewhere_keeps_caret_and_undo(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| state);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value("one two three", window, cx);
+                state.set_selected_range(13..13, cx);
+                state.replace_text_in_range(None, "!", window, cx);
+                // Someone else takes out "two ".
+                state.delete_from_elsewhere(4..8, window, cx);
+                assert_eq!(state.value(), "one three!");
+                assert_eq!(state.cursor(), 10, "the caret stays after what was typed");
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "one three", "undo takes back only the typing");
+                state.redo(&Redo, window, cx);
+                assert_eq!(state.value(), "one three!");
+            });
+        });
+    }
+
+    /// pile patch: a recorded edit inside text taken out from elsewhere can't be undone around
+    /// it, so undo stops before it rather than putting text back in the wrong place.
+    #[gpui::test]
+    fn test_delete_from_elsewhere_over_recorded_typing_drops_that_undo(cx: &mut TestAppContext) {
+        let input_view = InputView::build(cx, |state| state);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |state, cx| {
+                state.set_value("ab", window, cx);
+                state.set_selected_range(1..1, cx);
+                state.replace_text_in_range(None, "X", window, cx);
+                state.set_selected_range(3..3, cx);
+                state.replace_text_in_range(None, " end", window, cx);
+                assert_eq!(state.value(), "aXb end");
+                // The "aXb" around the first typing goes.
+                state.delete_from_elsewhere(0..3, window, cx);
+                assert_eq!(state.value(), " end");
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "", "the typing after it still undoes");
+                state.undo(&Undo, window, cx);
+                assert_eq!(state.value(), "", "the typing inside it doesn't");
             });
         });
     }

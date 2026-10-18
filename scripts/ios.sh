@@ -152,5 +152,20 @@ if states:
     seen = sorted({(s["thermal"], s["low_power"], s["battery"]) for s in states})
     print(f"phone during the runs (thermal, low power, battery): {seen}", file=sys.stderr)
 EOF
-  python3 scripts/bench_summary.py $((warmups + 1)) --budgets bench/budgets-ios.json <"$records"
+  python3 scripts/bench_summary.py $((warmups + 1)) --budgets bench/budgets-ios.json <"$records" || failed=1
+  # Merging, as on the Mac (`cargo bench -p pile-merge --bench merge`), on this phone.
+  day_ms=$(python3 -c 'import json; print(json.load(open("bench/budgets-ios.json"))["merge_day_ms"])')
+  xcrun devicectl device process launch --device "$device" --terminate-existing --console \
+    --environment-variables '{"PILE_BENCH_MERGE":"1"}' quest.pile 2>/dev/null | grep '^{' |
+    python3 -c '
+import json, sys
+budget, over = float(sys.argv[1]), False
+for line in sys.stdin:
+    r = json.loads(line)
+    gate = budget if r["bench"].startswith("merge_day") else None
+    r["budget"], r["over"] = gate, gate is not None and r["value"] > gate
+    over |= r["over"]
+    print(json.dumps(r))
+sys.exit(int(over))' "$day_ms" || failed=1
+  exit "${failed:-0}"
 fi

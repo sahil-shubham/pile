@@ -76,15 +76,17 @@ clocks can jump.
 
 | `k` | Meaning | Fields |
 |---|---|---|
-| `snap` | State `s` in full | `obj` (BLAKE3 of content, stored in `objects/`), `len`, `why`: `first` · `segment` · `every` · `ext` · `damaged` |
+| `snap` | State `s` in full | `obj` (BLAKE3 of content, stored in `objects/`), `len`, `why`: `first` · `segment` · `every` · `ext` · `damaged` · `base` (log v2: where the writer's mergeable history starts), `v` (on a `base`: the other writers' version it starts from) |
 | `edit` | State `s−1` → `s` | `t0` (first change of the batch), `src`, `ops`, `h` (BLAKE3 of the resulting state, 64-bit prefix) |
+| `merge` | Log v2: other writers' edits taken in; state `s` (unchanged) → the text at version `v` | `v` (sorted `[writer, s]` heads), `ops`, `h` (`PLAN-sync.md`) |
 | `save` | The file on disk now equals state `s` | `h`, `path`, `ino`, `mtime`, `by`: `pile` or `ext` |
 | `open` / `close` | A window started/stopped showing the document at state `s` | `h` |
 | `move` | The file was found at a new path, holding state `s`. Its history moved with it | `from`, `to` |
 
 **`ops`** is a list of `[from, to, "text"]`: replace UTF-8 byte range `from..to` with `text`. Ops apply in order,
 each against the result of the one before. Typing is `[n, n, "a"]`, deletion is `[n, m, ""]`, and replacement is
-both at once.
+both at once. Since log v2 (2026-10-18) each `edit` holds one op, an insert or a delete that carries what it removed
+(`[n, m, "", "removed"]`); a replacement is two records.
 
 **`src`** says where the change came from:
 - `key`: typing.
