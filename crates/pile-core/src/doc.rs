@@ -25,7 +25,7 @@ use crate::ages::Ages;
 use crate::edits;
 use crate::index;
 use crate::log::{self, By, DocLog, Recovery, Src, state_hash};
-use crate::page::Page;
+use crate::page::{self, Page};
 use crate::pile::PileDir;
 use crate::save;
 
@@ -154,6 +154,8 @@ pub struct Doc {
     managed: bool,
     /// Created as a pile page (with frontmatter) on its first keystroke: day pages.
     new_page: bool,
+    /// The day, for a day page: its id and frontmatter come from the date (`Page::day`).
+    day: Option<Date>,
     /// This file's one writer is this `Doc`.
     _claim: Claim,
 }
@@ -161,7 +163,9 @@ pub struct Doc {
 impl Doc {
     /// A day page: created as a pile page on its first keystroke.
     pub fn open_day(pile: &PileDir, date: Date, now: &Zoned) -> io::Result<(Doc, Opened)> {
-        Self::open_as(pile.day_page(date), pile, true, now)
+        let (mut doc, opened) = Self::open_as(pile.day_page(date), pile, true, now)?;
+        doc.day = Some(date);
+        Ok((doc, opened))
     }
 
     /// Any file. A missing one is created, plain, on its first keystroke. Fails with
@@ -219,6 +223,7 @@ impl Doc {
             path_id: None,
             managed: new_page,
             new_page,
+            day: None,
             _claim,
         };
         let text = match std::fs::read(&doc.path) {
@@ -316,16 +321,25 @@ impl Doc {
         let log = match &mut self.log {
             Some(log) => log,
             None if self.new_page => {
-                let id = Ulid::generate();
-                self.page = Page::new(id, now);
-                let (mut log, _) = DocLog::open(
+                let (id, page) = match self.day {
+                    Some(date) => (page::day_id(date), Page::day(date)),
+                    None => {
+                        let id = Ulid::generate();
+                        (id, Page::new(id, now))
+                    }
+                };
+                self.page = page;
+                // A day page's history starts from its frontmatter, which every device makes the
+                // same, so their histories start from the same text and merge (`PLAN-sync.md`).
+                let log = DocLog::start(
                     &self.private,
                     &self.writer,
                     &id.to_string(),
                     &self.path,
+                    &self.page.text(),
+                    None,
                     now,
                 )?;
-                log.record(&self.page.text(), Src::Meta, now, now)?;
                 self.log.insert(log)
             }
             None => {
@@ -478,6 +492,73 @@ impl Doc {
     }
 }
 
+/// A page this device hasn't got, made from what other devices wrote of it (`log/<doc-id>/`
+/// holds their histories): written at `path` with their merged text, and this device's history
+/// of it starts from their version, so its own edits merge with theirs. `false`, leaving
+/// everything as it was, when a file is already at `path`, or this device has history of the
+/// page already (its file was deleted here; deletes aren't synced yet, so it isn't brought back).
+pub fn create_from_elsewhere(
+    path: &Path,
+    pile: &PileDir,
+    doc_id: &str,
+    now: &Zoned,
+) -> io::Result<bool> {
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Ok(false);
+    }
+    let _claim = Claim::take(path)?;
+    let private = pile.private();
+    let history = edits::history(&private, doc_id)?;
+    if history.latest.contains_key(pile.writer()) || history.edits.is_empty() {
+        return Ok(false);
+    }
+    let mut merged = pile_merge::Doc::new();
+    merged
+        .merge(&history.edits)
+        .map_err(|why| invalid(why.to_string()))?;
+    let mut v: Vec<log::LogId> = merged.heads().iter().map(|id| history.log_id(id)).collect();
+    v.sort();
+    let text = merged.text().to_owned();
+    let mut log = DocLog::start(&private, pile.writer(), doc_id, path, &text, Some(v), now)?;
+    let Some(saved) = save::write_new(path, text.as_bytes())? else {
+        return Ok(false);
+    };
+    log.saved(path, saved, By::Pile, now)?;
+    log.sync()?;
+    if doc_id.starts_with("path-") {
+        index::note(&private, doc_id, path, &state_hash(&text));
+    }
+    Ok(true)
+}
+
+/// Moves the page at `from` to `to` (never over a file there) and records the move in this
+/// device's history of it, so where it is travels with it. `false` if `to` is taken or `from` is
+/// gone.
+pub fn move_page(from: &Path, to: &Path, pile: &PileDir, now: &Zoned) -> io::Result<bool> {
+    let _from = Claim::take(from)?;
+    let _to = Claim::take(to)?;
+    if std::fs::symlink_metadata(to).is_ok() {
+        return Ok(false);
+    }
+    let text = match std::fs::read_to_string(from) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let private = pile.private();
+    let id = doc_id(&Page::parse(&text), from, &private);
+    if let Some(dir) = to.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    if !save::rename_new(from, to)? {
+        return Ok(false);
+    }
+    let (mut log, _) = DocLog::open(&private, pile.writer(), &id, to, now)?;
+    log.moved(from, to, now)?;
+    log.sync()?;
+    Ok(true)
+}
+
 fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
@@ -564,13 +645,28 @@ mod tests {
         let (mut doc, _) = Doc::open_day(&pile, day, &now).unwrap();
         doc.update("M", Src::Key, &now, &now).unwrap();
         let on_disk = std::fs::read_to_string(pile.day_page(day)).unwrap();
-        let page = Page::parse(&on_disk);
-        let id = page.id().unwrap();
-        assert!(id.parse::<Ulid>().is_ok());
+        let id = page::day_id(day);
         assert_eq!(
             on_disk,
-            format!("---\nid: {id}\ncreated: 2026-10-08T09:14:03+05:30\n---\n\nM"),
-            "only id and created; when it changed is in the log"
+            format!("---\nid: {id}\ncreated: 2026-10-08\n---\n\nM"),
+            "only id and created, both from the date; when it changed is in the log"
+        );
+        assert_eq!(
+            id.timestamp_ms(),
+            1_791_417_600_000,
+            "a ULID of the date's midnight, UTC"
+        );
+
+        // Another device starting the same day, at another hour, starts it with the same bytes.
+        let other = tempfile::tempdir().unwrap();
+        let phone = PileDir::new(other.path(), "01JA0000000000000000000001");
+        phone.ensure().unwrap();
+        let later = at("2026-10-08T22:40:00[America/New_York]");
+        let (mut doc, _) = Doc::open_day(&phone, day, &later).unwrap();
+        doc.update("M", Src::Key, &later, &later).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(phone.day_page(day)).unwrap(),
+            on_disk
         );
     }
 
@@ -706,17 +802,13 @@ mod tests {
             .id()
             .unwrap()
             .to_owned();
-        let empty = state_at(&pile.private(), W, &id, Target::Seq(0))
-            .unwrap()
-            .unwrap()
-            .1;
-        assert_eq!(empty, "");
-        let with_front = state_at(&pile.private(), W, &id, Target::Seq(1))
+        // The history starts from the frontmatter, which the date decides.
+        let with_front = state_at(&pile.private(), W, &id, Target::Seq(0))
             .unwrap()
             .unwrap()
             .1;
         assert!(with_front.starts_with("---\nid: ") && Page::parse(&with_front).body().is_empty());
-        let a = state_at(&pile.private(), W, &id, Target::Seq(2))
+        let a = state_at(&pile.private(), W, &id, Target::Seq(1))
             .unwrap()
             .unwrap()
             .1;

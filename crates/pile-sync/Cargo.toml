@@ -1,0 +1,26 @@
+[package]
+name = "pile-sync"
+description = "Carrying each device's history of a pile to the others through a bucket (docs/PLAN-sync.md, Sync 5)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+pile-core.workspace = true
+blake3 = "1.8.7"
+chacha20poly1305 = "0.10"
+getrandom = "0.2"
+jiff = "0.2.38"
+rusty-s3 = { version = "0.10", default-features = false, features = ["rustcrypto", "full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+security-framework = "3"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+rusty-s3 = { version = "0.10", default-features = false, features = ["rustcrypto", "full"] }
+ureq = { version = "3", default-features = false, features = ["native-tls"] }

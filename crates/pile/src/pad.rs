@@ -347,8 +347,10 @@ impl Pad {
                     } else {
                         this.take_in_elsewhere(window, cx);
                     }
+                    crate::sync::sync_now(cx);
                 } else {
                     this.flush_and_save(cx);
+                    crate::sync::sync_now(cx);
                 }
             }),
             cx.observe_window_bounds(window, |this, window, cx| {

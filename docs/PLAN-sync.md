@@ -1,8 +1,9 @@
 # pile sync: write on every device, offline, and agree when they meet
 
-Status: **Decided 2026-10-18; Sync 0–3 built the same day** (`crates/pile-merge`: the reference, the harness and the
-engine; log v2 and taking in other writers' edits in `pile-core` and the page; results under *Order*). Left in Sync 3:
-review marks (open question 1). Then Sync 4, edits from outside pile. Child
+Status: **Decided 2026-10-18; Sync 0–3 and 5 built the same day** (`crates/pile-merge`: the reference, the harness and
+the engine; log v2 and taking in other writers' edits in `pile-core` and the page; `crates/pile-sync`: carrying them
+through an encrypted bucket; results under *Order*). Sync 5 went before Sync 4, to test with real devices on R2 sooner.
+Left: review marks (open question 1), Sync 4 (edits from outside pile), Sync 6 (the iPhone on R2, once connected). Child
 of `PLAN-roadmap.md` (buckets 1 and 8). It changes
 the edit log (`PLAN-v0-edit-log.md`: per-writer logs, parents on every edit, deletes carrying their text) and replaces
 the planned "external changes while open"
@@ -249,7 +250,7 @@ tripwire.
 | **Sync 2** *(built 2026-10-18)* | Log v2 (per-writer layout, one op per record with deletes carrying their text, `base` snaps and their `v`), moving older history, real-log replay | Every real history replays to its hashes through the engine; migration leaves old logs readable |
 | **Sync 3** *(built 2026-10-18, but review marks)* | Other writers' edits into an open page (changes from elsewhere, generalised to deletes), `merge` records, review marks | Flow tests: two simulated writers on one page, caret and undo untouched |
 | **Sync 4** | Edits from outside pile: detection, swap save, capture | The overwrite bug is gone; flow tests with another writer changing the file mid-typing |
-| **Sync 5** | Transport: a folder carrier first, then R2 with encryption and the Cloudflare connection | Two piles on one Mac converge through a folder, then through R2 |
+| **Sync 5** *(built 2026-10-18, but the Cloudflare connection)* | Transport: a folder carrier first, then R2 with encryption and the Cloudflare connection | Two piles on one Mac converge through a folder, then through R2 |
 | **Sync 6** | The iPhone | Write offline on both, reconnect, same text |
 
 **Sync 0, as built** (2026-10-18):
@@ -348,6 +349,45 @@ tripwire.
   build on the simulator: a day apart 19–23 ms, so the release build on the phone is what decides).
 - Review marks aren't built: how one looks and how one side is kept is still open (question 1). Until then, the same
   words changed on both devices keep both changes side by side (the merge's rule), unmarked.
+
+**Sync 5, as built** (2026-10-18, before Sync 4):
+- `crates/pile-sync`: `Store` (write-once `put_new`, `get`, `list`, `delete` of a device's own old manifests) with a
+  folder store and an S3 store (`rusty-s3` signs, the `ureq` pile already has sends; `If-None-Match: *` so nothing is
+  ever overwritten; R2's `https://<account>.r2.cloudflarestorage.com`, region `auto`). `Keys`: one 32-byte key per
+  connection; names are keyed BLAKE3 hashes, contents XChaCha20-Poly1305 with the logical name bound in.
+- Push: the bytes each of this device's segments gained (whole records only) as chunks, with the snapshots they name,
+  then a manifest of everything this device has published (document → path in the pile, chunks, snapshots), sealed;
+  a device keeps its last three. Only pages inside the pile go. The first sync opens every page once, so each has a
+  log v2 base and can be published. If the device's sync state is lost, the bucket's own latest manifest says what
+  was sent.
+- Pull: the latest manifest of every other device; chunks this device lacks are appended to its copy of that
+  device's segments, snapshots first, every object checked (a snapshot against its name, a chunk against its
+  length). Pages whose new bytes hold edits (not just another device's opening or saving, so two devices don't keep
+  answering each other) are landed: updated on disk through `Doc::open` (which takes in), made from the others'
+  history if this device hasn't got them (`doc::create_from_elsewhere`: their merged text, and this device's
+  history starting from their version), or left to the window that has them open. Names from another device that
+  would reach outside the pile are refused.
+- **Day pages get their id and frontmatter from the date** (`page::day_id`, `Page::day`: `created: <date>`), and
+  their history starts from that frontmatter, so two devices starting the same day start from the same text and
+  their writing merges into one page. Two pages for one path (day pages from before, started on both): the one
+  started before ids came from the date wins over one with the date's id, then the earlier id; the other goes
+  beside it as `<day>.<device>.md` (a stem of the day) on every device, its history moved with it (`doc::move_page`).
+- The app syncs every 30 s while in front, when it comes to the front and when it goes to the back, off the UI
+  thread; open pages take what came through their windows. `pile sync connect | link | join | now | status |
+  forget`; the connection (bucket, token, key) is in the Keychain, never in the pile. The iPhone joins with
+  `scripts/ios.sh device --sync`, which hands it this Mac's link through the app's own folder; the app moves it
+  into its Keychain and deletes it.
+- Tests (`crates/pile-sync/tests`): a pile travels from the Mac to an empty phone, writing on both merges and both
+  go quiet afterwards, and the bucket holds nothing readable; today started on both is one page; pages started on
+  both before day ids end up side by side; the day you were already writing in keeps its place; a page open on one
+  device is left to its window. The same scenario passes through MinIO (`tests/s3.rs`, `PILE_S3`, `--ignored`),
+  write-once included; the CLI joined, synced, printed its link and forgot its connection against it.
+- Not yet: connecting Cloudflare from pile (today: make a bucket and an R2 API token in the dashboard, then
+  `pile sync connect`); a recovery phrase for the key (lose every device and the bucket can't be read; the piles
+  on the devices are the copies that matter); images and other files in the pile; deleting a page on one device
+  (the others keep it); thread places (`.pile/threads`); two devices that both had the same plain file before
+  syncing, with different text, get both texts in it; a busy first sync opening a page you open at that moment
+  says it's busy; uploads are one at a time.
 
 ## Open questions
 

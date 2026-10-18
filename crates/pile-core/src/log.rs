@@ -338,6 +338,21 @@ fn object_path(objects: &Path, obj: &str) -> Option<PathBuf> {
     (hex.len() == 64).then(|| objects.join(&hex[..2]).join(&hex[2..]))
 }
 
+/// Where the object `obj` (`b3:<hex>`) is kept in a pile's private folder.
+pub fn object_file(private: &Path, obj: &str) -> Option<PathBuf> {
+    object_path(&private.join("objects"), obj)
+}
+
+/// Keeps `text` as an object in a pile's private folder and returns its id (`b3:<hex>`).
+pub fn store_object(private: &Path, text: &str) -> io::Result<String> {
+    put_object(&private.join("objects"), text)
+}
+
+/// The records in a segment's bytes, up to the first that doesn't verify.
+pub fn records_in(bytes: &[u8]) -> Vec<Record> {
+    scan(bytes).records
+}
+
 pub(crate) fn put_object(objects: &Path, text: &str) -> io::Result<String> {
     let obj = format!("b3:{}", blake3::hash(text.as_bytes()).to_hex());
     let path = object_path(objects, &obj).expect("well-formed object id");
@@ -671,6 +686,36 @@ impl DocLog {
         Ok((log, recovery))
     }
 
+    /// Starts this writer's history of a document from `text` rather than from its file: a new
+    /// day page's frontmatter, or a page that arrives from other devices (then `v` is their
+    /// version, and this writer's history joins theirs). A writer that already has history of
+    /// the document opens it as `open` does. Nothing is written to the file.
+    pub fn start(
+        private: &Path,
+        writer: &str,
+        doc_id: &str,
+        path: &Path,
+        text: &str,
+        v: Option<Vec<LogId>>,
+        now: &Zoned,
+    ) -> io::Result<DocLog> {
+        let (doc, dir) = doc_dirs(private, writer, doc_id);
+        let objects = private.join("objects");
+        if !writer_segments(&doc, &dir)?.is_empty() || !unmoved(&doc)?.is_empty() {
+            return Self::open(private, writer, doc_id, path, now).map(|(log, _)| log);
+        }
+        let mut log = DocLog {
+            dir,
+            objects,
+            file: None,
+            segment: None,
+            state: State::default(),
+        };
+        log.state.text = text.to_owned();
+        log.roll_at(now, SnapWhy::Base, v)?;
+        Ok(log)
+    }
+
     /// Loads the writer's newest usable segment. Truncates a torn tail; sets aside mid-file
     /// damage and continues from the last verified state in a fresh segment.
     fn load(doc: &Path, dir: &Path, objects: &Path, now: &Zoned) -> io::Result<Option<DocLog>> {
@@ -748,6 +793,10 @@ impl DocLog {
     /// Opens today's segment if the current one is from another day (or none is open), starting it
     /// with a snap of the current state.
     fn roll(&mut self, now: &Zoned, why: SnapWhy) -> io::Result<()> {
+        self.roll_at(now, why, None)
+    }
+
+    fn roll_at(&mut self, now: &Zoned, why: SnapWhy, v: Option<Vec<LogId>>) -> io::Result<()> {
         let today = now.date();
         if self.segment == Some(today) {
             return Ok(());
@@ -764,10 +813,19 @@ impl DocLog {
                 .open(&path)?,
         );
         self.segment = Some(today);
-        self.write_snap(now, why)
+        self.write_snap_at(now, why, v)
     }
 
     fn write_snap(&mut self, now: &Zoned, why: SnapWhy) -> io::Result<()> {
+        self.write_snap_at(now, why, None)
+    }
+
+    fn write_snap_at(
+        &mut self,
+        now: &Zoned,
+        why: SnapWhy,
+        v: Option<Vec<LogId>>,
+    ) -> io::Result<()> {
         let obj = put_object(&self.objects, &self.state.text)?;
         let record = Record::Snap {
             s: self.state.seq,
@@ -775,7 +833,7 @@ impl DocLog {
             obj,
             len: self.state.text.len(),
             why,
-            v: None,
+            v,
         };
         self.write(&record)?;
         self.state.edits_since_snap = 0;

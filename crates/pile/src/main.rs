@@ -10,6 +10,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("history") => std::process::exit(pile::history::run(&args[1..])),
+        Some("sync") => std::process::exit(pile::sync::cli(&args[1..])),
         Some(command @ ("snapshots" | "backup" | "restore")) => {
             std::process::exit(pile::snapshots_cli::run(command, &args[1..]))
         }
@@ -87,6 +88,7 @@ fn main() {
         let private = pile_dir.private();
         windows::init(pile_dir, cx);
         pile::backup::start(cx);
+        pile::sync::start(None, cx);
         // Started to open something (`pile .`, Finder, the Dock): open just that. Otherwise, or if
         // it opened nothing, today's page.
         let mut requests: Vec<routes::Request> = request.into_iter().collect();

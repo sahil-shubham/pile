@@ -2,6 +2,7 @@
 //! pile's metadata never enters the user's undo stack. `Page::text` reassembles the exact file bytes.
 
 use jiff::Zoned;
+use jiff::civil::Date;
 use ulid::Ulid;
 
 use crate::time::stamp_seconds;
@@ -22,6 +23,20 @@ impl Page {
             front: Some(format!(
                 "---\nid: {id}\ncreated: {}\n---\n\n",
                 stamp_seconds(now)
+            )),
+            body: String::new(),
+        }
+    }
+
+    /// A day page: its `id` and `created` come from the date alone (`day_id`), so every device
+    /// that starts the same day starts it with the same bytes, and their writing merges into one
+    /// page (`docs/PLAN-sync.md`). Day pages made before 2026-10-18 have a random id and the
+    /// moment they were made.
+    pub fn day(date: Date) -> Self {
+        Self {
+            front: Some(format!(
+                "---\nid: {}\ncreated: {date}\n---\n\n",
+                day_id(date)
             )),
             body: String::new(),
         }
@@ -92,6 +107,18 @@ impl Page {
     pub fn id(&self) -> Option<&str> {
         self.field("id").filter(|id| !id.is_empty())
     }
+}
+
+/// A day page's id: a ULID whose time is the date's midnight in UTC and whose rest is a hash of
+/// the date, the same on every device whatever its time zone.
+pub fn day_id(date: Date) -> Ulid {
+    let midnight = date
+        .to_zoned(jiff::tz::TimeZone::UTC)
+        .map_or(0, |z| z.timestamp().as_millisecond().max(0) as u64);
+    let hash = blake3::hash(format!("pile day page {date}").as_bytes());
+    let mut random = [0u8; 16];
+    random[6..].copy_from_slice(&hash.as_bytes()[..10]);
+    Ulid::from_parts(midnight, u128::from_be_bytes(random))
 }
 
 /// Length of a leading frontmatter block: `---\n`, lines, a closing `---` line, and one optional

@@ -230,11 +230,15 @@ fn a_morning_of_writing_ends_up_on_disk_and_in_history(cx: &mut TestAppContext) 
     assert!(matches!(app.save_state(), SaveState::Saved));
     disk.assert_consistent(&body);
     let sources = disk.sources();
-    assert_eq!(
-        sources.first(),
-        Some(&Src::Meta),
-        "the page is created with its frontmatter"
+    let front = disk.page().text().len() - disk.page().body().len();
+    assert!(
+        matches!(
+            disk.records().first(),
+            Some(Record::Snap { why: pile_core::log::SnapWhy::Base, len, .. }) if *len == front
+        ),
+        "the page's history starts from its frontmatter, which the date decides"
     );
+    assert_eq!(sources.first(), Some(&Src::Key), "then your typing");
     assert!(
         sources.contains(&Src::Key) && sources.contains(&Src::Undo) && sources.contains(&Src::Redo)
     );

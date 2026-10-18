@@ -3,7 +3,8 @@
 #
 #   scripts/ios.sh sim [--release] [--screenshot out.png]
 #   scripts/ios.sh test                     # XCUITest on the simulator: tap, keyboard, typing reach the page
-#   scripts/ios.sh device [--debug]         # release by default: a debug GPUI is slow on a phone
+#   scripts/ios.sh device [--debug] [--sync] # release by default: a debug GPUI is slow on a phone.
+#                                           # --sync: the phone joins this Mac's sync (`pile sync link`)
 #   scripts/ios.sh bench [N] [--pile DIR]   # N measured launches on the iPhone (default 20, after the
 #                                           # first launch after install and 2 warm-ups), against
 #                                           # bench/budgets-ios.json; the phone must be unlocked and awake.
@@ -26,12 +27,14 @@ profile=debug
 screenshot=
 runs=20
 pile_src=
+join_sync=
 while (($#)); do
   case $1 in
     --release) profile=release ;;
     --debug) profile=debug ;;
     --screenshot) screenshot=$2; shift ;;
     --pile) pile_src=$2; shift ;;
+    --sync) join_sync=1 ;;
     [0-9]*) runs=$1 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
@@ -112,6 +115,16 @@ for x in json.load(sys.stdin)["result"]["devices"]:
   [[ -n $device ]] || { echo "no paired iPhone: connect it, trust this Mac, turn on Developer Mode" >&2; exit 1; }
   build -destination "id=$device"
   xcrun devicectl device install app --device "$device" "$app"
+  if [[ -n $join_sync ]]; then
+    # The link holds the bucket's keys: it goes from this Mac's Keychain straight into the app's
+    # own folder, where the app moves it into the phone's Keychain on launch and deletes it.
+    link_file=$(mktemp)
+    trap 'rm -f "$link_file"' EXIT
+    pile sync link >"$link_file"
+    xcrun devicectl device copy to --device "$device" --domain-type appDataContainer \
+      --domain-identifier quest.pile --source "$link_file" \
+      --destination "Library/Application Support/pile/sync-link" >/dev/null
+  fi
   if [[ $where == device ]]; then
     xcrun devicectl device process launch --device "$device" --terminate-existing quest.pile
     exit 0
