@@ -50,4 +50,6 @@ fi
     fi
     [[ -e $lock/again ]] || break
   done
+  # Old builds out, so target/ doesn't fill the disk (scripts/sweep.sh).
+  "$root/scripts/sweep.sh" || echo "sweep failed"
 ) </dev/null >>"$log" 2>&1 &

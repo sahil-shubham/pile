@@ -2,3 +2,20 @@
 # Command Line Tools. gpui-pre-apple's build script compiles GPUI's shaders with `xcrun metal`.
 [env]
 DEVELOPER_DIR = "/Applications/Xcode.app/Contents/Developer"
+
+# One build folder for everything built from this repo, the workspace and the crates outside it
+# (vendor/gpui-base's own tests, pile-merge's fuzz and wasm crates), so dependencies they share
+# are built once and there's one place to clean (`scripts/sweep.sh`).
+[build]
+target-dir = "target"
+
+# Debug and test builds keep line tables for pile's own code (backtraces and panics still say
+# file:line) and no debug info for dependencies. Full debug info made `target/debug` tens of GB:
+# on macOS every object file it's in stays beside the build. Here rather than in Cargo.toml so
+# the crates outside the workspace build the same way. For a debugger session, override with
+# `CARGO_PROFILE_DEV_DEBUG=full`.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

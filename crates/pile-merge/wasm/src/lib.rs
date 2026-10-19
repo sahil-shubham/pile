@@ -1,6 +1,6 @@
 //! The engine as a web editor would link it, to measure what it adds to a page:
 //! `cargo build --release --target wasm32-unknown-unknown` in this folder, then the
-//! size of `target/wasm32-unknown-unknown/release/pile_merge_wasm.wasm`. It takes a batch of edits
+//! size of the repo's `target/wasm32-unknown-unknown/release/pile_merge_wasm.wasm`. It takes a batch of edits
 //! (one per line: `writer seq time i|d at text`, parents the document's heads) and returns the
 //! merged text's length, which is enough to keep every part of the merge in the build.
 

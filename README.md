@@ -39,6 +39,11 @@ edits (in a checkout at `target/install-tree`, sharing `target/`); `scripts/bund
 the working tree. `PILE_INSTALL_DRY=1 scripts/install-latest.sh` builds without installing. Builds log to
 `target/install.log`.
 
+Everything built from this repo goes to one `target/` (the vendored crates' own tests and pile-merge's fuzz and
+wasm crates too), and debug builds keep only line tables for pile's code and no debug info for dependencies
+(`.cargo/config.toml`; `CARGO_PROFILE_DEV_DEBUG=full` for a debugger). After each install, `scripts/sweep.sh`
+removes build files unused for a week and keeps `target/` under 30 GB (needs `cargo install cargo-sweep`).
+
 Settings: ⌘, on the Mac, Settings at the bottom of the panel on the iPhone. Sync (`docs/PLAN-sync.md`): every
 device writes offline and their writing merges. Make an R2 bucket and an R2 API token (Object Read & Write, that
 bucket) in the Cloudflare dashboard and give them to Settings on one device; on the others, paste that device's
