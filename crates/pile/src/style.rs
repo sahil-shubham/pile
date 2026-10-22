@@ -73,11 +73,24 @@ pub struct Typography {
     /// the column is a count of characters and Vim's block caret is one cell. The first of
     /// `FAMILIES` installed.
     pub body_family: SharedString,
+    /// The page's text size (`TEXT_SIZES`), and of what reads as the page: a thread's card, the
+    /// picker, the `[[` list.
     pub body_size: Pixels,
     /// Line height as a multiple of the font size.
     pub line_height: f32,
+    /// Small chrome: the title, notices, the sidebar, hints. The same at every text size.
     pub small_size: Pixels,
+    /// pile's own forms (Settings, the agent's setup, the phone's panel), whose fields are sized
+    /// for it: the actual size, whatever the page's is.
+    pub ui_size: Pixels,
 }
+
+/// The page's text sizes in points, smallest to biggest: View → Bigger and Smaller step through
+/// them, and stop at either end.
+pub const TEXT_SIZES: [f32; 10] = [12., 13., 14., 15., 16., 18., 20., 22., 24., 28.];
+
+/// The page's size in points (xydark's): View → Actual Size.
+pub const ACTUAL_TEXT_SIZE: f32 = 16.;
 
 /// The page's font, in order of preference: Iosevka (Sahil's xydark Typora theme, installed in
 /// `~/Library/Fonts`), then Menlo, which every Mac has. Installed fonts only; pile bundles none.
@@ -86,7 +99,8 @@ pub const FAMILIES: [&str; 2] = ["Iosevka", "Menlo"];
 /// The writing column by window width: (from this window width, column). Typora's steps, read off
 /// its Night theme on screen: 854 px, 964 from 1400 px windows, 1140 from 1800 (`#write`
 /// max-width 914 / 1024 / 1200 less 30 px padding a side). In Iosevka at 16 px that's 106, 120
-/// and 142 characters.
+/// and 142 characters; at other text sizes the column scales with the type (`Space::scale`), so
+/// a line holds as many characters, as far as the window has room.
 pub const COLUMNS: [(Pixels, Pixels); 3] = [
     (px(0.), px(854.)),
     (px(1400.), px(964.)),
@@ -95,8 +109,10 @@ pub const COLUMNS: [(Pixels, Pixels); 3] = [
 
 #[derive(Clone, Copy, Debug)]
 pub struct Space {
-    /// The width of one character of the page's font.
+    /// The width of one character of the page's font, at the page's text size.
     pub cell: Pixels,
+    /// The page's text size over `ACTUAL_TEXT_SIZE`, the size `COLUMNS` was read at.
+    pub scale: f32,
     /// The narrowest the page gets before the sidebar folds away.
     pub min_page: Pixels,
     /// Space between the title bar and the first line.
@@ -137,7 +153,12 @@ fn hex(value: u32) -> Hsla {
 }
 
 impl Style {
-    pub fn for_appearance(appearance: Appearance, family: SharedString, cell: Pixels) -> Self {
+    pub fn for_appearance(
+        appearance: Appearance,
+        family: SharedString,
+        cell: Pixels,
+        text_size: Pixels,
+    ) -> Self {
         let palette = match appearance {
             Appearance::Light => Palette {
                 paper: hex(0xFBFAF7),
@@ -167,12 +188,14 @@ impl Style {
             palette,
             type_: Typography {
                 body_family: family,
-                body_size: BODY_SIZE,
+                body_size: text_size,
                 line_height: 1.65,
                 small_size: px(12.),
+                ui_size: px(ACTUAL_TEXT_SIZE),
             },
             space: Space {
                 cell,
+                scale: text_size / px(ACTUAL_TEXT_SIZE),
                 min_page: px(360.),
                 top: px(28.),
                 side: px(32.),
@@ -303,7 +326,8 @@ impl Style {
     }
 }
 
-/// Installs the style for the system's current appearance. Call after `gpui_kit::base::init`.
+/// Installs the style for the system's current appearance, at the actual text size. Call after
+/// `gpui_kit::base::init`.
 pub fn init(cx: &mut App) {
     set(Appearance::from(cx.window_appearance()), cx);
 }
@@ -314,14 +338,53 @@ pub fn set(appearance: Appearance, cx: &mut App) -> bool {
     if current.is_some_and(|s| s.appearance == appearance) {
         return false;
     }
-    let (family, cell) = match current {
-        Some(s) => (s.type_.body_family.clone(), s.space.cell),
-        None => measure(cx),
+    let (family, cell, size) = match current {
+        Some(s) => (s.type_.body_family.clone(), s.space.cell, s.type_.body_size),
+        None => {
+            let (family, cell) = measure(cx);
+            (family, cell, px(ACTUAL_TEXT_SIZE))
+        }
     };
-    let style = Style::for_appearance(appearance, family, cell);
+    install(Style::for_appearance(appearance, family, cell, size), cx);
+    true
+}
+
+/// Sets the page's text size, in every window. Returns whether it changed. A size set by hand in
+/// `.pile/settings.json` is kept within `TEXT_SIZES`.
+pub fn set_text_size(size: f32, cx: &mut App) -> bool {
+    let size = if size.is_finite() {
+        size.clamp(TEXT_SIZES[0], TEXT_SIZES[TEXT_SIZES.len() - 1])
+    } else {
+        ACTUAL_TEXT_SIZE
+    };
+    let current = Style::get(cx);
+    let size = px(size);
+    if current.type_.body_size == size {
+        return false;
+    }
+    // The same family, its characters as much wider as the type is bigger (a font's advances
+    // scale with its size).
+    let family = current.type_.body_family.clone();
+    let cell = current.space.cell * (size / current.type_.body_size);
+    let style = Style::for_appearance(current.appearance, family, cell, size);
+    install(style, cx);
+    cx.refresh_windows();
+    true
+}
+
+/// The text size a step bigger or smaller than `size` in `TEXT_SIZES`, or `None` past that end. A
+/// size between steps (set by hand in `.pile/settings.json`) goes to the nearest step that way.
+pub fn step_text_size(size: f32, bigger: bool) -> Option<f32> {
+    if bigger {
+        TEXT_SIZES.into_iter().find(|s| *s > size)
+    } else {
+        TEXT_SIZES.into_iter().rev().find(|s| *s < size)
+    }
+}
+
+fn install(style: Style, cx: &mut App) {
     style.project(cx);
     cx.set_global(style);
-    true
 }
 
 impl Space {
@@ -333,7 +396,7 @@ impl Space {
             .rev()
             .find(|(from, _)| width >= *from)
             .map_or(COLUMNS[0].1, |(_, column)| *column);
-        self.cells(column)
+        self.cells(column * self.scale)
     }
 
     /// `width` rounded down to whole characters.
@@ -342,22 +405,21 @@ impl Space {
     }
 }
 
-/// The page's size in points (xydark's).
-const BODY_SIZE: Pixels = px(16.);
-
-/// The first installed family of `FAMILIES`, and the width of one of its characters.
+/// The first installed family of `FAMILIES`, and the width of one of its characters at the actual
+/// text size.
 fn measure(cx: &App) -> (SharedString, Pixels) {
+    let size = px(ACTUAL_TEXT_SIZE);
     let text = cx.text_system();
     for family in FAMILIES {
         // A missing family resolves to GPUI's fallback, whose family name differs.
         let id = text.resolve_font(&gpui_kit::font(family));
         let found = text.get_font_for_id(id).is_some_and(|f| f.family == family);
-        if found && let Ok(advance) = text.ch_advance(id, BODY_SIZE) {
+        if found && let Ok(advance) = text.ch_advance(id, size) {
             return (family.into(), advance);
         }
     }
     // No font found at all (not on a Mac): the system's, at Iosevka's half-em advance.
-    (".SystemUIFont".into(), BODY_SIZE * 0.5)
+    (".SystemUIFont".into(), size * 0.5)
 }
 
 /// Follows the window's appearance (light/dark) as the system changes it.

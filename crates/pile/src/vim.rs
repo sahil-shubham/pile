@@ -76,8 +76,8 @@ pub enum Effect {
     },
     /// Put the caret at this offset.
     Cursor(usize),
-    /// Select this range.
-    Select(Range<usize>),
+    /// Select `range`; `head` is where its moving end is (Visual mode's caret), to keep in view.
+    Select { range: Range<usize>, head: usize },
     /// Put this on the system clipboard.
     Clipboard(String),
     Undo,
@@ -111,7 +111,23 @@ pub enum Leader {
     Ask,
     /// `Space t`: today's page.
     Today,
+    /// `Space h`: the page's history.
+    History,
+    /// `Space n`: a new note.
+    NewNote,
 }
+
+/// The key after `Space` for each leader; the shortcuts list reads it too.
+pub const LEADER_KEYS: [(char, Leader); 8] = [
+    (' ', Leader::FindFile),
+    ('/', Leader::SearchText),
+    ('e', Leader::Files),
+    ('o', Leader::Outline),
+    ('a', Leader::Ask),
+    ('t', Leader::Today),
+    ('h', Leader::History),
+    ('n', Leader::NewNote),
+];
 
 /// What the page is showing, as Vim needs it.
 pub struct Ctx<'a> {
@@ -396,14 +412,9 @@ impl Vim {
                 };
             }
             Wait::Leader => {
-                let leader = match key.ch {
-                    Some(' ') => Leader::FindFile,
-                    Some('/') => Leader::SearchText,
-                    Some('e') => Leader::Files,
-                    Some('o') => Leader::Outline,
-                    Some('a') => Leader::Ask,
-                    Some('t') => Leader::Today,
-                    _ => return self.cancel(),
+                let Some(&(_, leader)) = LEADER_KEYS.iter().find(|(k, _)| Some(*k) == key.ch)
+                else {
+                    return self.cancel();
                 };
                 return self.finish_with(Effect::Leader(leader));
             }
@@ -1315,7 +1326,10 @@ impl Vim {
     }
 
     fn selection(&self, t: &str) -> Effect {
-        Effect::Select(self.visual_range(t))
+        Effect::Select {
+            range: self.visual_range(t),
+            head: self.head.min(t.len()),
+        }
     }
 
     fn visual_command(&mut self, c: char, cx: &Ctx) -> Vec<Effect> {
@@ -1543,7 +1557,7 @@ fn apply(text: &mut String, selection: &mut Range<usize>, effects: &[Effect]) {
                 *selection = end..end;
             }
             Effect::Cursor(at) => *selection = *at..*at,
-            Effect::Select(range) => *selection = range.clone(),
+            Effect::Select { range, .. } => *selection = range.clone(),
             _ => {}
         }
     }
@@ -2301,6 +2315,8 @@ mod tests {
             ('o', Leader::Outline),
             ('a', Leader::Ask),
             ('t', Leader::Today),
+            ('h', Leader::History),
+            ('n', Leader::NewNote),
         ];
         for (key, leader) in leads {
             assert_eq!(

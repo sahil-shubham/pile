@@ -1,9 +1,15 @@
-//! The picker, in two modes over the window's folder:
+//! The picker, in five modes, each one input over a list:
 //! - **Files** (⌘P, Vim `Space Space`): every file, fuzzy matched on its label and path. Day pages
-//!   read as "Thu 8 Oct 2026 · first line". The folder is listed off the UI thread.
+//!   read as "Thu 8 Oct 2026 · first line". The folder is listed off the UI thread. When what's
+//!   typed names no file, a last row makes a note of that name.
 //! - **Text** (⌘⇧F, Vim `Space /`): the lines that contain what you type, newest files first
 //!   (`pile_core::search`). Each keystroke stops the search before it; hits stream in as found
 //!   and nothing else is held.
+//! - **History** (⌘⇧H, Vim `Space h`): the moments in the page's history, newest first, the
+//!   preview showing the page as it was then. Enter puts it back, as one edit ⌘Z takes back.
+//! - **New note** (⌘N, Vim `Space n`): a name, then making the note in `notes/`, as `[[` does
+//!   (`links::suggest`); notes the name already matches are listed too, so none is made twice.
+//! - **Rename**: the page's new name, in its own folder.
 //!
 //! One input with the list below. ↓ (⌃N, ⌃J) goes from the input into the list and the preview of
 //! the highlighted file opens below it; ↑ (⌃P, ⌃K) from the first row goes back to the input and
@@ -32,13 +38,16 @@ use gpui_kit::{
     ScrollStrategy, SharedString, Stateful, StyledText, Subscription, Task,
     UniformListScrollHandle, Window, div, ease_out_quint, img, px, uniform_list,
 };
+use jiff::{Timestamp, Zoned};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use pile_core::files::walk;
+use pile_core::log::{Op, Record, Src, Target};
 use pile_core::search::{Hit, search};
 use pile_core::{Page, PileDir};
 
 use crate::images::{self, Decoded};
+use crate::links::{self, Action, Note, Wanted};
 use crate::markdown::{Role, Roles, marks};
 use crate::style::Style;
 use crate::touch;
@@ -95,6 +104,10 @@ const PREVIEW_BYTES: u64 = 256 * 1024;
 const UNFOLD: Duration = Duration::from_millis(120);
 /// Typing this quickly runs one search, not one per key.
 const SEARCH_DELAY: Duration = Duration::from_millis(30);
+/// The most moments of a page's history listed.
+const MAX_POINTS: usize = 500;
+/// Edits closer together than this are one stretch of writing: one moment in the history.
+const PAUSE_SECONDS: i64 = 120;
 
 /// Registers the picker's key bindings. Called from `crate::init`, after pile's own bindings.
 pub fn init(cx: &mut App) {
@@ -115,6 +128,9 @@ pub fn init(cx: &mut App) {
 pub enum Mode {
     Files,
     Text,
+    History,
+    NewNote,
+    Rename,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,7 +142,65 @@ pub enum QuickOpenEvent {
         line: Option<usize>,
         new_window: bool,
     },
+    /// Make a new note at `path` (absolute) and open it.
+    Create {
+        path: PathBuf,
+    },
+    /// Put the page's body back to `body`, as it was `when` ("at 14:02", "yesterday at 09:15").
+    Restore {
+        body: String,
+        when: String,
+    },
+    /// Rename the page to `to` (absolute, in the same folder).
+    Rename {
+        to: PathBuf,
+    },
     Dismiss,
+}
+
+/// What choosing a row does.
+#[derive(Clone, Debug)]
+enum Pick {
+    Open(PathBuf, Option<usize>),
+    Create(PathBuf),
+    /// The moment at this index of `PageHistory::points`.
+    Restore(usize),
+    Rename(PathBuf),
+}
+
+/// A row of the history, new note and rename modes, and files mode's "New note" row.
+struct Entry {
+    label: String,
+    quiet: usize,
+    hits: Vec<Range<usize>>,
+    pick: Pick,
+}
+
+/// The page whose history is listed, read off the UI thread.
+struct PageHistory {
+    path: PathBuf,
+    pile: PileDir,
+    id: String,
+    /// A pile page: the editor shows its body, so the history is shown and restored as bodies.
+    managed: bool,
+    /// The body as it is now, to find where each moment differs from it.
+    current: String,
+    /// Newest first.
+    points: Vec<Point>,
+    /// More moments than `MAX_POINTS`; the oldest were left out.
+    cut: bool,
+}
+
+/// A moment in a page's history: where writing paused, or a change from elsewhere.
+struct Point {
+    /// Its last record's sequence number, to find kept writing by.
+    seq: u64,
+    /// Its last record's index in `log::history`: the state after it (`Target::Record`).
+    record: usize,
+    label: String,
+    quiet: usize,
+    /// When, as a notice says it: "at 14:02", "yesterday at 09:15", "on Mon 12 Oct at 18:40".
+    when: String,
 }
 
 /// A file that can be opened.
@@ -166,12 +240,21 @@ struct PreviewLine {
 }
 
 /// The highlighted file's opening lines, or the lines around a hit; an image as itself; any other
-/// binary file as a note.
+/// binary file as a note. In history mode, the page just after history record `record`, from the
+/// first line that differs from now.
 struct Preview {
     path: PathBuf,
     /// The hit's line (1-based), drawn highlighted.
     line: Option<usize>,
+    record: Option<usize>,
     body: PreviewBody,
+}
+
+/// What the highlighted row previews.
+enum Source {
+    File(PathBuf, Option<usize>),
+    /// The page just after this record of its history.
+    State(Arc<PageHistory>, usize),
 }
 
 enum PreviewBody {
@@ -226,7 +309,8 @@ pub struct QuickOpen {
     browsing: bool,
     fold: Fold,
     folds: u64,
-    /// Whether the full listing has landed (files) or the search has finished (text).
+    /// Whether the full listing has landed (files, new note), the search has finished (text) or
+    /// the history has been read.
     done: bool,
     matcher: Matcher,
     scroll: UniformListScrollHandle,
@@ -237,12 +321,26 @@ pub struct QuickOpen {
     _work: Task<()>,
     _input_events: Subscription,
     _release: Subscription,
+    /// The rows of the history, new note and rename modes.
+    entries: Vec<Entry>,
+    /// Files mode's last row: making a note named what's typed.
+    create: Option<Entry>,
+    /// New note mode: the folder's notes, once listed.
+    notes: Option<Vec<Note>>,
+    /// History mode: the page and its moments, once read.
+    history: Option<Arc<PageHistory>>,
+    /// History mode: the moment to highlight once read (unsaved writing kept there).
+    kept: Option<u64>,
+    /// Rename mode: the file renamed.
+    renaming: Option<PathBuf>,
+    /// Why what's typed won't do (new note, rename), or what went wrong (history).
+    trouble: Option<&'static str>,
 }
 
 impl QuickOpen {
     /// `root`: the window's folder (absolute). `pile`: to recognise and label day pages. `recent`:
     /// absolute paths opened recently in this window, most recent first (rank higher in files
-    /// mode).
+    /// mode). For files, text and new note modes; history and rename have their own.
     pub fn new(
         mode: Mode,
         root: PathBuf,
@@ -254,17 +352,70 @@ impl QuickOpen {
         let placeholder = match mode {
             Mode::Files => "Open a file…",
             Mode::Text => "Search the text of every file…",
+            Mode::NewNote => "Name the new note…",
+            Mode::History | Mode::Rename => {
+                unreachable!("opened with QuickOpen::history or QuickOpen::rename")
+            }
         };
+        let mut this = Self::empty(mode, root.clone(), placeholder, window, cx);
+        this._work = match mode {
+            Mode::Files => list(root, pile, recent, cx),
+            Mode::NewNote => list_notes(root, cx),
+            _ => Task::ready(()),
+        };
+        this.done = mode == Mode::Text;
+        this
+    }
+
+    /// History mode on the file at `path`, whose body is `current` now. `kept`: a moment to
+    /// highlight, holding writing the notice said was kept there.
+    pub fn history(
+        path: PathBuf,
+        pile: PileDir,
+        current: String,
+        kept: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let root = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let mut this = Self::empty(Mode::History, root, "Find a moment…", window, cx);
+        this.kept = kept;
+        this._work = cx.spawn(async move |this, cx| {
+            let read = cx
+                .background_spawn(async move { read_history(path, pile, current) })
+                .await;
+            let _ = this.update(cx, |this, cx| this.set_history(read, cx));
+        });
+        this
+    }
+
+    /// Rename mode on the file at `path`: its name, all selected, to type over.
+    pub fn rename(path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let root = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let mut this = Self::empty(Mode::Rename, root, "New name…", window, cx);
+        let name = rename_stem(&path).to_owned();
+        this.renaming = Some(path);
+        this.done = true;
+        this.input.update(cx, |input, cx| {
+            input.set_value(name, window, cx);
+            input.select_all(window, cx);
+        });
+        this
+    }
+
+    fn empty(
+        mode: Mode,
+        root: PathBuf,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let input_events = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.query_changed(cx);
             }
         });
-        let work = match mode {
-            Mode::Files => list(root.clone(), pile, recent, cx),
-            Mode::Text => Task::ready(()),
-        };
         // The previewed image's texture is freed when the picker closes.
         let release = cx.on_release_in(window, |this: &mut Self, window, cx| {
             if let Some(image) = this.preview.take().and_then(Preview::into_image) {
@@ -285,15 +436,22 @@ impl QuickOpen {
             browsing: false,
             fold: Fold::Closed,
             folds: 0,
-            done: mode == Mode::Text,
+            done: false,
             matcher: Matcher::new(Config::DEFAULT.match_paths()),
             scroll: UniformListScrollHandle::new(),
             preview: None,
             _preview_load: Task::ready(()),
             stop: Arc::new(AtomicBool::new(false)),
-            _work: work,
+            _work: Task::ready(()),
             _input_events: input_events,
             _release: release,
+            entries: Vec::new(),
+            create: None,
+            notes: None,
+            history: None,
+            kept: None,
+            renaming: None,
+            trouble: None,
         }
     }
 
@@ -301,7 +459,8 @@ impl QuickOpen {
         self.mode
     }
 
-    /// What's listed now, in display order: (absolute path, label as shown).
+    /// What's listed now, in display order: (absolute path, label as shown). A moment of the
+    /// history is listed with the page's path.
     pub fn matches(&self) -> Vec<(PathBuf, String)> {
         match self.mode {
             Mode::Files => self
@@ -311,12 +470,33 @@ impl QuickOpen {
                     let item = &self.items[row.item];
                     (item.path.clone(), item.label.clone())
                 })
+                .chain(
+                    self.create
+                        .iter()
+                        .map(|e| (self.pick_path(&e.pick), e.label.clone())),
+                )
                 .collect(),
             Mode::Text => self
                 .found
                 .iter()
                 .map(|f| (f.path.clone(), f.label.clone()))
                 .collect(),
+            Mode::History | Mode::NewNote | Mode::Rename => self
+                .entries
+                .iter()
+                .map(|e| (self.pick_path(&e.pick), e.label.clone()))
+                .collect(),
+        }
+    }
+
+    fn pick_path(&self, pick: &Pick) -> PathBuf {
+        match pick {
+            Pick::Open(path, _) | Pick::Create(path) | Pick::Rename(path) => path.clone(),
+            Pick::Restore(_) => self
+                .history
+                .as_ref()
+                .map(|h| h.path.clone())
+                .unwrap_or_default(),
         }
     }
 
@@ -330,10 +510,23 @@ impl QuickOpen {
         self.browsing
     }
 
-    /// What the panel says in place of a list: nothing matches, or (only after a while)
-    /// searching.
+    /// What the panel says under the list or in place of it: nothing matches, (only after a
+    /// while) searching, why a name won't do, or that the history is cut.
     pub fn note(&self, cx: &App) -> Option<&'static str> {
-        if self.len() > 0 || self.input.read(cx).value().trim().is_empty() {
+        if self.trouble.is_some() {
+            return self.trouble;
+        }
+        let typed = !self.input.read(cx).value().trim().is_empty();
+        if self.mode == Mode::History && self.done {
+            let history = self.history.as_ref()?;
+            return match self.len() {
+                0 if history.points.is_empty() => Some("Nothing in this page's history yet"),
+                0 => Some("No moments match"),
+                _ if history.cut && !typed => Some("Only the latest 500 moments are listed"),
+                _ => None,
+            };
+        }
+        if self.len() > 0 || !typed {
             return None;
         }
         match self.mode {
@@ -353,6 +546,14 @@ impl QuickOpen {
         Some((preview.path.clone(), lines.first()?.number))
     }
 
+    /// The lines the preview shows, once loaded.
+    pub fn preview_text(&self) -> Option<Vec<String>> {
+        let PreviewBody::Text(lines) = &self.preview.as_ref()?.body else {
+            return None;
+        };
+        Some(lines.iter().map(|l| l.text.to_string()).collect())
+    }
+
     /// The previewed file and what its preview shows, once loaded.
     pub fn preview_kind(&self) -> Option<(PathBuf, PreviewKind)> {
         let preview = self.preview.as_ref()?;
@@ -366,28 +567,198 @@ impl QuickOpen {
 
     fn len(&self) -> usize {
         match self.mode {
-            Mode::Files => self.rows.len(),
+            Mode::Files => self.rows.len() + usize::from(self.create.is_some()),
             Mode::Text => self.found.len(),
+            Mode::History | Mode::NewNote | Mode::Rename => self.entries.len(),
         }
     }
 
-    /// The highlighted row's file and line.
-    fn target(&self, row: usize) -> Option<(PathBuf, Option<usize>)> {
+    /// What choosing row `row` does.
+    fn pick(&self, row: usize) -> Option<Pick> {
         match self.mode {
-            Mode::Files => self
-                .rows
+            Mode::Files => match self.rows.get(row) {
+                Some(r) => Some(Pick::Open(self.items[r.item].path.clone(), None)),
+                None => self
+                    .create
+                    .as_ref()
+                    .filter(|_| row == self.rows.len())
+                    .map(|e| e.pick.clone()),
+            },
+            Mode::Text => self
+                .found
                 .get(row)
-                .map(|r| (self.items[r.item].path.clone(), None)),
-            Mode::Text => self.found.get(row).map(|f| (f.path.clone(), Some(f.line))),
+                .map(|f| Pick::Open(f.path.clone(), Some(f.line))),
+            Mode::History | Mode::NewNote | Mode::Rename => {
+                self.entries.get(row).map(|e| e.pick.clone())
+            }
+        }
+    }
+
+    /// What the highlighted row previews: a file (at a line), or a moment of the page's history.
+    fn source(&self, row: usize) -> Option<Source> {
+        match self.pick(row)? {
+            Pick::Open(path, line) => Some(Source::File(path, line)),
+            Pick::Restore(at) => {
+                let history = self.history.clone()?;
+                let record = history.points.get(at)?.record;
+                Some(Source::State(history, record))
+            }
+            Pick::Create(_) | Pick::Rename(_) => None,
         }
     }
 
     fn query_changed(&mut self, cx: &mut Context<Self>) {
+        self.trouble = None;
         match self.mode {
             Mode::Files => self.refilter(cx),
             Mode::Text => self.research(cx),
+            Mode::History => self.filter_points(cx),
+            Mode::NewNote => self.suggest(cx),
+            Mode::Rename => self.check_rename(cx),
         }
         self.load_preview(cx);
+    }
+
+    /// Lists the history once read, highlighting the kept moment if there is one.
+    fn set_history(&mut self, read: std::io::Result<PageHistory>, cx: &mut Context<Self>) {
+        self.done = true;
+        match read {
+            Ok(history) => self.history = Some(Arc::new(history)),
+            Err(_) => self.trouble = Some("Couldn't read this page's history"),
+        }
+        self.filter_points(cx);
+        let kept = self
+            .kept
+            .take()
+            .zip(self.history.as_ref())
+            .and_then(|(seq, h)| {
+                // The moment holding it: the oldest that's at or after it.
+                h.points.iter().rposition(|p| p.seq >= seq)
+            });
+        if let Some(at) = kept {
+            self.selected = at;
+            self.scroll.scroll_to_item(at, ScrollStrategy::Center);
+            self.set_browsing(true, cx);
+        }
+        self.load_preview(cx);
+    }
+
+    /// The moments whose label has what's typed, newest first, the matched characters marked.
+    fn filter_points(&mut self, cx: &mut Context<Self>) {
+        let query = self.input.read(cx).value();
+        let Some(history) = self.history.clone() else {
+            return;
+        };
+        let pattern = Pattern::parse(&query, CaseMatching::Smart, Normalization::Smart);
+        let typed = !query.trim().is_empty();
+        let mut buf = Vec::new();
+        let mut indices = Vec::new();
+        self.entries = history
+            .points
+            .iter()
+            .enumerate()
+            .filter_map(|(at, point)| {
+                indices.clear();
+                let hits = if typed {
+                    pattern.indices(
+                        Utf32Str::new(&point.label, &mut buf),
+                        &mut self.matcher,
+                        &mut indices,
+                    )?;
+                    byte_ranges(&point.label, &mut indices)
+                } else {
+                    Vec::new()
+                };
+                Some(Entry {
+                    label: point.label.clone(),
+                    quiet: point.quiet,
+                    hits,
+                    pick: Pick::Restore(at),
+                })
+            })
+            .collect();
+        self.selected = 0;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    /// New note mode's rows, as `[[` lists them (`links::suggest`): making the note first, then
+    /// the notes the name matches. Until the folder is listed nothing new is offered, so a note
+    /// that's there isn't made twice. Before a name is typed there's nothing to list: `[[` offers
+    /// recent notes there, but here Enter would open one of them instead of making a note.
+    fn suggest(&mut self, cx: &mut Context<Self>) {
+        let query = self.input.read(cx).value().to_string();
+        let suggestions = if query.trim().is_empty() {
+            Vec::new()
+        } else {
+            links::suggest(
+                &query,
+                None,
+                &self.root,
+                self.notes.as_deref(),
+                &mut self.matcher,
+            )
+        };
+        let mut make = Vec::new();
+        let mut open = Vec::new();
+        for suggestion in suggestions {
+            match suggestion.action {
+                Action::Create { path, .. } => make.push(Entry {
+                    label: format!("New note “{}”", rename_stem(&path)),
+                    quiet: 0,
+                    hits: Vec::new(),
+                    pick: Pick::Create(path),
+                }),
+                Action::Link { path, .. } => open.push(Entry {
+                    quiet: suggestion.detail.rfind('/').map_or(0, |i| i + 1),
+                    label: suggestion.detail,
+                    hits: Vec::new(),
+                    pick: Pick::Open(path, None),
+                }),
+                Action::Invalid(why) => self.trouble = Some(why),
+            }
+        }
+        make.extend(open);
+        self.entries = make;
+        self.selected = 0;
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    /// Rename mode's one row, renaming to what's typed, or why it won't do.
+    fn check_rename(&mut self, cx: &mut Context<Self>) {
+        self.entries.clear();
+        let Some(from) = self.renaming.as_ref() else {
+            return;
+        };
+        let query = self.input.read(cx).value();
+        let name = query.trim();
+        if name != rename_stem(from) {
+            match links::check_name(name) {
+                Err(why) => self.trouble = Some(why),
+                Ok(()) => {
+                    let to = renamed(from, name);
+                    // Only another file is in the way: on the Mac a name in another case is
+                    // this very file.
+                    let taken = std::fs::symlink_metadata(&to).is_ok()
+                        && !to
+                            .to_string_lossy()
+                            .eq_ignore_ascii_case(&from.to_string_lossy());
+                    if taken {
+                        self.trouble = Some("A file has that name already");
+                    } else {
+                        self.entries.push(Entry {
+                            label: format!("Rename to “{name}”"),
+                            quiet: 0,
+                            hits: Vec::new(),
+                            pick: Pick::Rename(to),
+                        });
+                    }
+                }
+            }
+        }
+        self.selected = 0;
+        cx.notify();
     }
 
     fn set_items(&mut self, items: Vec<Item>, done: bool, cx: &mut Context<Self>) {
@@ -463,9 +834,38 @@ impl QuickOpen {
                 })
                 .collect()
         };
+        self.create = self.new_note_row(query.trim());
         self.selected = 0;
         self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         cx.notify();
+    }
+
+    /// Files mode's last row, making a note named `name` in `notes/`: once the folder is listed,
+    /// when no file has that name and it can be a note's name.
+    fn new_note_row(&self, name: &str) -> Option<Entry> {
+        if !self.done || name.is_empty() || links::check_name(name).is_err() {
+            return None;
+        }
+        let named = |item: &Item| {
+            let path = &item.path;
+            [path.file_stem(), path.file_name()]
+                .into_iter()
+                .flatten()
+                .any(|n| n.to_string_lossy().eq_ignore_ascii_case(name))
+        };
+        if self.items.iter().any(named) {
+            return None;
+        }
+        let path = links::path_for(&Wanted::Note(name.to_owned()), None, &self.root)?;
+        if std::fs::symlink_metadata(&path).is_ok() {
+            return None;
+        }
+        Some(Entry {
+            label: format!("New note “{name}”"),
+            quiet: 0,
+            hits: Vec::new(),
+            pick: Pick::Create(path),
+        })
     }
 
     /// Stops the running search and starts one for the current query. The last query's hits stay
@@ -644,25 +1044,36 @@ impl QuickOpen {
         cx.notify();
     }
 
-    /// Reads the highlighted file's preview off the UI thread: only that file, only its start.
+    /// Reads the highlighted row's preview off the UI thread: only that file, only its start; or
+    /// the page as it was at the highlighted moment.
     fn load_preview(&mut self, cx: &mut Context<Self>) {
-        let Some((path, line)) = self
-            .target(self.selected)
-            .filter(|_| self.browsing && !touch::enabled(cx))
-        else {
+        if !self.browsing || touch::enabled(cx) {
             self._preview_load = Task::ready(());
             return;
+        }
+        let Some(source) = self.source(self.selected) else {
+            // A row that makes or renames something has nothing to show.
+            self._preview_load = Task::ready(());
+            if let Some(image) = self.preview.take().and_then(Preview::into_image) {
+                cx.drop_image(image, None);
+            }
+            return;
         };
-        if self
-            .preview
-            .as_ref()
-            .is_some_and(|p| p.path == path && p.line == line)
-        {
+        let shown = self.preview.as_ref().is_some_and(|p| match &source {
+            Source::File(path, line) => p.record.is_none() && p.path == *path && p.line == *line,
+            Source::State(_, record) => p.record == Some(*record),
+        });
+        if shown {
             return;
         }
         self._preview_load = cx.spawn(async move |this, cx| {
             let preview = cx
-                .background_spawn(async move { read_preview(path, line) })
+                .background_spawn(async move {
+                    match source {
+                        Source::File(path, line) => read_preview(path, line),
+                        Source::State(history, record) => Some(history.preview(record)),
+                    }
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 // One image's texture at a time: the last one's is freed as the next shows.
@@ -676,13 +1087,40 @@ impl QuickOpen {
     }
 
     fn open(&mut self, row: usize, new_window: bool, cx: &mut Context<Self>) {
-        if let Some((path, line)) = self.target(row) {
-            cx.emit(QuickOpenEvent::Open {
+        match self.pick(row) {
+            Some(Pick::Open(path, line)) => cx.emit(QuickOpenEvent::Open {
                 path,
                 line,
                 new_window,
-            });
+            }),
+            Some(Pick::Create(path)) => cx.emit(QuickOpenEvent::Create { path }),
+            Some(Pick::Rename(to)) => cx.emit(QuickOpenEvent::Rename { to }),
+            Some(Pick::Restore(at)) => self.restore(at, cx),
+            None => {}
         }
+    }
+
+    /// Reads the page as it was at moment `at` off the UI thread, then asks for it back.
+    fn restore(&mut self, at: usize, cx: &mut Context<Self>) {
+        let Some(history) = self.history.clone() else {
+            return;
+        };
+        let Some(point) = history.points.get(at) else {
+            return;
+        };
+        let (record, when) = (point.record, point.when.clone());
+        self._work = cx.spawn(async move |this, cx| {
+            let body = cx
+                .background_spawn(async move { history.body_at(record) })
+                .await;
+            let _ = this.update(cx, |this, cx| match body {
+                Ok(Some(body)) => cx.emit(QuickOpenEvent::Restore { body, when }),
+                _ => {
+                    this.trouble = Some("Couldn't read the page as it was then");
+                    cx.notify();
+                }
+            });
+        });
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -701,14 +1139,23 @@ impl QuickOpen {
         range
             .filter_map(|ix| {
                 let (label, quiet, hits) = match self.mode {
-                    Mode::Files => {
-                        let row = self.rows.get(ix)?;
-                        let item = &self.items[row.item];
-                        (&item.label, item.quiet, &row.hits)
-                    }
+                    Mode::Files => match self.rows.get(ix) {
+                        Some(row) => {
+                            let item = &self.items[row.item];
+                            (&item.label, item.quiet, &row.hits)
+                        }
+                        None => {
+                            let entry = self.create.as_ref()?;
+                            (&entry.label, entry.quiet, &entry.hits)
+                        }
+                    },
                     Mode::Text => {
                         let found = self.found.get(ix)?;
                         (&found.label, found.quiet, &found.hits)
+                    }
+                    Mode::History | Mode::NewNote | Mode::Rename => {
+                        let entry = self.entries.get(ix)?;
+                        (&entry.label, entry.quiet, &entry.hits)
                     }
                 };
                 let text = StyledText::new(label.clone())
@@ -838,6 +1285,263 @@ fn list(
     })
 }
 
+/// Lists the folder's notes for new note mode, off the UI thread.
+fn list_notes(root: PathBuf, cx: &mut Context<QuickOpen>) -> Task<()> {
+    cx.spawn(async move |this, cx| {
+        let notes = cx
+            .background_spawn(async move { links::list_notes(&root) })
+            .await;
+        let _ = this.update(cx, |this, cx| {
+            this.notes = Some(notes);
+            this.done = true;
+            this.query_changed(cx);
+        });
+    })
+}
+
+/// A file's name as renaming shows it: a Markdown file's without `.md`, any other's whole.
+fn rename_stem(path: &Path) -> &str {
+    let name = if is_md(path) {
+        path.file_stem()
+    } else {
+        path.file_name()
+    };
+    name.and_then(|n| n.to_str()).unwrap_or_default()
+}
+
+/// Where renaming `from` to `name` puts it: the same folder, a Markdown file still `.md`.
+fn renamed(from: &Path, name: &str) -> PathBuf {
+    if is_md(from) {
+        from.with_file_name(format!("{name}.md"))
+    } else {
+        from.with_file_name(name)
+    }
+}
+
+fn is_md(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|x| x.eq_ignore_ascii_case("md"))
+}
+
+/// Who changed the page in a stretch of its history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Who {
+    You,
+    Agent,
+    /// Another program changed the file.
+    Outside,
+    /// Your writing on another device, merged in.
+    Device,
+}
+
+impl Who {
+    fn name(self) -> &'static str {
+        match self {
+            Who::You => "You",
+            Who::Agent => "Agent",
+            Who::Outside => "Outside pile",
+            Who::Device => "Another device",
+        }
+    }
+}
+
+/// Changes to a page with no pause between them: writing, one change from outside, one merge.
+#[derive(Debug, PartialEq, Eq)]
+struct Stretch {
+    /// The state at its end: its last record's sequence number and index in the history.
+    seq: u64,
+    record: usize,
+    at: Timestamp,
+    who: Who,
+    /// Characters added and removed.
+    added: usize,
+    removed: usize,
+}
+
+/// The stretches of a page's history (`log::history`), oldest first. Your writing and an agent's
+/// run on while each edit comes within `PAUSE_SECONDS` of the last; a change from outside pile
+/// and a merge from another device are each a stretch of their own.
+fn stretches(records: &[Record]) -> Vec<Stretch> {
+    let mut out: Vec<Stretch> = Vec::new();
+    for (index, record) in records.iter().enumerate() {
+        let (seq, who, ops) = match record {
+            Record::Edit { s, src, ops, .. } => {
+                let who = match src {
+                    Src::Agent => Who::Agent,
+                    Src::Ext => Who::Outside,
+                    _ => Who::You,
+                };
+                (*s, who, ops)
+            }
+            Record::Merge { s, ops, .. } => (*s, Who::Device, ops),
+            _ => continue,
+        };
+        let Some(at) = record.timestamp() else {
+            continue;
+        };
+        let added: usize = ops.iter().map(|op| op.text.chars().count()).sum();
+        let removed: usize = ops.iter().map(removed_chars).sum();
+        match out.last_mut() {
+            Some(last)
+                if last.who == who
+                    && matches!(who, Who::You | Who::Agent)
+                    && at.as_second() - last.at.as_second() < PAUSE_SECONDS =>
+            {
+                last.seq = seq;
+                last.record = index;
+                last.at = at;
+                last.added += added;
+                last.removed += removed;
+            }
+            _ => out.push(Stretch {
+                seq,
+                record: index,
+                at,
+                who,
+                added,
+                removed,
+            }),
+        }
+    }
+    out
+}
+
+/// How many characters an op took out: what it carries of them, else its byte range's length.
+fn removed_chars(op: &Op) -> usize {
+    op.removed
+        .as_ref()
+        .map_or(op.to - op.from, |text| text.chars().count())
+}
+
+impl Stretch {
+    /// The moment as listed: "Today 14:02  You +120 −30", the time quiet.
+    fn point(&self, now: &Zoned) -> Point {
+        let (when, phrase) = when(self.at, now);
+        let mut label = format!("{when}  {}", self.who.name());
+        let quiet = when.len();
+        if self.added > 0 {
+            label += &format!(" +{}", self.added);
+        }
+        if self.removed > 0 {
+            label += &format!(" −{}", self.removed);
+        }
+        Point {
+            seq: self.seq,
+            record: self.record,
+            label,
+            quiet,
+            when: phrase,
+        }
+    }
+}
+
+/// When `at` was, as listed ("Today 14:02", "Yesterday 09:15", "Mon 12 Oct 18:40", with the
+/// year when it isn't this one) and as a sentence says it ("at 14:02", "yesterday at 09:15",
+/// "on Mon 12 Oct at 18:40").
+fn when(at: Timestamp, now: &Zoned) -> (String, String) {
+    let local = at.to_zoned(now.time_zone().clone());
+    let time = local.strftime("%H:%M").to_string();
+    let date = local.date();
+    if date == now.date() {
+        (format!("Today {time}"), format!("at {time}"))
+    } else if now.date().yesterday().is_ok_and(|y| y == date) {
+        (format!("Yesterday {time}"), format!("yesterday at {time}"))
+    } else {
+        let day = if date.year() == now.date().year() {
+            local.strftime("%a %-d %b").to_string()
+        } else {
+            local.strftime("%a %-d %b %Y").to_string()
+        };
+        (format!("{day} {time}"), format!("on {day} at {time}"))
+    }
+}
+
+/// Reads the history of the page at `path` (the same document `Doc` writes: `doc::doc_id`),
+/// whose body is `current` now.
+fn read_history(path: PathBuf, pile: PileDir, current: String) -> std::io::Result<PageHistory> {
+    let text = std::fs::read_to_string(&path)?;
+    let id = pile_core::doc::doc_id(&Page::parse(&text), &path, &pile);
+    let managed = pile_core::doc::hidden_lines(&text) > 0;
+    let records = pile_core::log::history(&pile.private(), pile.writer(), &id)?;
+    let stretches = stretches(&records);
+    let now = pile_core::time::now();
+    let points = stretches
+        .iter()
+        .rev()
+        .take(MAX_POINTS)
+        .map(|s| s.point(&now))
+        .collect();
+    Ok(PageHistory {
+        path,
+        pile,
+        id,
+        managed,
+        current,
+        points,
+        cut: stretches.len() > MAX_POINTS,
+    })
+}
+
+impl PageHistory {
+    /// The page's body (a plain file's whole text) just after history record `record`; `None`
+    /// before it had any.
+    fn body_at(&self, record: usize) -> std::io::Result<Option<String>> {
+        let state = pile_core::log::state_at(
+            &self.pile.private(),
+            self.pile.writer(),
+            &self.id,
+            Target::Record(record),
+        )?;
+        Ok(state.map(|(_, text)| {
+            if self.managed {
+                Page::parse(&text).body().to_owned()
+            } else {
+                text
+            }
+        }))
+    }
+
+    /// The page just after history record `record`, from a little before the first line that
+    /// differs from now (highlighted).
+    fn preview(&self, record: usize) -> Preview {
+        let (line, body) = match self.body_at(record) {
+            Ok(Some(body)) => {
+                let line = first_difference(&body, &self.current);
+                (line, PreviewBody::Text(text_lines(&body, line)))
+            }
+            Ok(None) => (
+                None,
+                PreviewBody::Note("Nothing was written here yet".into()),
+            ),
+            Err(e) => (
+                None,
+                PreviewBody::Note(format!("Couldn't read the page as it was then: {e}").into()),
+            ),
+        };
+        Preview {
+            path: self.path.clone(),
+            line,
+            record: Some(record),
+            body,
+        }
+    }
+}
+
+/// The first line (1-based) of `old` that isn't as in `now`; `None` if they're the same. When
+/// `old` is `now` cut short, its last line.
+fn first_difference(old: &str, now: &str) -> Option<usize> {
+    if old == now {
+        return None;
+    }
+    let lines = old.split_inclusive('\n').count().max(1);
+    let same = old
+        .split_inclusive('\n')
+        .zip(now.split_inclusive('\n'))
+        .take_while(|(a, b)| a == b)
+        .count();
+    Some((same + 1).min(lines))
+}
+
 /// What to preview of `path`: an image decoded; the lines from the top, or from a little before
 /// `line`; or, for any other binary file, a note saying so.
 fn read_preview(path: PathBuf, line: Option<usize>) -> Option<Preview> {
@@ -846,6 +1550,7 @@ fn read_preview(path: PathBuf, line: Option<usize>) -> Option<Preview> {
         Some(Preview {
             path: path.clone(),
             line,
+            record: None,
             body,
         })
     };
@@ -876,6 +1581,11 @@ fn read_preview(path: PathBuf, line: Option<usize>) -> Option<Preview> {
             format!("Binary file · {}", crate::pad::human_size(size)).into(),
         ));
     };
+    preview(PreviewBody::Text(text_lines(text, line)))
+}
+
+/// The lines of `text` a preview shows: from the top, or from a little before `line`.
+fn text_lines(text: &str, line: Option<usize>) -> Vec<PreviewLine> {
     // Roles over the whole start of the file, so a code block or frontmatter above the shown
     // lines still colours them.
     let roles = marks(text);
@@ -900,7 +1610,7 @@ fn read_preview(path: PathBuf, line: Option<usize>) -> Option<Preview> {
             runs,
         });
     }
-    preview(PreviewBody::Text(lines))
+    lines
 }
 
 /// A hit's line as listed: without its indent, and starting a little before the first match when
@@ -1267,5 +1977,76 @@ mod tests {
 
         let (text, matches) = in_view("    near bank", &[9..13]);
         assert_eq!((text.as_str(), matches), ("near bank", vec![5..9]));
+    }
+
+    fn edit(s: u64, t: &str, src: Src, text: &str) -> Record {
+        Record::Edit {
+            s,
+            t: t.into(),
+            t0: t.into(),
+            src,
+            ops: vec![Op {
+                from: 0,
+                to: 0,
+                text: text.into(),
+                removed: None,
+            }],
+            h: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_moment_is_where_writing_paused_or_a_change_came_from_elsewhere() {
+        let records = [
+            edit(1, "2026-10-08T09:00:00Z", Src::Key, "ab"),
+            edit(2, "2026-10-08T09:01:30Z", Src::Paste, "cde"),
+            // A pause.
+            edit(3, "2026-10-08T09:10:00Z", Src::Key, "f"),
+            edit(4, "2026-10-08T09:10:10Z", Src::Ext, "gh"),
+            edit(5, "2026-10-08T09:10:20Z", Src::Agent, "i"),
+            Record::Merge {
+                s: 5,
+                t: "2026-10-08T09:10:30Z".into(),
+                v: Vec::new(),
+                ops: Vec::new(),
+                h: String::new(),
+            },
+        ];
+        let got: Vec<(u64, Who, usize)> = stretches(&records)
+            .into_iter()
+            .map(|s| (s.seq, s.who, s.added))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (2, Who::You, 5),
+                (3, Who::You, 1),
+                (4, Who::Outside, 2),
+                (5, Who::Agent, 1),
+                (5, Who::Device, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_moment_says_when_in_words_a_person_uses() {
+        let now: Zoned = "2026-10-20T15:00:00[Europe/London]".parse().unwrap();
+        let at = |s: &str| s.parse::<Zoned>().unwrap().timestamp();
+        assert_eq!(
+            when(at("2026-10-20T14:02:00[Europe/London]"), &now),
+            ("Today 14:02".into(), "at 14:02".into())
+        );
+        assert_eq!(
+            when(at("2026-10-19T09:15:00[Europe/London]"), &now),
+            ("Yesterday 09:15".into(), "yesterday at 09:15".into())
+        );
+        assert_eq!(
+            when(at("2026-10-12T18:40:00[Europe/London]"), &now),
+            ("Mon 12 Oct 18:40".into(), "on Mon 12 Oct at 18:40".into())
+        );
+        assert_eq!(
+            when(at("2025-10-13T18:40:00[Europe/London]"), &now).0,
+            "Mon 13 Oct 2025 18:40"
+        );
     }
 }

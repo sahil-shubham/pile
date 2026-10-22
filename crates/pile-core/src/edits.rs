@@ -4,9 +4,11 @@
 //! - A writer's `edit` record `s` is its merge edit `s - s0 - 1`, where `s0` is the `s` of the
 //!   writer's base: one op per record (an insert, or a delete carrying its text), numbered on
 //!   without gaps.
-//! - A base without a version (`v`) is what the writer found: its text is one insert by a writer
-//!   named for the text's hash, so devices that start from the same text start from the same
-//!   edit. A base with a version starts from other writers' edits.
+//! - A base without a version (`v`) is what the writer found. Every such text is imported
+//!   together: the lines they all share are one insert, and each text is that insert followed
+//!   by inserts of its own lines, by a writer named for the text's hash. So devices that start
+//!   from the same text start from the same edit, and texts that differ merge line by line
+//!   instead of standing side by side. A base with a version starts from other writers' edits.
 //! - An edit comes after the writer's previous edit (or what its base starts from), or, after a
 //!   `merge` record, after the version that record names.
 //!
@@ -23,10 +25,6 @@ use pile_merge::{Edit, EditId, Op, Writer};
 use crate::device;
 use crate::log::{self, LogId, Record, SnapWhy, state_hash};
 
-fn invalid(message: String) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
 /// A document's history across writers.
 #[derive(Debug)]
 pub struct History {
@@ -35,6 +33,10 @@ pub struct History {
     /// Each writer's version: where its own text is (its last edit, or the last version it took
     /// in, or what its base starts from).
     pub latest: BTreeMap<String, Vec<EditId>>,
+    /// What was left out and why: a writer whose records break the rules is cut where they
+    /// do, and an edit that comes after edits no writer has is left out with the rest of its
+    /// writer's edits. Plain sentences, for a notice.
+    pub problems: Vec<String>,
     /// Each writer's base `s`, for naming its edits in records.
     bases: BTreeMap<String, u64>,
 }
@@ -72,7 +74,8 @@ struct WriterLog {
     writer: String,
     /// The base snap's `s`.
     s0: u64,
-    /// What the first edit came after: the import, or other writers' edits.
+    /// What the first edit came after: the import of the text the writer found, or other
+    /// writers' edits.
     start: Start,
     /// Each edit, with the version it came after when that isn't the writer's previous edit
     /// (the first edit after a `merge` record).
@@ -82,26 +85,28 @@ struct WriterLog {
 }
 
 enum Start {
-    Import(Option<Edit>),
+    Import(String),
     Version(Vec<LogId>),
 }
 
 /// Every writer's edits to a document since its base, each after its parents, and where each
 /// writer is. A writer that has recorded the document only before log v2 has nothing to merge
-/// yet and is left out. Fails on a history that breaks the rules above (a gap, an op that isn't
-/// one insert or one delete, a version no writer has), and for a writer whose own records
-/// don't reproduce the text they say they make.
+/// yet and is left out. A writer whose records break the rules above (a gap, an op that isn't
+/// one insert or one delete, a version no writer has, records that don't reproduce the text
+/// they say they make) is cut where they do, and that's noted in `History::problems`; one
+/// damaged history doesn't stop the others merging. Fails only when the history can't be read.
 pub fn history(private: &Path, doc_id: &str) -> io::Result<History> {
     let doc = private.join("log").join(doc_id);
     let mut writers = Vec::new();
+    let mut problems = Vec::new();
     for name in writer_names(&doc)? {
         let records = log::history(private, &name, doc_id)?;
-        if let Some(w) = writer_log(private, &name, &records)? {
+        if let Some(w) = writer_log(private, &name, &records, &mut problems) {
             writers.push(w);
         }
     }
     writers.sort_by(|a, b| a.writer.cmp(&b.writer));
-    order(writers)
+    Ok(order(writers, problems))
 }
 
 /// Just the edits (`history`).
@@ -128,10 +133,16 @@ pub fn writer_names(doc: &Path) -> io::Result<Vec<String>> {
     Ok(names)
 }
 
-/// A writer's records from its first base on.
-fn writer_log(private: &Path, writer: &str, records: &[Record]) -> io::Result<Option<WriterLog>> {
+/// A writer's records from its first base on, up to the first that breaks the rules (noted in
+/// `problems`).
+fn writer_log(
+    private: &Path,
+    writer: &str,
+    records: &[Record],
+    problems: &mut Vec<String>,
+) -> Option<WriterLog> {
     let objects = private.join("objects");
-    let Some(at) = records.iter().position(|r| {
+    let at = records.iter().position(|r| {
         matches!(
             r,
             Record::Snap {
@@ -139,20 +150,20 @@ fn writer_log(private: &Path, writer: &str, records: &[Record]) -> io::Result<Op
                 ..
             }
         )
-    }) else {
-        return Ok(None);
-    };
+    })?;
     let Record::Snap {
         s: s0, obj, len, v, ..
     } = &records[at]
     else {
         unreachable!("found a snap");
     };
-    let base = log::get_object(&objects, obj, *len)
-        .ok_or_else(|| invalid(format!("{writer}: the base snap's text is missing")))?;
+    let Some(base) = log::get_object(&objects, obj, *len) else {
+        problems.push(format!("{writer}: the base snap's text is missing"));
+        return None;
+    };
     let start = match v {
         Some(version) => Start::Version(version.clone()),
-        None => Start::Import((!base.is_empty()).then(|| import(&base))),
+        None => Start::Import(base.clone()),
     };
     // The writer's own text, checked against every hash and snap it recorded.
     let mut text = base;
@@ -160,82 +171,170 @@ fn writer_log(private: &Path, writer: &str, records: &[Record]) -> io::Result<Op
     let mut edits = Vec::new();
     let mut merged: Option<Vec<LogId>> = None;
     for record in &records[at + 1..] {
-        match record {
+        let broken = match record {
             Record::Edit { s, t0, ops, h, .. } => {
-                if *s != last + 1 {
-                    return Err(invalid(format!("{writer}: edit {s} follows {last}")));
-                }
-                last = *s;
                 let op = match ops.as_slice() {
                     [op] => merge_op(op),
                     _ => None,
-                }
-                .ok_or_else(|| invalid(format!("{writer}: edit {s} isn't one insert or delete")))?;
-                if !log::apply(&mut text, ops) || state_hash(&text) != *h {
-                    return Err(invalid(format!("{writer}: edit {s} doesn't reproduce {h}")));
-                }
-                let time = t0
-                    .parse::<Timestamp>()
-                    .map_or(0, |t| t.as_millisecond().max(0) as u64);
-                let edit = Edit {
-                    id: EditId::new(&Writer::new(writer), (s - s0 - 1) as u32),
-                    parents: Vec::new(),
-                    time,
-                    op,
                 };
-                edits.push((merged.take(), edit));
+                match op {
+                    _ if *s != last + 1 => Some(format!("{writer}: edit {s} follows {last}")),
+                    None => Some(format!("{writer}: edit {s} isn't one insert or delete")),
+                    Some(_) if !log::apply(&mut text, ops) || state_hash(&text) != *h => {
+                        Some(format!("{writer}: edit {s} doesn't reproduce {h}"))
+                    }
+                    Some(op) => {
+                        last = *s;
+                        let time = t0
+                            .parse::<Timestamp>()
+                            .map_or(0, |t| t.as_millisecond().max(0) as u64);
+                        let edit = Edit {
+                            id: EditId::new(&Writer::new(writer), (s - s0 - 1) as u32),
+                            parents: Vec::new(),
+                            time,
+                            op,
+                        };
+                        edits.push((merged.take(), edit));
+                        None
+                    }
+                }
             }
             Record::Merge { s, v, ops, h, .. } => {
                 if *s != last {
-                    return Err(invalid(format!(
-                        "{writer}: a merge at {s} after edit {last}"
-                    )));
+                    Some(format!("{writer}: a merge at {s} after edit {last}"))
+                } else if !log::apply(&mut text, ops) || state_hash(&text) != *h {
+                    Some(format!("{writer}: the merge at {s} doesn't reproduce {h}"))
+                } else {
+                    merged = Some(v.clone());
+                    None
                 }
-                if !log::apply(&mut text, ops) || state_hash(&text) != *h {
-                    return Err(invalid(format!(
-                        "{writer}: the merge at {s} doesn't reproduce {h}"
-                    )));
-                }
-                merged = Some(v.clone());
             }
             Record::Snap { s, obj, len, .. } => {
                 if *s != last {
-                    return Err(invalid(format!(
-                        "{writer}: a snap at {s} after edit {last}"
-                    )));
-                }
-                let same = log::get_object(&objects, obj, *len).is_some_and(|t| t == text);
-                if !same {
-                    return Err(invalid(format!("{writer}: the snap at {s} isn't the text")));
+                    Some(format!("{writer}: a snap at {s} after edit {last}"))
+                } else if !log::get_object(&objects, obj, *len).is_some_and(|t| t == text) {
+                    Some(format!("{writer}: the snap at {s} isn't the text"))
+                } else {
+                    None
                 }
             }
             Record::Save { .. }
             | Record::Open { .. }
             | Record::Close { .. }
-            | Record::Move { .. } => {}
+            | Record::Move { .. } => None,
+        };
+        if let Some(problem) = broken {
+            problems.push(problem);
+            break;
         }
     }
-    Ok(Some(WriterLog {
+    Some(WriterLog {
         writer: writer.to_owned(),
         s0: *s0,
         start,
         edits,
         merged,
-    }))
+    })
 }
 
-/// The base text as one insert, by a writer named for its hash.
-fn import(text: &str) -> Edit {
+/// The writer an imported text's edits are by: named for the text's hash.
+fn import_writer(text: &str) -> String {
     let hash = blake3::hash(text.as_bytes()).to_hex();
-    Edit {
-        id: EditId::new(&Writer::new(&format!("import-{}", &hash[..32])), 0),
-        parents: Vec::new(),
-        time: 0,
-        op: Op::Insert {
-            at: 0,
-            text: text.to_owned(),
-        },
+    format!("import-{}", &hash[..32])
+}
+
+/// The texts writers found, imported together (`texts` holds no empty text). The lines they
+/// all share are one insert, by the writer named for that common text; each text is then
+/// inserts of its own lines after it, by the writer named for the text. Returns the edits,
+/// each after its parents, and each text's whole import (its last edit) by its writer's name:
+/// what a version's `[import-…, 0]` names. One text, or the same text everywhere, is one
+/// insert by the writer named for it, as it always was.
+fn imports(texts: &BTreeSet<&str>) -> (Vec<Edit>, BTreeMap<String, EditId>) {
+    let mut named: Vec<(String, &str)> = texts.iter().map(|t| (import_writer(t), *t)).collect();
+    // In hash order, so every device works out the same common text.
+    named.sort();
+    let mut edits = Vec::new();
+    let mut heads = BTreeMap::new();
+    let Some(((_, first), rest)) = named.split_first() else {
+        return (edits, heads);
+    };
+    let common = rest
+        .iter()
+        .fold((*first).to_owned(), |c, (_, text)| common_lines(&c, text));
+    let root = (!common.is_empty()).then(|| {
+        let id = EditId::new(&Writer::new(&import_writer(&common)), 0);
+        edits.push(Edit {
+            id: id.clone(),
+            parents: Vec::new(),
+            time: 0,
+            op: Op::Insert {
+                at: 0,
+                text: common.clone(),
+            },
+        });
+        id
+    });
+    for (name, text) in &named {
+        let mut previous: Option<EditId> = root.clone();
+        if *text != common {
+            for (seq, op) in steps(&common, text).into_iter().enumerate() {
+                let id = EditId::new(&Writer::new(name), seq as u32);
+                edits.push(Edit {
+                    id: id.clone(),
+                    parents: previous.into_iter().collect(),
+                    time: 0,
+                    op,
+                });
+                previous = Some(id);
+            }
+        }
+        heads.insert(name.clone(), previous.expect("a text that isn't empty"));
     }
+    (edits, heads)
+}
+
+fn lines(text: &str) -> Vec<&str> {
+    text.split_inclusive('\n').collect()
+}
+
+/// The lines `a` and `b` share, in order.
+fn common_lines(a: &str, b: &str) -> String {
+    let (old, new) = (lines(a), lines(b));
+    let mut out = String::new();
+    for op in similar::capture_diff_slices(similar::Algorithm::Myers, &old, &new) {
+        if let similar::DiffOp::Equal { old_index, len, .. } = op {
+            out.extend(old[old_index..old_index + len].iter().copied());
+        }
+    }
+    out
+}
+
+/// The edits that turn `from` into `to`, line by line, each at its byte offset in the text so
+/// far. `from` is lines `to` shares with others, so this is only inserts.
+fn steps(from: &str, to: &str) -> Vec<Op> {
+    let (old, new) = (lines(from), lines(to));
+    let mut at = 0;
+    let mut out = Vec::new();
+    for op in similar::capture_diff_slices(similar::Algorithm::Myers, &old, &new) {
+        let (old_range, new_range) = (op.old_range(), op.new_range());
+        if matches!(op, similar::DiffOp::Equal { .. }) {
+            at += old[old_range].concat().len();
+            continue;
+        }
+        if !old_range.is_empty() {
+            out.push(Op::Delete {
+                at,
+                text: old[old_range].concat(),
+            });
+        }
+        if !new_range.is_empty() {
+            let text = new[new_range].concat();
+            let len = text.len();
+            out.push(Op::Insert { at, text });
+            at += len;
+        }
+    }
+    out
 }
 
 /// A log v2 op as the merge's: an insert, or a delete that carries what it removed.
@@ -275,82 +374,142 @@ pub fn log_op(op: &Op) -> log::Op {
     }
 }
 
-/// Parents filled in, and every edit after its parents.
-fn order(writers: Vec<WriterLog>) -> io::Result<History> {
+/// One writer's edits with their parents filled in, as far as they can be.
+struct Placed {
+    writer: String,
+    /// What its first edit came after; `None` when that names edits no writer has.
+    start: Option<Vec<EditId>>,
+    edits: Vec<Edit>,
+    /// The version of a `merge` record after its last edit, when every edit is kept.
+    merged: Option<Vec<EditId>>,
+}
+
+/// Parents filled in, and every edit after its parents. What can't be placed is left out, with
+/// a line in `problems`.
+fn order(writers: Vec<WriterLog>, mut problems: Vec<String>) -> History {
     let bases: BTreeMap<String, u64> = writers.iter().map(|w| (w.writer.clone(), w.s0)).collect();
-    let mut imports = BTreeMap::new();
-    for w in &writers {
-        if let Start::Import(Some(edit)) = &w.start {
-            imports.insert(edit.id.clone(), edit.clone());
-        }
-    }
-    let id = |(writer, s): &LogId| -> io::Result<EditId> {
+    let found: BTreeSet<&str> = writers
+        .iter()
+        .filter_map(|w| match &w.start {
+            Start::Import(text) if !text.is_empty() => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    let (imported, heads) = imports(&found);
+    let id = |(writer, s): &LogId| -> Option<EditId> {
         match bases.get(writer.as_str()) {
-            Some(s0) if s > s0 => Ok(EditId::new(&Writer::new(writer), (s - s0 - 1) as u32)),
-            None if *s == 0 && imports.contains_key(&EditId::new(&Writer::new(writer), 0)) => {
-                Ok(EditId::new(&Writer::new(writer), 0))
-            }
-            _ => Err(invalid(format!("no edit {writer}#{s} to come after"))),
+            Some(s0) if s > s0 => Some(EditId::new(&Writer::new(writer), (s - s0 - 1) as u32)),
+            None if *s == 0 => heads.get(writer.as_str()).cloned(),
+            _ => None,
         }
     };
-    let ids = |list: &[LogId]| -> io::Result<Vec<EditId>> {
-        let mut out = list.iter().map(id).collect::<io::Result<Vec<_>>>()?;
+    let ids = |list: &[LogId]| -> Result<Vec<EditId>, String> {
+        let mut out = Vec::with_capacity(list.len());
+        for log_id in list {
+            let (writer, s) = log_id;
+            out.push(id(log_id).ok_or_else(|| format!("no edit {writer}#{s} to come after"))?);
+        }
         out.sort();
         Ok(out)
     };
-    let mut queues = Vec::new();
-    let mut latest = BTreeMap::new();
+    let mut placed = Vec::with_capacity(writers.len());
     for w in &writers {
         let start = match &w.start {
-            Start::Import(Some(edit)) => vec![edit.id.clone()],
-            Start::Import(None) => Vec::new(),
-            Start::Version(version) => ids(version)?,
+            Start::Import(text) if text.is_empty() => Ok(Vec::new()),
+            Start::Import(text) => Ok(vec![heads[&import_writer(text)].clone()]),
+            Start::Version(version) => ids(version),
         };
-        let mut queue = Vec::with_capacity(w.edits.len());
-        let mut previous = start;
+        let start = start
+            .map_err(|why| problems.push(format!("{}: its base: {why}", w.writer)))
+            .ok();
+        let mut edits = Vec::with_capacity(w.edits.len());
+        let mut previous = start.clone();
+        let mut cut = false;
         for (merged, edit) in &w.edits {
-            let mut edit = edit.clone();
-            edit.parents = match merged {
-                Some(v) => ids(v)?,
-                None => previous,
+            let parents = match merged {
+                Some(v) => ids(v).map_err(|why| {
+                    problems.push(format!("{}: edit {}: {why}", w.writer, edit.id));
+                }),
+                None => previous.ok_or(()),
             };
-            previous = vec![edit.id.clone()];
-            queue.push(edit);
+            let Ok(parents) = parents else {
+                cut = true;
+                break;
+            };
+            let mut edit = edit.clone();
+            edit.parents = parents;
+            previous = Some(vec![edit.id.clone()]);
+            edits.push(edit);
         }
-        if let Some(v) = &w.merged {
-            previous = ids(v)?;
-        }
-        latest.insert(w.writer.clone(), previous);
-        queues.push(queue.into_iter().peekable());
+        let merged = match &w.merged {
+            Some(v) if !cut => ids(v)
+                .map_err(|why| problems.push(format!("{}: its last merge: {why}", w.writer)))
+                .ok(),
+            _ => None,
+        };
+        placed.push(Placed {
+            writer: w.writer.clone(),
+            start,
+            edits,
+            merged,
+        });
     }
-    let mut out: Vec<Edit> = imports.into_values().collect();
+    let mut out: Vec<Edit> = imported;
     let mut done: BTreeSet<EditId> = out.iter().map(|e| e.id.clone()).collect();
-    let total: usize = out.len() + queues.iter().map(|q| q.len()).sum::<usize>();
-    while out.len() < total {
+    // How many of each writer's edits are placed.
+    let mut kept = vec![0; placed.len()];
+    loop {
         let mut moved = false;
-        for queue in &mut queues {
-            while let Some(edit) = queue.next_if(|e| e.parents.iter().all(|p| done.contains(p))) {
+        for (p, n) in placed.iter().zip(&mut kept) {
+            while let Some(edit) = p.edits.get(*n)
+                && edit.parents.iter().all(|parent| done.contains(parent))
+            {
                 done.insert(edit.id.clone());
-                out.push(edit);
+                out.push(edit.clone());
+                *n += 1;
                 moved = true;
             }
         }
         if !moved {
-            return Err(invalid("edits wait on edits no writer has".into()));
+            break;
         }
     }
-    for version in latest.values() {
-        if let Some(missing) = version.iter().find(|id| !done.contains(id)) {
-            return Err(invalid(format!(
-                "a version names {missing}, which no writer has"
-            )));
+    let mut latest = BTreeMap::new();
+    for (p, n) in placed.into_iter().zip(kept) {
+        // An edit left unplaced waits on one no writer has (everything placeable was placed).
+        let blocked = p.edits.get(n).map(|edit| {
+            let missing = edit.parents.iter().find(|parent| !done.contains(parent));
+            let missing = missing.expect("an unplaced edit waits on a missing one");
+            problems.push(format!(
+                "{}: edit {} comes after {missing}, which no writer has",
+                p.writer, edit.id
+            ));
+        });
+        let version = match (n, p.merged) {
+            (n, Some(merged)) if n == p.edits.len() => Some(merged),
+            (0, _) => p.start,
+            (n, _) => Some(vec![p.edits[n - 1].id.clone()]),
+        };
+        match version {
+            Some(version) if version.iter().all(|id| done.contains(id)) => {
+                latest.insert(p.writer, version);
+            }
+            Some(version) if blocked.is_none() => {
+                let missing = version.iter().find(|id| !done.contains(id)).expect("one");
+                problems.push(format!(
+                    "{}: its version names {missing}, which no writer has",
+                    p.writer
+                ));
+            }
+            _ => {}
         }
     }
-    Ok(History {
+    History {
         edits: out,
         latest,
+        problems,
         bases,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -394,7 +553,7 @@ mod tests {
             doc.update(body, Src::Key, &now, &now).unwrap();
         }
         doc.save(&now).unwrap();
-        let id = crate::doc::doc_id(&crate::Page::whole(""), &path, &pile.private());
+        let id = crate::doc::doc_id(&crate::Page::whole(""), &path, &pile);
         let edits = merge_edits(&pile.private(), &id).unwrap();
         assert_eq!(merged(&edits), fs::read_to_string(&path).unwrap());
         assert!(
@@ -516,11 +675,92 @@ mod tests {
         assert_eq!(bases, 1);
     }
 
+    fn imported(texts: &[&str]) -> (Vec<Edit>, BTreeMap<String, EditId>) {
+        imports(&texts.iter().copied().collect())
+    }
+
+    /// What the edits up to `head` (it and everything it came after) make.
+    fn text_at(edits: &[Edit], head: &EditId) -> String {
+        let history = History {
+            edits: edits.to_vec(),
+            latest: BTreeMap::new(),
+            problems: Vec::new(),
+            bases: BTreeMap::new(),
+        };
+        let keep = history.closure(std::slice::from_ref(head));
+        let upto: Vec<Edit> = edits
+            .iter()
+            .filter(|e| keep.contains(&e.id))
+            .cloned()
+            .collect();
+        merged(&upto)
+    }
+
+    fn sorted_lines(text: &str) -> Vec<&str> {
+        let mut lines: Vec<&str> = text.lines().collect();
+        lines.sort();
+        lines
+    }
+
     #[test]
     fn the_same_text_found_on_two_devices_starts_from_one_edit() {
         let text = "the same day page on two devices\n";
-        assert_eq!(import(text), import(text));
-        assert_ne!(import(text).id, import("another").id);
+        let (edits, heads) = imported(&[text]);
+        let id = EditId::new(&Writer::new(&import_writer(text)), 0);
+        assert_eq!(
+            edits,
+            [Edit {
+                id: id.clone(),
+                parents: Vec::new(),
+                time: 0,
+                op: Op::Insert {
+                    at: 0,
+                    text: text.into()
+                },
+            }],
+            "one insert named for the text, as before texts were imported together"
+        );
+        assert_eq!(heads[&import_writer(text)], id);
+        assert_ne!(import_writer(text), import_writer("another"));
+    }
+
+    #[test]
+    fn two_texts_that_differ_share_their_common_lines() {
+        let (a, b) = ("alpha\nbeta\n", "alpha\ngamma\n");
+        let (edits, heads) = imported(&[a, b]);
+        assert_eq!(edits[0].id.writer.0.as_ref(), import_writer("alpha\n"));
+        assert_eq!(text_at(&edits, &heads[&import_writer(a)]), a);
+        assert_eq!(text_at(&edits, &heads[&import_writer(b)]), b);
+        assert_eq!(
+            sorted_lines(&merged(&edits)),
+            ["alpha", "beta", "gamma"],
+            "no line twice, and both kept"
+        );
+        assert_eq!(imported(&[b, a]), (edits, heads), "the same in any order");
+    }
+
+    #[test]
+    fn three_texts_that_differ_share_their_common_lines() {
+        let texts = ["a\nb\nc\n", "a\nx\nc\n", "a\nb\ny\n"];
+        let (edits, heads) = imported(&texts);
+        for text in texts {
+            assert_eq!(text_at(&edits, &heads[&import_writer(text)]), text);
+        }
+        // Only the lines all three share are one edit; a line two of them share is each one's.
+        let all = merged(&edits);
+        assert_eq!(all.lines().filter(|l| *l == "a").count(), 1, "{all:?}");
+        assert!(["x", "y"].iter().all(|l| all.lines().any(|m| m == *l)));
+    }
+
+    #[test]
+    fn texts_with_no_line_in_common_import_as_they_always_did() {
+        let (edits, heads) = imported(&["one\n", "two\n"]);
+        assert_eq!(edits.len(), 2);
+        for text in ["one\n", "two\n"] {
+            let id = EditId::new(&Writer::new(&import_writer(text)), 0);
+            assert!(edits.iter().any(|e| e.id == id && e.parents.is_empty()));
+            assert_eq!(heads[&import_writer(text)], id);
+        }
     }
 
     /// Two writers' logs as they look once devices sync: the phone's history starts from the
@@ -634,7 +874,7 @@ mod tests {
     }
 
     #[test]
-    fn a_gap_in_a_writers_history_is_refused() {
+    fn a_gap_in_a_writers_history_cuts_it_there() {
         let dir = tempfile::tempdir().unwrap();
         let pile = PileDir::new(dir.path(), MAC);
         let page = dir.path().join("a.md");
@@ -648,7 +888,112 @@ mod tests {
         let mut records = log::scan(&fs::read(&path).unwrap()).records;
         records.remove(2); // "ab" goes missing
         fs::write(&path, records.iter().flat_map(encode).collect::<Vec<u8>>()).unwrap();
-        let err = merge_edits(&pile.private(), "doc").unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let history = history(&pile.private(), "doc").unwrap();
+        assert_eq!(merged(&history.edits), "a", "what came before the gap");
+        assert_eq!(history.problems, [format!("{MAC}: edit 3 follows 1")]);
+    }
+
+    const TABLET: &str = "01JA0000000000000000000002";
+
+    fn write_log(private: &Path, writer: &str, records: &[Record]) {
+        let dir = private.join("log/doc").join(writer);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("2026-10-18.log"),
+            records.iter().flat_map(encode).collect::<Vec<u8>>(),
+        )
+        .unwrap();
+    }
+
+    fn insert(s: u64, at: usize, text: &str, makes: &str) -> Record {
+        Record::Edit {
+            s,
+            t: "2026-10-18T03:30:00Z".into(),
+            t0: format!("2026-10-18T03:{:02}:00Z", 30 + s),
+            src: Src::Key,
+            ops: vec![log::Op {
+                from: at,
+                to: at,
+                text: text.into(),
+                removed: None,
+            }],
+            h: state_hash(makes),
+        }
+    }
+
+    fn base(private: &Path, text: &str, v: Option<Vec<LogId>>) -> Record {
+        Record::Snap {
+            s: 0,
+            t: "2026-10-18T03:30:00Z".into(),
+            obj: put_object(&private.join("objects"), text).unwrap(),
+            len: text.len(),
+            why: SnapWhy::Base,
+            v,
+        }
+    }
+
+    #[test]
+    fn a_writer_whose_records_break_the_rules_is_cut_and_the_others_still_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join(".pile");
+        let mac1 = || Some(vec![(MAC.to_owned(), 1)]);
+        write_log(
+            &private,
+            MAC,
+            &[base(&private, "", None), insert(1, 0, "day: ", "day: ")],
+        );
+        // The phone's second edit says it makes a text it doesn't.
+        write_log(
+            &private,
+            PHONE,
+            &[
+                base(&private, "day: ", mac1()),
+                insert(1, 5, "apples", "day: apples"),
+                insert(2, 11, "!", "day: apples?"),
+                insert(3, 12, "?", "day: apples!?"),
+            ],
+        );
+        write_log(
+            &private,
+            TABLET,
+            &[
+                base(&private, "day: ", mac1()),
+                insert(1, 5, "pears", "day: pears"),
+            ],
+        );
+        let history = history(&private, "doc").unwrap();
+        assert_eq!(merged(&history.edits), "day: applespears");
+        assert_eq!(
+            history.latest[PHONE],
+            [EditId::new(&Writer::new(PHONE), 0)],
+            "the phone is where its records stop making sense"
+        );
+        assert_eq!(history.problems.len(), 1, "{:?}", history.problems);
+        assert!(history.problems[0].starts_with(&format!("{PHONE}: edit 2")));
+    }
+
+    #[test]
+    fn edits_after_a_version_no_writer_has_are_left_out_with_their_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let private = dir.path().join(".pile");
+        write_log(
+            &private,
+            MAC,
+            &[base(&private, "", None), insert(1, 0, "day: ", "day: ")],
+        );
+        // The phone starts from a Mac edit that never arrived.
+        write_log(
+            &private,
+            PHONE,
+            &[
+                base(&private, "day: pears", Some(vec![(MAC.to_owned(), 2)])),
+                insert(1, 10, "!", "day: pears!"),
+            ],
+        );
+        let history = history(&private, "doc").unwrap();
+        assert_eq!(merged(&history.edits), "day: ");
+        assert!(!history.latest.contains_key(PHONE));
+        assert_eq!(history.problems.len(), 1, "{:?}", history.problems);
+        assert!(history.problems[0].starts_with(PHONE));
     }
 }

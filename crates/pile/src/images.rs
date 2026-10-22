@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use pulldown_cmark::{Event, Options, Parser, Tag};
@@ -42,22 +43,22 @@ pub struct Ref {
     pub target: String,
     /// `![[…]]`: relative to the root, not the note.
     pub wiki: bool,
+    /// Where it's written in the line, in bytes.
+    pub at: Range<usize>,
 }
 
 /// The image references in one line of Markdown, in order.
 pub fn refs(line: &str) -> Vec<Ref> {
-    let mut found: Vec<(usize, Ref)> = Vec::new();
+    let mut found: Vec<Ref> = Vec::new();
     for (event, range) in Parser::new_ext(line, Options::empty()).into_offset_iter() {
         if let Event::Start(Tag::Image { dest_url, .. }) = event
             && !dest_url.is_empty()
         {
-            found.push((
-                range.start,
-                Ref {
-                    target: dest_url.to_string(),
-                    wiki: false,
-                },
-            ));
+            found.push(Ref {
+                target: dest_url.to_string(),
+                wiki: false,
+                at: range,
+            });
         }
     }
     let mut rest = 0;
@@ -70,18 +71,28 @@ pub fn refs(line: &str) -> Vec<Ref> {
         // `name.png|500` (a width) and `name.png#…` (a part) both name `name.png`.
         let target = inner.split(['|', '#']).next().unwrap_or("").trim();
         if is_image(Path::new(target)) {
-            found.push((
-                rest + open,
-                Ref {
-                    target: target.to_owned(),
-                    wiki: true,
-                },
-            ));
+            found.push(Ref {
+                target: target.to_owned(),
+                wiki: true,
+                at: rest + open..start + close + 2,
+            });
         }
         rest = start + close + 2;
     }
-    found.sort_by_key(|(at, _)| *at);
-    found.into_iter().map(|(_, r)| r).collect()
+    found.sort_by_key(|r| r.at.start);
+    found
+}
+
+/// The image of `line` the caret at byte `caret` is on, or else the nearest to it; between two
+/// equally near, the one before the caret (the one just written past).
+pub fn nearest(line: &str, caret: usize) -> Option<Ref> {
+    refs(line).into_iter().min_by_key(|r| {
+        if caret < r.at.start {
+            r.at.start - caret
+        } else {
+            caret.saturating_sub(r.at.end)
+        }
+    })
 }
 
 /// Where a reference leads.
@@ -254,6 +265,20 @@ mod tests {
     }
 
     #[test]
+    fn the_image_shown_is_the_one_the_caret_is_on_or_nearest() {
+        let line = "![a](a.png) and then ![[b.png]]";
+        let shown = |caret| nearest(line, caret).map(|r| r.target);
+        assert_eq!(shown(0).as_deref(), Some("a.png"));
+        assert_eq!(shown(5).as_deref(), Some("a.png"), "on it");
+        assert_eq!(shown(line.len()).as_deref(), Some("b.png"), "after the second");
+        assert_eq!(shown(line.find(" ![[").unwrap()).as_deref(), Some("b.png"), "nearer");
+        // Two bytes from each: the one just written past.
+        let gap = "![a](a.png)    ![b](b.png)";
+        assert_eq!(nearest(gap, 13).map(|r| r.target).as_deref(), Some("a.png"));
+        assert_eq!(nearest("no images", 3), None);
+    }
+
+    #[test]
     fn resolves_next_to_the_note_then_from_the_root_then_by_name() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -268,6 +293,7 @@ mod tests {
         let r = |target: &str, wiki| Ref {
             target: target.into(),
             wiki,
+            at: 0..0,
         };
 
         assert_eq!(

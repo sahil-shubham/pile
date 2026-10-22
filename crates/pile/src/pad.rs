@@ -41,7 +41,7 @@ use std::sync::{Arc, mpsc};
 
 use crate::images;
 use crate::markdown::{self, ListItem, MarkdownHighlighter, OnEnter, Role, on_enter};
-use crate::quick_open::{self, QuickOpen, QuickOpenEvent};
+use crate::quick_open::{self, QuickOpen};
 use crate::sidebar::{Sidebar, SidebarEvent, View};
 use crate::style::{self, Style};
 use crate::touch;
@@ -55,6 +55,7 @@ use crate::{
 
 mod gestures;
 mod link_menu;
+mod picker;
 mod thread;
 
 pub use link_menu::MenuShown;
@@ -70,9 +71,41 @@ const IDLE: Duration = Duration::from_secs(1);
 const JK_WITHIN: Duration = Duration::from_millis(1000);
 /// Files larger than this open read-only, without styling.
 const LARGE: u64 = 10 * 1024 * 1024;
+/// How often the main window checks the wall clock for a new day. A check rather than a timer set
+/// for midnight: timers count only the time the Mac is awake (`crate::backup`).
+const DAY_CHECK_EVERY: Duration = Duration::from_secs(60);
+/// How long typing has paused before a new day moves the page on, so a sentence written across
+/// midnight stays on one page.
+const NEW_DAY_AFTER: Duration = Duration::from_secs(60);
 /// Why a thread note can't open as a page while its card's answer streams in (its card holds it).
 const STILL_ANSWERING: &str =
     "Its answer is still coming in, in its card: open it once the answer is in";
+/// How long a notice that something was done stays up (`Lasts::Briefly`).
+const BRIEF: Duration = Duration::from_secs(4);
+/// Typing takes a notice away only once it has been up this long, so the edit a notice reports
+/// (a restore, a pasted image), whose change arrives just after it, doesn't take it away again.
+const HUSH_AFTER: Duration = Duration::from_millis(500);
+
+/// How long a notice stays up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lasts {
+    /// Something done (a thread deleted, the page restored): gone after `BRIEF`, or once you type.
+    Briefly,
+    /// Something that didn't work: up until you type.
+    UntilTyping,
+    /// About the page shown (writing recovered, opened read-only): as long as it's shown.
+    WithPage,
+}
+
+/// The one-line notice under the title bar.
+struct Notice {
+    text: SharedString,
+    lasts: Lasts,
+    /// When it went up, on the executor's clock.
+    at: Instant,
+    /// Counts notices, so a `Briefly` one's timer takes away only that one.
+    id: u64,
+}
 
 /// What a window shows.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -91,8 +124,10 @@ pub struct Layout {
 
 /// The image under the caret's line: what its line refers to, and how far showing it got.
 struct ImagePreview {
-    /// The caret's line it was made for, to tell when that changes.
+    /// The caret's line it was made for, and where in it the image shown is written, to tell
+    /// when either changes.
     line: String,
+    at: usize,
     target: images::Target,
     state: PreviewState,
 }
@@ -203,7 +238,12 @@ pub struct Pad {
     /// `None` when the page couldn't be opened; the editor is then read-only.
     writer: Option<Writer>,
     editor: Entity<EditorState>,
-    notice: Option<SharedString>,
+    notice: Option<Notice>,
+    /// Notices said so far (`Notice::id`).
+    notices: u64,
+    /// Where the page's history keeps writing that the notice said was set aside on opening
+    /// (`Opened::Conflict`); its history (⌘⇧H) opens on that moment.
+    kept: Option<u64>,
     save_state: SaveState,
     /// When each byte of the body last changed (`AgesState::Loading` while the history is read
     /// off the UI thread), and the body those ages describe.
@@ -333,10 +373,12 @@ impl Pad {
                 |this, _, event: &InputEvent, window, cx| match event {
                     InputEvent::Change => {
                         this.changed(cx);
-                        // Text from the agent isn't typing: it opens no `[[` list.
+                        // Text from the agent isn't typing: it opens no `[[` list, and takes no
+                        // notice away.
                         if this.elsewhere_events > 0 {
                             this.elsewhere_events -= 1;
                         } else {
+                            this.hush(cx);
                             this.update_link_menu(true, window, cx);
                         }
                     }
@@ -391,7 +433,7 @@ impl Pad {
             cx.observe_window_appearance(window, |_, window, cx| {
                 style::follow_window(window, cx);
             }),
-            // Whatever changes the style (appearance today, settings later), the editor follows.
+            // Whatever changes the style (the appearance, the text size), the editor follows.
             cx.observe_global::<Style>(|this, cx| {
                 let style = Style::get(cx).clone();
                 this.editor.update(cx, |editor, cx| {
@@ -474,6 +516,8 @@ impl Pad {
             writer: None,
             editor,
             notice: None,
+            notices: 0,
+            kept: None,
             save_state: SaveState::Empty,
             ages: AgesState::Ready(Ages::default()),
             age_loads: 0,
@@ -511,6 +555,9 @@ impl Pad {
         };
         this.load(shown, window, cx);
         this.sync_caret(cx);
+        if !embedded && this.is_main() {
+            this.watch_the_day(window, cx);
+        }
         pile_core::perf::mark("page");
         this
     }
@@ -587,7 +634,48 @@ impl Pad {
 
     /// The one-line notice shown under the title bar, if any.
     pub fn notice(&self) -> Option<&str> {
-        self.notice.as_deref()
+        self.notice.as_ref().map(|n| n.text.as_ref())
+    }
+
+    /// Puts up a notice that stays as `lasts` says.
+    pub(crate) fn say(
+        &mut self,
+        text: impl Into<SharedString>,
+        lasts: Lasts,
+        cx: &mut Context<Self>,
+    ) {
+        self.notices += 1;
+        let id = self.notices;
+        self.notice = Some(Notice {
+            text: text.into(),
+            lasts,
+            at: cx.background_executor().now(),
+            id,
+        });
+        if lasts == Lasts::Briefly {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(BRIEF).await;
+                let _ = this.update(cx, |pad, cx| {
+                    if pad.notice.as_ref().is_some_and(|n| n.id == id) {
+                        pad.notice = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    /// Typing takes away a notice that isn't about the page itself.
+    fn hush(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        if self.notice.as_ref().is_some_and(|n| {
+            n.lasts != Lasts::WithPage && now.duration_since(n.at) >= HUSH_AFTER
+        }) {
+            self.notice = None;
+            cx.notify();
+        }
     }
 
     /// The caret's byte offset in the body.
@@ -662,8 +750,7 @@ impl Pad {
                 false
             }
             Some(windows::Held::Answering) => {
-                self.notice = Some(STILL_ANSWERING.into());
-                cx.notify();
+                self.say(STILL_ANSWERING, Lasts::UntilTyping, cx);
                 false
             }
         }
@@ -751,12 +838,16 @@ impl Pad {
         self.release_card(cx);
         let at = now();
         self.card = None;
+        self.kept = None;
         let mut readonly = false;
         let mut styled = true;
         let (doc, notice) = match &shown {
             None => (None, None),
             Some(Shown::Day(date)) => match Doc::open_day(&self.pile, *date, &at) {
-                Ok((doc, opened)) => (Some(doc), opened_notice(opened, &self.pile.day_page(*date))),
+                Ok((doc, opened)) => {
+                    self.kept = kept_seq(&opened);
+                    (Some(doc), opened_notice(opened))
+                }
                 Err(error) => (
                     None,
                     Some(format!("Couldn't open this page: {error}").into()),
@@ -775,7 +866,10 @@ impl Pad {
                     (None, Some(notice.into()))
                 } else {
                     match Doc::open(path.clone(), &self.pile, &at) {
-                        Ok((doc, opened)) => (Some(doc), opened_notice(opened, path)),
+                        Ok((doc, opened)) => {
+                            self.kept = kept_seq(&opened);
+                            (Some(doc), opened_notice(opened))
+                        }
                         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
                             self.card = Some(Card {
                                 path: path.clone(),
@@ -844,7 +938,10 @@ impl Pad {
                 _ => body.len()..body.len(),
             });
         self.shown = shown;
-        self.notice = notice;
+        match notice {
+            Some(text) => self.say(text, Lasts::WithPage, cx),
+            None => self.notice = None,
+        }
         let language = if styled {
             MarkdownHighlighter::LANGUAGE
         } else {
@@ -976,6 +1073,100 @@ impl Pad {
         self.show(today, window, cx);
     }
 
+    /// The main window follows the day: once a minute it checks the wall clock and, if it was
+    /// showing today's page and the day has changed, moves to the new day's page (`new_day`).
+    /// Becoming active does the same at once.
+    fn watch_the_day(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(DAY_CHECK_EVERY).await;
+                if this
+                    .update_in(cx, |pad, window, cx| pad.new_day(window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Moves a page that follows today to the new day's page once typing has paused for
+    /// `NEW_DAY_AFTER`, with nothing waiting to be recorded and no take-in on its way: writing
+    /// that runs past midnight stays on the day it was begun.
+    fn new_day(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let today = Shown::Day(day_of(&now()));
+        if !self.follows_today || self.shown.as_ref() == Some(&today) {
+            return;
+        }
+        let still = cx
+            .background_executor()
+            .now()
+            .duration_since(self.last_change);
+        if self.batch.is_some() || self.taking_in() || still < NEW_DAY_AFTER {
+            return;
+        }
+        self.go_today(window, cx);
+        if self.shown.as_ref() == Some(&today) {
+            self.say("A new day", Lasts::Briefly, cx);
+        }
+    }
+
+    /// File → Move to Trash: the file shown goes to the Trash, where it can be put back (its
+    /// history stays in `.pile/`), and the window goes back to what it showed before, or to
+    /// today's page. Everything typed is written and the writer closed first, so nothing writes
+    /// the file once it's gone. When it can't be moved, the page opens again as it was.
+    fn move_to_trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(shown), Some(path)) = (self.shown.clone(), self.path()) else {
+            return;
+        };
+        let name = self.page_title(&path);
+        let Some(bin) = crate::thread::trash_dir(cx) else {
+            self.say(
+                format!("Couldn't move “{name}” to the Trash: no Trash folder"),
+                Lasts::UntilTyping,
+                cx,
+            );
+            return;
+        };
+        self.close(cx);
+        // Today's page before its first keystroke has no file.
+        let trashed = if std::fs::symlink_metadata(&path).is_err() {
+            None
+        } else {
+            Some(crate::thread::trash(&path, &bin))
+        };
+        let (notice, lasts) = match &trashed {
+            Some(Ok(_)) => (format!("Moved “{name}” to the Trash"), Lasts::Briefly),
+            Some(Err(error)) => (
+                format!("Couldn't move “{name}” to the Trash: {error}"),
+                Lasts::UntilTyping,
+            ),
+            None => ("Nothing to move to the Trash".to_owned(), Lasts::Briefly),
+        };
+        if matches!(trashed, Some(Ok(_))) {
+            self.shown = None;
+            self.back.retain(|s| *s != shown);
+            self.forward.retain(|s| *s != shown);
+            self.carets.remove(&shown);
+            let mut next = self.back.pop();
+            if next
+                .as_ref()
+                .is_some_and(|previous| !self.make_way(previous, None, cx))
+            {
+                next = None;
+            }
+            if next.is_none() && self.is_main() {
+                let today = Shown::Day(day_of(&now()));
+                next = self.make_way(&today, None, cx).then_some(today);
+            }
+            self.load(next, window, cx);
+        } else {
+            self.load(Some(shown), window, cx);
+        }
+        self.say(notice, lasts, cx);
+    }
+
     // ---- sidebar and quick open -------------------------------------------------------
 
     /// Shows the sidebar on `view`, focusing it if asked. In touch mode it slides out over the
@@ -1081,6 +1272,8 @@ impl Pad {
             vim::Leader::Outline => self.toggle_view(View::Outline, window, cx),
             vim::Leader::Ask => window.dispatch_action(Box::new(AskAbout), cx),
             vim::Leader::Today => window.dispatch_action(Box::new(Today), cx),
+            vim::Leader::History => self.show_history(window, cx),
+            vim::Leader::NewNote => self.quick_open(quick_open::Mode::NewNote, window, cx),
         }
     }
 
@@ -1095,7 +1288,8 @@ impl Pad {
         }
     }
 
-    /// The picker: files (⌘P, Vim `Space Space`) or text (⌘⇧F, Vim `Space /`).
+    /// The picker: files (⌘P, Vim `Space Space`), text (⌘⇧F, Vim `Space /`) or a new note (⌘N,
+    /// Vim `Space n`).
     fn quick_open(&mut self, mode: quick_open::Mode, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.path();
         let mut recent: Vec<PathBuf> = Vec::new();
@@ -1110,35 +1304,7 @@ impl Pad {
         }
         let (root, pile) = (self.root.clone(), self.pile.clone());
         let panel = cx.new(|cx| QuickOpen::new(mode, root, pile, recent, window, cx));
-        let sub = cx.subscribe_in(
-            &panel,
-            window,
-            |this, _, event: &QuickOpenEvent, window, cx| {
-                this.close_quick_open(window, cx);
-                match event {
-                    QuickOpenEvent::Open {
-                        path,
-                        line,
-                        new_window: false,
-                    } => this.open_here(path.clone(), *line, window, cx),
-                    QuickOpenEvent::Open {
-                        path,
-                        line,
-                        new_window: true,
-                    } => this.open_in_new_window(path.clone(), *line, cx),
-                    QuickOpenEvent::Dismiss => {}
-                }
-                cx.notify();
-            },
-        );
-        self._overlays.push(sub);
-        panel.read(cx).focus_handle(cx).focus(window, cx);
-        // Focus alone brings up no keyboard on a phone; a tap would. The picker is for typing.
-        if touch::enabled(cx) {
-            window.request_virtual_keyboard();
-        }
-        self.quick_open = Some(panel);
-        cx.notify();
+        self.show_picker(panel, window, cx);
     }
 
     /// The quick open panel, while it's shown.
@@ -1176,8 +1342,7 @@ impl Pad {
     /// the caret on `line` if given; a file already on screen gets its window brought forward.
     fn open_in_new_window(&mut self, path: PathBuf, line: Option<usize>, cx: &mut Context<Self>) {
         if self.answering_into(&path, None, cx) {
-            self.notice = Some(STILL_ANSWERING.into());
-            cx.notify();
+            self.say(STILL_ANSWERING, Lasts::UntilTyping, cx);
             return;
         }
         let root = self.root.clone();
@@ -1356,29 +1521,34 @@ impl Pad {
         ))
     }
 
-    /// Keeps the image preview in step with the caret's line: the first image the line refers
+    /// Keeps the image preview in step with the caret: the image on its line it's on or nearest
     /// to, decoded off the UI thread, or a note when it can't be shown. `force` looks again even
-    /// if the line hasn't changed (the list of image names just arrived).
+    /// if nothing changed (the list of image names just arrived).
     fn update_preview(&mut self, force: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let line = {
+        let (line, column) = {
             let editor = self.editor.read(cx);
             let text = editor.text();
-            let row = text.offset_to_point(editor.cursor()).row;
-            text.slice_line(row).to_string()
+            let caret = text.offset_to_point(editor.cursor());
+            (text.slice_line(caret.row).to_string(), caret.column)
         };
-        if !force && self.preview.as_ref().is_some_and(|p| p.line == line) {
-            return;
-        }
-        let Some(first) = images::refs(&line).into_iter().next() else {
+        let Some(image) = images::nearest(&line, column) else {
             self.clear_preview(window, cx);
             return;
         };
+        if !force
+            && self
+                .preview
+                .as_ref()
+                .is_some_and(|p| p.line == line && p.at == image.at.start)
+        {
+            return;
+        }
         let note_dir = self
             .path()
             .and_then(|p| p.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| self.root.clone());
         let names = self.image_names.as_ref().map(|(names, _)| names);
-        let target = images::resolve(&first, &note_dir, &self.root, names);
+        let target = images::resolve(&image, &note_dir, &self.root, names);
         if let images::Target::Missing(_) = target {
             let stale = self
                 .image_names
@@ -1392,6 +1562,7 @@ impl Pad {
             && preview.target == target
         {
             preview.line = line;
+            preview.at = image.at.start;
             return;
         }
         self.clear_preview(window, cx);
@@ -1409,6 +1580,7 @@ impl Pad {
         };
         self.preview = Some(ImagePreview {
             line,
+            at: image.at.start,
             target,
             state,
         });
@@ -1485,13 +1657,20 @@ impl Pad {
             match images::store_file(&self.root, path) {
                 Ok(file) => stored.push((file, alt)),
                 Err(error) => {
-                    self.notice = Some(format!("Couldn't copy {}: {error}", path.display()).into());
+                    self.say(
+                        format!("Couldn't copy {}: {error}", path.display()),
+                        Lasts::UntilTyping,
+                        cx,
+                    );
                 }
             }
         }
         if stored.is_empty() && !others.is_empty() {
-            self.notice = Some("Only images can be dropped into a note for now.".into());
-            cx.notify();
+            self.say(
+                "Only images can be dropped into a note for now.",
+                Lasts::UntilTyping,
+                cx,
+            );
         }
         self.insert_images(stored, window, cx);
     }
@@ -1536,8 +1715,11 @@ impl Pad {
         match images::store(&self.root, &image.bytes, image_extension(image.format)) {
             Ok(file) => self.insert_images(vec![(file, "image".to_owned())], window, cx),
             Err(error) => {
-                self.notice = Some(format!("Couldn't save the pasted image: {error}").into());
-                cx.notify();
+                self.say(
+                    format!("Couldn't save the pasted image: {error}"),
+                    Lasts::UntilTyping,
+                    cx,
+                );
             }
         }
         true
@@ -1741,7 +1923,7 @@ impl Pad {
     /// out for: typing since (sent or not) calls it off, and it's asked for again once typing
     /// pauses. Returns whether to look again.
     fn land_take_in(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        match self.taking_in.as_ref().map(|t| t.take_in.try_ops()) {
+        match self.taking_in.as_ref().map(|t| t.take_in.try_arrival()) {
             None if self.take_in_again => {
                 let paused = self.batch.is_none()
                     && cx
@@ -1758,15 +1940,23 @@ impl Pad {
                 let TakingIn { take_in, sent } = self.taking_in.take().expect("on its way");
                 match result {
                     Err(error) => {
-                        self.notice = Some(unmerged_notice(&error.to_string()));
-                        cx.notify();
+                        self.say(unmerged_notice(&error.to_string()), Lasts::WithPage, cx);
                     }
-                    Ok(ops) if ops.is_empty() => {}
-                    Ok(ops) => {
+                    Ok(arrival) if arrival.ops.is_empty() => {}
+                    Ok(arrival) => {
                         let unchanged =
                             self.sent == sent && *self.editor.read(cx).value() == *self.last_body;
                         if unchanged && take_in.apply() {
-                            self.apply_elsewhere(&ops, window, cx);
+                            self.apply_elsewhere(&arrival.ops, window, cx);
+                            if let Some(first) = arrival.problems.first() {
+                                self.say(
+                                    format!(
+                                        "Some writing from another device couldn’t be read: {first}"
+                                    ),
+                                    Lasts::WithPage,
+                                    cx,
+                                );
+                            }
                         } else {
                             self.take_in_again = true;
                         }
@@ -2041,9 +2231,11 @@ impl Pad {
                 vim::Effect::Cursor(at) => self
                     .editor
                     .update(cx, |editor, cx| editor.set_selected_range(at..at, cx)),
-                vim::Effect::Select(range) => self
-                    .editor
-                    .update(cx, |editor, cx| editor.set_selected_range(range, cx)),
+                // The view follows the end that moves, as it follows the caret in Normal mode.
+                vim::Effect::Select { range, head } => self.editor.update(cx, |editor, cx| {
+                    editor.set_selected_range(range, cx);
+                    editor.scroll_to_offset(head, cx);
+                }),
                 vim::Effect::Clipboard(text) => {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                 }
@@ -2220,19 +2412,26 @@ fn is_markdown(path: &Path) -> bool {
     })
 }
 
-fn opened_notice(opened: Opened, path: &Path) -> Option<SharedString> {
+fn opened_notice(opened: Opened) -> Option<SharedString> {
     match opened {
         Opened::Normal => None,
-        Opened::Recovered => Some("Recovered writing that hadn't been saved yet.".into()),
-        Opened::Conflict { unsaved_seq } => Some(
-            format!(
-                "This page changed outside pile while you had unsaved writing. \
-                 Your version is kept: pile history {} --seq {unsaved_seq}",
-                path.display()
-            )
-            .into(),
+        Opened::Recovered => {
+            Some("Recovered writing that hadn't been saved yet. ⌘⇧H shows its history.".into())
+        }
+        Opened::Conflict { .. } => Some(
+            "This page changed outside pile while you had unsaved writing. \
+             Your version is kept in its history: ⌘⇧H."
+                .into(),
         ),
         Opened::Unmerged(why) => Some(unmerged_notice(&why)),
+    }
+}
+
+/// Where opening kept writing aside in the history, if it did.
+fn kept_seq(opened: &Opened) -> Option<u64> {
+    match opened {
+        Opened::Conflict { unsaved_seq } => Some(*unsaved_seq),
+        _ => None,
     }
 }
 
@@ -2596,7 +2795,7 @@ impl Render for Pad {
         let panel = self.render_panel(window, cx);
         let pull = self.pull_offset(window, cx);
         let p = style.palette;
-        let notice = self.notice.clone().map(|text| {
+        let notice = self.notice.as_ref().map(|n| n.text.clone()).map(|text| {
             div()
                 .w_full()
                 .px(style.space.chrome)
@@ -2636,6 +2835,15 @@ impl Render for Pad {
             .on_action(cx.listener(|this, _: &SearchText, window, cx| {
                 this.quick_open(quick_open::Mode::Text, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &crate::NewNote, window, cx| {
+                this.quick_open(quick_open::Mode::NewNote, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::ShowHistory, window, cx| {
+                this.show_history(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::RenameNote, window, cx| {
+                this.rename_note(window, cx)
+            }))
             .on_action(cx.listener(|_, _: &OpenFile, _, cx| cx.defer(windows::prompt_open)))
             // ⌘W: the window's file is let go of at once, free for another window to open.
             .when(touch, |d| {
@@ -2649,6 +2857,9 @@ impl Render for Pad {
                 this.close_doc(cx);
                 this.close_cards(cx);
                 window.remove_window();
+            }))
+            .on_action(cx.listener(|this, _: &crate::MoveToTrash, window, cx| {
+                this.move_to_trash(window, cx)
             }))
             .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
             .on_action(cx.listener(|this, _: &GoForward, window, cx| this.go_forward(window, cx)))

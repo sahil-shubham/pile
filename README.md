@@ -63,6 +63,18 @@ go back and forward, ⌥⌘[ / ⌥⌘] step through days. ⌘-click (Vim: `gd`) 
 too, opens in the browser); ⌘⇧-click (Vim: `gD`), or ⌘↩ instead of ↩ in ⌘P / ⌘⇧F, opens it in a new window. A file
 is shown in one window at a time: opening it again brings that window forward.
 
+The menu bar has every command with its key, and Help → Keyboard Shortcuts lists them all, read from the keymap.
+⌘N (Vim: `Space n`) makes a note in `notes/` (or opens the one already called that), and ⌘P offers "New note …" when
+nothing has the name you typed. File → Rename… renames the page in its folder, its history going with it (day pages
+keep their date; links to the old name aren't rewritten), and File → Move to Trash puts it in the Trash. A copy made
+in the Finder starts its own history and never touches the original's. ⌘= / ⌘- / ⌘0 make the page's text bigger,
+smaller or its usual 16 px (12 to 28, saved as `editor.text_size`). After midnight, the main window moves on to the
+new day's page at the first minute without typing, so a sentence isn't split across two days.
+
+**History**: ⌘⇧H (Vim: `Space h`) lists the moments of the page shown, newest first: where writing paused, and every
+change from outside pile or another device. ↓ previews the page as it was then; ↩ puts it back as one edit that ⌘Z
+takes back. The notices after a crash or an outside change point here.
+
 **Vim keys**: pile → Vim Keys (saved as `editor.vim` in `.pile/settings.json`). Normal, Insert, Visual and Visual
 Line; counts, motions, `d c y > <` with motions and text objects, `.`, `/ ? n N * #`, `:w :q :N`, and `jk` to leave
 Insert mode. Yanks go to the system clipboard. The full list is at the top of `crates/pile/src/vim.rs`.

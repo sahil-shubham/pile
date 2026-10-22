@@ -56,6 +56,12 @@ kept forever rather than folded back in, and in being text.
     missing or damaged. The old history stays on disk under its old id. A missing or damaged index is never an
     error; the next write replaces it.
   - A file renamed while it's open in pile isn't followed yet (that's watching while open, core-flows §5).
+  - **Copies of pile pages** *(Built)*: a copy (Finder's Duplicate) carries the page's own `id`, and two files
+    writing one history would take each other's text. A page with its own id is a copy when this device last saw
+    that id at another path that is still there, is a different file (device and inode differ, so a symlink, hard
+    link or case-only rename is the same file) and still carries the id. The copy is then known by its path and
+    starts its own history; the original keeps the id. If the other path is gone, the file is the page moved and
+    keeps its history. Code: `resolve_id` in `crates/pile-core/src/doc.rs`.
 - Files outside `~/Pile` keep their history in `~/Pile/.pile/` too. pile never writes anything next to a file
   that isn't its own.
 
@@ -133,9 +139,11 @@ e2a9f330 {"k":"edit","s":2,"t":"2026-10-08T09:14:03.512+05:30","t0":"2026-10-08T
 
 1. Read the file and hash it: **F**.
 2. Read the newest segment for the document's id and check every line. A torn **last** line (no newline or bad
-   checksum) is cut off. That's an interrupted append and expected. Damage **mid-file** stops reading there. The
-   segment is renamed `*.damaged`, never deleted, and pile continues from the last verified state in a fresh
-   segment (`snap why:"damaged"`).
+   checksum) is cut off. That's an interrupted append and expected. Damage **mid-file**, or a record that doesn't
+   verify, stops reading there. The segment is renamed `*.damaged`, never deleted, and a segment of the same name
+   starts again with the verified lines before the damage, byte for byte (written whole and synced, never over a
+   file), then `snap why:"damaged"`. History stays continuous, so merging goes on, and what sync already sent of
+   the segment stays the same.
 3. Replay to the last valid state **L**, and note the last `save` state **S**.
 
 | Situation | Meaning | pile does |

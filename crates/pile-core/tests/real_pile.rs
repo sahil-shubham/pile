@@ -278,7 +278,7 @@ fn your_pile_replays_forks_and_moves_to_log_v2() {
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
         };
-        let id = doc_id(&Page::parse(&text), &path, &private);
+        let id = doc_id(&Page::parse(&text), &path, &pile);
         let had = before.contains_key(&id);
         let (doc, _) = Doc::open(path.clone(), &pile, &now).unwrap();
         drop(doc);

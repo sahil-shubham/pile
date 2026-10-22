@@ -302,8 +302,10 @@ Images live in the folder, not wherever they came from, and a note refers to the
 - Day pages: the file and its frontmatter (`id`, `created`) are created on the first keystroke of the day, so an
   empty day leaves no file.
 - **The day starts at midnight** in your Mac's current time zone. The page you're writing in never switches under
-  you. Past midnight you keep typing into the page you're on, and ⌘T (or bringing pile forward after midnight)
-  takes you to the new day. A page's date is the local date of its first keystroke, so travelling across time
+  you mid-thought: past midnight you keep typing into the page you're on, and the main window moves on to the new
+  day's page at the first minute without typing (a once-a-minute wall-clock check, as backups use, so a sleeping
+  Mac catches up within a minute of waking), with the notice "A new day" *(Built, 2026-10-20)*. ⌘T, or bringing
+  pile forward, moves at once. A page's date is the local date of its first keystroke, so travelling across time
   zones never renames a page.
 
 ## 6. The picker: files and text
@@ -381,15 +383,20 @@ without taking over; make it the default from Finder's Get Info.)*
 | ⌘/ | Styled ↔ raw | Planned |
 | F8 / F9 | Focus / typewriter | Planned |
 | ⌘F / ⌥⌘F | Find / replace | Planned |
-| ⌘= / ⌘- / ⌘0 | Text size / reset | Planned |
+| ⌘= / ⌘- / ⌘0 | Text size bigger / smaller / 16 px (12 to 28, every window, saved as `editor.text_size`) | Built |
 | ⌘W | Close window | Built |
 | ⌘L / Vim `Space a` | A thread about the selection or the caret's spot, in a card under the line; again where it hung reopens it (`PLAN-threads.md`) | Built |
 | ⌘↩ / ⌘. / Esc / ⌘⌫ | In a thread note: send it / stop the answer / back to the page (Esc in the card) / delete the thread (⌘⌫ in the card; its note goes to the Trash) | Built |
 | `[[` | List of notes to link; Enter/Tab links one or makes **New note …** (`PLAN-stems.md`) | Built |
 | ⌘-click / Vim `gd` | Follow the link under the pointer / caret | Built |
+| ⌘N / Vim `Space n` | A new note in `notes/`, named in the picker; a name already taken opens that note. ⌘P offers **New note …** when nothing has the typed name | Built |
+| ⌘⇧H / Vim `Space h` | The page's history: moments where writing paused and changes from outside pile or another device, previewed; ↩ restores one as an edit ⌘Z takes back | Built |
+| File → Rename… / Move to Trash | Rename the page in its folder (its history follows; day pages keep their date; links to it aren't rewritten) / put it in the Trash and go back | Built |
 
-There is no save key and there are no formatting keys (§4.2, §5). Undo, redo, copy, paste and selection keys are
-the editor's. Defaults live in the app's key bindings (`crates/pile/src/lib.rs`). Rebinding is not in v0.
+Every command is in the menu bar (pile, File, Edit, Go, View, Help) with its key, and Help → Keyboard Shortcuts
+lists them from the live keymap. There is no save key and there are no formatting keys (§4.2, §5). Undo, redo,
+copy, paste and selection keys are the editor's. Defaults live in the app's key bindings (`crates/pile/src/lib.rs`).
+Rebinding is not in v0.
 
 ## 9. Acceptance: when v0 is done
 

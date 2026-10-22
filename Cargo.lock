@@ -5640,6 +5640,7 @@ dependencies = [
  "pile-merge",
  "serde",
  "serde_json",
+ "similar",
  "tempfile",
  "ulid",
 ]

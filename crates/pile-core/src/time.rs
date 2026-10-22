@@ -1,10 +1,27 @@
 //! Wall-clock helpers. Every timestamp pile writes is local time with its UTC offset and milliseconds,
 //! e.g. `2026-10-08T14:32:51.120+05:30`.
 
+use std::cell::RefCell;
+
 use jiff::Zoned;
 
+thread_local! {
+    /// The time `now` says on this thread instead of the wall clock's (`set_now`).
+    static FIXED: RefCell<Option<Zoned>> = const { RefCell::new(None) };
+}
+
 pub fn now() -> Zoned {
-    Zoned::now()
+    FIXED
+        .with(|fixed| fixed.borrow().clone())
+        .unwrap_or_else(Zoned::now)
+}
+
+/// Sets what `now` says on this thread, or (`None`) gives it back to the wall clock. For tests
+/// that need the day to change: a test runs the app's UI on its own thread, so tests running at
+/// once don't see each other's time. Threads pile starts (a page's writer) keep the wall clock.
+#[doc(hidden)]
+pub fn set_now(at: Option<Zoned>) {
+    FIXED.with(|fixed| *fixed.borrow_mut() = at);
 }
 
 /// RFC 3339 with milliseconds and the UTC offset, as recorded in the edit log.

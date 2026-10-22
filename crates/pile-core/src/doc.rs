@@ -54,12 +54,20 @@ pub struct Incoming {
     ops: Vec<log::Op>,
     next: String,
     body_ops: Vec<log::Op>,
+    /// What was left out of the merge and why (`edits::History::problems`).
+    problems: Vec<String>,
 }
 
 impl Incoming {
     /// How the body changes, in order, for the editor to apply as changes from elsewhere.
     pub fn body_ops(&self) -> &[log::Op] {
         &self.body_ops
+    }
+
+    /// Writing from other devices that couldn't be read, so isn't in this merge: one plain
+    /// sentence each.
+    pub fn problems(&self) -> &[String] {
+        &self.problems
     }
 }
 
@@ -253,8 +261,8 @@ impl Doc {
         };
         let parsed = Page::parse(&text);
         doc.managed = is_pile_page(&parsed);
-        let id = doc_id(&parsed, &doc.path, &doc.private);
-        let by_path = own_id(&parsed).is_none();
+        let id = resolve_id(&parsed, &doc.path, &doc.private, &doc.writer);
+        let by_path = own_id(&parsed) != Some(id.as_str());
         let moved_from = by_path
             .then(|| index::adopt(&doc.private, &doc.writer, &id, &doc.path, &text))
             .flatten();
@@ -423,7 +431,12 @@ impl Doc {
         }
         let history = edits::history(&self.private, log.doc_id())?;
         let Some(local) = history.latest.get(&self.writer) else {
-            return Ok(None);
+            // This device's own history left out entirely: what it merges to is unknown.
+            let own = format!("{}:", self.writer);
+            return match history.problems.iter().find(|p| p.starts_with(&own)) {
+                Some(problem) => Err(invalid(problem.clone())),
+                None => Ok(None),
+            };
         };
         let mine = history.closure(local);
         let (known, new): (Vec<_>, Vec<_>) = history
@@ -460,6 +473,7 @@ impl Doc {
             ops,
             next,
             body_ops,
+            problems: history.problems,
         }))
     }
 
@@ -601,7 +615,7 @@ pub fn move_page(from: &Path, to: &Path, pile: &PileDir, now: &Zoned) -> io::Res
         Err(e) => return Err(e),
     };
     let private = pile.private();
-    let id = doc_id(&Page::parse(&text), from, &private);
+    let id = doc_id(&Page::parse(&text), from, pile);
     if let Some(dir) = to.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -659,10 +673,48 @@ fn path_id(path: &Path, private: &Path) -> String {
 }
 
 /// The page's own id, or a stable id derived from its path for files pile didn't create
-/// (`path_id`; `private` is the pile's `.pile` folder). A file that moved while pile wasn't
-/// looking has its history moved to its new path's id when opened.
-pub fn doc_id(page: &Page, path: &Path, private: &Path) -> String {
-    own_id(page).map_or_else(|| path_id(path, private), str::to_owned)
+/// (`path_id`). A file that moved while pile wasn't looking has its history moved to its new
+/// path's id when opened.
+pub fn doc_id(page: &Page, path: &Path, pile: &PileDir) -> String {
+    resolve_id(page, path, &pile.private(), pile.writer())
+}
+
+/// `doc_id`, for the pile's private folder and the writer this device writes as.
+///
+/// A copy of a page (Finder's Duplicate) carries the page's own id, so both would write one
+/// history and whichever opened last would take the other's text. A page is a copy when this
+/// writer last saw its id at another path that is still there, is another file, and still
+/// carries the id: the copy is then known by its path and starts its own history. When the
+/// other path is gone, this is the page itself, moved, and it keeps its id.
+fn resolve_id(page: &Page, path: &Path, private: &Path, writer: &str) -> String {
+    let Some(id) = own_id(page) else {
+        return path_id(path, private);
+    };
+    if is_copy(id, path, private, writer) {
+        path_id(path, private)
+    } else {
+        id.to_owned()
+    }
+}
+
+/// Whether the page carrying `id` at `path` is a copy of one this writer last saw elsewhere
+/// (`resolve_id`). Anything unreadable counts as not a copy: the page keeps its id, as before.
+fn is_copy(id: &str, path: &Path, private: &Path, writer: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(Some(seen)) = log::last_seen(private, writer, id) else {
+        return false;
+    };
+    if seen.path == path {
+        return false;
+    }
+    let (Ok(here), Ok(there)) = (std::fs::metadata(path), std::fs::metadata(&seen.path)) else {
+        return false;
+    };
+    if (here.dev(), here.ino()) == (there.dev(), there.ino()) {
+        return false;
+    }
+    std::fs::read_to_string(&seen.path)
+        .is_ok_and(|text| own_id(&Page::parse(&text)) == Some(id))
 }
 
 #[cfg(test)]
@@ -739,7 +791,7 @@ mod tests {
         // It opens as a pile page, empty, and its history begins with its making.
         let (doc, _) = Doc::open(path.clone(), &pile, &t).unwrap();
         assert_eq!(doc.body(), "");
-        let id = doc_id(&Page::parse(&made), &path, &pile.private());
+        let id = doc_id(&Page::parse(&made), &path, &pile);
         assert_eq!(made_id.as_ref(), Some(&id));
         let records = history(&pile.private(), W, &id).unwrap();
         assert!(
@@ -965,7 +1017,7 @@ mod tests {
     }
 
     fn plain_id(pile: &PileDir, path: &Path) -> String {
-        doc_id(&Page::whole(""), path, &pile.private())
+        doc_id(&Page::whole(""), path, pile)
     }
 
     fn edits(pile: &PileDir, path: &Path) -> usize {
@@ -1101,5 +1153,145 @@ mod tests {
             assert_eq!(doc.body(), "first\nsecond\nthird\n");
             assert_eq!(edits(&pile, &again), 1);
         }
+    }
+
+    /// Every bit of text any edit in `id`'s history (this writer's) inserted.
+    fn typed(pile: &PileDir, id: &str) -> String {
+        history(&pile.private(), W, id)
+            .unwrap()
+            .iter()
+            .filter_map(|r| match r {
+                Record::Edit { ops, .. } => Some(ops.iter().map(|op| op.text.clone())),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    #[test]
+    fn a_copied_page_keeps_its_own_history() {
+        let (dir, pile, _) = setup();
+        let now = at("2026-10-08T09:00[Asia/Kolkata]");
+        let a = dir.path().join("a.md");
+        let b = dir.path().join("a copy.md");
+        let id = Doc::create_page(&a, &pile, "original\n", &now)
+            .unwrap()
+            .unwrap();
+        std::fs::copy(&a, &b).unwrap(); // Finder's Duplicate: the same `id`
+        let (mut copy, _) = Doc::open(b.clone(), &pile, &now).unwrap();
+        copy.update("the copy\n", Src::Key, &now, &now).unwrap();
+        drop(copy); // a crash before the copy's typing is saved
+        forget_open_files(dir.path());
+
+        let (original, opened) = Doc::open(a.clone(), &pile, &now).unwrap();
+        assert_eq!((original.body(), opened), ("original\n", Opened::Normal));
+        assert!(std::fs::read_to_string(&a).unwrap().ends_with("\noriginal\n"));
+        assert!(!typed(&pile, &id).contains("the copy"), "not in the original's history");
+        original.close(&now).unwrap();
+
+        let (copy, opened) = Doc::open(b.clone(), &pile, &now).unwrap();
+        assert_eq!((copy.body(), opened), ("the copy\n", Opened::Recovered));
+        copy.close(&now).unwrap();
+        let (copy, opened) = Doc::open(b.clone(), &pile, &now).unwrap();
+        assert_eq!((copy.body(), opened), ("the copy\n", Opened::Normal));
+    }
+
+    #[test]
+    fn reopening_a_page_after_editing_its_copy_finds_nothing_changed() {
+        let (dir, pile, _) = setup();
+        let now = at("2026-10-08T09:00[Asia/Kolkata]");
+        let a = dir.path().join("a.md");
+        let b = dir.path().join("b.md");
+        Doc::create_page(&a, &pile, "original\n", &now).unwrap();
+        std::fs::copy(&a, &b).unwrap();
+        let (mut copy, _) = Doc::open(b.clone(), &pile, &now).unwrap();
+        copy.update("the copy\n", Src::Key, &now, &now).unwrap();
+        copy.close(&now).unwrap();
+
+        let (log, recovery) = DocLog::open(
+            &pile.private(),
+            W,
+            &doc_id(&Page::parse(&std::fs::read_to_string(&a).unwrap()), &a, &pile),
+            &a,
+            &now,
+        )
+        .unwrap();
+        assert_eq!(recovery, Recovery::Clean);
+        drop(log);
+        let (original, opened) = Doc::open(a.clone(), &pile, &now).unwrap();
+        assert_eq!((original.body(), opened), ("original\n", Opened::Normal));
+    }
+
+    #[test]
+    fn a_moved_page_keeps_its_history() {
+        let (dir, pile, _) = setup();
+        let now = at("2026-10-08T09:00[Asia/Kolkata]");
+        let a = dir.path().join("a.md");
+        let id = Doc::create_page(&a, &pile, "original\n", &now)
+            .unwrap()
+            .unwrap();
+        let (mut doc, _) = Doc::open(a.clone(), &pile, &now).unwrap();
+        doc.update("original, edited\n", Src::Key, &now, &now)
+            .unwrap();
+        doc.close(&now).unwrap();
+        let moved = dir.path().join("moved.md");
+        std::fs::rename(&a, &moved).unwrap();
+
+        let text = std::fs::read_to_string(&moved).unwrap();
+        assert_eq!(doc_id(&Page::parse(&text), &moved, &pile), id);
+        let (doc, opened) = Doc::open(moved.clone(), &pile, &now).unwrap();
+        assert_eq!((doc.body(), opened), ("original, edited\n", Opened::Normal));
+        assert!(typed(&pile, &id).contains("edited"));
+    }
+
+    #[test]
+    fn a_damaged_line_keeps_the_history_before_it_and_merging_goes_on() {
+        let (dir, pile, _) = setup();
+        let path = dir.path().join("plain.md");
+        std::fs::write(&path, "start\n").unwrap();
+        let day1 = at("2026-10-17T09:00[Asia/Kolkata]");
+        let day2 = at("2026-10-18T09:00[Asia/Kolkata]");
+        let (mut doc, _) = Doc::open(path.clone(), &pile, &day1).unwrap();
+        doc.update("start\nday one\n", Src::Key, &day1, &day1)
+            .unwrap();
+        doc.close(&day1).unwrap();
+        let (mut doc, _) = Doc::open(path.clone(), &pile, &day2).unwrap();
+        let mut body = "start\nday one\n".to_owned();
+        for n in 1..=5 {
+            body.push_str(&format!("{n}\n"));
+            doc.update(&body, Src::Key, &day2, &day2).unwrap();
+        }
+        doc.close(&day2).unwrap();
+
+        let id = doc_id(&Page::whole(""), &path, &pile);
+        let segment = pile
+            .private()
+            .join(format!("log/{id}/{W}/2026-10-18.log"));
+        let mut bytes = std::fs::read(&segment).unwrap();
+        let lines: Vec<usize> = (0..bytes.len()).filter(|&i| bytes[i] == b'\n').collect();
+        // The day's lines: a snap, the open, five updates, the save and the close. Damage the
+        // third update's.
+        let third = 4;
+        bytes[lines[third - 1] + 20] ^= 0x01;
+        std::fs::write(&segment, &bytes).unwrap();
+        forget_open_files(dir.path());
+
+        let later = at("2026-10-18T10:00[Asia/Kolkata]");
+        let (doc, opened) = Doc::open(path.clone(), &pile, &later).unwrap();
+        // The save went with the damaged lines, so the file reads as changed outside pile while
+        // typing was unsaved: the file is kept and that typing stays in the history.
+        assert_eq!(doc.body(), body);
+        assert!(matches!(opened, Opened::Conflict { .. }), "{opened:?}");
+        let kept = std::fs::read(&segment).unwrap();
+        assert_eq!(
+            kept[..lines[third - 1] + 1],
+            bytes[..lines[third - 1] + 1],
+            "the verified lines stay byte for byte"
+        );
+        let history = edits::history(&pile.private(), &id).unwrap();
+        assert!(history.problems.is_empty(), "{:?}", history.problems);
+        let mut merged = pile_merge::Doc::new();
+        merged.merge(&history.edits).unwrap();
+        assert_eq!(merged.text(), body, "every verified edit, then the file as found");
     }
 }

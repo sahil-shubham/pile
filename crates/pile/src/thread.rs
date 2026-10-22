@@ -129,7 +129,8 @@ pub fn remove_meta(private: &Path, id: &str) -> io::Result<()> {
     }
 }
 
-/// Where deleted thread notes go: Finder's Trash (`~/.Trash`) unless set otherwise (tests).
+/// Where deleted thread notes and pages go: Finder's Trash (`~/.Trash`) unless set otherwise
+/// (tests).
 pub struct TrashDir(pub PathBuf);
 impl gpui_kit::Global for TrashDir {}
 
@@ -140,18 +141,23 @@ pub fn trash_dir(cx: &gpui_kit::App) -> Option<PathBuf> {
     }
 }
 
-/// Moves `path` into the Trash folder `bin`, under a free name, so it can be put back. Returns
-/// where it went; nothing moves if it can't be done in one rename.
+/// Moves `path` into the Trash folder `bin` under a free name (its own, or with ` 2`, ` 3` before
+/// the extension, as Finder does), so it can be put back. Returns where it went; nothing moves if
+/// it can't be done in one rename.
 pub fn trash(path: &Path, bin: &Path) -> io::Result<PathBuf> {
     std::fs::create_dir_all(bin)?;
     let name = path
         .file_stem()
         .and_then(|s| s.to_str())
         .ok_or_else(|| io::Error::other("no file name"))?;
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map_or(String::new(), |e| format!(".{e}"));
     let to = (1..)
         .map(|n| match n {
-            1 => bin.join(format!("{name}.md")),
-            n => bin.join(format!("{name} {n}.md")),
+            1 => bin.join(format!("{name}{extension}")),
+            n => bin.join(format!("{name} {n}{extension}")),
         })
         .find(|p| std::fs::symlink_metadata(p).is_err())
         .expect("some name is free");

@@ -962,7 +962,7 @@ impl<'a> Sync<'a> {
             }
             return Ok(());
         };
-        let here = doc_id(&Page::parse(&text), &path, &self.pile.private());
+        let here = doc_id(&Page::parse(&text), &path, self.pile);
         if here == doc {
             return self.update(&path, now, report);
         }
@@ -989,7 +989,7 @@ impl<'a> Sync<'a> {
         } else {
             let aside = aside(&path, from);
             match std::fs::read_to_string(&aside) {
-                Ok(there) if doc_id(&Page::parse(&there), &aside, &self.pile.private()) == doc => {
+                Ok(there) if doc_id(&Page::parse(&there), &aside, self.pile) == doc => {
                     self.update(&aside, now, report)?;
                 }
                 Ok(_) => {}

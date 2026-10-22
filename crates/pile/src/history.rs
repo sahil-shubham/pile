@@ -74,7 +74,7 @@ fn execute(path: &Path, mode: Mode) -> Result<(), String> {
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let private = pile.private();
-    let id = doc_id(&Page::parse(&text), &path, &private);
+    let id = doc_id(&Page::parse(&text), &path, &pile);
     match mode {
         Mode::At(target) => {
             match state_at(&private, pile.writer(), &id, target).map_err(|e| e.to_string())? {

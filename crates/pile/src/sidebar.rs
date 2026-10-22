@@ -589,7 +589,7 @@ impl Render for Sidebar {
             .border_color(p.faint.opacity(0.5))
             .bg(p.paper)
             .text_size(if touch {
-                style.type_.body_size
+                style.type_.ui_size
             } else {
                 style.type_.small_size
             })

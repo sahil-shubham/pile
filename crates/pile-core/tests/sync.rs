@@ -240,7 +240,7 @@ fn typing_sent_while_a_take_in_waits_is_recorded_after_the_merge_as_typing_alone
     let (mac, doc, _phone) = open_with_the_phones_writing();
     let writer = Writer::spawn(doc, |_| {});
     let take_in = writer.take_in();
-    let ops = take_in.ops().unwrap();
+    let ops = take_in.arrival().unwrap().ops;
     let mut body = "shared start\nmac\n".to_owned();
     assert!(log::apply(&mut body, &ops));
     assert_eq!(body, "phone\nshared start\nmac\n");
@@ -263,7 +263,7 @@ fn a_take_in_the_editor_drops_leaves_the_page_and_the_typing_sent_meanwhile() {
     let (mac, doc, _phone) = open_with_the_phones_writing();
     let writer = Writer::spawn(doc, |_| {});
     let take_in = writer.take_in();
-    assert!(!take_in.ops().unwrap().is_empty());
+    assert!(!take_in.arrival().unwrap().ops.is_empty());
     // Typing went out before the ops came back: the editor calls the take-in off.
     writer.update("shared start\nmac, typed\n".into(), Src::Key, now());
     drop(take_in);
@@ -275,7 +275,7 @@ fn a_take_in_the_editor_drops_leaves_the_page_and_the_typing_sent_meanwhile() {
     // Asked again, it lands onto the typing.
     let take_in = writer.take_in();
     let mut body = "shared start\nmac, typed\n".to_owned();
-    assert!(log::apply(&mut body, &take_in.ops().unwrap()));
+    assert!(log::apply(&mut body, &take_in.arrival().unwrap().ops));
     assert!(take_in.apply());
     writer.close();
     assert_eq!(body, "phone\nshared start\nmac, typed\n");
@@ -304,7 +304,7 @@ fn a_writer_closing_or_settling_while_a_take_in_waits_calls_it_off() {
     let (mac, doc, _phone) = open_with_the_phones_writing();
     let writer = Writer::spawn(doc, |_| {});
     let take_in = writer.take_in();
-    assert!(!take_in.ops().unwrap().is_empty());
+    assert!(!take_in.arrival().unwrap().ops.is_empty());
     // The editor still holds the take-in, undecided; settling must not wait on it.
     let writer = finishes("settling", move || {
         writer.settle();
@@ -313,9 +313,76 @@ fn a_writer_closing_or_settling_while_a_take_in_waits_calls_it_off() {
     assert!(!take_in.apply(), "called off: the editor applies nothing");
 
     let take_in = writer.take_in();
-    assert!(!take_in.ops().unwrap().is_empty());
+    assert!(!take_in.arrival().unwrap().ops.is_empty());
     finishes("closing", move || writer.close());
     assert!(!take_in.apply());
     assert_eq!(mac.file(), "shared start\nmac\n");
     assert_eq!(merges(&mac), 0);
+}
+
+#[test]
+fn pages_that_started_different_on_two_devices_merge_line_by_line() {
+    let mac = Device::new(MAC, "alpha\n");
+    let phone = Device::new(PHONE, "alpha\ngamma\n");
+    mac.write("alpha\nbeta\n");
+    let (doc, _) = phone.open();
+    doc.close(&now()).unwrap();
+
+    phone.receive(&mac);
+    let (doc, opened) = phone.open();
+    assert_eq!(opened, Opened::Normal);
+    doc.close(&now()).unwrap();
+    let merged = phone.file();
+    for line in ["alpha", "beta", "gamma"] {
+        assert_eq!(
+            merged.lines().filter(|l| *l == line).count(),
+            1,
+            "{line:?} once in {merged:?}"
+        );
+    }
+
+    mac.receive(&phone);
+    let (doc, _) = mac.open();
+    doc.close(&now()).unwrap();
+    assert_eq!(mac.file(), merged, "both devices end with the same text");
+}
+
+const TABLET: &str = "01JA0000000000000000000002";
+
+#[test]
+fn writing_from_a_device_whose_history_breaks_is_left_out_and_the_rest_merges() {
+    let start = "shared start\n";
+    let mac = Device::new(MAC, start);
+    let phone = Device::new(PHONE, start);
+    let tablet = Device::new(TABLET, start);
+    phone.write("shared start\none\n");
+    phone.write("shared start\none\ntwo\n");
+    phone.write("shared start\none\ntwo\nthree\n");
+    tablet.write("tablet\nshared start\n");
+    let (mut doc, _) = mac.open();
+    mac.receive(&phone);
+    mac.receive(&tablet);
+    // The phone's "two" is lost on the way: a gap in its history.
+    let segment = mac
+        .pile
+        .private()
+        .join("log")
+        .join(only_doc(&mac.pile))
+        .join(PHONE)
+        .join("2026-10-18.log");
+    let bytes = fs::read(&segment).unwrap();
+    let kept: Vec<u8> = bytes
+        .split_inclusive(|b| *b == b'\n')
+        .filter(|line| !line.windows(3).any(|w| w == b"two"))
+        .flatten()
+        .copied()
+        .collect();
+    assert!(kept.len() < bytes.len());
+    fs::write(&segment, kept).unwrap();
+
+    let incoming = doc.incoming().unwrap().expect("the tablet's writing and the phone's first");
+    assert_eq!(incoming.problems().len(), 1, "{:?}", incoming.problems());
+    assert!(incoming.problems()[0].starts_with(PHONE));
+    doc.take(incoming, &now()).unwrap();
+    assert_eq!(doc.body(), "tablet\nshared start\none\n");
 }

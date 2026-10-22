@@ -290,6 +290,9 @@ enum Damage {
 
 pub(crate) struct Scan {
     pub(crate) records: Vec<Record>,
+    /// Where each record's line ends (just past its newline), so a verified prefix can be kept
+    /// byte for byte.
+    ends: Vec<usize>,
     /// Byte length of the valid prefix.
     good_len: usize,
     damage: Damage,
@@ -297,6 +300,7 @@ pub(crate) struct Scan {
 
 pub(crate) fn scan(bytes: &[u8]) -> Scan {
     let mut records = Vec::new();
+    let mut ends = Vec::new();
     let mut offset = 0;
     while offset < bytes.len() {
         let end = bytes[offset..]
@@ -308,6 +312,7 @@ pub(crate) fn scan(bytes: &[u8]) -> Scan {
             (Some(end), Some(record)) => {
                 records.push(record);
                 offset = end + 1;
+                ends.push(offset);
             }
             (end, _) => {
                 let is_last = end.is_none_or(|end| end + 1 >= bytes.len());
@@ -318,6 +323,7 @@ pub(crate) fn scan(bytes: &[u8]) -> Scan {
                 };
                 return Scan {
                     records,
+                    ends,
                     good_len: offset,
                     damage,
                 };
@@ -326,6 +332,7 @@ pub(crate) fn scan(bytes: &[u8]) -> Scan {
     }
     Scan {
         records,
+        ends,
         good_len: offset,
         damage: Damage::None,
     }
@@ -716,8 +723,10 @@ impl DocLog {
         Ok(log)
     }
 
-    /// Loads the writer's newest usable segment. Truncates a torn tail; sets aside mid-file
-    /// damage and continues from the last verified state in a fresh segment.
+    /// Loads the writer's newest usable segment. Truncates a torn tail. Mid-file damage (or a
+    /// record that doesn't verify) is set aside, and a segment of the same name starts again
+    /// with the verified records before it, byte for byte, then a `Damaged` snap: the history
+    /// stays continuous, and what sync already sent of the segment stays the same.
     fn load(doc: &Path, dir: &Path, objects: &Path, now: &Zoned) -> io::Result<Option<DocLog>> {
         for path in writer_segments(doc, dir)?.into_iter().rev() {
             let bytes = fs::read(&path)?;
@@ -734,7 +743,17 @@ impl DocLog {
                 state,
             };
             if scan.damage == Damage::Mid || applied < scan.records.len() {
+                let verified = &bytes[..scan.ends[applied - 1]];
                 set_aside(&path)?;
+                // Written whole and synced before it's used, never over a file that appeared.
+                if save::write_new(&path, verified)?.is_none() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!("{} appeared while it was set aside", path.display()),
+                    ));
+                }
+                log.file = Some(OpenOptions::new().append(true).open(&path)?);
+                log.segment = segment_date(&path);
                 log.snap(SnapWhy::Damaged, now)?;
             } else {
                 let file = OpenOptions::new().append(true).open(&path)?;
@@ -987,6 +1006,9 @@ impl DocLog {
 pub enum Target {
     Seq(u64),
     Time(Timestamp),
+    /// Just after the record at this index of `history` (same order): exact even where records
+    /// share a sequence number, as a merge does with the edit before it.
+    Record(usize),
 }
 
 /// All verifiable records of what `writer` (this device) recorded of a document, oldest first,
@@ -1073,9 +1095,22 @@ pub fn state_at(
 ) -> io::Result<Option<(u64, String)>> {
     let (doc, dir) = doc_dirs(private, writer, doc_id);
     let objects = private.join("objects");
+    if let Target::Record(index) = target {
+        let mut start = 0;
+        for path in writer_segments(&doc, &dir)? {
+            let records = scan(&fs::read(&path)?).records;
+            if index < start + records.len() {
+                let upto = &records[..=index - start];
+                return Ok(replay(&objects, upto, |_| false).map(|(s, _)| (s.seq, s.text)));
+            }
+            start += records.len();
+        }
+        return Ok(None);
+    }
     let after = |record: &Record| match target {
         Target::Seq(n) => record.seq() > n,
         Target::Time(at) => record.timestamp().is_none_or(|t| t > at),
+        Target::Record(_) => unreachable!("handled above"),
     };
     let mut best = None;
     for path in writer_segments(&doc, &dir)? {
@@ -1462,5 +1497,52 @@ mod tests {
         assert_eq!(snaps, 1);
         let (log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 2)).unwrap();
         assert_eq!(log.text(), text);
+    }
+
+    #[test]
+    fn each_record_of_the_history_has_its_own_state_though_a_merge_shares_a_seq() {
+        let f = fixture();
+        let (mut log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 0)).unwrap();
+        log.record("mine", Src::Key, &day1(9, 1), &day1(9, 1))
+            .unwrap();
+        let theirs = Op {
+            from: 4,
+            to: 4,
+            text: " theirs".into(),
+            removed: None,
+        };
+        log.merged(
+            vec![("other".into(), 1)],
+            vec![theirs],
+            "mine theirs",
+            &day1(9, 2),
+        )
+        .unwrap();
+        log.record("mine theirs, more", Src::Key, &day1(9, 3), &day1(9, 3))
+            .unwrap();
+        log.sync().unwrap();
+        let records = history(&f.private, W, "doc").unwrap();
+        let at = |kind: fn(&Record) -> bool, nth: usize| {
+            let index = records
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| kind(r))
+                .nth(nth)
+                .unwrap()
+                .0;
+            state_at(&f.private, W, "doc", Target::Record(index))
+                .unwrap()
+                .unwrap()
+                .1
+        };
+        let edit = |r: &Record| matches!(r, Record::Edit { .. });
+        let merge = |r: &Record| matches!(r, Record::Merge { .. });
+        assert_eq!(at(edit, 0), "mine");
+        assert_eq!(at(merge, 0), "mine theirs");
+        assert_eq!(at(edit, 1), "mine theirs, more");
+        assert_eq!(
+            state_at(&f.private, W, "doc", Target::Record(records.len())).unwrap(),
+            None
+        );
     }
 }

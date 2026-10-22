@@ -101,6 +101,13 @@ with one writer per file; images and binary files in the picker's preview; the t
 flicker, no scrolling while it grows, room to write under the caret); thread marks as a highlighter fill; dots for
 text scrolled away no longer sit on the top line.
 
+**Done 2026-10-20 (user-first review):** a Finder copy of a page gets its own history instead of overwriting the
+original; pages that started different on two devices merge line by line, each shared line once; a damaged log line
+keeps the history before it, and one device's broken history no longer stops the rest merging; page history in the
+app (⌘⇧H: moments, preview, restore as an undoable edit), which the crash and outside-change notices point to; the
+day page moves on after midnight at the first pause; menus with every command and Help → Keyboard Shortcuts; ⌘N,
+Rename, Move to Trash; text size (⌘= / ⌘- / ⌘0).
+
 1. **Nothing I write is ever lost.** Autosave overwrites a change another app made to an open file (only reopening
    notices it): fixed by `PLAN-sync.md` Sync 4 (detect, swap the file in, merge). A failed log append leaves the page ahead of the log
    (`Doc::update`): commit the page only after the record. Sync parent directories of new log segments and the
@@ -126,11 +133,16 @@ text scrolled away no longer sit on the top line.
    choose (never the thread amber); shared notes as static HTML (below).
 5. **Talking to the agent is calm.** Whether an answer is still coming when its card is closed (the dot, the Threads
    tab, the title bar), and ⌘↩ while it answers (today it does nothing); all threads, not only this page's; putting
-   an answer into the page; Esc mentioned while answering.
+   an answer into the page; Esc mentioned while answering. ~~An answer that hit the step limit ending in "stopped
+   after 15 steps"~~ (done 2026-10-20: after 15 rounds of tools the model is told to answer with what it found; only
+   if it still asks for tools does the thread say it was still looking).
 6. **Keyboard flow never breaks.** The caret back when you return to the app (Vim Normal shows none when the
    editor lost focus); a pasted link keeping its URL (GPUI reads only plain text from the pasteboard);
-   ~~a bare `https://…` styled and followed as a link~~ (done 2026-10-17); ⌘N / `Space n` for a new note and
-   opening a note as it's made.
+   ~~a bare `https://…` styled and followed as a link~~ (done 2026-10-17); ~~⌘N / `Space n` for a new note and
+   opening a note as it's made~~ (done 2026-10-20); ~~notices that never went away~~ (done 2026-10-20: what was done
+   goes after 4 s or when you type, what failed stays until you type, what's true of the page stays with it); ~~Vim's
+   Visual mode leaving the view behind when selecting downwards~~ (done 2026-10-20); ~~the image preview taking the
+   line's first image~~ (done 2026-10-20: the one the caret is on or nearest).
 7. **The day is the spine** (`PLAN-stems.md`). `gp` to the parent, the note's connections and backlinks, a Days
    view, dimmer missing links, stemming a selection.
 8. **Pile in my pocket.** iOS on `gpui-pre-mobile` (below). ~~Getting around by finger~~ (done 2026-10-17): a

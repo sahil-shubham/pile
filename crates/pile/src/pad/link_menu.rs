@@ -27,7 +27,7 @@ use nucleo_matcher::{Config, Matcher};
 use pile_core::Doc;
 use pile_core::time::now;
 
-use super::{NAMES_FRESH, Pad, in_view};
+use super::{Lasts, NAMES_FRESH, Pad, in_view};
 use crate::links::{self, Action, Follow, Note, Suggestion, Token};
 use crate::markdown::{self, Role};
 use crate::style::Style;
@@ -275,21 +275,9 @@ impl Pad {
             self.close_link_menu(cx);
             return;
         };
-        if create {
-            if let Err(error) = Doc::create_page(&path, &self.pile, "", &now()) {
-                self.notice = Some(format!("Couldn't make {}: {error}", path.display()).into());
-                self.close_link_menu(cx);
-                return;
-            }
-            if let Some((notes, _)) = self.links.notes.as_mut() {
-                Arc::make_mut(notes).push(Note {
-                    rel: links::relative_path(&self.root, &path)
-                        .to_string_lossy()
-                        .replace('\\', "/"),
-                    path: path.clone(),
-                    modified: Some(std::time::SystemTime::now()),
-                });
-            }
+        if create && !self.make_note(&path, cx) {
+            self.close_link_menu(cx);
+            return;
         }
         let note_dir = self.note_dir();
         let link = links::link(&note_dir, &path, &label);
@@ -306,6 +294,35 @@ impl Pad {
         self.path()
             .and_then(|p| p.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| self.root.clone())
+    }
+
+    /// Makes the note at `path` (empty, a pile page) and adds it to the listed notes, so links
+    /// find it at once; `[[` and the picker's new note both make notes this way. A note already
+    /// there is left as it is. False, with a notice, when it couldn't be made.
+    pub(super) fn make_note(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        match Doc::create_page(path, &self.pile, "", &now()) {
+            Ok(None) => true,
+            Ok(Some(_)) => {
+                if let Some((notes, _)) = self.links.notes.as_mut() {
+                    Arc::make_mut(notes).push(Note {
+                        rel: links::relative_path(&self.root, path)
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                        path: path.to_path_buf(),
+                        modified: Some(std::time::SystemTime::now()),
+                    });
+                }
+                true
+            }
+            Err(error) => {
+                self.say(
+                    format!("Couldn't make {}: {error}", path.display()),
+                    Lasts::UntilTyping,
+                    cx,
+                );
+                false
+            }
+        }
     }
 
     /// `gd`, ⌘-click: opens what the link under the caret leads to; `gD`, ⌘⇧-click: in a new
@@ -345,8 +362,7 @@ impl Pad {
                 self.list_notes(Some((target, new_window)), window, cx)
             }
             Follow::NotFound(name) => {
-                self.notice = Some(format!("No note at {name}").into());
-                cx.notify();
+                self.say(format!("No note at {name}"), Lasts::UntilTyping, cx);
             }
         }
     }

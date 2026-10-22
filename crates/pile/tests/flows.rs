@@ -8,6 +8,7 @@
 
 use std::time::Duration;
 
+use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AnyWindowHandle, AppContext as _, ClipboardItem, Entity, TestAppContext};
 use pile::pad::{Pad, SaveState};
 use pile_core::doc::doc_id;
@@ -141,7 +142,7 @@ impl Disk {
         history(
             &self.pile.private(),
             self.pile.writer(),
-            &doc_id(&page, &self.page_path(), &self.pile.private()),
+            &doc_id(&page, &self.page_path(), &self.pile),
         )
         .unwrap()
     }
@@ -161,7 +162,7 @@ impl Disk {
     fn assert_consistent(&self, on_screen: &str) {
         let page = self.page();
         assert_eq!(page.body(), on_screen, "the file holds what's on screen");
-        let id = doc_id(&page, &self.page_path(), &self.pile.private());
+        let id = doc_id(&page, &self.page_path(), &self.pile);
         let private = self.pile.private();
         let records = self.records();
         let last = records.iter().map(Record::seq).max().unwrap();
@@ -541,7 +542,7 @@ fn clearing_the_page_leaves_an_empty_page_not_a_missing_one(cx: &mut TestAppCont
     assert!(page.id().is_some(), "the page and its id stay");
     disk.assert_consistent("");
     // The deleted words are still in the history.
-    let id = doc_id(&page, &disk.page_path(), &disk.pile.private());
+    let id = doc_id(&page, &disk.page_path(), &disk.pile);
     let seqs: Vec<u64> = disk.records().iter().map(Record::seq).collect();
     let earlier = seqs.iter().rev().nth(3).copied().unwrap();
     let (_, then) = state_at(
@@ -692,6 +693,43 @@ fn the_block_caret_shows_on_scrolled_pages_and_after_switching_notes(cx: &mut Te
     assert!(block(&mut app), "back on the day page, where its caret was");
     app.keys("cmd-]");
     assert!(block(&mut app), "forward again, at the other note's end");
+}
+
+/// Visual mode keeps the end of the selection that moves in view: `90j` from the top scrolls the
+/// page down with it (the selection's start stays where it was, above), and `90k` from the end
+/// back up.
+#[gpui_kit::test]
+fn visual_mode_keeps_the_end_that_moves_in_view(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let lines: Vec<String> = (1..=120).map(|i| format!("line {i}")).collect();
+    let mut app = launch(cx, &disk.pile);
+    app.type_text(&lines.join("\n"));
+    app.pause();
+    app.cx.dispatch_action(app.window, pile::ToggleVim);
+    app.wait(16);
+    let line_start = |n: usize| lines[..n - 1].iter().map(|l| l.len() + 1).sum::<usize>();
+    // Whether the start of line `n` is inside the page's box as it's drawn now.
+    let shown = |app: &mut App, n: usize| {
+        let pad = app.pad.clone();
+        app.cx
+            .update_window(app.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        app.cx.update(|cx| {
+            let view = pad.read(cx).editor().read(cx).input_bounds();
+            pad.read(cx)
+                .bounds_at(line_start(n), cx)
+                .is_some_and(|at| at.top() >= view.top() && at.bottom() <= view.bottom())
+        })
+    };
+
+    app.keys("escape g g");
+    assert!(shown(&mut app, 1));
+    app.keys("shift-v 9 0 j");
+    assert!(shown(&mut app, 91), "the moving end, below where the page was");
+
+    app.keys("escape shift-g");
+    app.keys("shift-v 9 0 k");
+    assert!(shown(&mut app, 30), "and above, going up");
 }
 
 /// A tiny real PNG, `w`×`h` pixels of one colour.

@@ -12,6 +12,7 @@ pub mod quick_open;
 pub mod routes;
 pub mod settings;
 pub mod settings_page;
+pub mod shortcuts;
 pub mod sidebar;
 pub mod snapshots_cli;
 pub mod style;
@@ -21,9 +22,10 @@ pub mod touch;
 pub mod vim;
 pub mod windows;
 
+use gpui_kit::base::input as editor;
 use gpui_kit::{
-    App, Global, KeyBinding, Menu, MenuItem, TitlebarOptions, WindowBounds, WindowOptions, actions,
-    px, size,
+    App, Global, KeyBinding, Menu, MenuItem, OsAction, TitlebarOptions, WindowBounds,
+    WindowOptions, actions, px, size,
 };
 
 use crate::settings::Settings;
@@ -72,6 +74,20 @@ actions!(
         ChooseBackupFolder,
         /// pile → Back Up Now: a snapshot now, if a backup folder is set.
         BackUpNow,
+        /// ⌘N (Vim: Space n): a new note, named as you make it.
+        NewNote,
+        /// File → Rename…: the page shown, under a new name; its history goes with it.
+        RenameNote,
+        /// File → Move to Trash: the page shown, into the Trash.
+        MoveToTrash,
+        /// ⌘⇧H (Vim: Space h): the page shown as it was at any moment; restore any of them.
+        ShowHistory,
+        /// ⌘= / ⌘- / ⌘0: the page's type bigger, smaller, back to its size.
+        TextBigger,
+        TextSmaller,
+        TextActualSize,
+        /// Help → Keyboard Shortcuts.
+        ShowShortcuts,
     ]
 );
 
@@ -109,6 +125,11 @@ pub fn init(cx: &mut App) {
             settings_page::CloseSettings,
             Some("Settings > Input"),
         ),
+        KeyBinding::new(
+            "escape",
+            shortcuts::CloseShortcuts,
+            Some(shortcuts::CONTEXT),
+        ),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-shift-l", ToggleSidebar, None),
         KeyBinding::new("ctrl-cmd-1", ShowFiles, None),
@@ -125,6 +146,14 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-[", GoBack, Some(EDITOR)),
         KeyBinding::new("cmd-]", GoForward, None),
         KeyBinding::new("cmd-]", GoForward, Some(EDITOR)),
+        KeyBinding::new("cmd-n", NewNote, None),
+        KeyBinding::new("cmd-n", NewNote, Some(EDITOR)),
+        KeyBinding::new("cmd-shift-h", ShowHistory, None),
+        KeyBinding::new("cmd-shift-h", ShowHistory, Some(EDITOR)),
+        KeyBinding::new("cmd-=", TextBigger, None),
+        KeyBinding::new("cmd-+", TextBigger, None),
+        KeyBinding::new("cmd--", TextSmaller, None),
+        KeyBinding::new("cmd-0", TextActualSize, None),
     ]);
     quick_open::init(cx);
     sidebar::init(cx);
@@ -133,6 +162,11 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &ChooseBackupFolder, cx| backup::choose_folder(cx));
     cx.on_action(|_: &BackUpNow, cx| backup::back_up_now(cx));
     cx.on_action(|_: &settings_page::OpenSettings, cx| settings_page::open(cx));
+    // The page's text size is the app's, not a window's: these work in any window.
+    cx.on_action(|_: &TextBigger, cx| resize_text(Some(true), cx));
+    cx.on_action(|_: &TextSmaller, cx| resize_text(Some(false), cx));
+    cx.on_action(|_: &TextActualSize, cx| resize_text(None, cx));
+    cx.on_action(|_: &ShowShortcuts, cx| shortcuts::open(cx));
 }
 
 /// Whether the page takes Vim keys (`editor.vim` in `.pile/settings.json`), for every window.
@@ -155,19 +189,97 @@ pub(crate) fn toggle_vim(cx: &mut App) {
     set_menus(cx);
 }
 
-/// The app menu in the macOS menu bar.
+/// View → Bigger (`Some(true)`), Smaller (`Some(false)`), Actual Size (`None`): the page's text
+/// size, in every window, remembered in `.pile/settings.json`. Past either end of the steps
+/// (`style::TEXT_SIZES`) nothing happens.
+fn resize_text(bigger: Option<bool>, cx: &mut App) {
+    let size = f32::from(Style::get(cx).type_.body_size);
+    let to = match bigger {
+        Some(bigger) => style::step_text_size(size, bigger),
+        None => Some(style::ACTUAL_TEXT_SIZE),
+    };
+    let Some(to) = to else {
+        return;
+    };
+    if !style::set_text_size(to, cx) {
+        return;
+    }
+    let pile = windows::pile(cx);
+    let mut settings = Settings::load(&pile);
+    settings.editor.text_size = to;
+    if let Err(error) = settings.save(&pile) {
+        eprintln!("pile: couldn't save settings: {error}");
+    }
+}
+
+/// The menu bar. GPUI shows each item's key from the keymap, and dispatches it as if pressed:
+/// to the focused element of the window in front (the page's editor, then the page), or to the
+/// app when no window handles it.
 pub fn set_menus(cx: &mut App) {
     let vim = vim_keys(cx);
-    cx.set_menus([Menu::new("pile").items([
-        MenuItem::action("Settings…", settings_page::OpenSettings),
-        MenuItem::separator(),
-        MenuItem::action("Vim Keys", ToggleVim).checked(vim),
-        MenuItem::separator(),
-        MenuItem::action("Backup Folder…", ChooseBackupFolder),
-        MenuItem::action("Back Up Now", BackUpNow),
-        MenuItem::separator(),
-        MenuItem::action("Quit pile", Quit),
-    ])]);
+    cx.set_menus(menus(vim));
+}
+
+/// The menus, with Vim Keys ticked when `vim`. Help → Keyboard Shortcuts lists the same items
+/// with their keys (`shortcuts`).
+pub fn menus(vim: bool) -> Vec<Menu> {
+    vec![
+        Menu::new("pile").items([
+            MenuItem::action("Settings…", settings_page::OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action("Vim Keys", ToggleVim).checked(vim),
+            MenuItem::separator(),
+            MenuItem::action("Backup Folder…", ChooseBackupFolder),
+            MenuItem::action("Back Up Now", BackUpNow),
+            MenuItem::separator(),
+            MenuItem::action("Quit pile", Quit),
+        ]),
+        Menu::new("File").items([
+            MenuItem::action("New Note", NewNote),
+            MenuItem::action("Open…", OpenFile),
+            MenuItem::action("Rename…", RenameNote),
+            MenuItem::separator(),
+            MenuItem::action("Move to Trash", MoveToTrash),
+            MenuItem::separator(),
+            MenuItem::action("Close Window", CloseWindow),
+        ]),
+        // The system's own items, so macOS treats them as the standard ones; they reach the
+        // editor in front like their keys do.
+        Menu::new("Edit").items([
+            MenuItem::os_action("Undo", editor::Undo, OsAction::Undo),
+            MenuItem::os_action("Redo", editor::Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("Cut", editor::Cut, OsAction::Cut),
+            MenuItem::os_action("Copy", editor::Copy, OsAction::Copy),
+            MenuItem::os_action("Paste", editor::Paste, OsAction::Paste),
+            MenuItem::separator(),
+            MenuItem::os_action("Select All", editor::SelectAll, OsAction::SelectAll),
+        ]),
+        Menu::new("Go").items([
+            MenuItem::action("Open a File…", QuickOpenFile),
+            MenuItem::action("Search Text…", SearchText),
+            MenuItem::separator(),
+            MenuItem::action("Today", Today),
+            MenuItem::action("Back", GoBack),
+            MenuItem::action("Forward", GoForward),
+            MenuItem::action("Previous Day", PreviousDay),
+            MenuItem::action("Next Day", NextDay),
+            MenuItem::separator(),
+            MenuItem::action("Page History…", ShowHistory),
+            MenuItem::action("Ask About Selection", AskAbout),
+        ]),
+        Menu::new("View").items([
+            MenuItem::action("Sidebar", ToggleSidebar),
+            MenuItem::action("Files", ShowFiles),
+            MenuItem::action("Outline", ShowOutline),
+            MenuItem::action("Threads", ShowThreads),
+            MenuItem::separator(),
+            MenuItem::action("Bigger", TextBigger),
+            MenuItem::action("Smaller", TextSmaller),
+            MenuItem::action("Actual Size", TextActualSize),
+        ]),
+        Menu::new("Help").items([MenuItem::action("Keyboard Shortcuts", ShowShortcuts)]),
+    ]
 }
 
 /// The main window: no system title bar; pile draws its own and keeps the window buttons.

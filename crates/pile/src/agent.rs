@@ -381,7 +381,7 @@ impl Render for Setup {
             .border_t_1()
             .border_color(p.faint.opacity(0.5))
             .line_height(gpui_kit::relative(1.4))
-            .text_size(style.type_.body_size * 0.88)
+            .text_size(style.type_.ui_size * 0.88)
             .on_action(cx.listener(|this, _: &NewLine, _, cx| this.connect(cx)))
             .on_action(cx.listener(|this, _: &IndentItem, window, cx| this.other_field(window, cx)))
             .on_action(

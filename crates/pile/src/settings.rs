@@ -1,6 +1,6 @@
 //! `.pile/settings.json`: what pile remembers between launches that isn't writing: the editor's
-//! keys, the agent's endpoint and model (its key is in the macOS keychain, never here) and the
-//! folder snapshots go to.
+//! keys and text size, the agent's endpoint and model (its key is in the macOS keychain, never
+//! here) and the folder snapshots go to.
 
 use std::io;
 use std::path::PathBuf;
@@ -18,11 +18,28 @@ pub struct Settings {
     pub backup: Option<BackupSettings>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EditorSettings {
     /// Vim keys in the page (`crate::vim`).
     #[serde(default)]
     pub vim: bool,
+    /// The page's text size in points (View → Bigger / Smaller / Actual Size). Settings written
+    /// before it existed read as the actual size.
+    #[serde(default = "actual_text_size")]
+    pub text_size: f32,
+}
+
+impl Default for EditorSettings {
+    fn default() -> Self {
+        EditorSettings {
+            vim: false,
+            text_size: actual_text_size(),
+        }
+    }
+}
+
+fn actual_text_size() -> f32 {
+    crate::style::ACTUAL_TEXT_SIZE
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

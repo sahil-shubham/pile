@@ -35,7 +35,7 @@ enum Command {
     /// Work out other writers' edits (`Doc::incoming`), reply with how the body would change,
     /// and hold every later command until `decision` says whether the editor applied them.
     TakeIn {
-        reply: Sender<std::io::Result<Vec<Op>>>,
+        reply: Sender<std::io::Result<Arrival>>,
         decision: Arc<Decision>,
     },
 }
@@ -70,26 +70,35 @@ impl Decision {
     }
 }
 
+/// What a take-in would bring (`TakeIn::try_arrival`).
+#[derive(Debug, Default)]
+pub struct Arrival {
+    /// How the body would change; empty when there's nothing new.
+    pub ops: Vec<Op>,
+    /// Writing from other devices that couldn't be read and was left out of the merge
+    /// (`History::problems`).
+    pub problems: Vec<String>,
+}
+
 /// A take-in the writer has been asked for (`Writer::take_in`). Until it's applied or dropped the
 /// writer carries out nothing sent after it; dropping it calls the take-in off.
 pub struct TakeIn {
-    reply: Receiver<std::io::Result<Vec<Op>>>,
+    reply: Receiver<std::io::Result<Arrival>>,
     decision: Arc<Decision>,
 }
 
 impl TakeIn {
-    /// How the body would change, once the writer has worked it out: `None` until then. Empty
-    /// when there's nothing new.
-    pub fn try_ops(&self) -> Option<std::io::Result<Vec<Op>>> {
+    /// What would arrive, once the writer has worked it out: `None` until then.
+    pub fn try_arrival(&self) -> Option<std::io::Result<Arrival>> {
         match self.reply.try_recv() {
-            Ok(ops) => Some(ops),
+            Ok(arrival) => Some(arrival),
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => Some(Err(stopped())),
         }
     }
 
-    /// `try_ops`, waiting for it.
-    pub fn ops(&self) -> std::io::Result<Vec<Op>> {
+    /// `try_arrival`, waiting for it.
+    pub fn arrival(&self) -> std::io::Result<Arrival> {
         self.reply.recv().map_err(|_| stopped())?
     }
 
@@ -169,7 +178,7 @@ impl Writer {
 
     /// Takes in what other writers wrote (`Doc::incoming`, `Doc::take`), after everything sent
     /// so far, without the caller waiting: the writer works out how the body would change
-    /// (`TakeIn::try_ops`), then carries out nothing more until the caller applies those
+    /// (`TakeIn::try_arrival`), then carries out nothing more until the caller applies those
     /// changes to exactly the body it last sent (`TakeIn::apply`) or drops the `TakeIn`, which
     /// leaves the page as it was.
     pub fn take_in(&self) -> TakeIn {
@@ -178,7 +187,7 @@ impl Writer {
         if let Some(earlier) = self.take_in.lock().replace(decision.clone()) {
             earlier.decide(false);
         }
-        // A stopped writer drops `reply`, which `try_ops` reports.
+        // A stopped writer drops `reply`, which `try_arrival` reports.
         let _ = self.commands.send(Command::TakeIn {
             reply,
             decision: decision.clone(),
@@ -250,8 +259,11 @@ fn run(mut doc: Doc, inbox: Receiver<Command>, mut events: impl FnMut(Event)) {
             }
             Command::TakeIn { reply, decision } => match doc.incoming() {
                 Ok(Some(incoming)) => {
-                    let ops = incoming.body_ops().to_vec();
-                    if reply.send(Ok(ops)).is_ok() && decision.wait() {
+                    let arrival = Arrival {
+                        ops: incoming.body_ops().to_vec(),
+                        problems: incoming.problems().to_vec(),
+                    };
+                    if reply.send(Ok(arrival)).is_ok() && decision.wait() {
                         let at = now();
                         match doc.take(incoming, &at) {
                             Ok(()) => events(Event::Saved { updates, at }),
@@ -260,7 +272,7 @@ fn run(mut doc: Doc, inbox: Receiver<Command>, mut events: impl FnMut(Event)) {
                     }
                 }
                 Ok(None) => {
-                    let _ = reply.send(Ok(Vec::new()));
+                    let _ = reply.send(Ok(Arrival::default()));
                 }
                 Err(error) => {
                     let _ = reply.send(Err(error));

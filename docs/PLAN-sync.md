@@ -88,8 +88,12 @@ core, and the check's job becomes capturing outside edits into the history.
   of merged. `s` still counts the writer's edit records, one by one.
 - **`base` snap**: where a writer's mergeable history starts: a new document's first state, or, for history from
   before v2, the state this device had when it first opened the document under v2. The writer's edit `s` is merge
-  edit `s - s0 - 1` (`s0` the base's `s`). A base with no version is what the writer found: one insert by a writer
-  named for the text's hash (`import-…`), so two devices that start from the same text start from the same edit.
+  edit `s - s0 - 1` (`s0` the base's `s`). A base with no version is what the writer found. Every such text of a
+  document is imported together: the lines all of them share (a line diff, folded over the texts in hash order) are
+  one insert by `import-<hash of the shared text>`, and each text is that insert followed by inserts of its own
+  lines, by `import-<hash of the text>`. Two devices that start from the same text start from the same edit (one
+  text imports exactly as it always did), and two that started different keep each line once instead of the two
+  texts standing side by side. `[import-<hash of a text>, 0]` names that text's whole import.
 - **`v` on a `base` snap** (`[writer, s]` pairs, sorted; an import is `[import-…, 0]`): the version the writer's
   history starts from, when it starts from other writers' edits rather than from text it found.
 - **`merge` record** (Sync 3): `{s, t, v, ops, h}`. The writer took in other writers' edits: `ops` (inserts, and
@@ -99,15 +103,20 @@ core, and the check's job becomes capturing outside edits into the history.
   dropped before anything wrote it: one record per take-in says the same, and an edit never needs more than "after
   my previous edit, or after the version I took in".)
 - **`pile_core::edits::history`** turns every writer's history of a document into the merge's edits, each after
-  its parents, and each writer's current version (`latest`). It refuses gaps, ops that aren't one insert or one
-  delete, and versions nobody has, and checks every writer's own records against every hash and snap they hold.
+  its parents, and each writer's current version (`latest`). It checks every writer's own records against every
+  hash and snap they hold. A writer whose records break the rules (a gap, an op that isn't one insert or one delete,
+  a version nobody has) is cut where they do, and an edit after edits no writer has is left out with the rest of
+  its writer's; each is noted in `problems`, and the rest still merges. The page shows "Some writing from another
+  device couldn't be read" when such a merge lands. If this device's own text no longer fits, nothing merges.
+- **Copies**: a copied pile page carries its original's `id`; it gets its own history by path
+  (`PLAN-v0-edit-log.md`, Doc identity), so a copy never writes into its original's history.
 - **Moving older history**: history from before v2 sat in `log/<doc-id>/` itself. Opening a document under v2 writes
   a `base` snap of where it ends, then moves its segments into this device's writer folder, file by file, never
   replacing anything. Interrupted, it's done again (a second `base` is just a snap); until then readers see both
   places. The old records stay exactly as they were, readable by `pile history`, ages and `--seq`; they're just not
   merged.
 - Two devices that each had the same document before sync started (two copies of a vault) start from different
-  bases unless their texts match; first sync of an already-filled pile picks one device's copy (Sync 5).
+  bases unless their texts match; their imports share the lines both texts have, so the merge keeps each once.
 - Ops are produced by diffing the page against the last state on the writer thread. Merging is correct either way;
   next to repeated text a diff can place an insert one character from where it was typed, and the merge follows the
   diff. Feeding the editor's own changes (already the roadmap's choice for pile-editor) makes placement exact; noted,
@@ -311,8 +320,8 @@ tripwire.
   iPhone keeps its writer id out of backups (`crates/pile-ios`).
 - Tests: a page typed on one device merges to what it saved; history from before v2 moves under the writer, reads as
   before (`--seq` included) and merges from its base, with one base however often it's reopened; two writers' logs
-  with `p` and `v` merge in any order; a gap in a writer's history is refused; the writer id is kept per device and
-  a damaged one replaced.
+  with `p` and `v` merge in any order; a gap in a writer's history cuts that writer there; the writer id is kept per
+  device and a damaged one replaced.
 - **Your pile, on a copy** (`crates/pile-core/tests/real_pile.rs`, `PILE_REAL_PILE=~/Pile`, `--ignored`): all 70
   histories, 17,248 edits, replayed through the engine to every hash they record; 26 forked and continued by a
   second writer converged in every arrival order (14 small enough to check against the reference, which agreed); every

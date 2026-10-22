@@ -87,7 +87,7 @@ impl App<'_> {
         self.settle();
         let path = self.pile.root().join(format!("days/{}.md", day_of(&now())));
         let text = std::fs::read_to_string(&path).unwrap();
-        let id = pile_core::doc::doc_id(&Page::parse(&text), &path, &self.pile.private());
+        let id = pile_core::doc::doc_id(&Page::parse(&text), &path, &self.pile);
         history(&self.pile.private(), self.pile.writer(), &id)
             .unwrap()
             .into_iter()

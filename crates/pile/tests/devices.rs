@@ -151,7 +151,7 @@ impl App<'_> {
 
     fn doc_id(&self) -> String {
         let text = fs::read_to_string(&self.note).unwrap();
-        pile_core::doc::doc_id(&Page::parse(&text), &self.note, &self.pile.private())
+        pile_core::doc::doc_id(&Page::parse(&text), &self.note, &self.pile)
     }
 
     /// What this device logged as its own: the inserted text of each edit.

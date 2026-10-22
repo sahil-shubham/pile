@@ -162,7 +162,7 @@ impl Disk {
     /// The note's edits as logged: (source, inserted text).
     fn logged(&self, path: &std::path::Path) -> Vec<(Src, String)> {
         let text = std::fs::read_to_string(path).unwrap();
-        let id = pile_core::doc::doc_id(&Page::parse(&text), path, &self.pile.private());
+        let id = pile_core::doc::doc_id(&Page::parse(&text), path, &self.pile);
         history(&self.pile.private(), self.pile.writer(), &id)
             .unwrap()
             .into_iter()

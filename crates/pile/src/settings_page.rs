@@ -388,7 +388,7 @@ impl Render for SettingsPage {
         let p = style.palette;
         let phone = touch::enabled(cx);
         let small = style.type_.small_size;
-        let body = style.type_.body_size * 0.88;
+        let body = style.type_.ui_size * 0.88;
 
         let mut sections: Vec<AnyElement> = vec![
             self.sync_section(&style, cx),
@@ -410,7 +410,7 @@ impl Render for SettingsPage {
             .border_color(p.faint.opacity(0.6))
             .child(
                 div()
-                    .text_size(style.type_.body_size)
+                    .text_size(style.type_.ui_size)
                     .text_color(p.ink)
                     .child("Settings"),
             )
@@ -717,7 +717,7 @@ fn section(style: &Style, title: &'static str, about: &'static str) -> gpui_kit:
         .flex()
         .flex_col()
         .gap(px(8.))
-        .child(div().text_size(style.type_.body_size).child(title))
+        .child(div().text_size(style.type_.ui_size).child(title))
         .child(hint(style, about))
 }
 
@@ -771,7 +771,7 @@ fn button(
         .cursor_pointer()
         .hover(|d| d.bg(color.opacity(0.08)))
         .active(|d| d.bg(color.opacity(0.16)))
-        .text_size(style.type_.body_size * 0.85)
+        .text_size(style.type_.ui_size * 0.85)
         .child(text)
 }
 

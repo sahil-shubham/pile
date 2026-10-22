@@ -22,7 +22,7 @@ use pile_agent::{Config, Event, Question, Session};
 use pile_core::time::now;
 use pile_core::{Doc, Page, Src};
 
-use super::{AgesState, Pad, in_view, paint_block_caret};
+use super::{AgesState, Lasts, Pad, in_view, paint_block_caret};
 use crate::agent::{self, Setup, SetupEvent};
 use crate::sidebar::ThreadItem;
 use crate::style::Style;
@@ -110,7 +110,7 @@ impl Pad {
             .filter(|path| thread::is_note(self.pile.root(), path))
             .map(|path| {
                 let text = std::fs::read_to_string(path).unwrap_or_default();
-                let id = pile_core::doc::doc_id(&Page::parse(&text), path, &self.pile.private());
+                let id = pile_core::doc::doc_id(&Page::parse(&text), path, &self.pile);
                 NoteThread {
                     meta: thread::load_meta(&self.pile.private(), &id),
                     session: None,
@@ -382,8 +382,11 @@ impl Pad {
             Ok(Some(id)) => id,
             Ok(None) => return,
             Err(error) => {
-                self.notice = Some(format!("Couldn't start a thread: {error}").into());
-                cx.notify();
+                self.say(
+                    format!("Couldn't start a thread: {error}"),
+                    Lasts::UntilTyping,
+                    cx,
+                );
                 return;
             }
         };
@@ -422,9 +425,11 @@ impl Pad {
                 return;
             };
             if !note.exists() {
-                self.notice =
-                    Some(format!("The thread's note isn't there: {}", note.display()).into());
-                cx.notify();
+                self.say(
+                    format!("The thread's note isn't there: {}", note.display()),
+                    Lasts::UntilTyping,
+                    cx,
+                );
                 return;
             }
             // The note shown as a page in another window: that window comes forward.
@@ -820,17 +825,19 @@ impl Pad {
             _ => Err(std::io::Error::other("no Trash folder")),
         };
         if let Err(error) = trashed {
-            self.notice =
-                Some(format!("Couldn't move the thread's note to the Trash: {error}").into());
+            self.say(
+                format!("Couldn't move the thread's note to the Trash: {error}"),
+                Lasts::UntilTyping,
+                cx,
+            );
             self.focus_editor(window, cx);
-            cx.notify();
             return;
         }
         let _ = thread::remove_meta(&self.pile.private(), &card.id);
         self.page_threads.list.retain(|t| t.id != card.id);
         self.refresh_thread_marks(cx);
         self.update_sidebar(cx);
-        self.notice = Some("Thread deleted; its note is in the Trash".into());
+        self.say("Thread deleted; its note is in the Trash", Lasts::Briefly, cx);
         self.focus_editor(window, cx);
         cx.notify();
     }

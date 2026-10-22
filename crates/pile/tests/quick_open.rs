@@ -279,7 +279,8 @@ fn escape_closes_and_enter_on_no_matches_does_nothing(cx: &mut TestAppContext) {
     let disk = Disk::new();
     let mut panel = open(cx, &disk, Mode::Files, &[]);
 
-    panel.type_text("zzzz");
+    // A query that can't be a note's name: no row offers to make it.
+    panel.type_text("zz:zz");
     assert!(panel.labels().is_empty());
     panel.keys("enter");
     assert!(panel.events().is_empty());

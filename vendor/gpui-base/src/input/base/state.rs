@@ -3340,6 +3340,16 @@ impl<M: InputModeKind> InputBaseState<M> {
         self.select_to(end, cx);
     }
 
+    /// Scrolls the view as moving the caret to `offset` would, leaving the caret and the
+    /// selection where they are. For a selection whose moving end isn't where
+    /// `set_selected_range` scrolls to (its start): Vim's Visual mode extending downwards.
+    pub fn scroll_to_offset(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let offset = self
+            .text
+            .clip_offset(offset.min(self.text.len()), Bias::Left);
+        self.scroll_to(offset, None, cx);
+    }
+
     /// Add `range` as an additional selection, keeping the existing ones —
     /// the programmatic equivalent of Alt-clicking another cursor into the
     /// text.

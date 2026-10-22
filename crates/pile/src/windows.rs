@@ -70,9 +70,9 @@ pub fn init(pile: PileDir, cx: &mut App) {
         .root()
         .canonicalize()
         .map_or_else(|_| pile.clone(), |root| pile.at(root));
-    cx.set_global(crate::VimKeys(
-        crate::settings::Settings::load(&pile).editor.vim,
-    ));
+    let settings = crate::settings::Settings::load(&pile);
+    cx.set_global(crate::VimKeys(settings.editor.vim));
+    crate::style::set_text_size(settings.editor.text_size, cx);
     crate::agent::init(&pile, cx);
     cx.set_global(Windows {
         pile,
