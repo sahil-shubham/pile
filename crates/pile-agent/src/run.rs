@@ -6,7 +6,13 @@
 use crate::message::{Message, ToolCall};
 use crate::sse::Delta;
 
+/// Model calls that may ask for tools. When they're used up the model gets one more call, told to
+/// answer with what it has found (`WRAP_UP`), so a long search ends in an answer, not an error.
 pub const MAX_STEPS: u32 = 15;
+
+/// The last call's instruction, after `MAX_STEPS`.
+const WRAP_UP: &str = "You have used every step you have for this question. Don't call any more \
+    tools: answer now with what you've found, and say briefly what you didn't get to check.";
 
 /// What the caller should do next.
 #[derive(Debug, PartialEq)]
@@ -38,6 +44,8 @@ pub struct Run {
     awaiting_tools: Vec<String>,
     failed: Option<String>,
     done: bool,
+    /// The last call, after `MAX_STEPS`: told to answer, with no more tools.
+    wrapping_up: bool,
 }
 
 impl Run {
@@ -52,6 +60,7 @@ impl Run {
             awaiting_tools: Vec::new(),
             failed: None,
             done: false,
+            wrapping_up: false,
         }
     }
 
@@ -84,8 +93,8 @@ impl Run {
             return Next::CallTools(pending);
         }
         if self.steps >= MAX_STEPS {
-            self.failed = Some(format!("stopped after {MAX_STEPS} steps"));
-            return self.step();
+            self.messages.push(Message::user(WRAP_UP));
+            self.wrapping_up = true;
         }
         self.steps += 1;
         self.streaming = true;
@@ -144,6 +153,17 @@ impl Run {
             if self.failed.is_none() {
                 self.done = true;
             }
+            return;
+        }
+        if self.wrapping_up && !calls.is_empty() {
+            // Told to answer, it asked for more tools: keep what it said, and end it there.
+            if !text.is_empty() {
+                self.messages.push(Message::assistant(text, Vec::new()));
+            }
+            self.failed = Some(format!(
+                "The agent was still looking after {MAX_STEPS} rounds of reading your pile and \
+                 didn't answer. A narrower question may get one"
+            ));
             return;
         }
         self.awaiting_tools = calls.iter().map(|c| c.id.clone()).collect();
@@ -239,9 +259,8 @@ mod tests {
         assert_eq!(run.messages().last().unwrap().content, "partial");
     }
 
-    #[test]
-    fn a_model_that_keeps_calling_tools_is_stopped() {
-        let mut run = Run::new(vec![Message::user("q")]);
+    /// Runs `MAX_STEPS` rounds that each ask for a tool.
+    fn use_every_step(run: &mut Run) {
         for step in 0..MAX_STEPS {
             assert!(matches!(run.step(), Next::CallModel(_)), "step {step}");
             run.feed(fragment(0, Some(&format!("c{step}")), Some("list"), "{}"));
@@ -251,7 +270,40 @@ mod tests {
             };
             run.tool_result(&calls[0].id, "".into());
         }
-        assert!(matches!(run.step(), Next::Failed(e) if e.contains("15 steps")));
+    }
+
+    #[test]
+    fn after_every_step_the_model_is_asked_to_answer_with_what_it_has() {
+        let mut run = Run::new(vec![Message::user("q")]);
+        use_every_step(&mut run);
+        let Next::CallModel(messages) = run.step() else {
+            panic!("one more call, to answer")
+        };
+        let last = messages.last().unwrap();
+        assert_eq!((&last.role, last.content.as_str()), (&Role::User, WRAP_UP));
+        run.feed(Delta::Text("From what I read: …".into()));
+        run.end_stream();
+        assert_eq!(run.step(), Next::Done);
+        assert_eq!(run.messages().last().unwrap().content, "From what I read: …");
+    }
+
+    #[test]
+    fn a_model_that_still_calls_tools_when_told_to_answer_is_stopped() {
+        let mut run = Run::new(vec![Message::user("q")]);
+        use_every_step(&mut run);
+        assert!(matches!(run.step(), Next::CallModel(_)));
+        run.feed(Delta::Text("Let me check one more".into()));
+        run.feed(fragment(0, Some("again"), Some("list"), "{}"));
+        run.end_stream();
+        assert!(
+            matches!(run.step(), Next::Failed(e) if e.contains("15 rounds") && e.contains("narrower"))
+        );
+        // What it said is kept, with no call left unanswered.
+        let last = run.messages().last().unwrap();
+        assert_eq!(
+            (last.content.as_str(), last.tool_calls.is_empty()),
+            ("Let me check one more", true)
+        );
     }
 
     #[test]
