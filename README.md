@@ -64,6 +64,9 @@ too, opens in the browser); ⌘⇧-click (Vim: `gD`), or ⌘↩ instead of ↩ i
 is shown in one window at a time: opening it again brings that window forward.
 
 The menu bar has every command with its key, and Help → Keyboard Shortcuts lists them all, read from the keymap.
+Right-click opens pile's own menu for where you clicked: a link's commands, Cut / Copy / Paste, highlighting in five
+colours (a row of dots; `==text==` for yellow, Obsidian's `<mark style>` for the rest), Ask About Selection and Page
+History.
 ⌘N (Vim: `Space n`) makes a note in `notes/` (or opens the one already called that), and ⌘P offers "New note …" when
 nothing has the name you typed. File → Rename… renames the page in its folder, its history going with it (day pages
 keep their date; links to the old name aren't rewritten), and File → Move to Trash puts it in the Trash. A copy made

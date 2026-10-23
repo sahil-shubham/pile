@@ -392,6 +392,8 @@ without taking over; make it the default from Finder's Get Info.)*
 | ⌘N / Vim `Space n` | A new note in `notes/`, named in the picker; a name already taken opens that note. ⌘P offers **New note …** when nothing has the typed name | Built |
 | ⌘⇧H / Vim `Space h` | The page's history: moments where writing paused and changes from outside pile or another device, previewed; ↩ restores one as an edit ⌘Z takes back | Built |
 | File → Rename… / Move to Trash | Rename the page in its folder (its history follows; day pages keep their date; links to it aren't rewritten) / put it in the Trash and go back | Built |
+| Edit → Highlight / right-click | The selection, or the highlight the caret is in, in yellow (`==text==`), green, blue, pink or purple (`<mark style="background: …">`, as Obsidian's Highlightr writes it), or taken away; one edit ⌘Z takes back | Built |
+| Right-click | pile's menu where the click landed (drawn by pile, not the system's): a link's commands on a link, Cut / Copy / Paste, the highlight colours as a row of dots, Ask About Selection, Page History. ↑ ↓ ← → move, ↩ chooses, Esc closes; a click or scroll elsewhere only closes it; ⌘ shortcuts close it and run | Built (Mac) |
 
 Every command is in the menu bar (pile, File, Edit, Go, View, Help) with its key, and Help → Keyboard Shortcuts
 lists them from the live keymap. There is no save key and there are no formatting keys (§4.2, §5). Undo, redo,

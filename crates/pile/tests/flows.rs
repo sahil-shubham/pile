@@ -478,6 +478,36 @@ fn vim_slash_searches_and_enter_runs_it(cx: &mut TestAppContext) {
     assert_eq!(app.caret(), "alpha\n".len(), "Enter moved down a line");
 }
 
+/// Edit → Highlight: a selection in green becomes Highlightr's `<mark>`, the caret in it turns it
+/// yellow (`==`), Remove takes it away, and ⌘Z takes each step back. The file holds what's on
+/// screen, logged like any edit.
+#[gpui_kit::test]
+fn highlighting_a_selection_in_colours_and_taking_it_away(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let mut app = launch(cx, &disk.pile);
+    app.type_text("a good idea");
+    app.keys("alt-left shift-alt-left");
+    app.cx.dispatch_action(app.window, pile::HighlightGreen);
+    app.wait(16);
+    assert_eq!(
+        app.body(),
+        "a <mark style=\"background: #BBFABBA6;\">good</mark> idea"
+    );
+
+    app.keys("left right");
+    app.cx.dispatch_action(app.window, pile::HighlightYellow);
+    app.wait(16);
+    assert_eq!(app.body(), "a ==good== idea", "the caret's highlight, recoloured");
+
+    app.cx.dispatch_action(app.window, pile::RemoveHighlight);
+    app.wait(16);
+    assert_eq!(app.body(), "a good idea");
+    app.keys("cmd-z");
+    assert_eq!(app.body(), "a ==good== idea");
+    app.pause();
+    disk.assert_consistent(&app.body());
+}
+
 /// `u` takes back one Vim change at a time: a whole Insert session together with the command
 /// that started it (`o`, `cw`), typed word by word with pauses, and a `3J` that joins in two
 /// places. `Space e` and `Space o` open the sidebar on files and the outline, and close it again.

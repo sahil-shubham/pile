@@ -15,9 +15,9 @@ use pulldown_cmark::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEn
 
 /// What a byte is, structurally. A byte can have several roles (bold text inside a heading).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u16)]
+#[repr(u32)]
 pub enum Role {
-    /// Syntax characters: `#`, `**`, `` ` ``, `- `, `>`, `[`, `](`, `)`.
+    /// Syntax characters: `#`, `**`, `` ` ``, `- `, `>`, `[`, `](`, `)`, `==`, `<mark …>`.
     Marker = 1 << 0,
     Heading = 1 << 1,
     Strong = 1 << 2,
@@ -37,12 +37,22 @@ pub enum Role {
     /// The rest of an image reference: `![`, `](path)`, `![[`, `|500]]`. Its own colour, so an
     /// image line doesn't read like a sentence.
     ImageSource = 1 << 13,
+    /// Highlighted text, one role per colour (`crate::highlight`).
+    HighlightYellow = 1 << 14,
+    HighlightGreen = 1 << 15,
+    HighlightBlue = 1 << 16,
+    HighlightPink = 1 << 17,
+    HighlightPurple = 1 << 18,
+    HighlightRed = 1 << 19,
+    HighlightOrange = 1 << 20,
+    HighlightCyan = 1 << 21,
+    HighlightGrey = 1 << 22,
 }
 
 impl Role {
     /// Every role, in the order styles are layered: later colours win, so markers come last and
     /// stay quiet even inside a heading or a link.
-    pub const ALL: [Role; 14] = [
+    pub const ALL: [Role; 23] = [
         Role::Meta,
         Role::Heading,
         Role::Strong,
@@ -56,8 +66,33 @@ impl Role {
         Role::Url,
         Role::Image,
         Role::ImageSource,
+        Role::HighlightYellow,
+        Role::HighlightGreen,
+        Role::HighlightBlue,
+        Role::HighlightPink,
+        Role::HighlightPurple,
+        Role::HighlightRed,
+        Role::HighlightOrange,
+        Role::HighlightCyan,
+        Role::HighlightGrey,
         Role::Marker,
     ];
+
+    /// The role highlighted text in `colour` has.
+    pub fn highlight(colour: crate::highlight::Colour) -> Role {
+        use crate::highlight::Colour;
+        match colour {
+            Colour::Yellow => Role::HighlightYellow,
+            Colour::Green => Role::HighlightGreen,
+            Colour::Blue => Role::HighlightBlue,
+            Colour::Pink => Role::HighlightPink,
+            Colour::Purple => Role::HighlightPurple,
+            Colour::Red => Role::HighlightRed,
+            Colour::Orange => Role::HighlightOrange,
+            Colour::Cyan => Role::HighlightCyan,
+            Colour::Grey => Role::HighlightGrey,
+        }
+    }
 
     /// The name the style resolver knows this role by.
     pub fn name(self) -> &'static str {
@@ -76,17 +111,26 @@ impl Role {
             Role::Meta => "md.meta",
             Role::Image => "md.image",
             Role::ImageSource => "md.image_source",
+            Role::HighlightYellow => "md.highlight.yellow",
+            Role::HighlightGreen => "md.highlight.green",
+            Role::HighlightBlue => "md.highlight.blue",
+            Role::HighlightPink => "md.highlight.pink",
+            Role::HighlightPurple => "md.highlight.purple",
+            Role::HighlightRed => "md.highlight.red",
+            Role::HighlightOrange => "md.highlight.orange",
+            Role::HighlightCyan => "md.highlight.cyan",
+            Role::HighlightGrey => "md.highlight.grey",
         }
     }
 }
 
 /// A set of roles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Roles(u16);
+pub struct Roles(u32);
 
 impl Roles {
     pub fn has(self, role: Role) -> bool {
-        self.0 & role as u16 != 0
+        self.0 & role as u32 != 0
     }
 
     pub fn is_empty(self) -> bool {
@@ -96,14 +140,14 @@ impl Roles {
 
 struct Marks<'a> {
     text: &'a str,
-    roles: Vec<u16>,
+    roles: Vec<u32>,
 }
 
 impl Marks<'_> {
     fn add(&mut self, range: Range<usize>, role: Role) {
         let end = range.end.min(self.roles.len());
         for r in &mut self.roles[range.start.min(end)..end] {
-            *r |= role as u16;
+            *r |= role as u32;
         }
     }
 
@@ -322,14 +366,26 @@ pub fn marks(text: &str) -> Vec<Roles> {
     }
     wiki_images(&mut m);
     bare_urls(&mut m);
+    highlights(&mut m);
     m.roles.into_iter().map(Roles).collect()
+}
+
+/// Highlighted text (`crate::highlight`): its syntax quiet like any marker, the text in its
+/// colour. Not inside code, frontmatter or a link's address.
+fn highlights(m: &mut Marks) {
+    let quiet = Role::Code as u32 | Role::CodeBlock as u32 | Role::Meta as u32 | Role::Url as u32;
+    for span in crate::highlight::spans(m.text, |i| m.roles[i] & quiet != 0) {
+        m.add(span.open.clone(), Role::Marker);
+        m.add(span.close.clone(), Role::Marker);
+        m.add(span.inner.clone(), Role::highlight(span.colour));
+    }
 }
 
 /// Obsidian's image embeds, `![[name.png]]` and `![[folder/name.png|500]]`, which CommonMark reads
 /// as plain text. Only images (`![[a note]]` embeds a note) and not inside code or frontmatter.
 fn wiki_images(m: &mut Marks) {
     let text = m.text;
-    let quiet = Role::Code as u16 | Role::CodeBlock as u16 | Role::Meta as u16;
+    let quiet = Role::Code as u32 | Role::CodeBlock as u32 | Role::Meta as u32;
     let mut at = 0;
     while let Some(found) = text[at..].find("![[") {
         let open = at + found;
@@ -360,13 +416,13 @@ fn wiki_images(m: &mut Marks) {
 /// Web addresses pasted bare (`https://…`), which CommonMark reads as plain text, styled as links.
 /// Not inside code, frontmatter, or a link or image already written.
 fn bare_urls(m: &mut Marks) {
-    let taken = Role::Code as u16
-        | Role::CodeBlock as u16
-        | Role::Meta as u16
-        | Role::Link as u16
-        | Role::Url as u16
-        | Role::Image as u16
-        | Role::ImageSource as u16;
+    let taken = Role::Code as u32
+        | Role::CodeBlock as u32
+        | Role::Meta as u32
+        | Role::Link as u32
+        | Role::Url as u32
+        | Role::Image as u32
+        | Role::ImageSource as u32;
     let mut from = 0;
     while let Some(url) = crate::links::bare_url(m.text, from, |i| m.roles[i] & taken != 0) {
         from = url.end;

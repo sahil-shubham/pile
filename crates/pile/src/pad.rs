@@ -39,6 +39,7 @@ use pile_core::writer::{Event, TakeIn, Writer};
 use pile_core::{Doc, Opened, PileDir, Src};
 use std::sync::{Arc, mpsc};
 
+use crate::highlight::Colour;
 use crate::images;
 use crate::markdown::{self, ListItem, MarkdownHighlighter, OnEnter, Role, on_enter};
 use crate::quick_open::{self, QuickOpen};
@@ -53,7 +54,9 @@ use crate::{
     ToggleSidebar,
 };
 
+mod context;
 mod gestures;
+mod highlights;
 mod link_menu;
 mod picker;
 mod thread;
@@ -297,6 +300,8 @@ pub struct Pad {
     preview: Option<ImagePreview>,
     /// The `[[` list and what following links needs (`link_menu`).
     links: link_menu::Links,
+    /// The right-click menu, while it's open (`context`).
+    context_menu: Option<crate::context_menu::Menu>,
     /// Image files under the window's folder by name, for references whose path no longer leads
     /// anywhere: listed off the UI thread when one first needs it, again if one is missing and the
     /// list is older than `NAMES_FRESH`.
@@ -406,6 +411,7 @@ impl Pad {
                         this.take_in_elsewhere(window, cx);
                     }
                 } else {
+                    this.close_context_menu(cx);
                     this.flush_and_save(cx);
                 }
             }),
@@ -462,6 +468,17 @@ impl Pad {
             }),
         ];
         let pad = cx.entity();
+        // A right-click opens pile's menu where it landed (`context`). A card's page has none.
+        if !embedded {
+            let weak = pad.downgrade();
+            editor.update(cx, |editor, _| {
+                editor.on_context_menu(Rc::new(move |_, _, position, _, cx| {
+                    if let Some(pad) = weak.upgrade() {
+                        pad.update(cx, |pad, cx| pad.open_context_menu(position, cx));
+                    }
+                }))
+            });
+        }
         // Vim sees every key first, while the page has the caret; what it takes never reaches
         // the editor.
         let handle = window.window_handle();
@@ -474,7 +491,8 @@ impl Pad {
                 return;
             };
             let taken = pad.update(cx, |pad, cx| {
-                pad.link_key(event, window, cx)
+                pad.context_menu_key(event, window, cx)
+                    || pad.link_key(event, window, cx)
                     || pad.card_key(event, window, cx)
                     || pad.vim_key(event, window, cx)
             });
@@ -549,6 +567,7 @@ impl Pad {
             jk: None,
             preview: None,
             links: Default::default(),
+            context_menu: None,
             image_names: None,
             listing_images: false,
             _subscriptions: subscriptions,
@@ -958,6 +977,7 @@ impl Pad {
         }
         self.editor.update(cx, |editor, _| editor.end_undo_group());
         self.close_link_menu_for_load();
+        self.context_menu = None;
         self.jk = None;
         self.sync_caret(cx);
         self.back_to_page(window, cx);
@@ -2792,6 +2812,7 @@ impl Render for Pad {
             .preview_paint(window, cx)
             .filter(|_| thread_card.is_none());
         let link_menu = self.render_link_menu(&style, window, cx);
+        let context_menu = self.render_context_menu(&style, window, cx);
         let footer = self.thread_footer(&style);
         let touch = touch::enabled(cx);
         // Touch mode: the panel over the page, and how far a pull has moved the page down.
@@ -2843,6 +2864,33 @@ impl Render for Pad {
             }))
             .on_action(cx.listener(|this, _: &crate::ShowHistory, window, cx| {
                 this.show_history(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::HighlightYellow, window, cx| {
+                this.highlight(Some(Colour::Yellow), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::HighlightGreen, window, cx| {
+                this.highlight(Some(Colour::Green), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::HighlightBlue, window, cx| {
+                this.highlight(Some(Colour::Blue), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::HighlightPink, window, cx| {
+                this.highlight(Some(Colour::Pink), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::HighlightPurple, window, cx| {
+                this.highlight(Some(Colour::Purple), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::RemoveHighlight, window, cx| {
+                this.highlight(None, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::OpenLink, window, cx| {
+                this.follow_link(false, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::OpenLinkInNewWindow, window, cx| {
+                this.follow_link(true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &crate::CopyLinkAddress, window, cx| {
+                this.copy_link_address(window, cx)
             }))
             .on_action(cx.listener(|this, _: &crate::RenameNote, window, cx| {
                 this.rename_note(window, cx)
@@ -2959,6 +3007,7 @@ impl Render for Pad {
                                     paint_image_preview(self.editor.clone(), preview, &style)
                                 }))
                                 .children(link_menu)
+                                .children(context_menu.into_iter().flatten())
                                 .children(self.paint_thread_dots(&style))
                                 .children(self.paint_authors(&style, cx))
                                 .children(thread_card)

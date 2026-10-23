@@ -3,6 +3,8 @@
 pub mod agent;
 pub mod backup;
 pub mod history;
+pub mod context_menu;
+pub mod highlight;
 pub mod images;
 pub mod links;
 pub mod markdown;
@@ -88,6 +90,19 @@ actions!(
         TextActualSize,
         /// Help → Keyboard Shortcuts.
         ShowShortcuts,
+        /// Edit → Highlight (and the right-click menu): the selection, or the highlight the caret
+        /// is in, in a colour (`highlight`).
+        HighlightYellow,
+        HighlightGreen,
+        HighlightBlue,
+        HighlightPink,
+        HighlightPurple,
+        /// The highlight the selection or caret is in, taken away.
+        RemoveHighlight,
+        /// The right-click menu on a link: open it here, in a new window, or copy a web address.
+        OpenLink,
+        OpenLinkInNewWindow,
+        CopyLinkAddress,
     ]
 );
 
@@ -254,6 +269,8 @@ pub fn menus(vim: bool) -> Vec<Menu> {
             MenuItem::os_action("Paste", editor::Paste, OsAction::Paste),
             MenuItem::separator(),
             MenuItem::os_action("Select All", editor::SelectAll, OsAction::SelectAll),
+            MenuItem::separator(),
+            MenuItem::submenu(Menu::new("Highlight").items(highlight_items())),
         ]),
         Menu::new("Go").items([
             MenuItem::action("Open a File…", QuickOpenFile),
@@ -280,6 +297,35 @@ pub fn menus(vim: bool) -> Vec<Menu> {
         ]),
         Menu::new("Help").items([MenuItem::action("Keyboard Shortcuts", ShowShortcuts)]),
     ]
+}
+
+/// The Highlight submenu: a colour each (the default first), then taking it away.
+pub fn highlight_items() -> Vec<MenuItem> {
+    let mut items: Vec<MenuItem> = highlight::Colour::OFFERED
+        .into_iter()
+        .map(|colour| MenuItem::Action {
+            name: colour.name().into(),
+            action: highlight_action(colour),
+            os_action: None,
+            checked: false,
+            disabled: false,
+        })
+        .collect();
+    items.push(MenuItem::separator());
+    items.push(MenuItem::action("Remove Highlight", RemoveHighlight));
+    items
+}
+
+/// The action that highlights in `colour`.
+pub fn highlight_action(colour: highlight::Colour) -> Box<dyn gpui_kit::Action> {
+    use highlight::Colour;
+    match colour {
+        Colour::Green => Box::new(HighlightGreen),
+        Colour::Blue => Box::new(HighlightBlue),
+        Colour::Pink => Box::new(HighlightPink),
+        Colour::Purple => Box::new(HighlightPurple),
+        _ => Box::new(HighlightYellow),
+    }
 }
 
 /// The main window: no system title bar; pile draws its own and keeps the window buttons.

@@ -5,7 +5,8 @@
 //!
 //! Uses a throwaway pile folder unless PILE_DIR is set. `PILE_SNAPSHOT_ASK="question"` also starts a
 //! thread (⌘L, type, ⌘↩) with a fake model and shows its card. `PILE_SNAPSHOT_KEYS="cmd-p g u i"`
-//! presses keys (space-separated, gpui syntax) before the screenshot.
+//! presses keys (space-separated, gpui syntax) before the screenshot. `PILE_SNAPSHOT_MENU=12`
+//! opens the right-click menu on the page's 12th byte, after the keys.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -150,6 +151,17 @@ fn main() {
             cx.advance_clock(std::time::Duration::from_millis(50));
             cx.run_until_parked();
         }
+    }
+    if let Some(offset) = std::env::var("PILE_SNAPSHOT_MENU")
+        .ok()
+        .and_then(|o| o.parse::<usize>().ok())
+    {
+        cx.update(|cx| {
+            let at = pad.read(cx).bounds_at(offset, cx).expect("laid out");
+            let at = gpui_kit::point(at.left() + px(2.), at.bottom());
+            pad.update(cx, |pad, cx| pad.open_context_menu(at, cx));
+        });
+        cx.run_until_parked();
     }
     // Stand still long enough for the caret's line to show its age.
     // PILE_SNAPSHOT_SETTINGS=1: the Settings window instead (sync not connected, the agent's

@@ -299,7 +299,29 @@ impl Style {
                     ..HighlightStyle::color(p.muted)
                 },
             ),
-        ])
+        ]
+        .into_iter()
+        .chain(crate::highlight::Colour::ALL.map(|colour| {
+            (
+                Role::highlight(colour),
+                HighlightStyle {
+                    background_color: Some(self.highlight_tint(colour)),
+                    ..Default::default()
+                },
+            )
+        }))
+        .collect())
+    }
+
+    /// What a highlight in `colour` is painted with: Highlightr's colour, 65% opaque as it writes
+    /// them, on a light page. On a dark page the pastel would wash out the light text, so it's a
+    /// quieter wash behind it.
+    pub fn highlight_tint(&self, colour: crate::highlight::Colour) -> Hsla {
+        let alpha = match self.appearance {
+            Appearance::Light => 0.65,
+            Appearance::Dark => 0.30,
+        };
+        hex(colour.rgb()).opacity(alpha)
     }
 
     fn project(&self, cx: &mut App) {
