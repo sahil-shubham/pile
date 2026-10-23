@@ -1,7 +1,28 @@
 # pile-editor — a Typora-model markdown editor for GPUI, built to last
 
-Status: **Plan (2026-10-10).** Nothing in this document is built yet. It replaces the editor half of
-`PLAN-v0-core-flows.md` §4 once it lands; the rest of pile (edit log, writer, windows, Ask) stays as it is.
+Status: **Plan (2026-10-10), revised 2026-10-23.** Nothing in this document is built yet. It replaces the editor
+half of `PLAN-v0-core-flows.md` §4 once it lands; the rest of pile (edit log, writer, windows, Ask) stays as it is.
+
+Revised with Sahil on 2026-10-23, after two weeks of pile on his own notes:
+- **Compatibility is a rule, not a hope (I11, D24).** pile writes only Markdown that other tools already read: no
+  pile dialect, no settings in the file, nothing kept beside the file that changes how a document looks. The bytes
+  are the only representation.
+- **pile switches to the new editor before tables (E5),** so hidden markers, sized headings and highlights reach
+  the page first. Until tables land (E6), a table shows as styled source, as it does today.
+- **Everything pile does with today's editor carries over at the switch** (E5's parity list): Vim, threads, other
+  devices' writing landing in an open page, the right-click menu, highlights, the iPhone.
+- **Tables:** column widths are the dashes in the delimiter row (pandoc's rule); rows grow with their content and
+  have no height of their own (D17).
+- **Highlights** (`==…==` and `<mark style=…>`) are spans whose markers hide like `**` (D8, D10).
+- **Typora's model, with today's look as source mode.** Markers and `#` are hidden as Typora hides them (D10);
+  what pile shows today, styled source with every marker visible, stays as source mode (View → Source Mode, D18).
+  No in-between "quieter markers" step on today's editor.
+- **Diagrams as Notion shows them:** a mermaid block is just the diagram, and becomes its source above the diagram
+  while the caret is in it (D28). Which renderer is decided later; merman's weight is too much for now.
+- **View modes:** focus, typewriter, and a private mode that shows made-up words of the same shape, so the page
+  still looks used (D25), after tables (E7).
+- **pile's own frontmatter** stays out of sight and out of reach, and opens when you move up from the page's first
+  line (D26).
 
 This plan is the result of reading, not recalling. The exemplars were cloned at `~/ref/` and read in source:
 **CodeMirror 6** (state, view, commands, language, lang-markdown, four live-preview projects built on it),
@@ -17,7 +38,8 @@ Decided with Sahil (2026-10-10):
 - Two crates, **`pile-markdown`** (no GPUI) and **`pile-editor`** (GPUI). Both names were free on crates.io
   (404 from the API, 2026-10-10).
 - Licence **MIT OR Apache-2.0**.
-- GPUI is **`gpui-pre`, pinned to whatever gpui-kit pins** (`=0.3.8` today, `vendor/gpui-kit/Cargo.toml:374-376`).
+- GPUI is **`gpui-pre`, pinned to whatever gpui-kit pins** (`=0.3.9` as of 2026-10-23,
+  `vendor/gpui-kit/Cargo.toml:404-406`).
 - The crates live **in this repo** and are published to crates.io from it.
 - **No spike-shaped shortcuts.** Each piece is built to the architecture below the first time.
 
@@ -50,22 +72,29 @@ depends on the caret is allowed, by type, to change vertical structure.
 | I5 | **Reveal freezes during IME composition and pointer drags; position mapping never freezes.** | `RevealInput` carries the freeze; decorations are always mapped through changes (D10). |
 | I6 | **Undo restores bytes and selection exactly, and grouping is explicit.** | Inverted `ChangeSet` + selections per event; isolate barriers for structural commands (D6). |
 | I7 | **IME composition is document text inside one undo group.** Input rules, auto-pair and reveal are suspended while text is marked. | D13. |
-| I8 | **`pile-markdown` has no GPUI; neither crate knows about pile.** pile-specific behaviour comes through config and host traits. | Crate graph; CI builds `pile-markdown` alone (D24). |
+| I8 | **`pile-markdown` has no GPUI; neither crate knows about pile.** pile-specific behaviour comes through config and host traits. | Crate graph; CI builds `pile-markdown` alone (D20). |
 | I9 | **The incremental parse equals a full parse.** | Differential oracle after every edit in tests and fuzzing (D7). |
 | I10 | **No frame waits on work proportional to the document above 1 MB.** | Window reparse; background full parse above the threshold; budgets in CI (D7, D23). |
+| I11 | **Compatible with other Markdown tools, both ways.** pile reads what they write and writes only what they read. There is no pile dialect and no second representation: how a document looks is decided by its bytes alone. | D24's syntax list; a corpus test that every command writes only that syntax and that a stock GFM parser sees the same text and blocks (D20). |
 
 ---
 
 ## Current state: what pile has, and what carries over
 
-- **The editor today** is gpui-base's code `Editor`, vendored and patched (steady caret, caret width, wrap headroom;
-  `vendor/README.md`), with pile's highlighter (`crates/pile/src/markdown.rs`: `marks()` assigns roles to every
-  byte, `on_enter` continues lists) and pile's style projection. It draws every character in one font at one line
-  height. It cannot hide markers, size headings, or lay a table out as a grid (`research/block-editor.md` §3).
+- **The editor today** is gpui-base's code `Editor`, vendored and patched (`vendor/README.md`: steady caret, caret
+  width, wrap headroom, edits from elsewhere that leave the caret and undo alone, scrolling to an offset), with
+  pile's highlighter (`crates/pile/src/markdown.rs`: `marks()` assigns roles to every byte, highlight colours
+  included; `on_enter` continues lists) and pile's style projection. It draws every character in one font at one
+  line height. It cannot hide markers, size headings, or lay a table out as a grid (`research/block-editor.md` §3).
+- **What pile has built on it**, all of which the switch keeps (E5's parity list): Vim keys (`vim.rs` drives the
+  editor through effects), threads (cards under a line, anchors that follow edits, author bars, answers streamed in
+  without touching the caret or undo), other devices' writing merged into an open page, line ages, the `[[` list,
+  image previews under the caret's line, highlights and the right-click menu (drawn by pile), read-only pages, text
+  size, and the iPhone's touch selection (gpui-base's long press, handles and edit menu).
 - **The edit log already speaks changes.** A logged edit is a list of sequential `(from, to, insert)` ops
-  (`crates/pile-core/src/log.rs:67-74, 156-171`), today produced by diffing the whole body against the last state
-  (`log.rs:129-154`; `Doc::update(&str)`, `doc.rs:131`). A `ChangeSet` iterates into exactly that shape, so the
-  diff goes away and the log records what the user did rather than what a diff guessed.
+  (`crates/pile-core/src/log.rs:33`), today produced by diffing the whole body against the last state
+  (`DocLog::record`, `log.rs:873`; `Doc::update(&str)`, `doc.rs:344`). A `ChangeSet` iterates into exactly that
+  shape, so the diff goes away and the log records what the user did rather than what a diff guessed.
 - **The writer thread, atomic save, recovery and history CLI** (`pile-core`) are unchanged by this plan.
 - **Tests and tooling that carry over:** whole-flow tests through the real window (`crates/pile/tests/*.rs`),
   mutation-checking as a habit, the headless Metal snapshot tool (`crates/pile/examples/snapshot.rs`), the launch
@@ -288,9 +317,13 @@ Measured on this Mac, release, 20 runs (`research/editor-core/parsing.md` §4):
 - `BlockKind`: `Paragraph`, `Heading(1..=6, Atx|Setext)`, `Quote`, `List { ordered, tight }`, `Code(Fenced|Indented)`,
   `Table`, `Html(1..=7)`, `Rule`, `Frontmatter`, `Math` (when added). Nested structure (list items, quote
   children, table rows and cells) is a tree inside the top block.
-- `SpanKind` is an exhaustive enum: `Strong`, `Emphasis`, `Strike`, `Code`, `Link`, `Image`, `Autolink`,
-  `TaskMarker`, `Marker(MarkerKind)`, `Url`, `RefDef`, `FootnoteRef`, `Escape`, `HtmlInline`, `HardBreak`. Every
-  kind has a range golden (D7).
+- `SpanKind` is an exhaustive enum: `Strong`, `Emphasis`, `Strike`, `Highlight(Colour)`, `Code`, `Link`, `Image`,
+  `Autolink`, `TaskMarker`, `Marker(MarkerKind)`, `Url`, `RefDef`, `FootnoteRef`, `Escape`, `HtmlInline`,
+  `HardBreak`. Every kind has a range golden (D7).
+- **`Highlight`** covers `==text==` (yellow) and `<mark style="background: #RRGGBBAA;">text</mark>`, its colour
+  read from the tag and snapped to the nearest of the named colours, so any colour another tool wrote is drawn as
+  one of pile's (as pile does today, `crates/pile/src/highlight.rs`). A `<mark>` is a span with two markers, never
+  `HtmlInline`, so its tags hide like `==`. Neither form crosses a line, as in the tools that write them.
 - pile's current `marks()` tests become goldens for the new ingest, so today's behaviour is the floor.
 
 ### D9 — Decorations: two types, so the caret cannot change structure
@@ -323,11 +356,14 @@ CM6 enforces "selection-dependent decorations may not add block widgets or hide 
   `research/typora/source.md` §1.3; closest open implementation: rich-markdoc `richEdit.ts:55-57`). A caret in
   plain text reveals nothing. With a selection, the spans at both ends reveal (Typora `:6401-6415`); spans the
   selection merely covers do not.
+- **Highlights** reveal like any inline span: `==` or the `<mark …>` and `</mark>` tags show, muted, while the caret
+  is in the highlight; otherwise only the colour shows. This is what makes `<mark style=…>` readable at all.
 - **Block markers** (`#`, list bullets and numbers, `>`, table pipes) are not shown; structure is edited with keys
   (Space, Enter, Backspace, Tab rules in D16). This is Typora's default (`expandSimpleBlock: false`,
   `frame.pretty.js:32585`); showing the focused block's markers is a `Config` option, as in Typora.
 - **Fences:** the whole fence (both fence lines) shows while the caret is inside the code block
-  (atomic-editor `inline-preview.ts:439-452`).
+  (atomic-editor `inline-preview.ts:439-452`). Diagram blocks go further: their source shows only while the caret
+  is in them (D28).
 - **Frozen while marked text exists and while the pointer is down** (atomic-editor's pointer-down freeze until
   100 ms after pointer-up, `docs/architecture.md:123-142`; silkdown's composition guard, `plugin.ts:68-71`).
   `RevealInput { head, anchor, assoc, freeze: Option<Freeze> }`; while frozen, the previous reveal set is mapped,
@@ -474,9 +510,21 @@ against Muya's test names (`research/block-editor/muya.md` §4, §10).
 
 **Tables** (Typora's single largest feature and two of its data-loss bugs, `releases.md` §2.5):
 
-- A `Table` top block is rendered as a **grid block widget**: columns sized from content between a minimum and a
-  maximum, long cells **wrap** and the row grows, wide tables scroll horizontally inside the widget
-  (Typora `base.css` `figure{overflow-x:auto}`, `style.md` §2).
+- A `Table` top block is rendered as a **grid block widget**. Long cells **wrap** and their row grows. A row is one
+  source line, so its height is only ever how far its cells wrap: there is no row height to set, and nothing to
+  store.
+- **Column widths are the delimiter row.** When the dash runs differ (`|---|-----------|`), columns share the page
+  width in proportion to their dashes. This is pandoc's rule: when a pipe table wraps, "the relative cell widths
+  [are] determined by the number of dashes in the line separating the table header from the table body" (pandoc
+  manual, pipe tables). When the runs are all equal (`|---|---|`, what nearly every table has), columns are sized
+  from their content between a minimum and a maximum. When the columns' minimums don't fit, the table scrolls
+  sideways inside the widget (Typora `base.css` `figure{overflow-x:auto}`, `style.md` §2).
+- **Resizing a column** is dragging the border between two columns. Width moves between those two, and both reflow
+  as you drag. Letting go writes the new dash counts into the delimiter row, one edit that ⌘Z takes back; no other
+  line changes, padded rows included (I1), so a padded table's source can stop lining up after a resize. Every run
+  keeps at least three dashes and its alignment colons. Double-clicking a border fits that column to its content;
+  **Reset Column Widths** in the right-click menu sets the runs back to equal (content sizing). GitHub, Obsidian
+  and Typora ignore dash counts and show the table as they always did; pandoc uses them as meant.
 - **Cells are source ranges.** A caret in a cell is an ordinary source position; typing in a cell is an ordinary
   edit of that row's line. The grid never flips to source wholesale (a "category-killing" failure,
   silkdown `docs/ux-guide.md:650-663`).
@@ -500,7 +548,7 @@ against Muya's test names (`research/block-editor/muya.md` §4, §10).
   keyword, type, function, constant, operator (gpu-lexer's output classes, `~/ref/gpu-lexer/architecture.md:5`),
   so an `EditorStyle` colours code the same whichever highlighter produced it, and a theme like xydark's Oceanic
   palette maps onto it directly. pile-editor ships no highlighter of its own.
-- **Which highlighter pile provides is measured in E5, not chosen now.** Three candidates:
+- **Which highlighter pile provides is measured in E6, not chosen now.** Three candidates:
 
   | Candidate | For | Against |
   |---|---|---|
@@ -510,7 +558,7 @@ against Muya's test names (`research/block-editor/muya.md` §4, §10).
 
   Sahil's fences pull both ways: of ~7,800 code blocks in his notes, skills and docs (2026-10-10 count), **20% have
   no language**, which only gpu-lexer can colour, while bash/sh are 34% of the labelled ones, Python 21%, Go 9%,
-  SQL 3.5% (gpu-lexer's weak spots include his most common). E5 measures each on that corpus: binary size, p99
+  SQL 3.5% (gpu-lexer's weak spots include his most common). E6 measures each on that corpus: binary size, p99
   latency per block, agreement with a reference labelling, and the false-colour rate on plain tokens (the "calm"
   measure). A grammar for labelled fences plus the model for unlabelled ones is a possible outcome.
 - **Caret in and out:** ↑ on the first line and ↓ on the last leave the block keeping `goal_x`; an empty paragraph
@@ -527,12 +575,10 @@ against Muya's test names (`research/block-editor/muya.md` §4, §10).
   `dispatch(command)`, `apply_external(changes, origin)` (for reloads and agent writes); events `Changed { changes,
   origin, version }` and `SelectionChanged`. **Providers:** `Highlighter`, `ImageSource` (async, returns size and
   pixels), `LinkOpener`, `WordBreaker` (default given). pile's edit log subscribes to `Changed`.
-- **View modes** that need layout belong to pile-editor: source mode (no decorations; caret and scroll kept exactly,
-  which Typora took until 1.13 to get right, `releases.md` §2.1), focus mode (dim every leaf block but the caret's,
-  instant colour swap, the row in a table, the line in code; lifted while wheel-scrolling, `source.md` §2),
-  typewriter mode (half-viewport padding, re-centre about 200 ms after typing pauses, wheel input briefly ignored
-  after an automatic scroll, `source.md` §3). Find and replace highlights matches through hidden markers by
-  revealing them.
+- **View modes:** source mode is the switch's (E5): pile as it looks today, styled source with every marker
+  visible, for when you want to see and edit the raw Markdown; toggled from View → Source Mode with a key, keeping
+  caret and scroll exactly (which Typora took until 1.13 to get right, `releases.md` §2.1). Focus, typewriter and
+  private modes are D25. Find and replace highlights matches through hidden markers by revealing them.
 
 ### D19 — Accessibility and bidi
 
@@ -559,10 +605,13 @@ against Muya's test names (`research/block-editor/muya.md` §4, §10).
 | Syntax | differential oracle after every edit; locality floor; spec sweep × hazard alphabet; fuzz; super-linearity; range goldens per span kind | I9, I10 |
 | Decorations | reveal tables in the style of silkdown's `reveal.spec.ts` (caret positions × expected visible markers); a compile-fail test that reveal cannot build a block decoration | I4, D10 |
 | Commands | Typora's input-rule, Enter, Backspace, Tab and auto-pair tables (`hands.md` §2-3) as table tests; **byte fidelity**: random documents from the 905-file corpus × random command scripts, asserting bytes outside each `ChangeSet` are identical | I1, D16 |
-| Tables | model ops minimal and style-preserving; Typora's table scenarios (`hands.md` §4) | D17 |
+| Tables | model ops minimal and style-preserving; Typora's table scenarios (`hands.md` §4); a resize changes only the delimiter row, and equal runs size by content | D17 |
+| Compatibility | every command over the corpus writes only D24's syntax; a stock GFM parser sees the same text and blocks before and after each command, apart from the edit itself | I11, D24 |
 | Element | headless GPUI flows through real bindings (pile's harness), layout snapshots through the headless Metal renderer, scroll-anchor stability under edits above the viewport | D11, D12 |
 | IME | `replace_and_mark_text_in_range` sequences for Japanese, Chinese, Korean and dead keys in headless GPUI; reveal frozen; one undo group; plus a manual matrix on real input methods before each release | I7, D13 |
 | Keymap | every binding against the decoded `StandardKeyBinding.dict`; AppKit parity cases from the `probes/appkit` Swift probes | D15 |
+| View modes | private mode: every string shown has the real one's byte length and character classes, no real word of three or more letters appears on any surface (headless render), and the layout is identical with the mode on and off; focus and typewriter flows | D25 |
+| Frontmatter | ↑ from the first line opens it and ↓ past it folds it; a selection, ⌘A or Backspace from the page never reaches a folded frontmatter; the scroll keeps the page's line while it opens | D26 |
 | a11y | the AccessKit tree for a fixture document: runs ≤255 graphemes, ids stable across an edit in another block | D19 |
 | Performance | D21's budgets in CI | I10 |
 | Crash-freedom | fuzz targets per PR and nightly; super-linearity tests; small-stack parse tests; a `ParserFault` flow test that a forced panic leaves the window plain and editing working | D23 |
@@ -644,36 +693,171 @@ What `catch_unwind` can't catch, the layers above cover: stack overflow (no recu
 (none in the parser path), and hangs (the super-linearity layer, and parses above the threshold already run off the
 UI thread, D7).
 
+### D24 — Compatibility: the Markdown other tools read, and nothing else
+
+The file is the product. Someone who opens a pile page in Obsidian, Typora, iA Writer, GitHub or a terminal sees
+what pile shows, without the styling; someone who stops using pile loses nothing. pile is not a layer anyone has to
+learn or carry.
+
+- **pile reads and writes:** CommonMark 0.31.2; GitHub's tables, task lists, strikethrough and autolinks; YAML
+  frontmatter; Obsidian's `[[links]]`, `![[embeds]]` and `==highlights==`, and the Highlightr plugin's
+  `<mark style="background: #RRGGBBA6;">` for other colours; pandoc's dash-count column widths (D17).
+- **pile writes nothing else.** No pile syntax, no HTML comments carrying settings, no attributes on blocks. A
+  feature that needs to put something in a file uses a form one of these tools already reads, or it stays out of
+  the file.
+- **Nothing about how a document looks lives outside it.** Column widths and highlight colours are in the bytes or
+  nowhere. pile's private folder (`.pile/`) keeps the edit log, history and thread anchors: what happened to a
+  document and what was said about it, never what it is.
+- **Reading is generous, writing is minimal (I1).** Inline HTML from the subset pile renders (`<img>`, `<sub>`,
+  `<sup>`, `<br>`, `<u>`, `<mark>`: everything in Sahil's notes) is drawn; any other HTML, and anything pile can't
+  render, shows as styled source and survives byte for byte. pile never runs scripts or loads remote content.
+- **Not MDX** (decided 2026-10-23). MDX is JSX and JavaScript expressions in Markdown, needs a JS runtime, and
+  reads ordinary Markdown differently (indented code, `<https://…>` autolinks, HTML comments, a bare `<` or `{`;
+  mdxjs.com, "What is MDX"); 56 of Sahil's 2,205 notes contain one of those. What components give, pile gets from
+  forms other tools read: fenced blocks with a language, GitHub's `> [!NOTE]` alerts, the HTML subset. MDX can be
+  an export format.
+- Rules out: a document model between the bytes and the screen (velotype's, Muya's), a sidecar of display
+  settings, "pile-flavoured" Markdown.
+
+### D25 — View modes: focus, typewriter, private
+
+All three change only how the page is painted or scrolled, never its layout or its bytes (I4). Each is a View menu
+item with a key, and none is saved in the file. They come after tables (E7).
+
+- **Focus.** Every leaf block but the caret's is drawn in the muted colour; in a table the caret's row stays, in
+  code the caret's line. The swap is instant, with no fade to wait for, and lifted while the wheel scrolls so you
+  can read around (Typora, `research/typora/source.md` §2).
+- **Typewriter.** The caret's line stays at the middle of the window: half a viewport of room above the first line
+  and below the last; the page re-centres about 200 ms after typing pauses rather than on every keystroke, which
+  makes it judder; and wheel input is ignored for a moment after an automatic scroll, so the two don't fight
+  (Typora's numbers, `source.md` §3).
+- **Private,** for showing pile to people without them reading real notes (Sahil's feedback, 2026-10-23, after
+  fold.money's and Arc's demo modes). The page has to look **used**, not hidden, or nobody can judge the tool, so
+  every word is shown as a **made-up word of the same shape**: the same length and capitals, built from syllables so
+  it reads like a language rather than noise (`Morning pages with Ana` → `Pelving darit lomo Esu`). Punctuation,
+  spaces and Markdown syntax stay; digits become other digits; links keep their `https://` and dots. Styling comes
+  from the real text's parse, so headings, bold, highlights, links and tables look exactly as they do.
+  - **The words can't be worked back out.** Each replacement is BLAKE3 in its keyed mode over the word and the
+    word before it on the line, with a 256-bit key from the system's secure random source, made each time the
+    mode is turned on and kept only in memory. Without the key nothing maps back, and knowing what some words say
+    reveals neither the key nor any other word. Because the word before takes part, a common word comes out
+    differently in different places, so counting words gives nothing away. Two screenshots taken without turning
+    the mode off share a key; turning it off and on makes the next ones unrelated.
+  - **Byte lengths are kept:** an ASCII letter becomes an ASCII letter, a two-byte letter a two-byte letter of the
+    same script, a CJK character a CJK character. So every byte offset in what's shown is the offset in the real
+    text: the caret, selection, clicks, highlights and links need no mapping at all, and in pile's monospaced font
+    each character keeps its width, so lines wrap exactly as they would.
+  - **Display only.** The document, the edit log, saves, copy, the agent and sync all see the real text. What you
+    type is shown made-up as you type it; an option keeps the caret's block real, for showing typing itself.
+  - **What still shows:** word lengths, capitals, punctuation and emoji, the page's structure and highlight
+    colours; single letters (`a`, `I`, the `x` in `[x]`), `http`, `https`, `www` and `md` stay as they are. Enough
+    to share a screenshot; someone who already suspects an exact sentence can check its word lengths.
+  - **Cost:** measured on the Mac (release build): 110 µs for 50 visible lines, 0.75 ms for a whole 25 KB page,
+    with no caching.
+  - **The app's mode, not only the editor's:** pile applies the same function to every surface that shows note
+    text (the sidebar, ⌘P's rows, input and preview, thread cards, the window title). Images are shown as a coarse
+    mosaic of themselves (decoded at a few pixels and scaled up), so a page with images still looks like one. It
+    always starts off.
+- Rules out: bars and blurs (they show that something is hidden, not what pile looks like in use; GPUI's only blur
+  is a box shadow's, `gpui-pre` `style.rs:355`), per-letter scrambles (they read as noise), and replacing the
+  characters in the document (that would be an edit).
+- **Built ahead of the switch (2026-10-23)** in today's editor: `crates/pile/src/private.rs`, and a small patch
+  to the vendored gpui-base editor (`DisplayTransform`, `vendor/README.md`) applying it where a line is shaped.
+  Not yet: keeping the caret's block real, and disguising notices (which can name a file).
+
+### D26 — Frontmatter: pile's own hidden, one step up from the page
+
+pile's day pages and notes carry a few lines of frontmatter (`id`, `created`) that are for pile, not for reading.
+Today `Doc` hands the editor only the body, which hides them and keeps them from being deleted by accident. At the
+switch (E5) the editor gets the whole file, and it keeps both properties:
+
+- **Folded away.** pile's own frontmatter (only keys pile writes) is a folded block of no height. Frontmatter with
+  anything else in it, yours or Obsidian's properties, stays shown as the muted block decided on 2026-10-10.
+- **One step up opens it.** ↑ (or Vim `k`) on the page's first line, or ⌘↑ twice, moves the caret into the
+  frontmatter's last line and opens it above; ↓ past its closing `---`, a click in the page or Esc fold it again.
+  The page keeps its place while it opens: the scroll stays anchored to the line you were on, then the caret is
+  scrolled into view. A fold opened by moving into it is a deliberate move across a boundary, not reveal, so I4
+  still holds for everything the caret merely passes over.
+- **Protected while folded.** A selection from the page stops at the page's start, ⌘A selects the page, Backspace
+  at the page's start doesn't reach into it, and find doesn't match inside it. pile's `id` can't be deleted by
+  editing the page, as today.
+- The bytes don't change: other tools show the frontmatter as they always do (D24).
+
+### D27 — Export, reviewed as what it is
+
+Sahil (2026-10-23): previews only make sense as a review of the HTML or PDF that will be shared. So pile has no
+preview pane; it has export, and the review is the exported file itself.
+
+- **HTML first:** one self-contained `.html` file from pulldown-cmark's HTML writer: highlights as `<mark>`, math and
+  diagrams as inline SVG (the same math and diagram output the editor draws), images embedded, the HTML subset
+  passed through and nothing else, a small stylesheet from pile's style. It opens the same in any browser or mail
+  client.
+- **Reviewing:** File → Export → "Review in Browser" writes the file and opens it in the default browser, and keeps
+  it current while you go on writing (rewritten after each save; the page reloads itself). What you review is
+  exactly what you'll send.
+- **PDF** comes from that HTML through macOS's own WebKit (`WKWebView`'s PDF creation, off screen), so it matches
+  the HTML. Paging and headers are its own question, decided when it's built.
+- **Copy as Rich Text** puts the same HTML on the clipboard beside the Markdown, for pasting into mail or docs.
+- Rules out: a live preview pane; a second renderer for export (the editor's renderers are the only ones).
+
+### D28 — Diagrams: the diagram, and its source above it while you're in it
+
+A ```` ```mermaid ```` fence is shown as Notion shows a Mermaid block (Sahil's screenshot, 2026-10-23), with the
+choice made by the caret instead of a menu:
+
+- **Caret elsewhere:** only the diagram, centred in a card, as if the block were an image. Clicking it, or moving
+  into it with ↑ ↓, puts the caret in the source.
+- **Caret in the block:** the source as a code card (fences, language label) with the diagram under it, redrawn as
+  you type: Notion's "split" view. ↑ on the source's first line or ↓ past its last leaves the block, and it goes
+  back to the diagram alone.
+- **This is a deliberate exception to I4**, as D26's frontmatter is: the block grows when the caret enters it by a
+  click or an arrow key, never because the caret passes over something. The scroll stays anchored so the line you
+  came from doesn't move, and the block's diagram keeps its place in the card.
+- **Nothing is stored about the view.** Notion keeps a per-block "code / split / preview" setting; pile can't
+  without writing to the file (D24). Source mode (D18) shows every diagram as its source.
+- **A diagram that doesn't parse** keeps its last good render, with the error under it while the caret is in the
+  block; never rendered, it shows its source.
+- **The renderer is decided later.** Measured 2026-10-23 (release build, the seven diagrams in pile's docs plus six
+  common types): merman, Zed's Mermaid engine, drew each in 0.05–4.4 ms with Mermaid's own layout, but pulls in 213
+  crates and adds 9.3 MB stripped for ten diagram types (18.9 MB for all), too much for a notes app for now;
+  mermaid-rs-renderer took 5–190 ms per flowchart (its own layout), size not measured. Whatever is chosen draws
+  through GPUI's SVG path (resvg), and merman's empty placeholder rects would have to be removed first: resvg paints
+  them over the labels. Export (D27) uses the same output.
+
 ---
 
 ## Scope
 
 ### In
 
-Everything in D1–D23: the state core, the window parser, decorations and reveal, structure editing, tables, code
-blocks, images, the element with its heightmap and scrolling, input and IME, the macOS keymap, source, focus and
-typewriter modes, find and replace, accessibility, bidi, the host API, pile's cutover, publishing.
+In two steps, so the page gets better before the blocks are done:
+
+- **At the switch (E5):** the state core, the window parser, decorations and reveal (hidden markers, highlights,
+  sized headings), structure editing, the element with its heightmap and scrolling, input and IME on the Mac and
+  the iPhone, the macOS keymap, Vim, source mode, the host API, and everything on the parity list.
+- **After it:** tables, code cards, image, diagram and math blocks (E6); focus, typewriter and private modes, find
+  and replace, and export (E7); accessibility beyond the parity list, bidi, publishing (E8).
+- **No separate reading view or preview.** Everything is read where it's written. The only rendered copy is an
+  export, reviewed as the HTML or PDF it is (D27).
 
 ### Out (deliberately deferred)
 
-- **Math and diagrams.** RaTeX (`ratex-gpui`) and mermaid are the known routes (`research/editor-crates.md` §1.6);
-  `$$` blocks would be another "swallows forward" construct for the window parser (`parsing.md` §5.1). Their own
-  plan, after publishing.
-- **HTML blocks and inline HTML rendering.** Shown as styled source, as Typora shows raw inline HTML in monospace.
+- **Display math across blank lines** (Typora's `$$` block with an empty line inside): pulldown-cmark's math is
+  inline-only (`parsing.md` §5.1). `$…$`, `$$…$$` on lines without a blank between, and ```` ```math ```` fences
+  are in (E6).
 - **Spell checking.** NSSpellChecker underlines and the suggestion menu are a macOS integration of their own.
 - **Rich paste** (HTML → markdown). Plain-text paste with markdown parsing is in; HTML conversion needs a converter
   and has Typora's longest bug tail (`releases.md` §2.8).
 - **Multi-cursor UI.** The selection model supports it (D5).
 - **Collaboration and CRDTs.** Single writer; external and agent edits are remote transactions (D6).
-- **Vim mode.** It is a command layer over pile-markdown's commands and a fat caret; its own plan.
-- **Export.**
+- **Export to anything but HTML and PDF** (MDX, DOCX).
 
 ---
 
 ## Tranches
 
 Ordered so each makes the next cheaper, and so nothing is built on a layer that is about to change. pile keeps
-today's editor until E6 replaces it.
+today's editor until E5 replaces it; E0–E4 change nothing in the app.
 
 ### E0 — The state core (`pile-markdown`: text, change, selection, transaction, state, history)
 
@@ -693,7 +877,7 @@ Gate: all ported suites green; proptests run with 10k cases in CI; `pile-markdow
 1. Vendor pulldown-cmark at a reviewed `main` commit with `VENDOR.md`; its spec suite runs in our CI (D23).
 2. Frontmatter scanner (from `72628f7`, moved here).
 3. Ingest of pulldown events into `TopBlock`s with marker spans, range checks and the no-panic lints; range goldens
-   per span kind; today's `marks()` tests as goldens.
+   per span kind, `Highlight` included; today's `marks()` and `highlight.rs` tests as goldens.
 4. `SumTree<TopBlock>` with relative lengths and stable ids.
 5. Window reparse (§D7) with the freshness rules; reference-definition and footnote tables.
 6. Oracle, locality floor, spec sweep, fuzz targets (offset path, ingest, edit scripts), super-linearity tests,
@@ -707,8 +891,9 @@ budgets met.
 1. `BlockDecorations` and `InlineDecorations` with side bands, builders and mapping.
 2. The reveal rule with `assoc`, selection ends and freeze; reveal tables.
 3. Commands: logical motion and deletion with graphemes and AppKit's backspace rule, `WordBreaker`, kill ring,
-   Enter / Backspace / Tab structure rules, input rules, auto-pair, formatting toggles.
-4. Table model operations.
+   Enter / Backspace / Tab structure rules, input rules, auto-pair, formatting toggles, highlight in a colour and
+   remove (today's `highlight::apply` as the reference).
+4. Table model operations, column widths from and to the delimiter row included.
 
 Gate: Typora rule tables and the byte-fidelity property over the corpus green.
 
@@ -731,34 +916,74 @@ keystroke → frame CPU budget at 25 KB and 1 MB.
 1. `EntityInputHandler` with the active-block editable range and rope-backed UTF-16.
 2. Composition as document text, grouping, suspensions, freeze; real `bounds_for_range`.
 3. The `gpui-pre-macos` vendor patch for discarding marked text; upstream PR.
+4. **The iPhone:** the same handler under gpui-mobile; touch selection on gpui-base's `touch_selection` geometry
+   (long press, handles, and an edit menu drawn by pile like the right-click menu); autocorrect, predictive text and
+   dictation as ordinary replacements.
 
 Gate: IME sequences in headless GPUI; the manual matrix (Japanese Kotoeri, Chinese Pinyin, Korean, dead keys on a
-US International layout, emoji picker, dictation) passes on the real app.
+US International layout, emoji picker, dictation) passes on the real app; on the iPhone, long-press selection,
+handles, autocorrect and dictation pass on a device.
 
-### E5 — Blocks: tables, code, images
+### E5 — pile switches to the new editor
 
-Tables and code first, as Sahil asked; they stand on E0–E4.
-
-1. Code card, language label, `Highlighter` provider, caret in and out, the trailing paragraph.
-2. Table grid: column sizing, wrapping cells, horizontal scroll, keys, structural ops through the model, cell
-   editing through ordinary source positions.
-3. Images through `ImageSource` with estimated heights until loaded; task checkboxes; rules; frontmatter block.
-
-Gate: Typora's table and fence scenarios (`hands.md` §4-5) as flows; byte fidelity holds through every table op.
-
-### E6 — pile cutover
+Before tables, so hidden markers, sized headings and highlights reach the page first. A table stays styled source
+until E6, as it is today.
 
 1. `pad.rs` uses `MarkdownEditor`; the edit log takes `Changed` events (no more whole-body diff in
-   `Doc::update`); agent writes and external reloads go through `apply_external`.
-2. Source mode, focus mode, typewriter mode, find and replace.
-3. **Delete** what this replaces: pile's highlighter and `on_enter` list aids in `markdown.rs` (moved into
-   pile-markdown commands), the gpui-base `Editor` usage and the patches made only for it (wrap headroom).
-4. Benchmarks against today: keystroke and launch numbers in `docs/SPIKES.md` must not regress.
+   `Doc::update`); agent writes, other devices' merges and external reloads go through `apply_external`, which never
+   moves the caret or joins the user's undo. The editor gets the whole file; pile's own frontmatter is folded and
+   protected (D26) instead of cut off by `Doc`.
+2. **The parity list.** Everything pile does with today's editor, each kept with its existing flow tests passing:
 
-Gate: pile's whole flow suite green on the new editor; Sahil uses it on his own notes and skill files for a week
-before the old path is deleted.
+   | Today | On the new editor |
+   |---|---|
+   | Vim keys (`vim.rs`: modes, counts, operators, `/` search, `u`) | The same `Vim` state machine; its effects become pile-markdown commands and selections; the block caret is a caret style |
+   | Threads: cards under a line, anchors that follow edits, author bars, answers streamed in | Cards stay host overlays anchored to source ranges; anchors map through `ChangeSet`s; streamed text is `apply_external` |
+   | Other devices' writing landing in an open page | `apply_external` with the merge's ops |
+   | Line ages, thread dots, the `[[` list, the image preview under the caret's line | Host overlays placed with `bounds_for_range` (today's `range_to_bounds`) |
+   | Highlights in five colours; the right-click menu | `SpanKind::Highlight`; the menu stays pile's, opened from the editor's secondary-click event |
+   | Read-only pages; files over 10 MB unstyled | `Config::read_only`; no decorations above the size limit |
+   | Text size (⌘= ⌘- ⌘0), light and dark | `EditorStyle` |
+   | The iPhone: touch selection, the panel, pull gestures | E4's touch input; pile's gestures unchanged |
+   | Day pages' frontmatter out of sight and out of reach (today: `Doc`'s body split) | Folded and protected (D26) |
+   | What VoiceOver reads in today's editor | At least that, measured before the switch (full support is E8) |
 
-### E7 — Accessibility, bidi, publishing
+3. Source mode (D18): what pile shows today, as View → Source Mode, so nothing about today's view is lost.
+4. **Delete** what this replaces: pile's highlighter and `on_enter` list aids in `markdown.rs` (moved into
+   pile-markdown commands), the gpui-base `Editor` usage and the patches made only for it (`vendor/README.md`).
+5. Benchmarks against today: keystroke and launch numbers in `docs/SPIKES.md` must not regress.
+
+Gate: pile's whole flow suite and the iPhone's UI tests green on the new editor; Sahil uses it on his own notes and
+skill files for a week before the old path is deleted.
+
+### E6 — Blocks: tables, code, images
+
+Tables first, as Sahil asked; then code; they stand on E0–E5.
+
+1. Table grid: wrapping cells, column widths from the delimiter row, dragging a border, fit and reset, horizontal
+   scroll, keys, structural ops through the model, cell editing through ordinary source positions.
+2. Code card, language label, `Highlighter` provider, caret in and out, the trailing paragraph.
+3. **Diagrams (D28):** ```` ```mermaid ```` fences shown as the diagram, with the source above it while the caret
+   is in the block; the renderer chosen then (D28 has the measurements so far).
+4. **Math:** `$…$` (Typora's rule: no space inside the `$`, no digit after the closing one, so `$5 and $10`
+   stays text), `$$…$$` and ```` ```math ```` through RaTeX (KaTeX-compatible, pure Rust): all 160 expressions in
+   Sahil's notes rendered, median 0.11 ms, at most 3.8 ms; +3.6 MB. Inline math is an inline atom; the source
+   shows while the caret is in it.
+5. Images through `ImageSource` with estimated heights until loaded (replacing today's preview under the caret's
+   line); the inline HTML subset (D24); task checkboxes; rules; frontmatter block.
+
+Gate: Typora's table and fence scenarios (`hands.md` §4-5) as flows; byte fidelity and compatibility hold through
+every table op; a resized table renders unchanged in a stock GFM renderer.
+
+### E7 — View modes and find
+
+1. Focus, typewriter and private modes (D25), private across every surface that shows note text.
+2. Find and replace through hidden markers.
+3. **Export (D27).**
+
+Gate: the D20 view-mode tests; a screen of the private mode reviewed by Sahil before he shows it to anyone.
+
+### E8 — Accessibility, bidi, publishing
 
 1. AccessKit runs and selection, `SetTextSelection`.
 2. Bidi through `gpui-bidi`.
@@ -782,8 +1007,8 @@ Gate: VoiceOver reads and navigates a fixture document; an RTL fixture places th
 - **`markdown.rs`'s role tests.** They encode what pile already gets right about markers, setext headings, closing
   `#`s, quotes and fences; they become E1's goldens.
 - **Typora's measured numbers in `research/typora.md`** are the default values here (3 s grouping, 140 px scroll
-  margin, 200 ms typewriter re-centre, 4–60 table padding when restructuring), so behaviour is chosen once, with a
-  source.
+  margin, 200 ms typewriter re-centre), so behaviour is chosen once, with a source. Its table padding is not:
+  pile never re-pads rows nobody edited (D17).
 
 ---
 
@@ -799,7 +1024,9 @@ Gate: VoiceOver reads and navigates a fixture document; an RTL fixture places th
 | GPUI drops AppKit selectors and has no marked-text discard | pile-editor binds the full standard keymap itself; the discard is a small vendor patch to `gpui-pre-macos` offered upstream. If upstream declines, it stays a documented patch in `vendor/README.md`. |
 | Reveal shifts text sideways and annoys people | Line height never changes (I4); only the touched span reveals; pointer and composition freezes; revealed markers drawn muted. Measured against atomic-editor's CLS method in E3's snapshot tests. |
 | Heights drift from reality and clicks land wrong (atomic-editor's margin bug) | Block widgets have no external margins; heights are measured after layout; the bounded layout loop asserts convergence; a test clicks every block of a long fixture after scrolling. |
-| Scope grows and pile goes months without editor improvements | pile keeps today's editor until E6; each tranche has a gate and lands on its own; tables and code (E5) come right after the foundations they stand on. |
+| Scope grows and pile goes months without editor improvements | pile keeps today's editor until E5; the switch comes before tables, so hidden markers and highlights land first; each tranche has a gate and lands on its own. |
+| The switch loses something pile does today | E5's parity list, each item with the flow tests it already has; a week of real use before the old path is deleted. |
+| A table resize surprises someone reading the file elsewhere | Only the delimiter row changes; tools other than pandoc ignore dash counts, and pandoc uses them as widths, as meant. |
 | AccessKit cost grows with document size if every block emits runs | Viewport and endpoint blocks only, until open question 3 says otherwise. |
 | Licence contamination from reading GPL code | No code from Zed's GPL crates; `NOTICE` lists every port; MIT/Apache sources only. |
 
@@ -810,13 +1037,13 @@ Gate: VoiceOver reads and navigates a fixture document; an RTL fixture places th
 1. **E0 → `pile-markdown` state core**, merged when its suites are green. Not published.
 2. **E1, E2** on top; still no GPUI.
 3. **E3, E4** in `pile-editor`, exercised by its own example app, not by pile.
-4. **E5** tables and code.
-5. **E6** cutover in pile; a week of Sahil's real use; then deletion of the old path.
-6. **E7**; publish 0.1.0 of both crates.
-7. Move this plan to `docs/archive/` when E7 ships; the design moves into the crates' docs.
+4. **E5** pile switches over: the parity list, a week of Sahil's real use, then deletion of the old path.
+5. **E6** tables, code, images.
+6. **E7** focus, typewriter, private; find and replace.
+7. **E8**; publish 0.1.0 of both crates.
+8. Move this plan to `docs/archive/` when E8 ships; the design moves into the crates' docs.
 
-Deferred work (math, diagrams, rich paste, spell check, vim mode, multi-cursor UI) gets its own plans, not
-paragraphs here.
+Deferred work (math, diagrams, rich paste, spell check, multi-cursor UI) gets its own plans, not paragraphs here.
 
 ---
 
@@ -828,7 +1055,7 @@ paragraphs here.
    and its `src/` is identical to Zed's Apache-2.0 `sum_tree` at `f16f965` (`diff -rq`, `zed.md` §0).
 3. **`ropey =2.0.0-beta.1` is already in pile's graph** at the same exact pin through gpui-base
    (`cargo tree -i ropey`; `vendor/gpui-base/Cargo.toml:115-121`).
-4. **gpui-kit pins `gpui-pre =0.3.8`** (`vendor/gpui-kit/Cargo.toml:374-376`).
+4. **gpui-kit pins `gpui-pre =0.3.8`** (`vendor/gpui-kit/Cargo.toml:374-376`; `=0.3.9` as of 2026-10-23).
 5. **pulldown-cmark's metadata option swallows mid-document text:** `a\n\n---\ntext\n\nmore\n---\n` parses as
    `MetadataBlock 3..21` (probe `parsing.md` §2). pile's highlighter had it on; fixed in `72628f7` with a
    regression test.
@@ -855,13 +1082,12 @@ paragraphs here.
 
 1. ~~How is frontmatter shown?~~ **Decided 2026-10-10:** shown, as a muted source block (as pile does today). Folding
    it can come later; it is a block decoration from the parse either way.
-2. **Should pile still hide its own day-page frontmatter?** Today `Doc` gives the editor only the body of pages pile
-   created (`doc.rs`). With frontmatter rendered natively, pile could pass whole files everywhere and drop the body
-   split. Lean: yes, decided at E6.
+2. ~~Should pile still hide its own day-page frontmatter?~~ **Decided 2026-10-23:** yes, folded and protected
+   in the editor rather than cut off by `Doc`, and reachable by moving up from the page's first line (D26).
 3. **Accessibility for off-screen blocks.** Viewport-only is cheap; the whole document lets VoiceOver read past the
    viewport but costs per frame in proportion to the document (GPUI rebuilds the tree every frame). Lean:
-   viewport plus a "read all" path that lays out ahead on demand. Decide in E7 with measurements.
-4. ~~Which highlighter?~~ **Decided 2026-10-10:** measured in E5 on Sahil's fences (D17): syntect, tree-sitter, and a
+   viewport plus a "read all" path that lays out ahead on demand. Decide in E8 with measurements.
+4. ~~Which highlighter?~~ **Decided 2026-10-10:** measured in E6 on Sahil's fences (D17): syntect, tree-sitter, and a
    CPU port of gpu-lexer, behind one nine-class `CodeClass` vocabulary.
 5. ~~CJK and Thai word boundaries?~~ **Decided 2026-10-10:** each platform's own segmenter (D14): `CFStringTokenizer`
    on macOS, ICU in Windows, `icu_segmenter` dictionaries on Linux, UAX #29 as the portable default.
@@ -869,8 +1095,13 @@ paragraphs here.
    `doCommandBySelector`. Lean: include it in the same `gpui-pre-macos` patch as the marked-text discard, mapping
    selector names to pile-editor actions.
 7. ~~Parser panics with `panic = "abort"`?~~ **Decided 2026-10-10:** the parser never crashes the editor (D23).
-8. **Block-marker reveal.** Typora never shows `#`, bullets or `>`; Muya shows `#` when the caret is on it. Lean:
-   Typora's default with the option, decided by Sahil's use in E6.
+8. ~~Block-marker reveal.~~ **Decided 2026-10-23: Typora's.** `#`, bullets and `>` are never shown in the page
+   (`research/typora/source.md` §1.4); a focused h3–h6 gets Typora's small level badge in the margin; source mode
+   (D18) shows every marker, as pile does today.
+9. ~~Where do table column widths live?~~ **Decided 2026-10-23:** in the delimiter row's dash counts, pandoc's rule;
+   equal runs mean content sizing (D17). Not in an HTML comment, not beside the file (D24).
+10. ~~Tables before the switch?~~ **Decided 2026-10-23:** the switch first (E5), tables right after (E6).
+11. ~~Private mode before E7?~~ **Decided and built 2026-10-23** in today's editor (D25).
 
 ---
 
