@@ -1,0 +1,21 @@
+[package]
+name = "pile-markdown"
+description = "The document side of a Typora-model Markdown editor: text, changes, selection, transactions, history (no GPUI)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+
+# No GPUI anywhere in this graph (docs/PLAN-editor.md, I8).
+[dependencies]
+# Exact pin, the same copy gpui-base uses (D2). LF_CR is CommonMark's line ending; UTF-16 is for IME and
+# AccessKit. Private to `text.rs`.
+ropey = { version = "=2.0.0-beta.1", default-features = false, features = ["metric_lines_lf_cr", "metric_utf16", "simd"] }
+smallvec = "1"
+
+[dev-dependencies]
+proptest = "1"
+
+[features]
+# Tiny rope chunks, so tests cross chunk boundaries constantly (D2). `cargo test -p pile-markdown -F small-chunks`.
+small-chunks = ["ropey/__dev__small_chunks"]

@@ -1,6 +1,6 @@
 # pile-editor — a Typora-model markdown editor for GPUI, built to last
 
-Status: **Plan (2026-10-10), revised 2026-10-23.** Nothing in this document is built yet. It replaces the editor
+Status: **Plan (2026-10-10), revised 2026-10-23. E0 built (2026-10-23); E1–E8 not yet.** It replaces the editor
 half of `PLAN-v0-core-flows.md` §4 once it lands; the rest of pile (edit log, writer, windows, Ask) stays as it is.
 
 Revised with Sahil on 2026-10-23, after two weeks of pile on his own notes:
@@ -871,6 +871,14 @@ The foundation everything maps through. No markdown yet.
 5. `History` with Typora grouping, barriers, remote mapping; the CM6 history suite ported.
 
 Gate: all ported suites green; proptests run with 10k cases in CI; `pile-markdown` builds with no GPUI in its graph.
+
+**Built 2026-10-23** (`crates/pile-markdown`): `text`, `change`, `selection`, `transaction`, `state`, `history`.
+CM6's change, selection and history suites are ported test for test (the history JSON test is not: pile doesn't
+serialise history). Grouping is a `Grouping` enum: `FromStart` (Typora's, the default), `SinceLast` (CM6's, used by
+the ported suite) and `Off`. Redo puts the caret where CM6 does (the step's start selection mapped forward), so I6's
+"exactly" holds for undo's bytes and selection and for redo's bytes. Gate run: `PROPTEST_CASES=10000 cargo test -p
+pile-markdown --release -F small-chunks` (there is no CI yet; `small-chunks` makes ropey's chunks tiny, D2);
+`cargo tree -p pile-markdown` is ropey and smallvec only.
 
 ### E1 — Syntax (`pile-markdown::syntax`)
 

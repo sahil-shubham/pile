@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/pile-core", "crates/pile-agent", "crates/pile", "crates/pile-ios", "crates/pile-merge", "crates/pile-sync"]
+members = ["crates/pile-core", "crates/pile-agent", "crates/pile", "crates/pile-ios", "crates/pile-markdown", "crates/pile-merge", "crates/pile-sync"]
 # Vendored crates are patched dependencies, not workspace members.
 exclude = ["vendor"]
 

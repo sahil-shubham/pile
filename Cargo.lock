@@ -5661,6 +5661,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "pile-markdown"
+version = "0.0.1"
+dependencies = [
+ "proptest",
+ "ropey",
+ "smallvec",
+]
+
+[[package]]
 name = "pile-merge"
 version = "0.0.1"
 dependencies = [
