@@ -455,6 +455,29 @@ fn vim_keys_edit_the_page_through_the_log(cx: &mut TestAppContext) {
     );
 }
 
+/// `/word` and Enter search the page: the caret lands on the next match, and nothing is typed
+/// into the page. `n` goes on to the one after; Enter in Normal mode moves down a line.
+#[gpui_kit::test]
+fn vim_slash_searches_and_enter_runs_it(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let mut app = launch(cx, &disk.pile);
+    app.type_text("alpha\nbeta pear\ngamma\npear again");
+    app.pause();
+    app.cx.dispatch_action(app.window, pile::ToggleVim);
+    app.wait(16);
+    let body = app.body();
+
+    app.keys("escape g g / p e a r enter");
+    assert_eq!(app.body(), body, "the search typed nothing into the page");
+    assert_eq!(app.caret(), "alpha\nbeta ".len(), "on the first pear");
+    app.keys("n");
+    assert_eq!(app.caret(), "alpha\nbeta pear\ngamma\n".len(), "on the next");
+
+    app.keys("g g enter");
+    assert_eq!(app.body(), body);
+    assert_eq!(app.caret(), "alpha\n".len(), "Enter moved down a line");
+}
+
 /// `u` takes back one Vim change at a time: a whole Insert session together with the command
 /// that started it (`o`, `cw`), typed word by word with pauses, and a `3J` that joins in two
 /// places. `Space e` and `Space o` open the sidebar on files and the outline, and close it again.

@@ -2119,6 +2119,8 @@ impl Pad {
         if mods.platform || mods.function || (mods.alt && !mods.control) {
             return false;
         }
+        // Enter and Tab carry "\n" and "\t" as their characters; Vim knows them by name ("enter"
+        // runs the command line, "tab" is no text), so only printable characters count as typed.
         let typed = stroke
             .key_char
             .as_deref()
@@ -2126,7 +2128,8 @@ impl Pad {
             .and_then(|s| {
                 let mut chars = s.chars();
                 chars.next().filter(|_| chars.next().is_none())
-            });
+            })
+            .filter(|c| !c.is_control());
         let key = vim::Key {
             name: typed.map_or_else(|| stroke.key.clone(), String::from),
             ch: typed,
