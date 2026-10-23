@@ -10,6 +10,7 @@ use crate::change::{Assoc, ChangeDesc, ChangeSet, Edit};
 use crate::history::FromHistory;
 use crate::selection::Selection;
 use crate::state::EditorState;
+use crate::syntax::Syntax;
 use crate::text::Text;
 
 /// What the user did, with CM6's parent relation as nesting (`Input::Type` is an input).
@@ -145,6 +146,10 @@ pub trait HostEffect: Any + fmt::Debug + Send + Sync {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum Effect {
+    /// A full parse finished in the background, made from `doc`. Applied only if the document is still that very
+    /// text (the same rope, not just the same version: states branch); otherwise dropped, and the syntax stays
+    /// stale until the host parses again.
+    SyntaxParsed { doc: Text, syntax: Arc<Syntax> },
     Host(Arc<dyn HostEffect>),
 }
 
@@ -152,6 +157,8 @@ impl Effect {
     /// This effect in the document after `changes`.
     pub fn map(&self, changes: &ChangeDesc) -> Option<Effect> {
         match self {
+            // A parse of an older document never applies to a newer one (D4: mapped or discarded).
+            Effect::SyntaxParsed { .. } => changes.is_empty().then(|| self.clone()),
             Effect::Host(effect) => effect.map(changes).map(Effect::Host),
         }
     }
@@ -160,6 +167,7 @@ impl Effect {
     pub fn host<T: HostEffect>(&self) -> Option<&T> {
         match self {
             Effect::Host(effect) => effect.as_any().downcast_ref(),
+            Effect::SyntaxParsed { .. } => None,
         }
     }
 }

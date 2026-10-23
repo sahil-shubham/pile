@@ -1,0 +1,12 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 5967adb61aaa79aa53a171a76f9b7fc473a6c4fec6879fcc18a2854674a6ca02 # shrinks to doc = "b cb c![[a.png]]**b**\n- [ ] **b**```", steps = [(0.0, 2, ["<!-- c -->"]), (0.0, 0, ["\n"]), (0.751255917505543, 0, ["\n\n"]), (0.0, 2, ["    "])]
+cc de6587343c509f5c05d5d28516e27f519fa119deedb4ae4a51ccf8b6d77dec0c # shrinks to doc = "- [a]: /u\n\n**b**", steps = [(2, 0.8053602669730759, 0, ["\n"])]
+cc a12e6c11040a8a0e878c20ea50404cc9171b315ebca82d7f10371a51d5c55132 # shrinks to doc = "- [a]: /u\n\n\na\n\n", steps = [(0.8657089305613728, 0, ["\n"])]
+cc 91b5e2bf27b2556f4fe573285c7ca34357d94ffa35d74175540e4d75e7e7a613 # shrinks to doc = "$$é1. \n\n`\n\n\n![[a.png]]\n\n\n\n**b**\n**b**a``````", steps = [(0.18919795528084993, 0, ["**b**"]), (0.0, 0, [">", "<div>"]), (0.8426529105612527, 0, ["😀"]), (0.9518453426973479, 3, ["\n\n", "\t"]), (0.8760753317077526, 3, []), (0.0, 0, ["```"]), (0.995774066034148, 0, ["<!--"])]
+cc 42408f249f4339f22e71dcd0d2217d4621abbc9eb9efa53f47b5a214c383a506 # shrinks to doc = "[a]: /u\n- [ ] \n-->\n\n[a]: /u\n- [ ] ", steps = [(0.8728625895787969, 0, ["\n"])]
+cc 2f5b5d21f41f03bb1540f8376ac3e895df34b3a561d8b328eb3914c12dc71b0c # shrinks to doc = "x\r\n\u{c}\n- [ ] <!--**b**<!--```\n\n<!--\n|---|<!--\n\n\n😀<div>", steps = [(0.27875894359058956, 0, ["\n"]), (0.08933289736297337, 0, ["    "])]

@@ -8,6 +8,7 @@ use std::time::Instant;
 use crate::change::{ChangeSet, Edit};
 use crate::history::{History, HistoryConfig};
 use crate::selection::{SelRange, Selection};
+use crate::syntax::{SYNC_PARSE_LIMIT, Syntax};
 use crate::text::Text;
 use crate::transaction::{
     self, ChangeFilter, Changes, Effect, InvertEffects, Transaction, TransactionFilter, TransactionSpec, map_effects,
@@ -65,6 +66,9 @@ pub struct Config {
     pub change_filters: Vec<ChangeFilter>,
     pub transaction_filters: Vec<TransactionFilter>,
     pub invert_effects: Vec<InvertEffects>,
+    /// Documents above this size parse in the background: at open, and when an edit widens the parse to the
+    /// end (D7, I10).
+    pub sync_parse_limit: usize,
 }
 
 impl Default for Config {
@@ -77,6 +81,7 @@ impl Default for Config {
             change_filters: Vec::new(),
             transaction_filters: Vec::new(),
             invert_effects: Vec::new(),
+            sync_parse_limit: SYNC_PARSE_LIMIT,
         }
     }
 }
@@ -90,6 +95,7 @@ impl fmt::Debug for Config {
             .field("change_filters", &self.change_filters.len())
             .field("transaction_filters", &self.transaction_filters.len())
             .field("invert_effects", &self.invert_effects.len())
+            .field("sync_parse_limit", &self.sync_parse_limit)
             .finish()
     }
 }
@@ -104,7 +110,7 @@ pub struct RangeChange {
     pub effects: Vec<Effect>,
 }
 
-/// The editor's state: document, version, selection, history and configuration. Clone is O(1).
+/// The editor's state: document, version, selection, history, syntax and configuration. Clone is O(1).
 #[derive(Clone)]
 pub struct EditorState {
     doc: Text,
@@ -112,6 +118,7 @@ pub struct EditorState {
     version: u64,
     selection: Selection,
     history: Arc<History>,
+    syntax: Arc<Syntax>,
     config: Arc<Config>,
 }
 
@@ -131,10 +138,13 @@ impl EditorState {
         EditorState::with_selection(doc, Selection::cursor(0), config)
     }
 
+    /// A state with `selection`. The document is parsed now, or, above the configured limit, shown as plain
+    /// paragraphs until a background parse arrives as [`Effect::SyntaxParsed`].
     pub fn with_selection(doc: Text, selection: Selection, config: Arc<Config>) -> EditorState {
         selection.check(&doc);
         let selection = if config.multiple_selections { selection } else { selection.as_single() };
-        EditorState { doc, version: 0, selection, history: Arc::new(History::default()), config }
+        let syntax = if doc.len() > config.sync_parse_limit { Syntax::unparsed(&doc) } else { Syntax::parse(&doc) };
+        EditorState { doc, version: 0, selection, history: Arc::new(History::default()), syntax: Arc::new(syntax), config }
     }
 
     pub fn doc(&self) -> &Text {
@@ -157,6 +167,11 @@ impl EditorState {
         &self.history
     }
 
+    /// The parsed document (D7, D8).
+    pub fn syntax(&self) -> &Arc<Syntax> {
+        &self.syntax
+    }
+
     /// Resolves `spec` against this state, through its filters.
     pub fn update(&self, spec: TransactionSpec) -> Transaction {
         transaction::resolve(self, vec![spec], true, None)
@@ -168,7 +183,7 @@ impl EditorState {
     }
 
     /// The state after `tr`, which must have been made from this state. Fields update in a fixed order:
-    /// document, selection, history (D4).
+    /// document, selection, history, syntax (D4).
     pub fn apply(&self, tr: &Transaction) -> EditorState {
         let start = tr.start_state();
         assert!(
@@ -180,7 +195,19 @@ impl EditorState {
         let selection = tr.new_selection();
         let selection = if self.config.multiple_selections { selection } else { selection.as_single() };
         let history = Arc::new(self.history.apply(tr, &self.config));
-        EditorState { doc, version, selection, history, config: self.config.clone() }
+        let mut syntax = if tr.doc_changed() {
+            Arc::new(self.syntax.update_with_limit(&self.doc, &doc, tr.changes(), self.config.sync_parse_limit))
+        } else {
+            self.syntax.clone()
+        };
+        for effect in tr.effects() {
+            if let Effect::SyntaxParsed { doc: parsed_from, syntax: parsed } = effect
+                && parsed_from.ptr_eq(&doc)
+            {
+                syntax = Arc::new(syntax.adopt(parsed));
+            }
+        }
+        EditorState { doc, version, selection, history, syntax, config: self.config.clone() }
     }
 
     /// A state with a different configuration; document, selection and history are kept.

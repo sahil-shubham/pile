@@ -619,3 +619,180 @@ on edit(old_range → new_len):
 At 120 Hz the frame is 8.3 ms, so parsing should never take more than about 1 % of it in the common case. The real
 per-keystroke cost moves to event ingest and relayout of the changed blocks, which a later design must budget.
 [INFERENCE]
+
+---
+
+## 7. Revisited after building E1 (2026-10-23)
+
+E1's first build passed the oracle, the spec sweep and the fuzzers, but missed every speed budget. Before changing
+anything we measured where the time goes and went back to the reference implementations. Four research passes (Lezer,
+pulldown's own options, GFM bare-URL autolinks, URL paste in other editors) and a profile. Measurements are
+best-of-N on the M4 with three fuzzers running, so ratios are reliable and absolute times are upper bounds.
+
+### 7.1 Where the time went
+
+| Measure (pile's docs, ~300 KB) | Result |
+|---|---|
+| Ingest vs pulldown alone, same window, 9 B to 21 KB | ingest is **4–6×** pulldown at every size: a per-byte cost, not a fixed one |
+| Smallest window (`x\n`) | pulldown 0.21 µs, ingest 1.2–1.6 µs |
+| `Syntax::update` minus the window parse | **5–8 µs** flat: rope line lookups ~11–15 %, `SumTree` slice/append ~13 %, malloc 26 % inclusive |
+| Full-parse profile (samply, inline frames) | inline scans ~30 % (`==` scan and its per-line position tables ~20 %, `![[` scan 7.7 %, substring search ~5 %), pulldown ~30 %, event walk ~12 % |
+| Tables | linear (0.8 KB 13 µs, 6 KB 85 µs ingest); the one 1 ms table seen earlier was scheduling noise |
+| Window width | 27 of 81 paragraph keystrokes parsed more than block + predecessor; worst 21 KB (289 µs) |
+
+§4's budgets were set from pulldown's time alone; converting its events into pile's blocks was marked
+"[INFERENCE] … same order as the parse" (§4, last bullet) and never measured. It is not the same order: it is 4–6×.
+
+### 7.2 Window: Lezer's bounded rule, and an exact end test
+
+`@lezer/markdown` reuses old blocks at block starts only (`markdown.ts:705`, `reuseFragment` `:742-760`), and
+`takeNodes` (`:1871-1906`) stops one line before the edit (`fragEnd = fragmentEnd - 1` when the fragment touches a
+change, `:1872`) and drops the last taken block only if it is a `NotLast` kind: indented code, list, list item
+(`:1819-1821`, trim at `:1888-1903`). It loses at most one block. pile's first build instead stepped back *while* the
+predecessor was a list, indented code, definitions or blank, so a doc that alternates "**Label:**" paragraphs with
+lists stepped back through the whole chain: the 21 KB windows.
+
+- **Start (Lezer's rule restated for top-level blocks).** Keep every old block whose last non-blank line is at
+  least two lines above the edit's first line (`E-2`: a block ending on `E-1` can be continued lazily, turned into a
+  setext heading or table header by the edit). Of the kept blocks, drop the last one if it is a list or indented code
+  (they continue across blank lines). The window starts at the first block not kept. At most two blocks step back.
+  Reference definitions are a pile-only case (Lezer doesn't resolve references, `README.md:13-19`); a definitions
+  block can sit in a list item after a blank line, so it is treated like a list here.
+- **End (exact, replaces the per-kind `fresh()` rules).** Lezer needs no freshness predicate: the new parse itself
+  says where it is at a block boundary, and reuse resumes only there (`advance`, `:685-735`). pile parses a text
+  window, so it asks the same question of the window parse: an old block start `k` (mapped to the new text, its line
+  wholly after the edit) is a valid end when the window parse, extended through `k`'s first line, *starts a top-level
+  block exactly there*. CommonMark's block structure is decided line by line; the two look-behind constructs (setext
+  underline, table delimiter row) can only make that line *more* of a block start, so "a block starts at `k` in a
+  prefix parse" implies it does in the full parse, and every block before `k` is final [INFERENCE, checked by the
+  oracle and the sweep]. Unclosed fences and HTML 1–5 need no special case: the line at `k` is inside them, so no
+  block starts there. **One look-ahead the argument missed, found by the `edits` fuzzer:** a reference definition
+  starting at `k` (`[` first on the line) is only recognised with the lines after it (a label or title can run on);
+  cut after one line it reads as a paragraph that starts a block. Such a candidate is checked with its whole old
+  block in the window (a definition ends at a blank line at the latest).
+- **What testing added to Lezer's rule** (each a regression test): a block starting on the line just above the edit
+  with no blank before it may have interrupted the kept block above (a table header, through its delimiter row),
+  so that block is re-read too; a window that would begin with definitions starts one block earlier, since they
+  join the block above; a line holding only a form feed is blank to pulldown at a block's start but continues a
+  paragraph, so it counts as text when deciding what to keep.
+- **Reference definitions are the one construct pulldown reads with look-ahead** (to the end of their paragraph:
+  a label can span lines, a duplicate is reported nowhere, and the line after one may be the rest of the
+  paragraph it opened or a new block depending on what follows). The `edits` fuzzer found seven cases, one per
+  hour or so, each a different face of this. The rule that ended them: a window never starts or resumes at a line
+  whose run of non-blank lines above contains a `[` (every definition starts with one; the run is read up to 64
+  lines). The start steps back to the block holding the run's first line; a candidate there isn't accepted.
+  Duplicates are handled exactly: the window parse is told which labels are defined before it and drops its own
+  definitions of those (the full parse reports none), and a full parse runs only when the set of labels changes or
+  the window now defines first a label a later block defined first.
+- **Search.** One window parse checks every candidate inside it; grow the window by doubling (as now) so an unclosed
+  fence costs O(log n) parses, and take the first accepted candidate.
+
+Lezer's tests to port (`test/test-incremental.ts`): a 50× document with ">90 %" reuse (`:141-146`), "regular blocks
+before a continuable block" with ">85 %" (`:200-204`, the regression for the 21 KB windows), continued list
+(`:162-175`) and indented code (`:148-160`) across three blank lines, a fence at the document end reused after a
+list edit (`:238-253`), and the named edits at `:99-117`.
+
+### 7.3 Highlights and embeds: pulldown's own options
+
+The vendored pulldown (`953e44a`) has `ENABLE_HIGHLIGHT` (`==text==`) and `ENABLE_WIKILINKS` (`[[…]]`, `![[…]]`).
+Probed with pile's options plus both (all cases in pile's highlight and embed tests, plus Obsidian's edge cases read
+from the Obsidian 1.14.4 app bundle: reading view `app.js`, Live Preview `lib/codemirror/markdown.js:693-716`):
+
+- **Highlight** pairs on the emphasis delimiter stack (`parse.rs:1112-1118`), exactly two `=` (`firstpass.rs:1078`),
+  with GFM `~~`'s flanking rules, so it nests properly with bold, code and links; `\==` escapes; the range covers both
+  `==`. **It crosses soft line breaks, and so does Obsidian, in both views.** pile's rule "never crosses a line" was
+  wrong. Only `===a===`-style runs differ from Obsidian, whose two views disagree with each other; comrak uses
+  pulldown's rule. Costs nothing on ordinary text, ~13 % on text dense with highlights. `<mark>` stays inline HTML
+  either way, so it remains pile's own form, now paired from `InlineHtml` events within one leaf block instead of a
+  text scan.
+- **Wikilinks**: `Start(Link|Image { link_type: WikiLink { has_pothole } })` over `[[`…`]]` (from the `!` for embeds),
+  `dest_url` = the raw target before `|` (keeps `#fragment`, not trimmed); display children after `|`. Differences
+  from Obsidian that pile checks after parsing: a target with a line break is not a link; targets are trimmed and lose
+  one trailing `\` (`![[a.png\|100]]` in a table, Obsidian `app.js` `fd`); `![[note]]` is a note embed, not an image.
+  Plain `[a]`, `[a][b]`, `[a](u)` parse unchanged; CommonMark examples 548, 559 and 590 change (doubled brackets).
+- **A pulldown bug**, found by the probe: an embed followed by `](u)` becomes a Markdown image with the wrong target
+  (`handle_wikilink` leaves the `![` opener on the link stack; `disable_all_links` skips image openers,
+  `parse.rs:686-695`, `1989-1992`). A one-line fix after `parse.rs:1047` passes all 1,272 upstream tests. Goes
+  upstream per `VENDOR.md`.
+- Pile's own `==` and `![[` scanners cost 6–7.5 ms and 2.8–3.7 ms per MB, more than pulldown's whole parse.
+- On Sahil's vault (1,555 notes): 159 `==` spans identical, 88 embeds identical; no wikilink spans lines.
+
+### 7.4 Bare URLs: GitHub's autolink extension, inside pulldown's inline pass
+
+The plan says pile reads GitHub's autolinks (`PLAN-editor.md` D24). Upstream pulldown has no such option (issue #518
+"Full GFM Support" is open; #494's suggested post-pass over `Text` events breaks on underscores and links inside code
+blocks, per its own thread).
+
+- **Rules: cmark-gfm's `extensions/autolink.c`**, which comrak ports line for line (`comrak/src/parser/autolink.rs`):
+  `www.`, `http(s)://`, `ftp://` (case-insensitive), and emails (plus `mailto:`/`xmpp:`); a valid domain (at least one
+  dot for `www.`, no `_` in the last two labels, accepted past 10 dots, the fix for GHSA-29g3-96g3-jg6c); the URL runs
+  to whitespace or `<`; trailing `?!.,:*_~'"` and `;` are trimmed, a trailing `&entity;` is cut whole, a trailing `)`
+  goes while `)` outnumber `(`; nothing links while a `[` is open. The spec prose (`spec.txt:9014-9170`, 11 examples)
+  is narrower than this code in places (`"https://x"` links; `http://x` needs no dot).
+- **Placement: pulldown's inline pass 1**, as cmark-gfm does (`:` and `w` are special characters; the match reads the
+  raw source and consumes the whole URL, so `_x_` inside it is never emphasis). Pass 1 already turns `<…>` into
+  autolinks the same way (`parse.rs:460-490`), resolves code spans and HTML in source order, and knows whether a link
+  opener is open (`link_stack`). A post-pass (Zed's `markdown/src/parser.rs:579-668` merges `Text` events and runs
+  `linkify`) cannot recover a URL that pulldown already split into emphasis. Emails need the local part, which comes
+  before the `@`: rewind over the raw bytes as comrak rewinds Text nodes (`inlines.rs:738-757`).
+- pile's current scanner is a different dialect: no `www.`, `ftp` or emails, a stricter start boundary
+  (`"https://x"` and `>https://x` don't link), `[]` balancing GitHub doesn't do, and it runs after pulldown so
+  `http://a.b/_x_/c` keeps an emphasis span inside the link.
+- Conformance: GFM examples 622–632 (Lezer numbering), comrak's `src/tests/autolink.rs` (paren balance, 100,000
+  trailing `)` in under 1 s, brackets, the trigger matrix), Zed's "code blocks never autolink".
+
+### 7.5 Pasting a URL: what other editors do
+
+Verified in source or docs: Zed (`editor/src/clipboard.rs:215-227`, tests `editor_tests.rs:42957-43318`), CodeMirror's
+`pasteURLAsLink` (`lang-markdown/src/index.ts:108-135`), GitHub (`paste-markdown`, 2021-11-10), VS Code
+(`markdown.editor.pasteUrlAsFormattedLink`, default `smartWithSelection`), Obsidian 1.11 and 1.12.5 (release notes),
+Notion, Bear, Craft.
+
+- **Over a selection**, every one writes `[selection](url)`, in one undoable edit (⌘Z gives back the selected text,
+  not the URL). Skipped when the selection is itself a URL (replace it), spans lines (VS Code), crosses markup or sits
+  in code, a link, an image or HTML (CodeMirror's `nonPlainText`), or the clipboard is anything but one URL.
+- **With nothing selected**, every editor that doesn't fetch pastes the URL bare (Zed, CodeMirror, GitHub, VS Code,
+  Obsidian). None writes `<url>`. Bear, Craft, Notion and MarkText fetch the page title, a network call per paste.
+  pile writes `[url](url)` instead (Sahil, 2026-10-24), so the link survives any Markdown tool.
+- ⇧⌘V pastes plain everywhere (GitHub, Typora, Obsidian, Craft; ⇧⌥⌘V in Bear).
+- No verified editor rewrites a *typed* URL in the source; Typora and GitHub only render it.
+- Sahil's journal (651 files): 84 bare URLs, 91 inline links, 0 `<url>`.
+
+### 7.6 What changes
+
+1. Window start: Lezer's bounded rule. Window end: the exact block-start test, no `fresh()`.
+2. `ENABLE_HIGHLIGHT | ENABLE_WIKILINKS`; delete pile's `==` and `![[` scanners; highlights may cross soft line
+   breaks; wikilink post-checks; the embed fix in the vendored copy.
+3. GitHub autolinks in the vendored pulldown's inline pass 1 (cmark-gfm's rules), as an option; delete pile's
+   `bare_url` scanner.
+4. `<mark>` paired from `InlineHtml` events.
+5. Re-measure on a quiet machine; then set the budgets from what pile's whole pipeline costs, not pulldown's alone.
+6. URL paste is a command in E2 (spec in `PLAN-editor.md` D16), called from the paste handler in E4.
+
+### 7.7 After the changes: measured, and the budgets reset (2026-10-24)
+
+Release build, M4, best of three per sample (other processes kept the load average near 4, and a single run's p99
+measured the scheduler). `cargo bench -p pile-markdown --bench parse`, three runs:
+
+| Measure | Before §7.6 | After | pulldown-cmark alone, pile's options |
+|---|---|---|---|
+| Keystroke in a paragraph, heading or table of 1 MB, p50 / p99 | 9 / 33 µs | 4.7–5.0 / 14.5–16.7 µs | — |
+| Keystroke in a 150 KB list (a link and bold on every item), p99 | 2.6–2.9 ms | 0.98–1.16 ms | 0.60 ms |
+| Full parse of 1 MB of pile's docs, p99 | 11–13 ms | 4.2–4.9 ms | 2.5–2.7 ms |
+
+What the profile pointed at, in order (`samply`, inline frames):
+
+1. **Window width** (§7.2): Lezer's bounded start rule and the exact end test; the widest keystroke window went
+   from 21 KB to 6.8 KB.
+2. **Collecting pulldown's events** into a `Vec` before walking them: about a tenth of a full parse in
+   reallocation and copying, and half of all bytes allocated (12.4 MB for a 300 KB parse, now 5.7 MB, of which
+   pulldown's own tree is 3.4 MB). The walk now consumes the iterator; escapes are found during it.
+3. **pile's own `==` and `![[` scanners** (§7.3), about a third of a full parse: replaced by pulldown's options.
+4. **Line starts** found with a byte loop (a tenth): `memchr2`.
+5. **Block hashes** with std's SipHash (a twenty-fifth): foldhash, already in the graph through GPUI.
+6. **The email pass** checked every text run for `@`: it now visits only the runs that hold one.
+
+pulldown-cmark is now 62 % of a full parse; nothing of pile's own is over 6 %. The budgets in `PLAN-editor.md`
+D21 were set from pulldown's time alone (§4); they are now set at twice what the whole pipeline costs:
+keystroke p99 ≤ 50 µs, a 150 KB list ≤ 2 ms, a full parse ≤ 9 ms per MB. Sahil's largest note is 87 KB and the
+99th percentile 22 KB (`notes-corpus.md`), so a list re-read in a real note stays under 0.2 ms.

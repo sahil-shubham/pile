@@ -1,10 +1,12 @@
 [package]
 name = "pile-markdown"
-description = "The document side of a Typora-model Markdown editor: text, changes, selection, transactions, history (no GPUI)"
+description = "The document side of a Typora-model Markdown editor: text, changes, selection, transactions, history, syntax (no GPUI)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license = "MIT OR Apache-2.0"
+# Test data under other licences (the CommonMark spec is CC-BY-SA) and the fuzz crate stay out of the package.
+exclude = ["src/syntax/testdata", "fuzz", "proptest-regressions"]
 
 # No GPUI anywhere in this graph (docs/PLAN-editor.md, I8).
 [dependencies]
@@ -12,10 +14,26 @@ license = "MIT OR Apache-2.0"
 # AccessKit. Private to `text.rs`.
 ropey = { version = "=2.0.0-beta.1", default-features = false, features = ["metric_lines_lf_cr", "metric_utf16", "simd"] }
 smallvec = "1"
+# The vendored pulldown-cmark's dependencies (src/pulldown/VENDOR.md), as upstream declares them.
+bitflags = "2"
+memchr = "2.5"
+# Block hashes (ids across a splice): fast, and already in the graph through GPUI.
+foldhash = "0.2"
+unicase = "2.6"
+# Zed's SumTree (Apache-2.0), the block index: relative lengths, O(log n) shifts (D7). Not GPUI.
+sum_tree = { package = "gpui-pre-sum-tree", version = "=0.3.9" }
 
 [dev-dependencies]
 proptest = "1"
+# HTML escaping for the vendored pulldown-cmark's test-only HTML renderer.
+pulldown-cmark-escape = "0.11"
 
 [features]
 # Tiny rope chunks, so tests cross chunk boundaries constantly (D2). `cargo test -p pile-markdown -F small-chunks`.
 small-chunks = ["ropey/__dev__small_chunks"]
+# The entry points `fuzz/` drives (`src/fuzz.rs`).
+fuzz = []
+
+[[bench]]
+name = "parse"
+harness = false

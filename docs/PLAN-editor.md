@@ -1,7 +1,8 @@
 # pile-editor — a Typora-model markdown editor for GPUI, built to last
 
-Status: **Plan (2026-10-10), revised 2026-10-23. E0 built (2026-10-23); E1–E8 not yet.** It replaces the editor
-half of `PLAN-v0-core-flows.md` §4 once it lands; the rest of pile (edit log, writer, windows, Ask) stays as it is.
+Status: **Plan (2026-10-10), revised 2026-10-23. E0 built (2026-10-23), E1 built (2026-10-24); E2–E8 not yet.**
+It replaces the editor half of `PLAN-v0-core-flows.md` §4 once it lands; the rest of pile (edit log, writer,
+windows, Ask) stays as it is.
 
 Revised with Sahil on 2026-10-23, after two weeks of pile on his own notes:
 - **Compatibility is a rule, not a hope (I11, D24).** pile writes only Markdown that other tools already read: no
@@ -277,19 +278,29 @@ Measured on this Mac, release, 20 runs (`research/editor-core/parsing.md` §4):
 - **Parser:** pulldown-cmark (MIT), **vendored into pile-markdown** at a reviewed upstream `main` commit (D23 says
   why: no release has the fixes, and crates.io refuses git dependencies). It is the fastest measured, passes all 652
   CommonMark 0.31.2 examples with extensions on (`pulldown-cmark/tests/lib.rs:24-62`), gives byte ranges and a
-  broken-link callback. Options: `TABLES | TASKLISTS | STRIKETHROUGH`, plus `OLD_FOOTNOTES` and `MATH` when those
-  features arrive. **Never** `YAML_STYLE_METADATA_BLOCKS` (it is structurally absent from `ParseConfig`).
+  broken-link callback. Options: `TABLES | TASKLISTS | STRIKETHROUGH | HIGHLIGHT | WIKILINKS`, plus pile's own
+  `GFM_AUTOLINKS` (below), and `OLD_FOOTNOTES` and `MATH` when those features arrive. **Never**
+  `YAML_STYLE_METADATA_BLOCKS` (it is structurally absent from `ParseConfig`).
+- **Bare URLs are GitHub's autolink extension, inside pulldown's inline pass 1** (`parsing.md` §7.4): cmark-gfm's
+  rules (`www.`, `http(s)://`, `ftp://`, emails; domain checks; trailing punctuation, `&entity;` and unbalanced `)`
+  trimmed; never while a `[` is open), matched on the raw source so the URL swallows `_x_` instead of becoming
+  emphasis, as cmark-gfm and comrak do; emails are found after parsing, in the decoded text outside links, as
+  cmark-gfm finds them. A local change to the vendored copy, offered upstream under issue #518.
 - **Frontmatter** is pile-markdown's own scanner at byte 0 (`---` line, closing `---` or `...`), as `72628f7` now
   does in pile.
-- **Window reparse at top-level-block granularity** (`parsing.md` §5.2-5.3). The window starts at a blank-separated
-  top-level boundary whose predecessor isn't a list or indented code, and ends at the first old boundary at which
-  the new parse is *fresh* (nothing open that could continue). The freshness rules are decidable from the window's
-  last block: headings, rules and closed fences are always fresh; paragraphs, tables, quotes and HTML 6–7 need a
-  blank line before the boundary; lists also need the next line to be unindented and not an item; indented code
-  needs the next line indented < 4. An unclosed fence or HTML 1–5 block widens to the end of the document.
+- **Window reparse at top-level-block granularity** (`parsing.md` §7.2, Lezer's rule). **Start:** keep every block
+  whose last non-blank line is at least two lines above the edit; drop the last kept block if it is a list,
+  indented code or a definitions block (they continue across blank lines). At most two blocks step back. **End:**
+  the first old block start after the edit at which the window parse, extended through that line, starts a
+  top-level block exactly there; every block before it is then final. Unclosed fences and HTML 1–5 need no special
+  case (no block starts inside them); a candidate whose line starts with `[` is checked with its whole old block
+  read, since a reference definition is only recognised with the lines after it; and no window starts or resumes
+  where the non-blank lines just above hold a `[` (definitions are read with look-ahead). The window grows by
+  doubling, so one that runs to the end costs O(log n) parses. The cases testing added are in `parsing.md` §7.2.
 - **Blocks live in a `SumTree<TopBlock>`** (`gpui-pre-sum-tree` 0.3.8, Apache-2.0, identical to Zed's `sum_tree` at
   `f16f965`, `research/editor-core/zed.md` §0) with **relative lengths**, so the shift after an edit is O(log n).
-  `TopBlock`s **tile** the document after the frontmatter with no gaps; blank lines belong to the preceding block.
+  `TopBlock`s **tile** the document after the frontmatter with no gaps; blank lines and reference definitions belong
+  to the preceding block, so blocks start only where pulldown starts one.
 - **Stable block ids**: reused by content-hash and position matching across a splice (Vellum `document.rs:615-640`
   does this by signature). Every cache (layout, height, a11y node ids) is keyed by them.
 - **Document-global dependencies:** reference definitions are kept in a document-level table and injected through
@@ -300,7 +311,7 @@ Measured on this Mac, release, 20 runs (`research/editor-core/parsing.md` §4):
   emphasis and strong delimiters, code-span backticks, link brackets and URLs, reference definitions
   (`parsing.md` §2.2). The decoration layer never infers syntax from gaps.
 - **Sync vs background:** the window reparse runs synchronously in `apply`. A widen-to-end parse runs synchronously
-  up to 1 MB (2.7 ms p99) and on a background task above 2 MB, with the stale blocks shown until
+  up to 2 MB (about 4.5 ms per MB, D21) and on a background task above that, with the stale blocks shown until
   `Effect::SyntaxParsed` arrives (I10).
 - **Verification (I9):** a differential oracle compares `(event, range)` sequences of the incremental parse against a
   full parse after every edit in tests, and in debug builds behind a feature; a locality floor asserts that a
@@ -320,10 +331,16 @@ Measured on this Mac, release, 20 runs (`research/editor-core/parsing.md` §4):
 - `SpanKind` is an exhaustive enum: `Strong`, `Emphasis`, `Strike`, `Highlight(Colour)`, `Code`, `Link`, `Image`,
   `Autolink`, `TaskMarker`, `Marker(MarkerKind)`, `Url`, `RefDef`, `FootnoteRef`, `Escape`, `HtmlInline`,
   `HardBreak`. Every kind has a range golden (D7).
-- **`Highlight`** covers `==text==` (yellow) and `<mark style="background: #RRGGBBAA;">text</mark>`, its colour
-  read from the tag and snapped to the nearest of the named colours, so any colour another tool wrote is drawn as
-  one of pile's (as pile does today, `crates/pile/src/highlight.rs`). A `<mark>` is a span with two markers, never
-  `HtmlInline`, so its tags hide like `==`. Neither form crosses a line, as in the tools that write them.
+- **`Highlight`** covers `==text==` (yellow; pulldown's `ENABLE_HIGHLIGHT`, paired like `~~` so it nests with other
+  spans) and `<mark style="background: #RRGGBBAA;">text</mark>`, its colour read from the tag and snapped to the
+  nearest of the named colours, so any colour another tool wrote is drawn as one of pile's (as pile does today,
+  `crates/pile/src/highlight.rs`). A `<mark>` is a span with two markers, never `HtmlInline`, so its tags hide like
+  `==`; it is paired from pulldown's inline-HTML events within one leaf block. **Both may cross a soft line break,**
+  as in Obsidian's reading view and Live Preview (`parsing.md` §7.3; corrected 2026-10-23).
+- **Wikilinks** (`ENABLE_WIKILINKS`): `[[target]]`, `[[target|text]]` are `Link` spans, `![[name.png]]` and
+  `![[name.png|500]]` are `Image` spans, each with `[[`, `|` and `]]` as markers and the target as `Url`. As in
+  Obsidian, a target with a line break is not a link, targets are trimmed and lose one trailing `\` (a pipe escaped
+  in a table), and an embed of a note (no image extension) is not an image.
 - pile's current `marks()` tests become goldens for the new ingest, so today's behaviour is the floor.
 
 ### D9 — Decorations: two types, so the caret cannot change structure
@@ -504,6 +521,17 @@ against Muya's test names (`research/block-editor/muya.md` §4, §10).
 - **Auto-pair:** brackets and quotes on, markdown symbols off by default (Typora's defaults); typing a closer steps
   over it; Backspace after an opener deletes both; a selection is wrapped. Each pairing is its own undo step.
   Off while marked text exists (D13).
+- **Pasting a URL** (as Zed, CodeMirror, GitHub, VS Code and Obsidian 1.11 do, `research/editor-core/parsing.md`
+  §7.5). When the clipboard is exactly one URL (`http`, `https` or `mailto`, no spaces):
+  - **over a selection,** the selection becomes `[selection](url)`: two inserts, `[` and `](url)`, so the selected
+    bytes don't change (I1), in one undo step that gives back the selected text;
+  - **with nothing selected,** the paste writes `[url](url)` (Sahil's call, 2026-10-24: a link in any Markdown
+    tool, not only those with GitHub's autolinks; other editors paste the URL bare, `parsing.md` §7.5), in one
+    undo step;
+  - **plain instead** when the selection is itself a URL (it is replaced), spans a line, crosses the edge of a span,
+    contains `[` or `]`, or sits in code, a link, an image, inline HTML, a table cell or frontmatter;
+  - a URL with unbalanced parentheses or spaces is written `[selection](<url>)` (`[url](<url>)` with nothing selected);
+  - ⇧⌘V always pastes plain. pile never fetches a page title (D24: no remote content).
 - Every structural command is a minimal `ChangeSet` (I1) with `Isolate::Full` history (D6).
 
 ### D17 — Tables and code blocks
@@ -623,9 +651,9 @@ and it never pins wording or incidental structure.
 
 | Measure | Budget | Today / evidence |
 |---|---|---|
-| Window reparse per keystroke (paragraph, heading, table) | ≤ 50 µs | 6–24 µs measured (`parsing.md` §4) |
-| Window reparse inside a long list | ≤ 0.5 ms | ≤ ~0.2 ms for < 100 KB |
-| Full parse, synchronous | ≤ 1 MB (≤ 2.7 ms p99) | above 2 MB on a background task |
+| Window reparse per keystroke (paragraph, heading, table) | ≤ 50 µs p99 | 5 µs p50, 15–23 µs p99 in 1 MB of pile's docs (2026-10-24, `parsing.md` §7.7) |
+| Window reparse inside a long list (the whole list) | ≤ 2 ms for 150 KB | 0.93–1.16 ms for a 150 KB list with a link and bold on every item; pulldown-cmark alone takes 0.6 ms |
+| Full parse (synchronous up to 2 MB) | ≤ 9 ms p99 per MB | 4.2–4.9 ms; pulldown-cmark alone 2.5–2.7 ms (budgets reset 2026-10-24 at twice the measured cost: the old 2.7 ms was pulldown's time alone, `parsing.md` §7.7) |
 | Keystroke → frame, CPU, 25 KB page (headless) | ≤ 2 ms p99 | 2.2 ms p99 with today's editor (`docs/SPIKES.md`) |
 | Keystroke → frame, CPU, 1 MB document | ≤ 4 ms p99 | target |
 | Keystroke → painted, real window | within the next frame | 17.9 ms p99 at 60 Hz today (`docs/SPIKES.md`) |
@@ -887,12 +915,23 @@ pile-markdown --release -F small-chunks` (there is no CI yet; `small-chunks` mak
 3. Ingest of pulldown events into `TopBlock`s with marker spans, range checks and the no-panic lints; range goldens
    per span kind, `Highlight` included; today's `marks()` and `highlight.rs` tests as goldens.
 4. `SumTree<TopBlock>` with relative lengths and stable ids.
-5. Window reparse (§D7) with the freshness rules; reference-definition and footnote tables.
-6. Oracle, locality floor, spec sweep, fuzz targets (offset path, ingest, edit scripts), super-linearity tests,
-   small-stack tests, `catch_unwind` containment with `ParserFault`; budgets measured in CI.
+5. Window reparse (§D7, Lezer's start rule and the exact end test); reference-definition and footnote tables.
+6. pulldown's `HIGHLIGHT` and `WIKILINKS` options with pile's post-checks; GitHub autolinks in the vendored
+   parser's inline pass (D7); `<mark>` paired from inline HTML.
+7. Oracle, locality floor, Lezer's incremental tests, spec sweep, fuzz targets (offset path, ingest, edit scripts),
+   super-linearity tests, small-stack tests, `catch_unwind` containment with `ParserFault`; budgets measured in CI.
 
 Gate: oracle green over the sweep; 1 h of every fuzz target with no failure; no super-linear pattern; D21's parse
 budgets met.
+
+**Built 2026-10-24** (`crates/pile-markdown`: `syntax/`, `colour`, the vendored `pulldown/` with ten local changes
+in `VENDOR.md`, `fuzz/`, `benches/parse.rs`). The first build missed every budget; the rework after measuring and
+re-reading Lezer, cmark-gfm and Obsidian is `parsing.md` §7. Footnote tables wait for footnotes (D7). Gate run:
+`PROPTEST_CASES=20000 cargo test -p pile-markdown --release -- --include-ignored` (the full spec sweep, the
+super-linearity patterns); an hour of each of `ranges`, `parse` and `edits` with no failure, after fixes for every
+failure the earlier hours found (each a regression test); `cargo bench -p pile-markdown --bench parse` within
+`bench/budgets.json` (keystroke p99 15–17 µs, 150 KB list ~1 ms, 1 MB full parse 4.2–4.9 ms). There is no CI yet:
+the gate is run by hand.
 
 ### E2 — Decorations, reveal and commands (`pile-markdown`, still no GPUI)
 
@@ -900,7 +939,7 @@ budgets met.
 2. The reveal rule with `assoc`, selection ends and freeze; reveal tables.
 3. Commands: logical motion and deletion with graphemes and AppKit's backspace rule, `WordBreaker`, kill ring,
    Enter / Backspace / Tab structure rules, input rules, auto-pair, formatting toggles, highlight in a colour and
-   remove (today's `highlight::apply` as the reference).
+   remove (today's `highlight::apply` as the reference), pasting a URL (D16).
 4. Table model operations, column widths from and to the delimiter row included.
 
 Gate: Typora rule tables and the byte-fidelity property over the corpus green.
@@ -940,7 +979,8 @@ until E6, as it is today.
 1. `pad.rs` uses `MarkdownEditor`; the edit log takes `Changed` events (no more whole-body diff in
    `Doc::update`); agent writes, other devices' merges and external reloads go through `apply_external`, which never
    moves the caret or joins the user's undo. The editor gets the whole file; pile's own frontmatter is folded and
-   protected (D26) instead of cut off by `Doc`.
+   protected (D26) instead of cut off by `Doc`. pile's release profile switches to `panic = "unwind"` here, the
+   first build in which pile parses with pile-markdown (D23 layer 4; +2.2 MB). Until then nothing ships the parser.
 2. **The parity list.** Everything pile does with today's editor, each kept with its existing flow tests passing:
 
    | Today | On the new editor |

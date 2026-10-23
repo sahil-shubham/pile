@@ -4,14 +4,27 @@
 //! The document is the file's bytes and changes only through a [`ChangeSet`] (I1); state changes only
 //! through a [`Transaction`] (I2); positions are UTF-8 byte offsets on char boundaries (I3).
 
+// The vendored pulldown-cmark (src/pulldown/VENDOR.md) names `alloc::` paths, as upstream does.
+extern crate alloc;
+
 pub mod change;
+pub mod colour;
+#[cfg(feature = "fuzz")]
+#[doc(hidden)]
+pub mod fuzz;
 pub mod history;
 pub mod selection;
 pub mod state;
+pub mod syntax;
 pub mod text;
+// Vendored pulldown-cmark: private, so pile owns the parser source (docs/PLAN-editor.md, D23). Its public API
+// is wider than pile uses; unused parts of it are not pile's dead code.
+#[allow(dead_code, unused_imports)]
+mod pulldown;
 pub mod transaction;
 
 pub use change::{Assoc, Change, ChangeDesc, ChangeSet, Edit, Touch, Track};
+pub use colour::Colour;
 pub use history::{Grouping, HistoryConfig, JoinFn, redo, redo_selection, undo, undo_selection};
 pub use selection::{Px, SelRange, Selection};
 pub use state::{Clock, Config, EditorState, ManualClock, RangeChange, SystemClock};

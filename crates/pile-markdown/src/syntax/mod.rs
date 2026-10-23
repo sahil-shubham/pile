@@ -1,0 +1,870 @@
+//! Syntax: the document as top-level blocks with every piece of Markdown syntax as an explicit span (D7, D8).
+//!
+//! pulldown-cmark (vendored, `crate::pulldown`) parses a *window* of whole top-level blocks after each edit;
+//! blocks live in a `SumTree` with relative lengths, so the blocks after an edit shift in O(log n). Blocks tile
+//! the document with no gaps: blank lines belong to the block before them. The incremental result always
+//! equals a full parse (I9), which the tests check after every edit.
+//!
+//! The parse never takes the editor down (D23): this module can't panic by construction (the lints below),
+//! every range the parser returns is checked, and a window whose parse panics anyway shows as plain paragraphs
+//! and is reported as a [`ParserFault`].
+
+#![deny(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::string_slice,
+    clippy::unreachable
+)]
+
+mod frontmatter;
+mod ingest;
+mod scan;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+
+use sum_tree::{Bias, ContextLessSummary, Dimension, Item, SumTree};
+use unicase::UniCase;
+
+use crate::change::ChangeSet;
+use crate::colour::Colour;
+use crate::text::Text;
+use frontmatter::Frontmatter;
+use ingest::Parsed;
+
+/// A block's identity, kept across edits that don't replace it, so caches keyed by it (layout, heights,
+/// accessibility nodes) survive (D7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BlockId(pub u64);
+
+/// What a top-level block is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BlockKind {
+    /// pile's YAML frontmatter at byte 0.
+    Frontmatter,
+    /// Blank lines at the start of the document, before any block.
+    Blank,
+    /// Link reference definitions before the first block. Definitions after a block join it, as blank lines do:
+    /// blocks start only where pulldown starts one.
+    Definitions,
+    Paragraph,
+    Heading { level: u8, setext: bool },
+    Quote,
+    List { ordered: bool, tight: bool },
+    Code { fenced: bool },
+    /// An HTML block of CommonMark kind 1–7; kinds 1–5 end only at their end condition.
+    Html { kind: u8 },
+    Table,
+    Rule,
+}
+
+impl BlockKind {
+    fn same_variant(self, other: BlockKind) -> bool {
+        std::mem::discriminant(&self) == std::mem::discriminant(&other)
+    }
+}
+
+/// A block-level node inside a top block (the top block's own node first), in document order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Node {
+    pub kind: NodeKind,
+    /// Relative to the top block's start.
+    pub range: Range<usize>,
+    /// Nesting depth; the top block's own node is 0.
+    pub depth: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NodeKind {
+    Frontmatter,
+    Paragraph,
+    Heading { level: u8, setext: bool },
+    Quote,
+    List { ordered: bool, tight: bool },
+    /// A list item; a task item says whether it's checked.
+    Item { task: Option<bool> },
+    Code { fenced: bool },
+    Html,
+    Table,
+    TableHead,
+    TableRow,
+    TableCell,
+    Rule,
+}
+
+/// A piece of inline syntax, or of a block's syntax that sits on one line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub kind: SpanKind,
+    /// Relative to the top block's start.
+    pub range: Range<usize>,
+}
+
+/// Every kind of span (D8). Exhaustive: each has a range golden in the tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SpanKind {
+    Strong,
+    Emphasis,
+    Strike,
+    /// `==text==` (yellow) or `<mark style="background: …">text</mark>`, never crossing a line.
+    Highlight(Colour),
+    Code,
+    Link,
+    /// `![alt](src)`, or Obsidian's `![[name.png]]`.
+    Image,
+    /// `<https://…>`, or an address written bare.
+    Autolink,
+    TaskMarker { checked: bool },
+    Marker(MarkerKind),
+    /// A link's or definition's destination.
+    Url,
+    /// A link reference definition, `[label]: dest "title"`.
+    RefDef,
+    /// `\*`: the backslash and the character it escapes.
+    Escape,
+    HtmlInline,
+    HardBreak,
+}
+
+/// Which syntax a marker is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MarkerKind {
+    /// `#`s and the space after them, a closing `###`, or a setext underline.
+    Heading,
+    /// `>` and the space after it.
+    Quote,
+    /// `-`, `*`, `+`, `1.` or `1)` and the space after it.
+    ListBullet,
+    /// A code fence line.
+    Fence,
+    Emphasis,
+    Strong,
+    Strike,
+    /// `==`, `<mark …>`, `</mark>`.
+    Highlight,
+    /// A code span's backticks.
+    Code,
+    /// `[` of a link, `[[` of a wikilink.
+    LinkOpen,
+    /// `![` of an image, `![[` of an embed.
+    ImageOpen,
+    /// `](` between a link's text and its destination, or a wikilink's `|` before its text.
+    LinkMid,
+    /// `)` closing an inline link.
+    LinkClose,
+    /// `]`, `][]` or `][label]` closing a reference link.
+    LinkRef,
+    /// `<` and `>` around an autolink.
+    Angle,
+    /// `]]` closing a wikilink, or an embed's `|500]]`, `#crop]]` or `]]`.
+    WikiTail,
+    /// `[label]:` starting a definition.
+    RefDefLabel,
+    /// A table's delimiter row.
+    TableDelimiter,
+    /// A thematic break.
+    Rule,
+    /// An escape's backslash.
+    Escape,
+    /// A frontmatter `---` line.
+    Frontmatter,
+}
+
+/// A top block's contents. Shared, so cloning a block for the tree is cheap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockData {
+    pub kind: BlockKind,
+    /// False for a fenced code block or an HTML block of kind 1–5 that runs to the end without its closing.
+    pub closed: bool,
+    pub nodes: Vec<Node>,
+    /// Sorted by start, longer first.
+    pub spans: Vec<Span>,
+    /// Reference definition labels defined here, normalised as the parser compares them.
+    pub(crate) labels: Vec<UniCase<String>>,
+    /// The block's text, hashed, to keep ids across a splice.
+    pub(crate) hash: u64,
+    /// Bytes from the block's start to the end of its text, without the blank lines that join it from below.
+    pub(crate) content_len: usize,
+}
+
+/// One top-level block in the tree.
+#[derive(Clone, Debug)]
+pub struct TopBlock {
+    len: usize,
+    id: BlockId,
+    data: Arc<BlockData>,
+}
+
+impl TopBlock {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn id(&self) -> BlockId {
+        self.id
+    }
+
+    pub fn kind(&self) -> BlockKind {
+        self.data.kind
+    }
+
+    pub fn closed(&self) -> bool {
+        self.data.closed
+    }
+
+    pub fn nodes(&self) -> &[Node] {
+        &self.data.nodes
+    }
+
+    pub fn spans(&self) -> &[Span] {
+        &self.data.spans
+    }
+
+    pub fn data(&self) -> &BlockData {
+        &self.data
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlockSummary {
+    len: usize,
+    count: usize,
+    /// Blocks that define reference labels.
+    defs: usize,
+}
+
+impl ContextLessSummary for BlockSummary {
+    fn zero() -> Self {
+        BlockSummary::default()
+    }
+
+    fn add_summary(&mut self, other: &Self) {
+        self.len += other.len;
+        self.count += other.count;
+        self.defs += other.defs;
+    }
+}
+
+impl Item for TopBlock {
+    type Summary = BlockSummary;
+
+    fn summary(&self, (): ()) -> BlockSummary {
+        BlockSummary { len: self.len, count: 1, defs: usize::from(!self.data.labels.is_empty()) }
+    }
+}
+
+/// Seeks by byte offset.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Offset(usize);
+
+impl Dimension<'_, BlockSummary> for Offset {
+    fn zero((): ()) -> Self {
+        Offset(0)
+    }
+
+    fn add_summary(&mut self, summary: &BlockSummary, (): ()) {
+        self.0 += summary.len;
+    }
+}
+
+/// Seeks by block index.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct Index(usize);
+
+impl Dimension<'_, BlockSummary> for Index {
+    fn zero((): ()) -> Self {
+        Index(0)
+    }
+
+    fn add_summary(&mut self, summary: &BlockSummary, (): ()) {
+        self.0 += summary.count;
+    }
+}
+
+/// A window whose parse panicked: it showed as plain paragraphs, and its text is kept so it can become a
+/// regression test (D23).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParserFault {
+    pub text: String,
+    pub message: String,
+}
+
+/// What the last update reparsed: for layout (which blocks to redo) and for the locality tests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reparse {
+    /// Indices of the replaced blocks in the old tree.
+    pub old_blocks: Range<usize>,
+    /// Indices of their replacements in the new tree.
+    pub new_blocks: Range<usize>,
+    /// The bytes of the new document that were parsed.
+    pub window: Range<usize>,
+    /// Whether the whole document was parsed.
+    pub full: bool,
+}
+
+/// Documents above this size widen to a full parse on a background task instead of in the keystroke (D7, I10).
+pub const SYNC_PARSE_LIMIT: usize = 2 * 1024 * 1024;
+
+/// The parsed document.
+#[derive(Clone)]
+pub struct Syntax {
+    blocks: SumTree<TopBlock>,
+    frontmatter: Option<Frontmatter>,
+    next_id: u64,
+    /// Blocks after the last edit may be wrong until a background full parse lands.
+    stale: bool,
+    fault: Option<ParserFault>,
+    reparse: Option<Reparse>,
+}
+
+impl fmt::Debug for Syntax {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Syntax").field("blocks", &self.len_blocks()).field("stale", &self.stale).finish_non_exhaustive()
+    }
+}
+
+fn data(kind: BlockKind, nodes: Vec<Node>, spans: Vec<Span>) -> BlockData {
+    BlockData { kind, closed: true, nodes, spans, labels: Vec::new(), hash: 0, content_len: 0 }
+}
+
+/// Blank lines at the start of the document, `len` bytes of them.
+fn blank_data(doc: &Text, len: usize) -> BlockData {
+    BlockData { hash: hash_text(doc, 0..len), ..data(BlockKind::Blank, Vec::new(), Vec::new()) }
+}
+
+/// pile's frontmatter as a block: its `---` lines are markers.
+fn frontmatter_data(doc: &Text, fm: &Frontmatter, len: usize) -> BlockData {
+    let spans = vec![
+        Span { kind: SpanKind::Marker(MarkerKind::Frontmatter), range: fm.open.clone() },
+        Span { kind: SpanKind::Marker(MarkerKind::Frontmatter), range: fm.close.clone() },
+    ];
+    let nodes = vec![Node { kind: NodeKind::Frontmatter, range: 0..fm.end(), depth: 0 }];
+    BlockData { hash: hash_text(doc, 0..len), content_len: fm.end(), ..data(BlockKind::Frontmatter, nodes, spans) }
+}
+
+fn hash_text(doc: &Text, range: Range<usize>) -> u64 {
+    ingest::hash_of(ingest::content(&doc.slice_to_string(range)))
+}
+
+/// Parses a window, containing a panic as plain paragraphs and a fault (D23). Only in a host built with
+/// `panic = "unwind"`: under `abort` a panic ends the process before this runs (pile switches at E5).
+fn parse_window(
+    text: &str,
+    outside: &dyn Fn(&UniCase<String>) -> bool,
+    earlier: &dyn Fn(&UniCase<String>) -> bool,
+) -> (Parsed, Option<ParserFault>) {
+    match catch_unwind(AssertUnwindSafe(|| ingest::parse(text, outside, earlier))) {
+        Ok(parsed) => (parsed, None),
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "parser panicked".to_string());
+            (ingest::plain(text), Some(ParserFault { text: text.to_string(), message }))
+        }
+    }
+}
+
+/// Where a block's text ends, for the start rule: its content, and any trailing line of a form feed or vertical
+/// tab. Those lines are blank to pulldown at a block's start but continue a paragraph (CommonMark's blank line is
+/// only spaces and tabs), so they count as text here. `content_len` leaves them out, so ids and the oracle don't
+/// change when one is typed after a block (found by the `edits` fuzzer).
+fn text_end(doc: &Text, start: usize, block: &TopBlock) -> usize {
+    let from = start + block.data.content_len;
+    let to = start + block.len;
+    if from >= to {
+        return from;
+    }
+    let tail = doc.slice_to_string(from..to);
+    tail.rfind(|c: char| !matches!(c, ' ' | '\t' | '\r' | '\n')).map_or(from, |i| from + i + 1)
+}
+
+/// Whether a block starting on line `line` may follow reference definitions with no blank line between, and if
+/// so the first line of the run of non-blank lines above it. pulldown reads definitions with look-ahead to the end
+/// of their paragraph (a label can span lines, a duplicate is reported nowhere, the line after one may be the rest
+/// of the paragraph it opened), so such a line is not a place to start or resume a window. Every definition starts
+/// with `[`: this looks for one in that run, up to 64 lines (a longer run counts as yes). Found, case by case, by
+/// the `edits` fuzzer.
+fn after_possible_definition(doc: &Text, line: usize) -> Option<usize> {
+    let mut found = false;
+    for n in (line.saturating_sub(64)..line).rev() {
+        let text = doc.slice_to_string(doc.line(n).range());
+        if scan::is_blank(&text) {
+            return found.then_some(n + 1);
+        }
+        found |= text.contains('[');
+    }
+    (found || line > 64).then_some(line.saturating_sub(64))
+}
+
+/// Gives each new block an id: an old block's with the same text and kind, else the old block at the same
+/// place in the replaced run if it's the same kind, else a fresh one.
+fn assign_ids(old: &[TopBlock], new: &[BlockData], next_id: &mut u64) -> Vec<BlockId> {
+    let mut used = vec![false; old.len()];
+    let mut ids: Vec<Option<BlockId>> = vec![None; new.len()];
+    let mut by_hash: HashMap<u64, Vec<usize>> = HashMap::new();
+    for (index, block) in old.iter().enumerate() {
+        by_hash.entry(block.data.hash).or_default().push(index);
+    }
+    for (slot, block) in ids.iter_mut().zip(new) {
+        let candidates = by_hash.get(&block.hash).map(Vec::as_slice).unwrap_or_default();
+        let found = candidates.iter().copied().find(|&i| {
+            !used.get(i).copied().unwrap_or(true) && old.get(i).is_some_and(|o| o.data.kind == block.kind)
+        });
+        if let Some(i) = found {
+            if let Some(u) = used.get_mut(i) {
+                *u = true;
+            }
+            *slot = old.get(i).map(|o| o.id);
+        }
+    }
+    for (index, (slot, block)) in ids.iter_mut().zip(new).enumerate() {
+        if slot.is_none()
+            && let Some(o) = old.get(index)
+            && !used.get(index).copied().unwrap_or(true)
+            && o.data.kind.same_variant(block.kind)
+        {
+            if let Some(u) = used.get_mut(index) {
+                *u = true;
+            }
+            *slot = Some(o.id);
+        }
+    }
+    ids.into_iter()
+        .map(|id| {
+            id.unwrap_or_else(|| {
+                *next_id += 1;
+                BlockId(*next_id)
+            })
+        })
+        .collect()
+}
+
+impl Syntax {
+    /// A full parse of `doc`.
+    pub fn parse(doc: &Text) -> Syntax {
+        let mut syntax = Syntax {
+            blocks: SumTree::new(()),
+            frontmatter: None,
+            next_id: 0,
+            stale: false,
+            fault: None,
+            reparse: None,
+        };
+        syntax.reparse_all(doc, &[]);
+        syntax
+    }
+
+    /// The document as plain paragraphs, for a document too large to parse in the keystroke: stale until a
+    /// background parse ([`Syntax::parse`]) replaces it.
+    pub fn unparsed(doc: &Text) -> Syntax {
+        let parsed = ingest::plain(&doc.to_string());
+        let mut syntax = Syntax { blocks: SumTree::new(()), frontmatter: None, next_id: 0, stale: true, fault: None, reparse: None };
+        let mut items = Vec::new();
+        if parsed.lead > 0 {
+            syntax.next_id += 1;
+            items.push((0, BlockId(syntax.next_id), data(BlockKind::Blank, Vec::new(), Vec::new())));
+        }
+        for (start, block) in parsed.blocks {
+            syntax.next_id += 1;
+            items.push((start, BlockId(syntax.next_id), block));
+        }
+        syntax.blocks = build(items, doc.len());
+        syntax
+    }
+
+    /// Replaces every block with a full parse, keeping ids where blocks match `old`.
+    fn reparse_all(&mut self, doc: &Text, old: &[TopBlock]) {
+        self.frontmatter = frontmatter::scan(doc);
+        let base = self.frontmatter.as_ref().map_or(0, Frontmatter::end);
+        let body = doc.slice_to_string(base..doc.len());
+        let (parsed, fault) = parse_window(&body, &|_| false, &|_| false);
+        let mut starts = Vec::new();
+        let mut datas = Vec::new();
+        let first_end = base + parsed.lead;
+        if let Some(fm) = &self.frontmatter {
+            starts.push(0);
+            datas.push(frontmatter_data(doc, fm, first_end));
+        } else if parsed.lead > 0 {
+            starts.push(0);
+            datas.push(blank_data(doc, first_end));
+        }
+        for (start, block) in parsed.blocks {
+            starts.push(base + start);
+            datas.push(block);
+        }
+        let ids = assign_ids(old, &datas, &mut self.next_id);
+        let items = starts.into_iter().zip(ids).zip(datas).map(|((s, id), d)| (s, id, d)).collect();
+        self.blocks = build(items, doc.len());
+        self.stale = false;
+        self.fault = fault;
+        self.reparse = Some(Reparse { old_blocks: 0..old.len(), new_blocks: 0..self.len_blocks(), window: 0..doc.len(), full: true });
+    }
+
+    pub fn len_blocks(&self) -> usize {
+        self.blocks.summary().count
+    }
+
+    /// The document length the blocks cover.
+    pub fn len(&self) -> usize {
+        self.blocks.summary().len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Every block with its start, in order.
+    pub fn blocks(&self) -> impl Iterator<Item = (usize, &TopBlock)> + '_ {
+        self.blocks.iter().scan(0, |at, block| {
+            let start = *at;
+            *at += block.len;
+            Some((start, block))
+        })
+    }
+
+    /// The block containing `pos` (the last block at the document's end), with its index and start.
+    pub fn block_at(&self, pos: usize) -> Option<(usize, usize, &TopBlock)> {
+        let mut cursor = self.blocks.cursor::<sum_tree::Dimensions<Offset, Index>>(());
+        cursor.seek(&Offset(pos), Bias::Right);
+        if cursor.item().is_none() {
+            cursor.prev();
+        }
+        let block = cursor.item()?;
+        let sum_tree::Dimensions(start, index, ()) = *cursor.start();
+        Some((index.0, start.0, block))
+    }
+
+    /// Block `index` with its start.
+    pub fn block(&self, index: usize) -> Option<(usize, &TopBlock)> {
+        let mut cursor = self.blocks.cursor::<sum_tree::Dimensions<Index, Offset>>(());
+        cursor.seek(&Index(index), Bias::Right);
+        let block = cursor.item()?;
+        Some((cursor.start().1.0, block))
+    }
+
+    /// Whether blocks after the last edit may be out of date until a background parse lands.
+    pub fn is_stale(&self) -> bool {
+        self.stale
+    }
+
+    /// The fault from the last update, if a window's parse panicked.
+    pub fn fault(&self) -> Option<&ParserFault> {
+        self.fault.as_ref()
+    }
+
+    pub fn last_reparse(&self) -> Option<&Reparse> {
+        self.reparse.as_ref()
+    }
+
+    /// Takes a background full parse made from `doc`, keeping block ids where blocks match.
+    pub fn adopt(&self, parsed: &Syntax) -> Syntax {
+        let old: Vec<TopBlock> = self.blocks.iter().cloned().collect();
+        let datas: Vec<BlockData> = parsed.blocks.iter().map(|b| (*b.data).clone()).collect();
+        let mut next_id = self.next_id;
+        let ids = assign_ids(&old, &datas, &mut next_id);
+        let blocks = SumTree::from_iter(
+            parsed.blocks.iter().zip(ids).map(|(b, id)| TopBlock { len: b.len, id, data: b.data.clone() }),
+            (),
+        );
+        Syntax {
+            blocks,
+            frontmatter: parsed.frontmatter.clone(),
+            next_id,
+            stale: false,
+            fault: parsed.fault.clone(),
+            reparse: Some(Reparse { old_blocks: 0..old.len(), new_blocks: 0..parsed.len_blocks(), window: 0..parsed.len(), full: true }),
+        }
+    }
+
+    /// The blocks that define reference labels, with their indices, in order. Only a label's first definition
+    /// is recorded (pulldown reports no other), so each label is in one block at most.
+    fn label_blocks(&self) -> Vec<(usize, &[UniCase<String>])> {
+        let mut found = Vec::new();
+        let mut cursor = self.blocks.filter::<_, Index>((), |summary: &BlockSummary| summary.defs > 0);
+        cursor.next();
+        while let Some(block) = cursor.item() {
+            found.push((cursor.start().0, block.data.labels.as_slice()));
+            cursor.next();
+        }
+        found
+    }
+
+    /// The syntax after `changes` took `old` to `new`: a window reparse of whole top-level blocks (D7).
+    pub fn update(&self, old: &Text, new: &Text, changes: &ChangeSet) -> Syntax {
+        self.update_with_limit(old, new, changes, SYNC_PARSE_LIMIT)
+    }
+
+    pub(crate) fn update_with_limit(&self, old: &Text, new: &Text, changes: &ChangeSet, limit: usize) -> Syntax {
+        let mut next = self.clone();
+        next.fault = None;
+        next.reparse = None;
+        let ranges = changes.desc().changed_ranges(false);
+        let (Some(&(from_a, _, _, _)), Some(&(_, to_a, _, to_b))) = (ranges.first(), ranges.last()) else {
+            return next;
+        };
+        let old_blocks = || self.blocks.iter().cloned().collect::<Vec<_>>();
+
+        // Frontmatter: rescanned when the edit touches it, or when the first line opens one (a closing line
+        // typed anywhere below would then make frontmatter). Any change to where it is parses everything.
+        let new_fm = match &self.frontmatter {
+            Some(fm) if from_a > fm.end() + 2 => Some(fm.clone()),
+            Some(_) => frontmatter::scan(new),
+            None if frontmatter::opens(new) => frontmatter::scan(new),
+            None => None,
+        };
+        let fm_same = match (&self.frontmatter, &new_fm) {
+            (None, None) => true,
+            (Some(a), Some(b)) => changes.desc().map_pos(a.close.start, crate::change::Assoc::Before) == b.close.start,
+            _ => false,
+        };
+        if !fm_same {
+            return self.full_or_stale(next, new, &old_blocks(), limit);
+        }
+        next.frontmatter = new_fm.clone();
+        let body0 = usize::from(new_fm.is_some());
+        let base_new = new_fm.as_ref().map_or(0, Frontmatter::end);
+        let map = |pos: usize| if pos >= to_a { pos - to_a + to_b } else { pos };
+        let count = self.len_blocks();
+
+        // Start (Lezer's rule, `parsing.md` §7.2): keep every block whose text ends at least two lines above the
+        // edit's line, since a block ending on the line just above can be continued by it (lazily, or turned into
+        // a setext heading or a table). Of the kept blocks, drop the last if it can continue across blank lines.
+        let edit_line = old.line_of(from_a.min(old.len()));
+        let mut i = match edit_line.checked_sub(1).map(|above| old.line(above).from) {
+            None => 0,
+            Some(above) => match self.block_at(above) {
+                Some((index, start, block)) if text_end(old, start, block) <= above => index + 1,
+                Some((index, _, _)) => index,
+                None => 0,
+            },
+        };
+        // A block that starts on the line just above the edit, with no blank line before it, interrupted the kept
+        // block before it. A table header does that only because of the delimiter row below it, which the edit can
+        // break, giving the header back to the paragraph above as a continuation (a pile case: Lezer's tests have
+        // no table after a paragraph). So that kept block goes too.
+        if i > body0
+            && edit_line >= 2
+            && let Some((start, kept)) = self.block(i - 1)
+            && text_end(old, start, kept) > old.line(edit_line - 2).from
+            && !scan::is_blank(&old.slice_to_string(old.line(edit_line - 1).range()))
+        {
+            i -= 1;
+        }
+        if i > body0
+            && let Some((_, kept)) = self.block(i - 1)
+            && matches!(kept.kind(), BlockKind::List { .. } | BlockKind::Code { fenced: false } | BlockKind::Definitions)
+        {
+            i -= 1;
+        }
+        // Nor does the window start where definitions may be just above (`after_possible_definition`): the block
+        // holding them is read too.
+        let settle = |mut i: usize| {
+            while i > body0
+                && let Some((start_i, _)) = self.block(i)
+                && let Some(run) = after_possible_definition(old, old.line_of(start_i))
+            {
+                // The block holding the run's first line, which starts before this one.
+                let earlier = self.block_at(old.line(run).from).map_or(0, |(index, _, _)| index);
+                i = earlier.min(i - 1);
+            }
+            i.max(body0)
+        };
+        let mut i = settle(i);
+        // The window starts at block i's line, or at the edit's line when that comes first (an edit in the blank
+        // lines after the last kept block). The block before it is re-emitted: blank lines at the window's start
+        // join it.
+        let window_start = |i: usize| {
+            if i <= body0 {
+                (base_new, 0)
+            } else {
+                let start_i = self.block(i).map_or(old.len(), |(start, _)| start);
+                (old.line_at(start_i).from.min(old.line(edit_line).from), i - 1)
+            }
+        };
+        let (mut s, mut first_replaced) = window_start(i);
+
+        // End: the first old block start, on a line wholly after the edit, at which the window parse, extended
+        // through that line, starts a top-level block too. Every block before it is then final. The window grows
+        // by doubling, so a fence left open costs O(log n) parses, not one per block.
+        let label_blocks = self.label_blocks();
+        let labels_in = |range: std::ops::Range<usize>| -> HashSet<&UniCase<String>> {
+            label_blocks.iter().filter(|(index, _)| range.contains(index)).flat_map(|(_, labels)| labels.iter()).collect()
+        };
+        let mut candidates: Vec<(usize, usize, usize)> = Vec::new(); // (index, start, end of its first line), old text
+        let mut cursor = self.blocks.cursor::<sum_tree::Dimensions<Index, Offset>>(());
+        cursor.seek(&Index(i), Bias::Right);
+        let mut want = 1usize;
+        loop {
+            while candidates.len() < want {
+                let Some(block) = cursor.item() else { break };
+                let sum_tree::Dimensions(index, start, ()) = *cursor.start();
+                let line = old.line_at(start.0);
+                // Not a boundary to resume at if definitions may be just above it (`after_possible_definition`).
+                let after_definition = after_possible_definition(old, line.number).is_some();
+                if line.from > to_a && !after_definition {
+                    // A line starting with `[` can start a reference definition, which pulldown only recognises
+                    // with the lines after it (a label or title can run on); cut after one line, it reads as a
+                    // paragraph that starts a block. So the window reads the whole old block there (a definition
+                    // ends at a blank line at the latest). Found by the `edits` fuzzer.
+                    let first = old.slice_to_string(line.range());
+                    let definition = first.trim_start_matches(' ').starts_with('[');
+                    let end = if definition { (start.0 + block.len()).max(line.next) } else { line.next };
+                    candidates.push((index.0, start.0, end));
+                }
+                cursor.next();
+            }
+            let exhausted = candidates.len() < want;
+            let e_new = match candidates.last() {
+                Some(&(_, _, line_end)) if !exhausted => map(line_end),
+                _ => new.len(),
+            };
+            // Past the limit, a window that keeps growing finishes on a background parse instead (I10).
+            let give_up = !exhausted && new.len() > limit && e_new - s > limit / 8;
+
+            // Labels defined before the window, and after the blocks it may replace (from the first candidate on,
+            // which lie after the edit and are unchanged even when the window reads their first line). The window
+            // resolves references against both; a definition in it of a label defined before it is a duplicate.
+            let covered = candidates.first().map_or(count, |&(index, _, _)| index);
+            let before_window = labels_in(0..i);
+            let outside: HashSet<&UniCase<String>> = before_window.union(&labels_in(covered..count)).copied().collect();
+            let window_text = new.slice_to_string(s..e_new);
+            let (parsed, fault) = parse_window(&window_text, &|label| outside.contains(label), &|label| before_window.contains(label));
+
+            // Text before the window's first block (reference definitions) belongs to the block before the window,
+            // whose text then changes: start one block earlier.
+            if i > body0 && parsed.blocks.first().is_some_and(|(_, d)| d.kind == BlockKind::Definitions) {
+                i = settle(i - 1);
+                (s, first_replaced) = window_start(i);
+                candidates.clear();
+                cursor = self.blocks.cursor::<sum_tree::Dimensions<Index, Offset>>(());
+                cursor.seek(&Index(i), Bias::Right);
+                want = 1;
+                continue;
+            }
+            // A block start the window parse agrees with, unless the line above it (in the new text) ends a
+            // reference definition: pulldown reads the line after a definition with look-ahead (it may be the
+            // rest of the paragraph the definition opened), so a block starting there isn't final. Found by the
+            // `edits` fuzzer.
+            let starts_block = |at: usize| {
+                parsed.blocks.binary_search_by_key(&at, |(start, _)| s + start).is_ok()
+                    && after_possible_definition(new, new.line_of(at)).is_none()
+            };
+            let accepted = candidates.iter().find(|&&(_, start, _)| starts_block(map(start)));
+            let (j, end, parsed, fault) = match accepted {
+                Some(&(index, start, _)) => (index, map(start), parsed, fault),
+                None if exhausted => (count, new.len(), parsed, fault),
+                None if give_up => {
+                    // Stop at the last candidate and parse exactly up to it; the blocks after it may be wrong
+                    // until the background parse lands.
+                    next.stale = true;
+                    let (index, end) = candidates.last().map_or((count, new.len()), |&(index, start, _)| (index, map(start)));
+                    let (parsed, fault) =
+                        parse_window(&new.slice_to_string(s..end), &|label| outside.contains(label), &|label| before_window.contains(label));
+                    (index, end, parsed, fault)
+                }
+                None => {
+                    want = want.saturating_mul(2);
+                    continue;
+                }
+            };
+            let lead = parsed.lead;
+            let taken: Vec<(usize, BlockData)> = parsed.blocks.into_iter().filter(|(start, _)| s + start < end).collect();
+
+            // If the set of defined labels changed, references anywhere may change: parse everything. So too when
+            // the window now defines a label first that a block after it defined first: that definition became a
+            // duplicate. (One defined before the window stays first; the window's copy was dropped as a duplicate.)
+            let after_window = labels_in(j..count);
+            let window_labels: HashSet<&UniCase<String>> = taken.iter().flat_map(|(_, d)| d.labels.iter()).collect();
+            let all_before: HashSet<&UniCase<String>> = label_blocks.iter().flat_map(|(_, labels)| labels.iter()).collect();
+            let all_after: HashSet<&UniCase<String>> =
+                before_window.iter().chain(&window_labels).chain(&after_window).copied().collect();
+            if all_before != all_after || !window_labels.is_disjoint(&after_window) {
+                return self.full_or_stale(next, new, &old_blocks(), limit);
+            }
+
+            // The new tiling from the re-emitted block before the window to the end of the replaced run.
+            let mut starts: Vec<usize> = Vec::new();
+            let mut datas: Vec<BlockData> = Vec::new();
+            let mut kept: Vec<Option<BlockId>> = Vec::new();
+            if i > body0 {
+                if let Some((pred_start, pred)) = self.block(first_replaced) {
+                    starts.push(pred_start);
+                    datas.push((*pred.data).clone());
+                    kept.push(Some(pred.id));
+                }
+            } else if let Some(fm) = &new_fm {
+                starts.push(0);
+                datas.push(frontmatter_data(new, fm, base_new + lead));
+                kept.push(self.block(0).map(|(_, b)| b.id));
+            } else if lead > 0 {
+                starts.push(0);
+                datas.push(blank_data(new, lead));
+                kept.push(None);
+            }
+            for (start, block) in taken {
+                starts.push(s + start);
+                datas.push(block);
+                kept.push(None);
+            }
+
+            let old_run: Vec<TopBlock> = (i..j).filter_map(|index| self.block(index).map(|(_, b)| b.clone())).collect();
+            let fresh_datas: Vec<BlockData> = datas.iter().zip(&kept).filter(|(_, id)| id.is_none()).map(|(d, _)| d.clone()).collect();
+            let mut fresh_ids = assign_ids(&old_run, &fresh_datas, &mut next.next_id).into_iter();
+            let ids: Vec<BlockId> = kept.into_iter().map(|id| id.or_else(|| fresh_ids.next()).unwrap_or(BlockId(0))).collect();
+            let items: Vec<(usize, BlockId, BlockData)> = starts.into_iter().zip(ids).zip(datas).map(|((s, id), d)| (s, id, d)).collect();
+            let new_count = items.len();
+            let middle = build(items, end);
+
+            let mut cursor = self.blocks.cursor::<Index>(());
+            let mut tree = cursor.slice(&Index(first_replaced), Bias::Right);
+            cursor.seek_forward(&Index(j), Bias::Right);
+            let suffix = cursor.suffix();
+            tree.append(middle, ());
+            tree.append(suffix, ());
+            next.blocks = tree;
+            next.fault = fault;
+            next.reparse = Some(Reparse {
+                old_blocks: first_replaced..j,
+                new_blocks: first_replaced..first_replaced + new_count,
+                window: s..e_new,
+                full: false,
+            });
+            return next;
+        }
+    }
+
+    fn full_or_stale(&self, mut next: Syntax, new: &Text, old: &[TopBlock], limit: usize) -> Syntax {
+        if new.len() > limit {
+            let mut stale = Syntax::unparsed(new);
+            stale.next_id = self.next_id;
+            let datas: Vec<BlockData> = stale.blocks.iter().map(|b| (*b.data).clone()).collect();
+            let ids = assign_ids(old, &datas, &mut stale.next_id);
+            stale.blocks = SumTree::from_iter(stale.blocks.iter().zip(ids).map(|(b, id)| TopBlock { id, ..b.clone() }), ());
+            return stale;
+        }
+        next.reparse_all(new, old);
+        next
+    }
+}
+
+/// A tree from `(start, id, data)` ending at `end`; each block runs to the next one's start.
+fn build(items: Vec<(usize, BlockId, BlockData)>, end: usize) -> SumTree<TopBlock> {
+    let ends: Vec<usize> = items.iter().skip(1).map(|(s, _, _)| *s).chain(std::iter::once(end)).collect();
+    SumTree::from_iter(
+        items.into_iter().zip(ends).map(|((start, id, data), end)| TopBlock { len: end.saturating_sub(start), id, data: Arc::new(data) }),
+        (),
+    )
+}

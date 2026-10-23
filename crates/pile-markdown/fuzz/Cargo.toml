@@ -1,0 +1,41 @@
+[package]
+name = "pile-markdown-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+pile-markdown = { path = "..", features = ["fuzz"] }
+
+# Its own workspace: cargo-fuzz builds with nightly and sanitizers, apart from pile's.
+[workspace]
+members = ["."]
+
+# The parser alone over pile's options and none: ranges in bounds and on char boundaries (D23).
+[[bin]]
+name = "ranges"
+path = "fuzz_targets/ranges.rs"
+test = false
+doc = false
+bench = false
+
+# Ingest into blocks: no parser fault, a tiling with every span and node inside its block.
+[[bin]]
+name = "parse"
+path = "fuzz_targets/parse.rs"
+test = false
+doc = false
+bench = false
+
+# Edit scripts with the incremental parse checked against a full parse after every edit (I9).
+[[bin]]
+name = "edits"
+path = "fuzz_targets/edits.rs"
+test = false
+doc = false
+bench = false
