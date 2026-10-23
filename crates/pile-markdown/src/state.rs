@@ -6,6 +6,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use crate::change::{ChangeSet, Edit};
+use crate::commands::words::{Uax29, WordBreaker};
 use crate::history::{History, HistoryConfig};
 use crate::selection::{SelRange, Selection};
 use crate::syntax::{SYNC_PARSE_LIMIT, Syntax};
@@ -69,6 +70,8 @@ pub struct Config {
     /// Documents above this size parse in the background: at open, and when an edit widens the parse to the
     /// end (D7, I10).
     pub sync_parse_limit: usize,
+    /// Where words are, for word motion, deletion and double-click (D14).
+    pub words: Arc<dyn WordBreaker>,
 }
 
 impl Default for Config {
@@ -82,6 +85,7 @@ impl Default for Config {
             transaction_filters: Vec::new(),
             invert_effects: Vec::new(),
             sync_parse_limit: SYNC_PARSE_LIMIT,
+            words: Arc::new(Uax29),
         }
     }
 }

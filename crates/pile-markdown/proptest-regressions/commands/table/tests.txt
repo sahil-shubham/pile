@@ -1,0 +1,13 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc b06c6a454dbb3546867b5763a6db0ea9e9f5249598593933d9378cec3a1047ef # shrinks to (doc, caret) = (" h0  | h1  \n --- | --- \n\nafter\n", 1), op = 5
+cc 5f9e69a2e84390cb58188ffa447755c12d48a4a42115a63cd63f005b19093115 # shrinks to (doc, caret) = (">  h0  | h1  \n>  --- | --- \n\nafter\n", 257), which = 1
+cc 835748a827788255e6b87505b42f7bd3657aba729279bed17b8fc90be72ae437 # shrinks to (doc, caret) = (">  h0  | h1  | h2  \n>  --- | --- | --- \n>  00  | 01  | 02  \n>  10  | 11  | 12  \n\nafter\n", 139), which = 1
+cc 28f9ba08f1c364c299578ac76ef76f536b0a4b7c4fd0e575806774c5d2b6f934 # shrinks to (doc, caret) = (" h0  | h1  \n --- | --- \n\nafter\n", 512), which = 1
+cc c89eaf7bcefb24764f4a72732b834bd5f439f203868bd7cbf215408a750894d5 # shrinks to (doc, caret) = ("h0|h1\n---|---\n\nafter\n", 331), op = 6
+cc b40e1e83b2b426b62d27417b4fb2737bf21ef5195e1c8f0adbc795b0d6a32599 # shrinks to (doc, caret) = ("h0|h1|h2\n---|---|---\n|00|\n|10|\n20|21\n\nafter\n", 633), op = 8
+cc 34ae4388deae24f0f6201212aac90cdd353a963c67540e55b7dbb051401533c9 # shrinks to (doc, caret) = ("h0|h1\n---|---\n|00|\n\nafter\n", 0), op = 7

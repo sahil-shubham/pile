@@ -19,6 +19,15 @@ bitflags = "2"
 memchr = "2.5"
 # Block hashes (ids across a splice): fast, and already in the graph through GPUI.
 foldhash = "0.2"
+# Commands (D14): extended grapheme clusters and words (UAX #29), the script of a character (AppKit's
+# backspace deletes one code point in Arabic, Hebrew, Indic and Southeast Asian scripts), and decomposition (⌃⌫).
+unicode-segmentation = "1.13"
+unicode-script = "0.5"
+unicode-normalization = "0.1"
+# Unicode punctuation (general category P), which ⌥⌫ deletes as a separator.
+unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
+# Display width of a padded table cell (Typora pads by `wcswidth`).
+unicode-width = "0.2"
 unicase = "2.6"
 # Zed's SumTree (Apache-2.0), the block index: relative lengths, O(log n) shifts (D7). Not GPUI.
 sum_tree = { package = "gpui-pre-sum-tree", version = "=0.3.9" }

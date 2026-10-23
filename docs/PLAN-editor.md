@@ -1,6 +1,6 @@
 # pile-editor — a Typora-model markdown editor for GPUI, built to last
 
-Status: **Plan (2026-10-10), revised 2026-10-23. E0 built (2026-10-23), E1 built (2026-10-24); E2–E8 not yet.**
+Status: **Plan (2026-10-10), revised 2026-10-23. E0 built (2026-10-23), E1 and E2 built (2026-10-24); E3–E8 not yet.**
 It replaces the editor half of `PLAN-v0-core-flows.md` §4 once it lands; the rest of pile (edit log, writer,
 windows, Ask) stays as it is.
 
@@ -943,6 +943,18 @@ the gate is run by hand.
 4. Table model operations, column widths from and to the delimiter row included.
 
 Gate: Typora rule tables and the byte-fidelity property over the corpus green.
+
+**Built 2026-10-24** (`crates/pile-markdown`: `rangeset`, `decoration`, `reveal`, `commands/` with `words`,
+`structure`, `inline` and `table`). The research behind each is `research/editor-core/e2/` (`rangeset.md`,
+`commands.md`, `structure.md`, `tables.md`); the rule tables there are the unit tests, case for case. Gate run:
+`PROPTEST_CASES=20000 cargo test -p pile-markdown --release -- commands:: rangeset:: reveal:: decoration::`,
+which includes the byte-fidelity property over a corpus (pile's `docs/` and the CommonMark spec's examples): any
+command at any caret or selection keeps the parse exact (I9) and changes nothing outside the blocks around the
+caret; the table properties check that every operation keeps one table with the expected columns, touches only
+the lines it is about, and is undone by its inverse. Writing them found and fixed two E1 bugs (a list item's start
+after a container prefix; a top-level block that pulldown starts after its indentation now starts at its line).
+Convert on Space needs no edit (the source already is the structure, `structure.md` §1); Enter's fence and
+table-header conversions are in `structure`, and ⌃K's kill buffer is `commands::KillRing`.
 
 ### E3 — The element (`pile-editor`)
 

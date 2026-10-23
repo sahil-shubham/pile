@@ -1,0 +1,401 @@
+//! The command rule tables (`research/editor-core/e2/commands.md` §3, AppKit's probes in `infra.md` §2-3, Zed's
+//! and CM6's tests). `‸` is a caret, `«…»` a selection (anchor at `«`), `»…«` one with its head first.
+
+use std::sync::Arc;
+
+use super::*;
+use crate::state::Config;
+
+/// A state from a marked document; several carets allowed.
+pub(crate) fn state_of(marked: &str) -> EditorState {
+    let mut doc = String::new();
+    let mut ranges = Vec::new();
+    let mut anchor: Option<(usize, bool)> = None;
+    for c in marked.chars() {
+        match c {
+            '‸' => ranges.push(SelRange::cursor(doc.len())),
+            '«' => match anchor.take() {
+                Some((a, false)) => ranges.push(SelRange::range(doc.len(), a)),
+                _ => anchor = Some((doc.len(), true)),
+            },
+            '»' => match anchor.take() {
+                Some((a, true)) => ranges.push(SelRange::range(a, doc.len())),
+                _ => anchor = Some((doc.len(), false)),
+            },
+            _ => doc.push(c),
+        }
+    }
+    if ranges.is_empty() {
+        ranges.push(SelRange::cursor(0));
+    }
+    let config = Config { multiple_selections: true, ..Config::default() };
+    EditorState::with_selection(Text::from_str(&doc), Selection::new(ranges, 0), Arc::new(config))
+}
+
+/// The state's document with its selection marked.
+pub(crate) fn marked(state: &EditorState) -> String {
+    let doc = state.doc().to_string();
+    let mut marks: Vec<(usize, &str)> = Vec::new();
+    for r in state.selection().ranges() {
+        if r.is_empty() {
+            marks.push((r.head(), "‸"));
+        } else if r.anchor() < r.head() {
+            marks.push((r.anchor(), "«"));
+            marks.push((r.head(), "»"));
+        } else {
+            marks.push((r.head(), "»"));
+            marks.push((r.anchor(), "«"));
+        }
+    }
+    marks.sort_by_key(|&(p, _)| p);
+    let mut out = String::new();
+    let mut pos = 0;
+    for (at, m) in marks {
+        out.push_str(&doc[pos..at]);
+        out.push_str(m);
+        pos = at;
+    }
+    out.push_str(&doc[pos..]);
+    out
+}
+
+#[track_caller]
+pub(crate) fn check(before: &str, command: Command, after: &str) {
+    let state = state_of(before);
+    let result = command(&state).map_or_else(|| marked(&state), |spec| marked(&state.update(spec).state()));
+    assert_eq!(result, after, "{before:?}");
+}
+
+#[track_caller]
+fn no_op(before: &str, command: Command) {
+    assert!(command(&state_of(before)).is_none(), "{before:?} should do nothing");
+}
+
+#[test]
+fn character_motion_steps_over_clusters_and_whole_line_breaks() {
+    check("a‸e\u{301}b", move_char_forward, "ae\u{301}‸b");
+    check("ae\u{301}‸b", move_char_backward, "a‸e\u{301}b");
+    check("a‸👍🏽b", move_char_forward, "a👍🏽‸b");
+    check("a‸\r\nb", move_char_forward, "a\r\n‸b");
+    check("a\r\n‸b", move_char_backward, "a‸\r\nb");
+    check("a\r‸b", move_char_backward, "a‸\rb");
+    no_op("‸ab", move_char_backward);
+    no_op("ab‸", move_char_forward);
+    // A selection collapses to its edge first.
+    check("a«bc»d", move_char_backward, "a‸bcd");
+    check("a«bc»d", move_char_forward, "abc‸d");
+    check("a«bc»d", select_char_forward, "a«bcd»");
+}
+
+#[test]
+fn the_caret_never_stops_inside_a_hidden_prefix() {
+    check("- a‸\n- b", move_char_forward, "- a\n- ‸b");
+    check("- a\n- ‸b", move_char_backward, "- a‸\n- b");
+    check("> > ‸q", move_char_backward, "> > ‸q");
+    check("# Ti‸tle", move_to_paragraph_start, "# ‸Title");
+    check("- [ ] ta‸sk", move_to_paragraph_start, "- [ ] ‸task");
+    check("‸x\n\n| a |\n|---|\n| b |", move_to_document_end, "x\n\n| a |\n|---|\n| b |‸");
+    // The delimiter row is passed over. (Where the caret goes inside a row's cells is the table's, D17.)
+    check("| a |‸\n|---|\n| b |", move_char_forward, "| a |\n|---|\n‸| b |");
+    check("| a |\n|---|\n‸| b |", move_char_backward, "| a |‸\n|---|\n| b |");
+}
+
+#[test]
+fn word_motion_follows_appkit() {
+    check("‸Hello, world!", move_word_forward, "Hello‸, world!");
+    check("Hello‸, world!", move_word_forward, "Hello, world‸!");
+    check("Hello, world‸!", move_word_forward, "Hello, world!‸");
+    check("Hello, world!‸", move_word_backward, "Hello, ‸world!");
+    check("one‸\n\ntwo three", move_word_forward, "one\n\ntwo‸ three");
+    check("one\n\n‸two", move_word_backward, "‸one\n\ntwo");
+    check("it's e.g.‸ x", move_word_backward, "it's ‸e.g. x");
+    // A task's hidden `[x]` is no word: back from the text's start goes to the line above.
+    check("one\n- [x] ‸item", move_word_backward, "‸one\n- [x] item");
+    check("‸a b", select_word_forward, "«a» b");
+}
+
+#[test]
+fn paragraph_and_document_edges() {
+    check("ab‸c\ndef", move_to_paragraph_end, "abc‸\ndef");
+    check("abc\nd‸ef", move_to_paragraph_start, "abc\n‸def");
+    check("abc\nd‸ef", select_to_paragraph_start, "abc\n»d«ef");
+    check("a‸b\nc‸d", move_to_document_end, "ab\ncd‸");
+    check("# H\nx‸", move_to_document_start, "# ‸H\nx");
+    check("ab‸", select_all, "«ab»");
+}
+
+#[test]
+fn backspace_follows_appkit_per_script() {
+    // Whole clusters: Latin with combining marks, Cyrillic, emoji, Hangul.
+    check("xe\u{323}\u{302}‸", delete_char_backward, "x‸");
+    check("x👍🏽‸", delete_char_backward, "x‸");
+    check("x1\u{fe0f}\u{20e3}‸", delete_char_backward, "x‸");
+    check("x🇯🇵‸", delete_char_backward, "x‸");
+    check("x\u{1100}\u{1161}\u{11a8}‸", delete_char_backward, "x‸");
+    // One code point: Arabic, Hebrew, Devanagari, Thai.
+    check("ب\u{64e}‸", delete_char_backward, "ب‸");
+    check("כ\u{5bc}\u{5b8}‸", delete_char_backward, "כ\u{5bc}‸");
+    check("क\u{93f}‸", delete_char_backward, "क‸");
+    check("ก\u{e35}\u{e48}‸", delete_char_backward, "ก\u{e35}‸");
+    // Forward deletes the whole cluster.
+    check("‸क\u{93f}x", delete_char_forward, "‸x");
+}
+
+#[test]
+fn backspace_and_delete_take_line_breaks_whole() {
+    check("a\r\n‸b", delete_char_backward, "a‸b");
+    // A caret inside a CRLF is at the break's start: the break stays one unit.
+    check("a\r‸\nb", delete_char_forward, "a‸b");
+    check("a\r‸\nb", delete_char_backward, "‸\r\nb");
+    check("a‸\r\nb", delete_char_forward, "a‸b");
+    check("a«bc»d", delete_char_backward, "a‸d");
+    no_op("‸ab", delete_char_backward);
+    no_op("ab‸", delete_char_forward);
+    // At a line's text start, the break goes with the hidden prefix.
+    check("para\n- ‸item", delete_char_backward, "para‸item");
+}
+
+#[test]
+fn control_backspace_removes_one_code_point() {
+    check("é‸", delete_backward_by_decomposing, "e‸");
+    check("e\u{301}‸", delete_backward_by_decomposing, "e‸");
+    check("한‸", delete_backward_by_decomposing, "\u{1112}\u{1161}‸");
+    check("ab‸", delete_backward_by_decomposing, "a‸");
+}
+
+#[test]
+fn word_deletion() {
+    // CM6's deleteGroup tests, adjusted to AppKit (`e2/commands.md` §6.1.1).
+    check("one ‸two three", delete_word_forward, "one ‸ three");
+    check("one‸ two three", delete_word_forward, "one‸ three");
+    check("one‸...two", delete_word_forward, "one‸");
+    check("one‸  \ttwo", delete_word_forward, "one‸");
+    check("one two‸ three", delete_word_backward, "one ‸ three");
+    check("one two ‸three", delete_word_backward, "one ‸three");
+    check("one...‸two", delete_word_backward, "‸two");
+    check("one \t ‸two", delete_word_backward, "‸two");
+    check("one\n‸two", delete_word_backward, "one‸two");
+    check("one‸\ntwo", delete_word_forward, "one‸two");
+    check("Hello, world! ‸", delete_word_backward, "Hello, ‸");
+    // Punctuation from any script is a separator (Armenian full stop), symbols and emoji are not.
+    check("x word\u{589} ‸", delete_word_backward, "x ‸");
+    check("x 👍 ‸", delete_word_backward, "x ‸");
+    no_op("‸one", delete_word_backward);
+}
+
+#[test]
+fn paragraph_start_deletion() {
+    check("abc‸def", delete_to_paragraph_start, "‸def");
+    check("x\n‸def", delete_to_paragraph_start, "x‸def");
+    check("- ab‸c", delete_to_paragraph_start, "- ‸c");
+}
+
+#[test]
+fn transpose_follows_zed_and_appkit() {
+    // Zed's `test_transpose` (`editor_tests.rs:9446-9540`), by cluster.
+    check("a‸bc", transpose, "ba‸c");
+    check("ba‸c", transpose, "bca‸");
+    check("bca‸", transpose, "bac‸");
+    check("abc‸\nde", transpose, "acb‸\nde");
+    check("acb\n‸de", transpose, "acbd\n‸e");
+    check("acbd\n‸e", transpose, "acbde\n‸");
+    check("a‸👍🏽c", transpose, "👍🏽a‸c");
+    no_op("‸abc", transpose);
+    no_op("«ab»c", transpose);
+    check("a‸bc‸de", transpose, "ba‸dc‸e");
+    // A caret with nothing to swap stays, and stays main.
+    check("‸ab‸c", transpose, "‸acb‸");
+}
+
+#[test]
+fn split_line_keeps_the_caret() {
+    check("a‸bc", split_line, "a‸\nbc");
+    check("a\r\nb‸c", split_line, "a\r\nb‸\r\nc");
+    check("a«b»c", split_line, "a‸\nc");
+}
+
+#[test]
+fn select_word_and_line() {
+    let state = state_of("**bold** it's");
+    let range = word_at(&state, 3, Assoc::After);
+    assert_eq!((range.from(), range.to()), (2, 6));
+    let range = word_at(&state, 0, Assoc::Before);
+    assert_eq!((range.from(), range.to()), (0, 1), "at a line's start it looks forward");
+    let range = word_at(&state, 13, Assoc::After);
+    assert_eq!((range.from(), range.to()), (9, 13), "at its end, back");
+    let state = state_of("- item\n- two");
+    let range = word_at(&state, 0, Assoc::After);
+    assert_eq!((range.from(), range.to()), (2, 6), "the hidden bullet isn't a word");
+    let range = line_at(&state, 4);
+    assert_eq!((range.from(), range.to()), (2, 7));
+    check("a‸b\ncd\nef", select_line, "«ab\n»cd\nef");
+    check("a«b\nc»d\nef", select_line, "«ab\ncd\n»ef");
+    check("a«b\n»cd", select_line, "«ab\n»cd");
+}
+
+#[test]
+fn kill_and_yank_use_their_own_buffer() {
+    // Zed's kill ring tests (`editor_tests.rs:10685-10792`).
+    let mut ring = KillRing::default();
+    let mut state = state_of("‸one\ntwo");
+    for _ in 0..2 {
+        state = state.update(ring.kill(&state).unwrap()).state();
+    }
+    assert_eq!(marked(&state), "‸two");
+    assert_eq!(ring.text(), "one\n");
+    state = state.update(ring.yank(&state).unwrap()).state();
+    assert_eq!(marked(&state), "one\n‸two");
+
+    // A yank breaks accumulation.
+    state = state.update(ring.kill(&state).unwrap()).state();
+    assert_eq!((marked(&state).as_str(), ring.text()), ("one\n‸", "two"));
+    state = state.update(ring.yank(&state).unwrap()).state();
+    state = state.update(move_to_document_start(&state).unwrap()).state();
+    state = state.update(ring.kill(&state).unwrap()).state();
+    assert_eq!((marked(&state).as_str(), ring.text()), ("‸\ntwo", "one"));
+
+    let mut ring = KillRing::default();
+    let state = state_of("a‸b\ncd");
+    let next = state.update(ring.kill(&state).unwrap()).state();
+    let moved = next.update(move_char_forward(&next).unwrap()).state();
+    let again = moved.update(ring.kill(&moved).unwrap()).state();
+    assert_eq!(marked(&again), "a\n‸");
+    assert_eq!(ring.text(), "cd", "moving away starts a new kill");
+
+    no_op_kill("ab‸");
+}
+
+fn no_op_kill(before: &str) {
+    let mut ring = KillRing::default();
+    assert!(ring.kill(&state_of(before)).is_none());
+    assert!(ring.yank(&state_of(before)).is_none(), "an empty ring yanks nothing");
+}
+
+#[test]
+fn read_only_states_do_not_edit() {
+    let state = state_of("ab‸");
+    let read_only = state.reconfigure(Arc::new(Config { read_only: true, ..Config::default() }));
+    assert!(delete_char_backward(&read_only).is_none());
+    assert!(split_line(&read_only).is_none());
+    assert!(move_char_backward(&read_only).is_some(), "but the caret still moves");
+}
+
+// --- Byte fidelity over a corpus (D20, the E2 gate): any command at any caret in real documents. ---
+
+mod corpus {
+    use std::sync::{Arc, LazyLock};
+
+    use proptest::prelude::*;
+
+    use super::super::*;
+    use crate::commands::{inline, structure, table};
+    use crate::state::Config;
+    use crate::syntax::Syntax;
+
+    /// pile's own docs, and the CommonMark and GFM spec examples.
+    static DOCS: LazyLock<Vec<String>> = LazyLock::new(|| {
+        let mut docs = Vec::new();
+        let mut dirs = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs"))];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "md")
+                    && let Ok(text) = std::fs::read_to_string(&path)
+                {
+                    // Cut to a few KB around many structures, so each case stays fast.
+                    let cut = text.char_indices().map(|(i, _)| i).find(|&i| i >= 6000).unwrap_or(text.len());
+                    docs.push(text[..cut].to_string());
+                }
+            }
+        }
+        let spec = include_str!("../syntax/testdata/commonmark-spec.txt");
+        for example in spec.split("````````````````````````````````").skip(1).step_by(2) {
+            if let Some(md) = example.split("\n.\n").next() {
+                docs.push(md.trim_start_matches(" example\n").replace('→', "\t"));
+            }
+        }
+        docs.sort();
+        docs
+    });
+
+    const COMMANDS: &[(&str, Command)] = &[
+        ("enter", structure::enter),
+        ("soft_break", structure::soft_break),
+        ("backspace", structure::backspace),
+        ("indent", structure::indent),
+        ("outdent", structure::outdent),
+        ("delete_char_backward", delete_char_backward),
+        ("delete_char_forward", delete_char_forward),
+        ("delete_word_backward", delete_word_backward),
+        ("delete_word_forward", delete_word_forward),
+        ("delete_backward_by_decomposing", delete_backward_by_decomposing),
+        ("delete_to_paragraph_start", delete_to_paragraph_start),
+        ("transpose", transpose),
+        ("split_line", split_line),
+        ("move_char_forward", move_char_forward),
+        ("move_word_backward", move_word_backward),
+        ("select_line", select_line),
+        ("bold", |s| inline::toggle(s, inline::Format::Strong)),
+        ("code", |s| inline::toggle(s, inline::Format::Code)),
+        ("highlight", |s| inline::highlight(s, Some(crate::colour::Colour::Green))),
+        ("unhighlight", |s| inline::highlight(s, None)),
+        ("heading", |s| inline::set_heading(s, 2)),
+        ("link", |s| inline::link(s, None)),
+        ("paste_url", |s| inline::paste(s, "https://x.y/z", false)),
+        ("pair", |s| inline::type_text(s, "(", inline::AutoPair::default())),
+        ("insert_row", table::insert_row_below),
+        ("delete_row", table::delete_row),
+        ("insert_column", |s| table::insert_column(s, true)),
+        ("delete_column", table::delete_column),
+        ("move_column", |s| table::move_column(s, true)),
+        ("align", |s| table::align_column(s, table::Align::Right)),
+        ("move_row", |s| table::move_row(s, false)),
+        ("reset_widths", table::reset_widths),
+        ("type_in_cell", |s| table::type_in_cell(s, "a|b\n")),
+    ];
+
+    proptest! {
+        #![proptest_config(crate::proptest_config(400))]
+
+        /// Every command, at any caret or selection in a real document: no panic, the result's parse is exact
+        /// (I9), the selection is on char boundaries (I3), and the change stays near the caret: within the top
+        /// blocks around it, never far away in the document.
+        #[test]
+        fn commands_change_only_what_they_are_about(
+            doc in 0usize..10_000,
+            steps in proptest::collection::vec((0usize..COMMANDS.len(), 0.0..=1.0f64, 0usize..40), 1..6),
+        ) {
+            let docs = &*DOCS;
+            let text = &docs[doc % docs.len()];
+            let config = Config::default();
+            let mut state = EditorState::new(Text::from_str(text), Arc::new(config));
+            for (command, at, len) in steps {
+                let doc = state.doc();
+                let anchor = doc.floor_char_boundary((at * doc.len() as f64) as usize);
+                let head = doc.floor_char_boundary((anchor + len % 3 * len).min(doc.len()));
+                state = state.update(TransactionSpec::select(Selection::range(anchor, head))).state();
+                let (name, f) = COMMANDS[command];
+                let Some(spec) = f(&state) else { continue };
+                let tr = state.update(spec);
+                let next = tr.state();
+                next.selection().check(next.doc());
+                let shape = |s: &Syntax| s.blocks().map(|(st, b)| (st, b.len(), b.data().clone())).collect::<Vec<_>>();
+                prop_assert_eq!(shape(next.syntax()), shape(&Syntax::parse(next.doc())), "{} on {:?}", name, state.doc().to_string());
+                // Near the caret: inside the blocks from the one before the selection to the one after it.
+                let syntax = state.syntax();
+                let first = syntax.block_at(state.selection().main().from()).map_or(0, |(i, _, _)| i.saturating_sub(1));
+                let last = syntax.block_at(state.selection().main().to()).map_or(0, |(i, _, _)| i + 1);
+                let lo = syntax.block(first).map_or(0, |(s, _)| s);
+                let hi = syntax.block(last + 1).map_or(state.doc().len(), |(s, _)| s);
+                for (from, to, _, _) in tr.changes().desc().changed_ranges(false) {
+                    // Renumbering a list and table rows reach down the block holding the caret; the window is
+                    // the caret's blocks, and nothing past them.
+                    prop_assert!(from >= lo && to <= hi, "{} changed {}..{} outside {}..{} in {:?}", name, from, to, lo, hi, state.doc().to_string());
+                }
+                state = next;
+            }
+        }
+    }
+}

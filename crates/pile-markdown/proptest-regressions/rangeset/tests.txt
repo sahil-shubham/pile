@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc ed396e5562055a0752a2c5cca418c0482b595b5d2793f8852c2dfcc516f0efa9 # shrinks to entries = [Entry { from: 0, to: 0, value: Value { start: 1, end: -1, point: true, name: "" } }], edits = []

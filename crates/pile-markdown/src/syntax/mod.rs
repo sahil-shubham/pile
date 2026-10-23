@@ -313,6 +313,16 @@ pub struct Reparse {
     pub full: bool,
 }
 
+/// An opening code fence on `line` (up to three spaces of indent): its character and length.
+pub(crate) fn scan_fence_open(line: &str) -> Option<(u8, usize)> {
+    scan::fence_open(line)
+}
+
+/// A line of only spaces and tabs.
+pub(crate) fn is_blank_line(line: &str) -> bool {
+    scan::is_blank(line)
+}
+
 /// Documents above this size widen to a full parse on a background task instead of in the keystroke (D7, I10).
 pub const SYNC_PARSE_LIMIT: usize = 2 * 1024 * 1024;
 
