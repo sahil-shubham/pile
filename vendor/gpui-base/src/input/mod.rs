@@ -79,6 +79,16 @@ pub(crate) fn init(cx: &mut App) {
     state::init(cx);
 }
 
+/// What inputs show in place of their text, for an app's private mode: applied where a line is
+/// shaped for display, never to the text itself. It must return a string of the same byte length
+/// with a character boundary wherever the text has one, so an offset into the text is the same
+/// offset into what's shown (carets, selections, clicks and highlights need no mapping). Not applied
+/// to masked inputs or placeholders.
+#[derive(Clone, Default)]
+pub struct DisplayTransform(pub Option<std::rc::Rc<dyn Fn(&str) -> String>>);
+
+impl gpui::Global for DisplayTransform {}
+
 pub use crate::number_input::{NumberInputEvent, NumberStep};
 pub use base::{InputBase, InputContextMenuCapabilities, InputStyles};
 pub use cursor::Selection;

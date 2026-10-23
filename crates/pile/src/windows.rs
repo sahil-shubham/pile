@@ -108,6 +108,15 @@ pub fn pads(cx: &App) -> Vec<PadWindow> {
         .collect()
 }
 
+/// Sets every window's title again, as it's shown now (private mode turned on or off).
+pub fn retitle(cx: &mut App) {
+    for w in pads(cx) {
+        w.update(cx, |pad, window, cx| {
+            window.set_window_title(&pad.shown_title(cx));
+        });
+    }
+}
+
 /// The window showing `path`, other than the one whose pad is `except`.
 pub fn showing(path: &Path, except: Option<EntityId>, cx: &App) -> Option<PadWindow> {
     pads(cx)

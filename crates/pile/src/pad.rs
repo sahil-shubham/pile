@@ -982,7 +982,7 @@ impl Pad {
         self.sync_caret(cx);
         self.back_to_page(window, cx);
         if !self.embedded {
-            window.set_window_title(&self.title());
+            window.set_window_title(&self.shown_title(cx));
         }
         self.load_page_threads(cx);
         self.update_sidebar(cx);
@@ -1036,6 +1036,16 @@ impl Pad {
                 None => file_name(path),
             },
             None => file_name(&self.root),
+        }
+    }
+
+    /// The title as it's shown: a day page's date as it is, any other made up in private mode
+    /// (`crate::private`).
+    pub fn shown_title(&self, cx: &App) -> SharedString {
+        let title = self.title();
+        match self.shown {
+            Some(Shown::Day(_)) => title.into(),
+            _ => crate::private::shown(&title, cx),
         }
     }
 
@@ -1612,6 +1622,7 @@ impl Pad {
         if let Some(preview) = self.preview.take() {
             if let PreviewState::Shown(decoded) = preview.state {
                 let _ = window.drop_image(decoded.image);
+                let _ = window.drop_image(decoded.mosaic);
             }
             cx.notify();
         }
@@ -1792,7 +1803,7 @@ impl Pad {
         match &self.preview.as_ref()?.state {
             PreviewState::Loading => None,
             PreviewState::Shown(decoded) => Some(PreviewPaint::Image {
-                image: decoded.image.clone(),
+                image: decoded.shown(crate::private::is_on(cx)),
                 width: decoded.width,
                 height: decoded.height,
             }),
@@ -2349,7 +2360,7 @@ impl Pad {
                     window.start_window_move();
                 }
             })
-            .child(div().id("title").child(self.title()))
+            .child(div().id("title").child(self.shown_title(cx)))
             .child(
                 div()
                     .absolute()
@@ -2695,7 +2706,20 @@ fn paint_block_caret(editor: Entity<EditorState>, style: &Style) -> impl IntoEle
                     }
                 }
             }
-            let shown_text: SharedString = under.unwrap_or('n').to_string().into();
+            // In private mode, the letter that's shown there, not the real one.
+            let shown = under.map(|c| {
+                if !crate::private::is_on(cx) {
+                    return c;
+                }
+                let row = text.offset_to_point(at).row;
+                let line = text.slice_line(row).to_string();
+                let offset = at - text.line_start_offset(row);
+                crate::private::shown(&line, cx)[offset..]
+                    .chars()
+                    .next()
+                    .unwrap_or(c)
+            });
+            let shown_text: SharedString = shown.unwrap_or('n').to_string().into();
             let run = TextRun {
                 len: shown_text.len(),
                 font: face,

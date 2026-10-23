@@ -273,10 +273,11 @@ pub enum PreviewKind {
 }
 
 impl Preview {
-    fn into_image(self) -> Option<Arc<gpui_kit::RenderImage>> {
+    /// The images to free when this preview goes: the image and its mosaic.
+    fn into_images(self) -> Vec<Arc<gpui_kit::RenderImage>> {
         match self.body {
-            PreviewBody::Image(decoded) => Some(decoded.image),
-            _ => None,
+            PreviewBody::Image(decoded) => vec![decoded.image, decoded.mosaic],
+            _ => Vec::new(),
         }
     }
 }
@@ -418,7 +419,12 @@ impl QuickOpen {
         });
         // The previewed image's texture is freed when the picker closes.
         let release = cx.on_release_in(window, |this: &mut Self, window, cx| {
-            if let Some(image) = this.preview.take().and_then(Preview::into_image) {
+            for image in this
+                .preview
+                .take()
+                .map(Preview::into_images)
+                .unwrap_or_default()
+            {
                 cx.drop_image(image, Some(window));
             }
         });
@@ -1054,7 +1060,12 @@ impl QuickOpen {
         let Some(source) = self.source(self.selected) else {
             // A row that makes or renames something has nothing to show.
             self._preview_load = Task::ready(());
-            if let Some(image) = self.preview.take().and_then(Preview::into_image) {
+            for image in self
+                .preview
+                .take()
+                .map(Preview::into_images)
+                .unwrap_or_default()
+            {
                 cx.drop_image(image, None);
             }
             return;
@@ -1078,7 +1089,7 @@ impl QuickOpen {
             let _ = this.update(cx, |this, cx| {
                 // One image's texture at a time: the last one's is freed as the next shows.
                 let old = std::mem::replace(&mut this.preview, preview);
-                if let Some(image) = old.and_then(Preview::into_image) {
+                for image in old.map(Preview::into_images).unwrap_or_default() {
                     cx.drop_image(image, None);
                 }
                 cx.notify();
@@ -1158,7 +1169,7 @@ impl QuickOpen {
                         (&entry.label, entry.quiet, &entry.hits)
                     }
                 };
-                let text = StyledText::new(label.clone())
+                let text = StyledText::new(crate::private::shown(label, cx))
                     .with_highlights(label_highlights(quiet, hits, p.muted, p.accent));
                 // Only a row you've moved to is highlighted; from the input, Enter still opens
                 // the first.
@@ -1185,7 +1196,7 @@ impl QuickOpen {
 
     /// The preview, beside the list: it opens to the right, widening the panel (and growing to
     /// `tall`), and folds back the same way.
-    fn render_preview(&self, style: &Style, room: Room) -> Option<impl IntoElement> {
+    fn render_preview(&self, style: &Style, room: Room, cx: &App) -> Option<impl IntoElement> {
         let (opening, id) = match self.fold {
             Fold::Closed => return None,
             Fold::Opening(id) => (true, id),
@@ -1206,7 +1217,7 @@ impl QuickOpen {
             None => content,
             Some((preview, PreviewBody::Text(lines))) => {
                 content.children(lines.iter().map(|PreviewLine { number, text, runs }| {
-                    let styled = StyledText::new(text.clone()).with_highlights(
+                    let styled = StyledText::new(crate::private::shown(text, cx)).with_highlights(
                         runs.iter()
                             .map(|(range, roles)| (range.clone(), style_of(*roles, &resolver)))
                             .collect::<Vec<_>>(),
@@ -1227,7 +1238,7 @@ impl QuickOpen {
                 .items_center()
                 .justify_center()
                 .child(
-                    img(decoded.image.clone())
+                    img(decoded.shown(crate::private::is_on(cx)))
                         .max_w_full()
                         .max_h_full()
                         .object_fit(ObjectFit::ScaleDown),
@@ -1823,6 +1834,11 @@ impl Render for QuickOpen {
         let rows = self.len();
         let room = Room::new(&style, window.viewport_size(), rows, touch);
         let note = self.note(cx);
+        // Built before the list, which needs the context mutably.
+        let preview = self
+            .render_preview(&style, room, cx)
+            .filter(|_| !touch)
+            .map(IntoElement::into_any_element);
         let body = (rows > 0).then(|| {
             // A uniform list has no height of its own: size it to its rows, up to a screenful, and
             // keep it from being shrunk away (it scrolls, so its minimum height is zero). The
@@ -1858,7 +1874,7 @@ impl Render for QuickOpen {
                 .flex_row()
                 .items_start()
                 .child(list)
-                .children(self.render_preview(&style, room).filter(|_| !touch))
+                .children(preview)
         });
         div()
             .key_context(CONTEXT)

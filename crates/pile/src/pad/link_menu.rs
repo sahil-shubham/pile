@@ -20,8 +20,8 @@ use std::time::Instant;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, EntityInputHandler, KeystrokeEvent, MouseButton, SharedString,
-    Window, anchored, deferred, div, point, px,
+    AnyElement, App, Context, EntityInputHandler, KeystrokeEvent, MouseButton, Window, anchored,
+    deferred, div, point, px,
 };
 use nucleo_matcher::{Config, Matcher};
 use pile_core::Doc;
@@ -433,14 +433,14 @@ impl Pad {
                         .min_w_0()
                         .truncate()
                         .text_color(label_color)
-                        .child(SharedString::from(item.label.clone())),
+                        .child(crate::private::shown(&item.label, cx)),
                 )
                 .child(
                     div()
                         .flex_none()
                         .text_size(style.type_.small_size)
                         .text_color(p.muted)
-                        .child(SharedString::from(item.detail.clone())),
+                        .child(crate::private::shown(&item.detail, cx)),
                 )
         });
         let card = div()

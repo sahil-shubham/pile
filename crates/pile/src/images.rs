@@ -203,10 +203,29 @@ pub fn link(note_dir: &Path, image: &Path, alt: &str) -> String {
 /// A decoded image, ready to paint: one frame in BGRA, at most `MAX_DECODED` on its long side.
 pub struct Decoded {
     pub image: std::sync::Arc<gpui_kit::RenderImage>,
+    /// What private mode shows instead (`crate::private`): the image at a few pixels a side, drawn
+    /// as blocks, so a page still has a picture where it had one and nothing in it can be made out.
+    pub mosaic: std::sync::Arc<gpui_kit::RenderImage>,
     /// The size it was decoded at, in device pixels.
     pub width: u32,
     pub height: u32,
 }
+
+impl Decoded {
+    /// The image to paint, the mosaic in private mode.
+    pub fn shown(&self, private: bool) -> std::sync::Arc<gpui_kit::RenderImage> {
+        if private {
+            self.mosaic.clone()
+        } else {
+            self.image.clone()
+        }
+    }
+}
+
+/// Blocks across the mosaic's long side, and each block's size in its pixels: small enough to keep
+/// nothing legible, drawn large so the blocks stay sharp when it's scaled up.
+const MOSAIC_BLOCKS: u32 = 12;
+const MOSAIC_BLOCK: u32 = 8;
 
 /// Reads and decodes the image at `path`, scaled down to fit `MAX_DECODED`. For a background
 /// thread.
@@ -218,18 +237,35 @@ pub fn decode(path: &Path) -> Result<Decoded, String> {
     } else {
         image
     };
-    let mut rgba = image.to_rgba8();
-    // GPUI paints BGRA.
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
-    let (width, height) = (rgba.width(), rgba.height());
-    let frame = image::Frame::new(rgba);
+    let small = image
+        .resize(
+            MOSAIC_BLOCKS,
+            MOSAIC_BLOCKS,
+            image::imageops::FilterType::Triangle,
+        )
+        .to_rgba8();
+    let mosaic = image::imageops::resize(
+        &small,
+        small.width() * MOSAIC_BLOCK,
+        small.height() * MOSAIC_BLOCK,
+        image::imageops::FilterType::Nearest,
+    );
+    let (width, height) = (image.width(), image.height());
     Ok(Decoded {
-        image: std::sync::Arc::new(gpui_kit::RenderImage::new(smallvec::smallvec![frame])),
+        image: render_image(image.to_rgba8()),
+        mosaic: render_image(mosaic),
         width,
         height,
     })
+}
+
+/// `rgba` as a frame GPUI paints, which is BGRA.
+fn render_image(mut rgba: image::RgbaImage) -> std::sync::Arc<gpui_kit::RenderImage> {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    let frame = image::Frame::new(rgba);
+    std::sync::Arc::new(gpui_kit::RenderImage::new(smallvec::smallvec![frame]))
 }
 
 #[cfg(test)]

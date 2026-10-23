@@ -394,6 +394,7 @@ without taking over; make it the default from Finder's Get Info.)*
 | File → Rename… / Move to Trash | Rename the page in its folder (its history follows; day pages keep their date; links to it aren't rewritten) / put it in the Trash and go back | Built |
 | Edit → Highlight / right-click | The selection, or the highlight the caret is in, in yellow (`==text==`), green, blue, pink or purple (`<mark style="background: …">`, as Obsidian's Highlightr writes it), or taken away; one edit ⌘Z takes back | Built |
 | Right-click | pile's menu where the click landed (drawn by pile, not the system's): a link's commands on a link, Cut / Copy / Paste, the highlight colours as a row of dots, Ask About Selection, Page History. ↑ ↓ ← → move, ↩ chooses, Esc closes; a click or scroll elsewhere only closes it; ⌘ shortcuts close it and run | Built (Mac) |
+| ⌃⌘P / View → Private Mode | Every word on screen made up in the same shape, images as mosaics, for showing pile; display only, a new random key each time it's turned on (`PLAN-editor.md` D25) | Built |
 
 Every command is in the menu bar (pile, File, Edit, Go, View, Help) with its key, and Help → Keyboard Shortcuts
 lists them from the live keymap. There is no save key and there are no formatting keys (§4.2, §5). Undo, redo,

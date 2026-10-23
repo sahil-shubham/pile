@@ -2004,14 +2004,32 @@ impl<M: InputModeKind> TextElement<M> {
         bg_segments: &[(Range<usize>, Hsla)],
         whitespace_indicators: Option<WhitespaceIndicators>,
         window: &mut Window,
+        disguise: Option<&dyn Fn(&str) -> String>,
     ) -> Vec<LineLayout> {
+        // What's shown in place of the text (`DisplayTransform`): same length, same boundaries.
+        let shown = |text: String| -> String {
+            let Some(disguise) = disguise else {
+                return text;
+            };
+            let shown = disguise(&text);
+            debug_assert_eq!(
+                shown.len(),
+                text.len(),
+                "a display transform changed a length"
+            );
+            if shown.len() == text.len() {
+                shown
+            } else {
+                text
+            }
+        };
         let is_single_line = state.is_single_line();
         if state.tokens_visible() {
             return Self::layout_token_lines(state, last_layout, font_size, runs, window);
         }
 
         if is_single_line {
-            let text: SharedString = display_text.to_string().into();
+            let text: SharedString = shown(display_text.to_string()).into();
             let aligned_runs = align_runs_to_char_boundaries(&text, runs);
             let line_runs = aligned_runs.as_deref().unwrap_or(runs);
             let shaped_line = window
@@ -2057,7 +2075,7 @@ impl<M: InputModeKind> TextElement<M> {
         let mut run_offset = 0;
 
         for (vi, &buffer_line) in last_layout.visible_buffer_lines.iter().enumerate() {
-            let line_text: String = display_text.slice_line(buffer_line).into();
+            let line_text: String = shown(display_text.slice_line(buffer_line).into());
             let line_item = state
                 .display_map
                 .line(buffer_line)
@@ -2712,6 +2730,12 @@ impl<M: InputModeKind> Element for TextElement<M> {
         let whitespace_indicators =
             Self::layout_whitespace_indicators(&state, text_size, &text_style, window, cx);
 
+        // An app's private mode (`DisplayTransform`), for real text only: not a masked input's
+        // dots or a placeholder.
+        let disguise = (!is_empty && !state.masked)
+            .then(|| cx.try_global::<crate::input::DisplayTransform>())
+            .flatten()
+            .and_then(|transform| transform.0.clone());
         let lines = Self::layout_lines(
             &state,
             &display_text,
@@ -2721,6 +2745,7 @@ impl<M: InputModeKind> Element for TextElement<M> {
             &document_colors,
             whitespace_indicators,
             window,
+            disguise.as_deref(),
         );
 
         let mut longest_line_width = wrap_width.unwrap_or(px(0.));

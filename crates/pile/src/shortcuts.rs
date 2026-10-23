@@ -102,7 +102,7 @@ pub fn sections(cx: &App) -> Vec<Section> {
         })
     };
 
-    let mut sections: Vec<Section> = crate::menus(false)
+    let mut sections: Vec<Section> = crate::menus(false, false)
         .into_iter()
         .filter_map(|menu| {
             let rows = menu

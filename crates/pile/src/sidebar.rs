@@ -512,11 +512,14 @@ impl Render for Sidebar {
                         .debug_selector(|| format!("sidebar {}", r.item.name))
                         .text_color(if current { p.ink } else { p.muted })
                         .when(current, |d| d.font_weight(FontWeight::MEDIUM))
-                        .child(if r.item.is_dir {
-                            SharedString::from(format!("{}/", r.item.name))
-                        } else {
-                            r.item.name.clone()
-                        })
+                        .child(crate::private::shown(
+                            &if r.item.is_dir {
+                                format!("{}/", r.item.name)
+                            } else {
+                                r.item.name.to_string()
+                            },
+                            cx,
+                        ))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.select(ix, cx);
                             this.confirm(&Confirm, window, cx);
@@ -539,7 +542,7 @@ impl Render for Sidebar {
                 .children(self.headings.iter().enumerate().map(|(ix, h)| {
                     row(ix, h.level - 1, ix == self.outline_sel)
                         .text_color(if h.level == 1 { p.ink } else { p.muted })
-                        .child(h.text.clone())
+                        .child(crate::private::shown(&h.text, cx))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.select(ix, cx);
                             this.confirm(&Confirm, window, cx);
@@ -564,7 +567,12 @@ impl Render for Sidebar {
                         .justify_between()
                         .gap_2()
                         .text_color(if t.removed { p.muted } else { p.ink })
-                        .child(div().min_w_0().truncate().child(t.label.clone()))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(crate::private::shown(&t.label, cx)),
+                        )
                         .child(div().flex_none().text_color(p.faint).child(if t.removed {
                             SharedString::from(format!("{} · removed", t.when))
                         } else {

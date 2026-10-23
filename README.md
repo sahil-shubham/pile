@@ -67,6 +67,13 @@ The menu bar has every command with its key, and Help → Keyboard Shortcuts lis
 Right-click opens pile's own menu for where you clicked: a link's commands, Cut / Copy / Paste, highlighting in five
 colours (a row of dots; `==text==` for yellow, Obsidian's `<mark style>` for the rest), Ask About Selection and Page
 History.
+
+**Private mode** (View → Private Mode, ⌃⌘P), for showing pile to people or sharing a screenshot: every word on screen,
+file names included, is shown as a made-up word of the same shape, and images as coarse mosaics, while everything
+keeps working and the files, saves, copy, the agent and sync see the real text. The words come from a keyed
+cryptographic hash with a random key made each time the mode is turned on and never saved, so a screenshot can't
+be decoded; word lengths, capitals, punctuation and the page's structure still show. Day titles stay real dates.
+
 ⌘N (Vim: `Space n`) makes a note in `notes/` (or opens the one already called that), and ⌘P offers "New note …" when
 nothing has the name you typed. File → Rename… renames the page in its folder, its history going with it (day pages
 keep their date; links to the old name aren't rewritten), and File → Move to Trash puts it in the Trash. A copy made

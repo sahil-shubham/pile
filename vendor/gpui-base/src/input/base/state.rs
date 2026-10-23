@@ -6792,6 +6792,42 @@ mod tests {
         });
     }
 
+    /// A `DisplayTransform` changes what's shaped and drawn, never the text: what's laid out is the
+    /// transformed line, the value stays as typed, and offsets still land on the same characters.
+    #[gpui::test]
+    fn display_transform_shapes_the_shown_text_and_leaves_the_value(cx: &mut TestAppContext) {
+        let input_view = InputView::new(cx);
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+        cx.update(|window, cx| {
+            cx.set_global(crate::input::DisplayTransform(Some(Rc::new(|text: &str| {
+                text.chars()
+                    .map(|c| if c.is_ascii_alphabetic() { 'x' } else { c })
+                    .collect()
+            }))));
+            input.update(cx, |state, cx| state.set_value("hello world\nsecond", window, cx));
+        });
+        cx.run_until_parked();
+        input.read_with(&cx, |state, _| {
+            assert_eq!(state.text.to_string(), "hello world\nsecond");
+            let layout = state.last_layout.as_ref().unwrap();
+            let shown: Vec<String> = layout
+                .lines
+                .iter()
+                .map(|line| line.wrapped_lines.iter().map(|l| l.text.to_string()).collect())
+                .collect();
+            assert_eq!(shown, ["xxxxx xxxxx", "xxxxxx"]);
+        });
+
+        cx.update(|_, cx| cx.set_global(crate::input::DisplayTransform(None)));
+        cx.update(|window, cx| input.update(cx, |state, cx| state.set_value("hello", window, cx)));
+        cx.run_until_parked();
+        input.read_with(&cx, |state, _| {
+            let layout = state.last_layout.as_ref().unwrap();
+            assert_eq!(layout.lines[0].wrapped_lines[0].text.as_ref(), "hello");
+        });
+    }
+
     #[gpui::test]
     fn test_number_step(cx: &mut TestAppContext) {
         let input = InputView::build(cx, |state| state).input;

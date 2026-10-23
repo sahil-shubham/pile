@@ -10,6 +10,7 @@ pub mod links;
 pub mod markdown;
 pub mod pad;
 pub mod perf;
+pub mod private;
 pub mod quick_open;
 pub mod routes;
 pub mod settings;
@@ -103,6 +104,8 @@ actions!(
         OpenLink,
         OpenLinkInNewWindow,
         CopyLinkAddress,
+        /// View → Private Mode (⌃⌘P): every word on screen made up, for showing pile (`private`).
+        TogglePrivate,
     ]
 );
 
@@ -169,6 +172,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-+", TextBigger, None),
         KeyBinding::new("cmd--", TextSmaller, None),
         KeyBinding::new("cmd-0", TextActualSize, None),
+        KeyBinding::new("ctrl-cmd-p", TogglePrivate, None),
     ]);
     quick_open::init(cx);
     sidebar::init(cx);
@@ -182,6 +186,7 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &TextSmaller, cx| resize_text(Some(false), cx));
     cx.on_action(|_: &TextActualSize, cx| resize_text(None, cx));
     cx.on_action(|_: &ShowShortcuts, cx| shortcuts::open(cx));
+    cx.on_action(|_: &TogglePrivate, cx| private::toggle(cx));
 }
 
 /// Whether the page takes Vim keys (`editor.vim` in `.pile/settings.json`), for every window.
@@ -232,12 +237,13 @@ fn resize_text(bigger: Option<bool>, cx: &mut App) {
 /// app when no window handles it.
 pub fn set_menus(cx: &mut App) {
     let vim = vim_keys(cx);
-    cx.set_menus(menus(vim));
+    let private = private::is_on(cx);
+    cx.set_menus(menus(vim, private));
 }
 
-/// The menus, with Vim Keys ticked when `vim`. Help → Keyboard Shortcuts lists the same items
-/// with their keys (`shortcuts`).
-pub fn menus(vim: bool) -> Vec<Menu> {
+/// The menus, with Vim Keys ticked when `vim` and Private Mode when `private`. Help → Keyboard
+/// Shortcuts lists the same items with their keys (`shortcuts`).
+pub fn menus(vim: bool, private: bool) -> Vec<Menu> {
     vec![
         Menu::new("pile").items([
             MenuItem::action("Settings…", settings_page::OpenSettings),
@@ -294,6 +300,8 @@ pub fn menus(vim: bool) -> Vec<Menu> {
             MenuItem::action("Bigger", TextBigger),
             MenuItem::action("Smaller", TextSmaller),
             MenuItem::action("Actual Size", TextActualSize),
+            MenuItem::separator(),
+            MenuItem::action("Private Mode", TogglePrivate).checked(private),
         ]),
         Menu::new("Help").items([MenuItem::action("Keyboard Shortcuts", ShowShortcuts)]),
     ]
