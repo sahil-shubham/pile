@@ -5,3 +5,7 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc 1852a980eab4f9b8a0c25ca7ceebee5c6763c4fadf311f1d7b1796070cb4697c # shrinks to doc = 3434, steps = [(16, 0.9642034873686497, 0)]
+cc ef61117d1a3f2b2a00071548c3dfb43f4aedfc16fa5dfe28676f1c08d2107df8 # shrinks to doc = 1839, command = 5, inside = false, at = 0.27849646256232896, len = 39, backward = false, joined = false
+cc d63b36da9d65b98656d48ac88235a3740627ca7747afc4a6a5ecf981078b04cd # shrinks to doc = 7448, command = 9, inside = false, at = 0.22711578372224459, len = 43, backward = false, joined = false
+cc bf591d4d9669b2fb4703f1c61eb8d26c7dc398b3a176299f832ddd84aa90b44c # shrinks to doc = 2218, at = 0.5640840785541306, len = 1, paste = 0, plain = false
+cc 53b85d59eddd81e24526523a5a5653d0d5b7621081059e72f9c16e4c5a6aff70 # shrinks to doc = 425, command = 12, inside = false, at = 0.08818123430198933, len = 1, backward = true, joined = false

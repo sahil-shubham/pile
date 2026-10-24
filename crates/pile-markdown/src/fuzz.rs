@@ -3,18 +3,13 @@
 
 use crate::change::{ChangeSet, Edit};
 use crate::pulldown::{Options, Parser};
-use crate::syntax::Syntax;
+use crate::syntax::{SpanKind, Syntax, parser_options};
 use crate::text::Text;
 
 /// pulldown's offset iterator over pile's options and over none: every range in bounds and on char
 /// boundaries, as ingest needs before it checks them itself.
 pub fn parser_ranges(text: &str) {
-    let pile = Options::ENABLE_TABLES
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_HIGHLIGHT
-        | Options::ENABLE_WIKILINKS
-        | Options::ENABLE_GFM_AUTOLINKS;
+    let pile = parser_options();
     for options in [pile, Options::empty()] {
         let mut iter = Parser::new_ext(text, options).into_offset_iter();
         for (event, range) in iter.by_ref() {
@@ -43,6 +38,14 @@ fn check(syntax: &Syntax, doc: &Text) {
     for (start, block) in syntax.blocks() {
         for span in block.spans() {
             assert!(span.range.start <= span.range.end && span.range.end <= block.len(), "span {span:?} in block at {start}");
+            if matches!(span.kind, SpanKind::InlineMath | SpanKind::DisplayMath) {
+                assert!(block.tex(&span.range).is_some(), "formula {span:?} in block at {start} has no TeX");
+            }
+            if span.kind == SpanKind::InlineMath {
+                let end = start + span.range.end;
+                let after = doc.slice_to_string(end..doc.ceil_char_boundary((end + 1).min(doc.len())));
+                assert!(!after.starts_with(|c: char| c.is_ascii_digit()), "formula {span:?} in block at {start} closes before a digit");
+            }
         }
         for node in block.nodes() {
             assert!(node.range.start <= node.range.end && node.range.end <= block.len(), "node {node:?} in block at {start}");

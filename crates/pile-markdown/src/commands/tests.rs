@@ -118,10 +118,10 @@ fn the_caret_never_stops_inside_a_hidden_prefix() {
     check("> > ‸q", move_char_backward, "> > ‸q");
     check("# Ti‸tle", move_to_paragraph_start, "# ‸Title");
     check("- [ ] ta‸sk", move_to_paragraph_start, "- [ ] ‸task");
-    check("‸x\n\n| a |\n|---|\n| b |", move_to_document_end, "x\n\n| a |\n|---|\n| b |‸");
-    // The delimiter row is passed over. (Where the caret goes inside a row's cells is the table's, D17.)
-    check("| a |‸\n|---|\n| b |", move_char_forward, "| a |\n|---|\n‸| b |");
-    check("| a |\n|---|\n‸| b |", move_char_backward, "| a |‸\n|---|\n| b |");
+    check("‸x\n\n| a |\n|---|\n| b |", move_to_document_end, "x\n\n| a |\n|---|\n| b‸ |");
+    // The delimiter row is passed over, and a row's pipes and padding (D17, `e6/tables.md` §0.3).
+    check("| a |‸\n|---|\n| b |", move_char_forward, "| a |\n|---|\n| ‸b |");
+    check("| a |\n|---|\n‸| b |", move_char_backward, "| a‸ |\n|---|\n| b |");
     // A setext underline is passed over; an ATX heading being typed is not hidden.
     check("Title‸\n===\nnext", move_char_forward, "Title\n===\n‸next");
     check("a‸\n# \nb", move_char_forward, "a\n# ‸\nb");
@@ -436,6 +436,7 @@ mod corpus {
     use proptest::prelude::*;
 
     use super::super::*;
+    use super::marked;
     use crate::commands::{inline, structure, table};
     use crate::state::Config;
     use crate::syntax::Syntax;
@@ -464,9 +465,47 @@ mod corpus {
                 docs.push(md.trim_start_matches(" example\n").replace('→', "\t"));
             }
         }
+        docs.extend(TABLE_DOCS.iter().map(|d| d.to_string()));
         docs.sort();
         docs
     });
+
+    /// Tables in every style (D17, `e2/tables.md` §9's hazards): padded and compact, without outer pipes, ragged
+    /// and with excess cells, empty cells, escaped pipes and code spans, inline markup, in quotes and lists, CRLF,
+    /// next to paragraphs and headings, two in a row, wide.
+    const TABLE_DOCS: &[&str] = &[
+        "# T\n\n| Name     | Kind |      | Notes |\n| -------- | ---- | ---- | ----- |\n| pile     | app  | NEW  | A long sentence that keeps going. |\n|          |      |      |       |\n| last     |      |      |       |\n\nafter\n",
+        "|a|b|c|\n|-|:-:|--:|\n|1||3|\n||2|\n|x|y|z|w|\n",
+        "a | b\n--|--\n1 | 2\n3 | 4\n\npara\n",
+        "| `a\\|b` | **c** |\n| --- | --- |\n| \\| | x\\\\|\n| é́ | 👍🏽 |\n",
+        "> | q | r |\n> |---|---|\n> | 1 | 2 |\n>\n> text\n",
+        "- item\n\n  | a | b |\n  |---|---|\n  | 1 | 2 |\n- next\n",
+        "| a | b |\r\n|---|---|\r\n| 1 | 2 |\r\n\r\nx\r\n",
+        "text\n\n| a |\n|---|\n| 1 |\n\n| b | c |\n|:--|--:|\n| 2 | 3 |\n# heading\n",
+        "|      |      |      |\n| ---- | ---- | ---- |\n|      |      |      |\n|      |      |      |\n",
+        "| c1 | c2 | c3 | c4 | c5 | c6 | c7 | c8 | c9 | c10 | c11 | c12 |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n| w | w | w | w | w | w | w | w | w | w | w | w |\n",
+    ];
+
+    /// The documents with a table in them: the corpus's and [`TABLE_DOCS`].
+    static TABLED: LazyLock<Vec<String>> = LazyLock::new(|| {
+        DOCS.iter().filter(|d| !tables(&EditorState::new(Text::from_str(d), Arc::new(Config::default()))).is_empty()).cloned().collect()
+    });
+
+    /// Every table in `state`'s document.
+    fn tables(state: &EditorState) -> Vec<table::Table> {
+        let doc = state.doc();
+        let mut out: Vec<table::Table> = Vec::new();
+        for n in 0..doc.line_count() {
+            let line = doc.line(n);
+            if out.last().is_some_and(|t| t.rows.last().is_some_and(|r| r.line.number >= n)) {
+                continue;
+            }
+            if let Some(t) = table::Table::at(state, line.from).filter(|t| t.rows[0].line.number == n) {
+                out.push(t);
+            }
+        }
+        out
+    }
 
     const COMMANDS: &[(&str, Command)] = &[
         ("enter", structure::enter),
@@ -508,7 +547,18 @@ mod corpus {
         ("move_column", |s| table::move_column(s, true)),
         ("align", |s| table::align_column(s, table::Align::Right)),
         ("move_row", |s| table::move_row(s, false)),
-        ("reset_widths", table::reset_widths),
+        ("reset_widths", |s| table::reset_widths_at(s, s.selection().main().head())),
+        ("set_widths", |s| {
+            let columns = table::Table::at(s, s.selection().main().head())?.columns;
+            table::set_widths_at(s, s.selection().main().head(), &(1..=columns).map(|c| c as f64).collect::<Vec<_>>())
+        }),
+        ("align_columns", |s| table::align_columns_at(s, s.selection().main().head(), 0..2, table::Align::Center)),
+        ("insert_table", table::insert_table),
+        ("clear_cells", table::clear_cells),
+        ("move_char_backward", move_char_backward),
+        ("select_char_forward", select_char_forward),
+        ("move_word_forward", move_word_forward),
+        ("move_to_paragraph_end", move_to_paragraph_end),
         ("type_in_cell", |s| table::type_in_cell(s, "a|b\n")),
     ];
 
@@ -596,18 +646,139 @@ mod corpus {
             let Some(spec) = inline::paste(&state, PASTES[paste], plain) else { return Ok(()) };
             let next = state.update(spec).state();
             next.selection().check(next.doc());
-            let (before, after) = (state.doc().to_string(), next.doc().to_string());
+            let shape = |s: &Syntax| s.blocks().map(|(st, b)| (st, b.len(), b.data().clone())).collect::<Vec<_>>();
+            prop_assert_eq!(shape(next.syntax()), shape(&Syntax::parse(next.doc())));
+            // A selection holding only a table's pipes or delimiter row keeps them, and the text goes into the
+            // nearest cell, which can be outside it: `deletions_keep_table_pipes` covers those.
             let (from, to) = (anchor.min(head), anchor.max(head));
+            if table::page_replace(&state, state.selection().main(), "").is_some_and(|(edits, _, _)| !edits.iter().any(|e| e.from < e.to)) {
+                return Ok(());
+            }
+            let (before, after) = (state.doc().to_string(), next.doc().to_string());
             let kept_after = before.len() - to;
             prop_assert!(after.len() >= from + kept_after);
             prop_assert_eq!(&after[..from], &before[..from], "{:?} into {:?}", PASTES[paste], before);
             prop_assert_eq!(&after[after.len() - kept_after..], &before[to..], "{:?} into {:?}", PASTES[paste], before);
             let stripped = |s: &str| s.chars().filter(|&c| inline::is_stripped(c) || matches!(c, '\u{2028}' | '\u{2029}')).count();
             prop_assert!(stripped(&after[from..after.len() - kept_after]) <= stripped(&before[from..to]));
-            let shape = |s: &Syntax| s.blocks().map(|(st, b)| (st, b.len(), b.data().clone())).collect::<Vec<_>>();
-            prop_assert_eq!(shape(next.syntax()), shape(&Syntax::parse(next.doc())));
+        }
+
+        /// On the page no deletion or replacement ([`DELETIONS`]) takes a table's pipe, a cell's padding or a byte of its delimiter row unless the
+        /// selection holds the whole table (D17, `e6/tables.md` §0.3, rows 68-70): at any caret or selection in a
+        /// document with tables, most of them in one.
+        #[test]
+        fn deletions_keep_table_pipes(
+            doc in 0usize..10_000,
+            command in 0usize..DELETIONS.len(),
+            inside: bool,
+            at in 0.0..=1.0f64,
+            len in 0usize..80,
+            backward: bool,
+            joined: bool,
+        ) {
+            let docs = &*TABLED;
+            let text = &docs[doc % docs.len()];
+            let line_breaks = if joined { crate::decoration::LineBreaks::Joined } else { crate::decoration::LineBreaks::Shown };
+            let state = EditorState::new(Text::from_str(text), Arc::new(Config { line_breaks, ..Config::default() }));
+            let tables = tables(&state);
+            let d = state.doc();
+            let anchor = match tables.get((at * 1000.0) as usize % tables.len().max(1)).filter(|_| inside) {
+                Some(t) => {
+                    let (from, to) = (t.rows[0].line.from, t.rows.last().unwrap().line.next);
+                    from + ((to - from) as f64 * at) as usize
+                }
+                None => (at * d.len() as f64) as usize,
+            };
+            let anchor = d.floor_char_boundary(anchor.min(d.len()));
+            let head = d.floor_char_boundary(if backward { anchor.saturating_sub(len % 3 * len) } else { (anchor + len % 3 * len).min(d.len()) });
+            let state = state.update(TransactionSpec::select(Selection::range(anchor, head))).state();
+            let (name, f) = DELETIONS[command];
+            let Some(spec) = f(&state) else { return Ok(()) };
+            let tr = state.update(spec);
+            tr.state().selection().check(tr.state().doc());
+            let sel = state.selection().main();
+            for t in &tables {
+                let whole = sel.from() <= t.rows[0].start && sel.to() >= t.rows.last().unwrap().line.to;
+                if whole {
+                    continue;
+                }
+                // Every byte of a row's text that isn't a cell's text, and the delimiter row.
+                let kept: Vec<usize> = t.rows.iter().enumerate().flat_map(|(i, r)| {
+                    (r.start..r.line.to).filter(move |&p| i == 1 || !r.cells.iter().any(|c| c.content.start <= p && p < c.content.end))
+                }).collect();
+                for (from, to, _, _) in tr.changes().desc().changed_ranges(false) {
+                    let hit = kept.iter().find(|&&p| from <= p && p < to);
+                    prop_assert!(hit.is_none(), "{} deleted {:?} at {:?} ({}..{}) in {:?}", name, d.slice_to_string(hit.map_or(0..0, |&p| p..p + 1)), hit, from, to, marked(&state));
+                }
+            }
+        }
+
+        /// On the page, ←/→/⌥←/⌥→/⌃A/⌃E and their selecting forms never leave the caret on a table's pipe,
+        /// padding or delimiter row (D17, `e6/tables.md` §0.3, T3, T4).
+        #[test]
+        fn motion_never_stops_between_cells(doc in 0usize..10_000, command in 0usize..MOTIONS.len(), at in 0.0..=1.0f64, steps in 1usize..6) {
+            let docs = &*TABLED;
+            let text = &docs[doc % docs.len()];
+            let mut state = EditorState::new(Text::from_str(text), Arc::new(Config::default()));
+            let tables = tables(&state);
+            let t = &tables[(at * 1000.0) as usize % tables.len()];
+            let (from, to) = (t.rows[0].line.from, t.rows.last().unwrap().line.next);
+            let pos = state.doc().floor_char_boundary(from + ((to - from) as f64 * at) as usize);
+            let caret = Selection::cursor(pos);
+            let caret = page_selection(&state, &caret).unwrap_or(caret);
+            state = state.update(TransactionSpec::select(caret)).state();
+            let (name, f) = MOTIONS[command];
+            for _ in 0..steps {
+                let Some(spec) = f(&state) else { break };
+                state = state.update(spec).state();
+                let head = state.selection().main().head();
+                let line = state.doc().line_at(head);
+                prop_assert!(!hidden_line(&state, &line), "{} stopped on a hidden line at {} in {:?}", name, head, marked(&state));
+                if let Some(cells) = table::page_cells(&state, &line) {
+                    prop_assert!(cells.iter().any(|c| c.start <= head && head <= c.end), "{} stopped between cells at {} in {:?}", name, head, marked(&state));
+                }
+            }
         }
     }
+
+    /// The deletion commands, and every command that replaces a selection: Enter, typing (what the editor falls
+    /// back to after `type_text` and `type_in_cell`), pasting text, lines and a URL, yank, ⌃O, ⌥↩ and the literal
+    /// inserts.
+    const DELETIONS: &[(&str, Command)] = &[
+        ("backspace", structure::backspace),
+        ("delete_char_backward", delete_char_backward),
+        ("delete_char_forward", delete_char_forward),
+        ("delete_word_backward", delete_word_backward),
+        ("delete_word_forward", delete_word_forward),
+        ("delete_backward_by_decomposing", delete_backward_by_decomposing),
+        ("delete_to_paragraph_start", delete_to_paragraph_start),
+        ("clear_cells", table::clear_cells),
+        ("kill", |s| KillRing::default().kill(s)),
+        ("enter", structure::enter),
+        ("type_in_cell", |s| table::type_in_cell(s, "x|\n")),
+        ("type", |s| Some(s.replace_selection("x|y\\"))),
+        ("type_nothing", |s| Some(s.replace_selection(""))),
+        ("paste", |s| inline::paste(s, "a|b\r\nc", false)),
+        ("paste_lines", |s| inline::paste(s, "- a\n  - n\n\n- b", false)),
+        ("paste_url", |s| inline::paste(s, "https://x.y/z", false)),
+        ("yank", |s| KillRing { text: "y|\nz".into(), last: None }.yank(s)),
+        ("split_line", split_line),
+        ("insert_newline_ignoring_field_editor", insert_newline_ignoring_field_editor),
+        ("insert_tab_ignoring_field_editor", insert_tab_ignoring_field_editor),
+    ];
+
+    const MOTIONS: &[(&str, Command)] = &[
+        ("move_char_forward", move_char_forward),
+        ("move_char_backward", move_char_backward),
+        ("select_char_forward", select_char_forward),
+        ("select_char_backward", select_char_backward),
+        ("move_word_forward", move_word_forward),
+        ("move_word_backward", move_word_backward),
+        ("select_word_forward", select_word_forward),
+        ("move_to_paragraph_start", move_to_paragraph_start),
+        ("move_to_paragraph_end", move_to_paragraph_end),
+        ("move_paragraph_forward", move_paragraph_forward),
+    ];
 }
 
 #[track_caller]

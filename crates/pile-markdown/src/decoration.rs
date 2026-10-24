@@ -12,7 +12,7 @@ use std::ops::Range;
 
 use crate::colour::Colour;
 use crate::change::Track;
-use crate::rangeset::{Builder, Entry, RangeSet, RangeValue, side};
+use crate::rangeset::{Entry, RangeSet, RangeValue, side};
 use crate::reveal::Reveal;
 use crate::syntax::{BlockKind, MarkerKind, Node, NodeKind, Span, SpanKind, TopBlock};
 use crate::text::Text;
@@ -24,6 +24,12 @@ pub enum InlineStyle {
     Emphasis,
     Strike,
     Highlight(Colour),
+    /// `<sub>…</sub>`'s text (D24).
+    Sub,
+    /// `<sup>…</sup>`'s text.
+    Sup,
+    /// `<u>…</u>`'s text.
+    Underline,
     Code,
     Link,
     Image,
@@ -35,6 +41,8 @@ pub enum InlineStyle {
     Definition,
     /// Inline HTML pile doesn't render, shown as source (D24).
     Html,
+    /// A formula's source while it shows as text: `$…$` or `$$…$$` (its `$`s are markers).
+    Math,
 }
 
 /// A widget drawn inline in place of text.
@@ -42,6 +50,10 @@ pub enum InlineStyle {
 pub enum InlineWidget {
     /// A task list item's `[ ]` or `[x]`.
     Checkbox { checked: bool },
+    /// A `<br>` with text after it on its line: an empty entry just after the tag, where the line breaks as shown
+    /// (D24), whether or not the tag shows, so the caret never changes a height (I4). A `<br>` ending its line
+    /// has none: the line's own break serves.
+    LineBreak,
 }
 
 /// An inline decoration.
@@ -196,11 +208,25 @@ impl InlineDecorations {
                 SpanKind::Emphasis => mark(&mut entries, range, InlineStyle::Emphasis),
                 SpanKind::Strike => mark(&mut entries, range, InlineStyle::Strike),
                 SpanKind::Highlight(colour) => mark(&mut entries, range, InlineStyle::Highlight(colour)),
+                SpanKind::Sub => mark(&mut entries, range, InlineStyle::Sub),
+                SpanKind::Sup => mark(&mut entries, range, InlineStyle::Sup),
+                SpanKind::Underline => mark(&mut entries, range, InlineStyle::Underline),
+                // The tag is its own marker; the break follows it.
+                SpanKind::BreakTag => {
+                    let line = given.partition_point(|l| l.start <= range.end).checked_sub(1).and_then(|i| given.get(i));
+                    if !source
+                        && let Some(line) = line.filter(|l| range.end <= l.end)
+                        && !ends_line(all, range.end, line.end)
+                    {
+                        entries.push(Entry { from: range.end, to: range.end, value: InlineDeco::Replace(Some(InlineWidget::LineBreak)) });
+                    }
+                }
                 SpanKind::Code => mark(&mut entries, range, InlineStyle::Code),
                 SpanKind::Link | SpanKind::Autolink => mark(&mut entries, range, InlineStyle::Link),
                 SpanKind::Image => mark(&mut entries, range, InlineStyle::Image),
                 SpanKind::RefDef => mark(&mut entries, range, InlineStyle::Definition),
                 SpanKind::HtmlInline => mark(&mut entries, range, InlineStyle::Html),
+                SpanKind::InlineMath | SpanKind::DisplayMath => mark(&mut entries, range, InlineStyle::Math),
                 // The backslash is a marker; the escaped character is plain text.
                 SpanKind::Escape | SpanKind::HardBreak => {}
             }
@@ -229,6 +255,21 @@ impl InlineDecorations {
         }
         InlineDecorations::checked(&text, base, entries)
     }
+}
+
+/// Whether a `<br>` ending at `at` ends its line as shown: nothing but markers follows it to `line_end` (block
+/// offsets, `spans` the block's, sorted). It breaks the line by the line's own break, under [`LineBreaks::Joined`]
+/// too, as a hard break does; any other `<br>` breaks it where it stands ([`InlineWidget::LineBreak`]).
+fn ends_line(spans: &[Span], mut at: usize, line_end: usize) -> bool {
+    while at < line_end {
+        let from = spans.partition_point(|s| s.range.start < at);
+        let next = spans[from..].iter().take_while(|s| s.range.start == at).filter(|s| matches!(s.kind, SpanKind::Marker(_))).map(|s| s.range.end).max();
+        match next {
+            Some(end) if end > at => at = end,
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// `range` cut at line breaks, without them; empty pieces dropped.
@@ -296,6 +337,17 @@ pub enum BlockWidget {
     Frontmatter,
 }
 
+/// A formula, from the parse alone: what an editor renders and sizes the formula's line by (a formula taller
+/// than a line raises it, never the caret, I4). Its entry's range is the source it stands for: `$…$` or
+/// `$$…$$` with the dollars, or a ```` ```math ```` block's lines with the fences.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MathSpan {
+    /// The TeX as the parser decoded it (`TopBlock::tex`): given to the renderer unchanged.
+    pub tex: String,
+    /// `$$…$$` or a math block, set in display style; `$…$` is inline (text style).
+    pub display: bool,
+}
+
 /// A block decoration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BlockDeco {
@@ -303,6 +355,8 @@ pub enum BlockDeco {
     Line(LineStyle),
     /// A widget over the block's text.
     Widget(BlockWidget),
+    /// A formula over its source.
+    Math(MathSpan),
 }
 
 impl RangeValue for BlockDeco {
@@ -310,6 +364,7 @@ impl RangeValue for BlockDeco {
         match self {
             BlockDeco::Line(_) => side::LINE,
             BlockDeco::Widget(_) => side::BLOCK_BEFORE,
+            BlockDeco::Math(_) => side::NON_INCLUSIVE_START,
         }
     }
 
@@ -317,6 +372,7 @@ impl RangeValue for BlockDeco {
         match self {
             BlockDeco::Line(_) => side::LINE,
             BlockDeco::Widget(_) => side::BLOCK_AFTER,
+            BlockDeco::Math(_) => side::NON_INCLUSIVE_END,
         }
     }
 
@@ -338,20 +394,51 @@ impl BlockDecorations {
         &self.0
     }
 
-    /// The line styles (one per line start) and widget of `block`, starting at `start` in `doc`.
+    /// The block's formulas, in order: each one's source range (block-relative) and what to render.
+    pub fn math(&self) -> impl Iterator<Item = (Range<usize>, &MathSpan)> {
+        self.0.entries().iter().filter_map(|e| match &e.value {
+            BlockDeco::Math(math) => Some((e.from..e.to, math)),
+            _ => None,
+        })
+    }
+
+    /// The line styles (one per line start), widget and formulas of `block`, starting at `start` in `doc`.
     pub fn for_block(doc: &Text, start: usize, block: &TopBlock) -> Self {
         let text = doc.slice_to_string(start..start + block.len());
-        let mut builder = Builder::new();
+        let mut entries = Vec::new();
         if let Some(widget) = widget(&text, block) {
             let end = block.data().nodes.first().map_or(0, |n| n.range.end);
-            builder.add(0, end, BlockDeco::Widget(widget));
+            entries.push(Entry { from: 0, to: end, value: BlockDeco::Widget(widget) });
         }
         let doc_line_start = |pos: usize| doc.line_at(start + pos).from - start;
         for line in infos(block, &text, 0, doc_line_start) {
-            builder.add(line.start, line.start, BlockDeco::Line(line.style));
+            entries.push(Entry { from: line.start, to: line.start, value: BlockDeco::Line(line.style) });
         }
-        BlockDecorations(builder.finish())
+        for (range, math) in math_spans(block) {
+            entries.push(Entry { from: range.start, to: range.end, value: BlockDeco::Math(math) });
+        }
+        BlockDecorations(RangeSet::of(entries))
     }
+}
+
+/// The formulas of `block`: its math spans, and its ```` ```math ```` code blocks (row 94), each with its TeX.
+fn math_spans(block: &TopBlock) -> Vec<(Range<usize>, MathSpan)> {
+    let spans = block.spans().iter().filter_map(|s| {
+        let display = match s.kind {
+            SpanKind::InlineMath => false,
+            SpanKind::DisplayMath => true,
+            _ => return None,
+        };
+        Some((s.range.clone(), display))
+    });
+    let fences = block.nodes().iter().filter(|n| n.kind == NodeKind::Code { fenced: true }).map(|n| (n.range.clone(), true));
+    spans
+        .chain(fences)
+        .filter_map(|(range, display)| {
+            let tex = block.tex(&range)?.to_string();
+            Some((range, MathSpan { tex, display }))
+        })
+        .collect()
 }
 
 /// A `\n`-terminated piece split further at lone `\r`s (lines end at LF, CR or CRLF): the tests' independent count
@@ -609,8 +696,8 @@ pub enum ViewMode {
 ///
 /// Under [`LineBreaks::Joined`], two lines join when both are text of the same paragraph-like leaf (a paragraph,
 /// a list item's text, a heading's lines), neither is blank or parse-hidden, the second doesn't start a list item,
-/// and the first doesn't end in a hard break (two spaces or a backslash). Code, HTML, tables and fences keep one
-/// unit per line.
+/// and the first doesn't end in a hard break (two spaces, a backslash, or a `<br>` with only markers after it).
+/// Code, HTML, tables and fences keep one unit per line.
 pub fn soft_breaks(block: &TopBlock, infos: &[LineInfo], mode: LineBreaks) -> Vec<bool> {
     let mut joins = vec![false; infos.len()];
     if mode == LineBreaks::Shown {
@@ -630,7 +717,10 @@ pub fn soft_breaks(block: &TopBlock, infos: &[LineInfo], mode: LineBreaks) -> Ve
     };
     let hard_break = |line: &LineInfo| {
         let from = spans.partition_point(|s| s.range.start < line.start);
-        spans[from..].iter().take_while(|s| s.range.start <= line.end).any(|s| s.kind == SpanKind::HardBreak)
+        spans[from..]
+            .iter()
+            .take_while(|s| s.range.start <= line.end)
+            .any(|s| s.kind == SpanKind::HardBreak || s.kind == SpanKind::BreakTag && ends_line(spans, s.range.end, line.end))
     };
     for i in 0..infos.len().saturating_sub(1) {
         let (a, b) = (&infos[i], &infos[i + 1]);

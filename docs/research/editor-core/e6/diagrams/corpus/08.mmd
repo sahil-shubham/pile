@@ -1,0 +1,16 @@
+sequenceDiagram
+  participant U as You (editor)
+  participant T as Thread panel
+  participant A as Agent loop
+  participant M as Model endpoint
+  U->>T: ⌘L "tighten this section" (file + selection attached)
+  T->>A: prompt(thread, message, attachments)
+  A->>M: stream chat/completions
+  M-->>A: tool_call read_file
+  A->>U: CallTool read_file — app reads the open buffer, not disk
+  A->>M: tool result, continue
+  M-->>A: tool_call propose_edit
+  A-->>T: Proposal card (2 hunks)
+  U->>U: keeps typing elsewhere in the file
+  T->>U: y on hunk 1 → editor transaction (undoable)
+  T->>A: next prompt carries "hunk 1 accepted, hunk 2 rejected: <comment>"

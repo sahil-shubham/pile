@@ -112,6 +112,11 @@ fn enter_splits_paragraphs_and_spans() {
     check("a **‸bold**", enter, "a \n\n‸**bold**");
     check("**bold‸** b", enter, "**bold**\n\n‸ b");
     check("a [li‸nk](u) b", enter, "a [link](u)\n\n‸ b");
+    // The HTML subset splits balanced like any paired span; a `<br>` or `<img>` splits after it.
+    check("H<sub>a‸b</sub>O", enter, "H<sub>a</sub>\n\n<sub>‸b</sub>O");
+    check("<u>*a‸b*</u>", enter, "<u>*a*</u>\n\n<u>*‸b*</u>");
+    check("<sub‸>ab</sub>", enter, "\n\n‸<sub>ab</sub>");
+    check("a<b‸r>b", enter, "a<br>\n\n‸b");
 }
 
 #[test]

@@ -1,0 +1,13 @@
+flowchart LR
+  E0["E0–E2: pile-markdown<br/>state, parser, commands<br/>(no GPUI)"]
+  T["threads research<br/>→ PLAN-threads.md"]
+  E3["E3–E5: pile-editor<br/>element, IME, tables, code"]
+  TH["threads: view, diff,<br/>queued comments,<br/>agent edits through the editor"]
+  E6["E6: pile switches to pile-editor"]
+  P["agent platform:<br/>external agents, skills,<br/>MCP, sandbox"]
+  V["views and triggers"]
+  E0 --> E3 --> E6
+  T --> TH
+  E3 --> TH
+  TH --> P --> V
+  E6 --> V

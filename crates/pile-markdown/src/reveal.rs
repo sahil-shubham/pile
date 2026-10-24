@@ -45,12 +45,18 @@ fn reveals(kind: SpanKind) -> bool {
             | SpanKind::Emphasis
             | SpanKind::Strike
             | SpanKind::Highlight(_)
+            | SpanKind::Sub
+            | SpanKind::Sup
+            | SpanKind::Underline
+            | SpanKind::BreakTag
             | SpanKind::Code
             | SpanKind::Link
             | SpanKind::Image
             | SpanKind::Autolink
             | SpanKind::Escape
             | SpanKind::HardBreak
+            | SpanKind::InlineMath
+            | SpanKind::DisplayMath
     )
 }
 
@@ -107,6 +113,12 @@ impl Reveal {
                 self.spans.push(start + outer.start..start + outer.end);
             }
         }
+    }
+
+    /// The reveal of a caret inside the span at `span` (document positions) and nowhere else: what a layout measures
+    /// a hidden span's source by, so it keeps the room the source takes shown (I4).
+    pub fn of_span(span: Range<usize>) -> Reveal {
+        Reveal { spans: vec![span], fences: Vec::new() }
     }
 
     /// The revealed span ranges, in document positions.

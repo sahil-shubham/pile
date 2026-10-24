@@ -132,6 +132,11 @@ fn trimmed(prefix: &str) -> &str {
     prefix.trim_end_matches([' ', '\t'])
 }
 
+/// The prefix that continues `line`'s containers on a new line after it (`- ` → `  `, quotes kept).
+pub(crate) fn line_continuation(state: &EditorState, line: &Line) -> String {
+    continuation(state.doc(), &pieces(state, line))
+}
+
 fn structural(spec: TransactionSpec, name: &'static str) -> TransactionSpec {
     spec.with_user_event(UserEvent::Structure(name)).with_history(HistoryPolicy::Isolate(Isolate::Full)).scrolled()
 }
@@ -146,7 +151,7 @@ fn block_at(state: &EditorState, pos: usize) -> Option<(usize, &TopBlock)> {
 }
 
 /// The innermost leaf node holding `pos`, in document positions.
-fn leaf_at(state: &EditorState, pos: usize) -> Option<(NodeKind, Range<usize>)> {
+pub(crate) fn leaf_at(state: &EditorState, pos: usize) -> Option<(NodeKind, Range<usize>)> {
     let (start, block) = block_at(state, pos)?;
     let at = pos - start;
     block
@@ -178,8 +183,10 @@ pub fn enter(state: &EditorState) -> Option<TransactionSpec> {
     }
     let range = state.selection().main();
     if !range.is_empty() {
-        // Typora deletes the selection first; then the rules apply at the caret (`source.md` §5.2).
-        let deleted = state.update(TransactionSpec::edits([Edit::delete(range.from()..range.to())]).with_selection(Selection::cursor(range.from())));
+        // Typora deletes the selection first; then the rules apply at the caret (`source.md` §5.2). On the page a
+        // table it reaches into keeps its pipes and delimiter row (D17).
+        let (edits, caret) = crate::commands::delete_range(state, range);
+        let deleted = state.update(TransactionSpec::edits(edits).with_selection(Selection::cursor(caret)));
         let next = deleted.state();
         let rest = enter(&next)?;
         let changes = deleted.changes().compose(&match &rest.changes {
@@ -474,7 +481,10 @@ fn markers_of(spans: &[Span], range: &Range<usize>) -> Option<(Range<usize>, Ran
 }
 
 fn is_paired(kind: SpanKind) -> bool {
-    matches!(kind, SpanKind::Strong | SpanKind::Emphasis | SpanKind::Strike | SpanKind::Highlight(_) | SpanKind::Code)
+    matches!(
+        kind,
+        SpanKind::Strong | SpanKind::Emphasis | SpanKind::Strike | SpanKind::Highlight(_) | SpanKind::Sub | SpanKind::Sup | SpanKind::Underline | SpanKind::Code
+    )
 }
 
 /// Where Enter and ⇧⏎ split for a caret at `pos` (`e2/structure.md` E-s): a caret touching a span's markers from
@@ -497,7 +507,7 @@ fn split_point(state: &EditorState, pos: usize) -> usize {
                     None
                 }
             }
-            SpanKind::Link | SpanKind::Image | SpanKind::Autolink | SpanKind::HtmlInline | SpanKind::Escape => {
+            SpanKind::Link | SpanKind::Image | SpanKind::Autolink | SpanKind::HtmlInline | SpanKind::BreakTag | SpanKind::Escape => {
                 (span.range.start < at && at < span.range.end).then_some(span.range.end)
             }
             _ => None,
@@ -678,7 +688,9 @@ mod tests;
 /// Backspace (⌫): at a block's text start, removes one level of structure per press (Typora's chain,
 /// `e2/structure.md` §3): a task's box, a list item (outdenting a nested one, turning a top-level one into a
 /// paragraph that splits the list), a quote level, a heading's or fence's markup, or merges with the block above.
-/// Anywhere else it is the plain ⌫ ([`crate::commands::delete_char_backward`]).
+/// In a table, at a cell's text start, it goes to the previous cell's text end. Anywhere else, and with a
+/// selection, it is the plain ⌫ ([`crate::commands::delete_char_backward`]), which on the page clears a selection
+/// reaching into a table per cell, keeping every pipe and the delimiter row (D17).
 pub fn backspace(state: &EditorState) -> Option<TransactionSpec> {
     let plain = || crate::commands::delete_char_backward(state);
     if state.config().read_only || state.selection().ranges().len() != 1 || !state.selection().main().is_empty() {

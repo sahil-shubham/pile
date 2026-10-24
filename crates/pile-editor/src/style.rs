@@ -4,7 +4,7 @@
 use std::ops::Range;
 use std::time::Duration;
 
-use gpui::{Font, FontStyle, FontWeight, Hsla, Pixels, SharedString, StrikethroughStyle, TextRun, font, px, rgb};
+use gpui::{Font, FontStyle, FontWeight, Hsla, Pixels, SharedString, StrikethroughStyle, TextRun, UnderlineStyle, font, px, rgb};
 use pile_markdown::Colour;
 use pile_markdown::decoration::{InlineStyle, LineKind, LineStyle};
 use smallvec::SmallVec;
@@ -46,7 +46,7 @@ impl Default for Blink {
 #[derive(Clone, Debug, PartialEq)]
 pub struct EditorStyle {
     pub font_family: SharedString,
-    /// Code spans, code blocks, tables (shown as styled source in E3, so their columns line up) and frontmatter.
+    /// Code spans, code blocks, tables in source mode (so their columns line up) and frontmatter.
     pub code_font_family: SharedString,
     pub body_size: Pixels,
     pub code_size: Pixels,
@@ -70,6 +70,8 @@ pub struct EditorStyle {
     pub code_text: Hsla,
     /// Behind code spans and the code block's card.
     pub code_background: Hsla,
+    /// Code colours by class, indexed by `CodeClass as usize` (D17). Plain's entry is unused: plain code is `code_text`.
+    pub code_classes: [Hsla; 9],
     /// Behind a highlight, one per [`Colour`] in [`Colour::ALL`]'s order.
     pub highlights: [Hsla; 9],
     pub done_task: Hsla,
@@ -90,6 +92,13 @@ pub struct EditorStyle {
     pub indent: Pixels,
     /// Inside a code block's card, around its text.
     pub code_padding: Pixels,
+
+    /// A table grid's rules: its outline, the header's bottom and the lines between rows and columns (D17).
+    pub table_border: Hsla,
+    /// Behind a table's header row.
+    pub table_header_background: Hsla,
+    /// Inside a table cell, around its text: horizontal, vertical.
+    pub table_cell_padding: (Pixels, Pixels),
 }
 
 impl Default for EditorStyle {
@@ -122,6 +131,7 @@ impl Default for EditorStyle {
             quote_bar: faint.opacity(0.6),
             code_text: ink,
             code_background: faint.opacity(0.16),
+            code_classes: crate::highlight::code_colours(false),
             highlights: Colour::ALL.map(|c| hex(c.rgb()).opacity(0.65)),
             done_task: muted,
             list_marker: muted,
@@ -132,6 +142,9 @@ impl Default for EditorStyle {
             max_width: Some(px(760.)),
             indent: px(28.),
             code_padding: px(12.),
+            table_border: faint.opacity(0.7),
+            table_header_background: faint.opacity(0.12),
+            table_cell_padding: (px(8.), px(4.)),
         }
     }
 }
@@ -212,14 +225,38 @@ impl EditorStyle {
                         run.background_color = Some(self.code_background);
                     }
                 }
+                InlineStyle::Math => {
+                    run.font.family = self.code_font_family.clone();
+                    run.color = self.code_text;
+                }
                 InlineStyle::Link => run.color = self.link,
                 InlineStyle::Image => run.color = self.image,
                 InlineStyle::Url => run.color = self.url,
                 InlineStyle::Marker => run.color = self.marker,
                 InlineStyle::Definition | InlineStyle::Html => run.color = self.muted,
+                InlineStyle::Underline => run.underline = Some(UnderlineStyle { thickness: px(1.), color: None, wavy: false }),
+                // A line is shaped at one size (GPUI's runs carry no size or baseline shift), so `<sub>`/`<sup>`
+                // text shows in the line's size; only its tags hide.
+                InlineStyle::Sub | InlineStyle::Sup => {}
             }
         }
         run
+    }
+
+    /// The run for `len` bytes of a table cell in the grid (D17, `e6/tables.md` §4.8): the body font and the text's
+    /// colour, not source's code look; the header row in the heading weight. `line` gives the nesting (a table in
+    /// a quote reads as the quote's text).
+    pub fn cell_run(&self, line: LineStyle, header: bool, styles: &[InlineStyle], len: usize) -> TextRun {
+        let mut run = self.text_run(LineStyle { kind: LineKind::Paragraph, ..line }, styles, len);
+        if header {
+            run.font.weight = self.heading_weight;
+        }
+        run
+    }
+
+    /// The grid's line height: a body line's (I4: one per kind, whatever the reveal shows).
+    pub fn cell_line_height(&self) -> Pixels {
+        self.line_height(LineKind::Paragraph)
     }
 }
 

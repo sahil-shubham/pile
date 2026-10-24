@@ -292,7 +292,7 @@ impl Pad {
     }
 
     /// The folder of the note on screen (the window's folder if it has none).
-    fn note_dir(&self) -> std::path::PathBuf {
+    pub(super) fn note_dir(&self) -> std::path::PathBuf {
         self.path()
             .and_then(|p| p.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| self.root.clone())
@@ -390,10 +390,6 @@ impl Pad {
                 .collect(),
             selected: menu.selected,
         })
-    }
-
-    pub(super) fn link_menu_open(&self) -> bool {
-        self.links.menu.is_some()
     }
 
     /// The list, drawn under the `[[` it's for (above it when there's no room below), from the

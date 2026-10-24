@@ -13,13 +13,14 @@ use crate::pulldown::{BrokenLink, CodeBlockKind, CowStr, Event, LinkType, Option
 
 /// pile's parser options, in one place. YAML metadata is structurally absent: frontmatter is pile's own scan
 /// at byte 0 (D7).
-fn options() -> Options {
+pub(crate) fn options() -> Options {
     Options::ENABLE_TABLES
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_HIGHLIGHT
         | Options::ENABLE_WIKILINKS
         | Options::ENABLE_GFM_AUTOLINKS
+        | Options::ENABLE_MATH
 }
 
 /// A window, parsed: blank bytes before its first block, then blocks tiling the rest.
@@ -123,9 +124,10 @@ enum OpenKind {
     Block,
     List,
     Item,
-    /// A link or image; `dest_len` is a wikilink's raw target length (its `|` follows it).
     Link { link_type: LinkType, image: bool, dest_len: usize },
     Inline,
+    /// A ```` ```math ```` code block, gathering its text: the formula's TeX.
+    MathFence { tex: String },
     /// Opened with a range that failed the checks: its events are dropped.
     Skipped,
 }
@@ -137,6 +139,8 @@ struct Top {
     kind: BlockKind,
     nodes: Vec<Node>,
     spans: Vec<Span>,
+    /// Formulas' TeX by range (`BlockData::tex`).
+    tex: Vec<(Range<usize>, String)>,
 }
 
 /// Parses `text` (a window starting at a fresh line). `outside` says which reference labels are defined elsewhere
@@ -219,7 +223,7 @@ pub(crate) fn parse(text: &str, outside: &dyn Fn(&UniCase<String>) -> bool, earl
             if stack.is_empty() {
                 // A top-level leaf event: only a thematic break is one.
                 if matches!(event, Event::Rule) {
-                    tops.push(Top { start: range.start, end: range.end, kind: BlockKind::Rule, nodes: Vec::new(), spans: Vec::new() });
+                    tops.push(Top { start: range.start, end: range.end, kind: BlockKind::Rule, nodes: Vec::new(), spans: Vec::new(), tex: Vec::new() });
                 } else {
                     continue;
                 }
@@ -255,7 +259,7 @@ pub(crate) fn parse(text: &str, outside: &dyn Fn(&UniCase<String>) -> bool, earl
             continue;
         }
         if stack.is_empty() {
-            tops.push(Top { start: range.start, end: range.start, kind: top_kind(text, &tag, &range), nodes: Vec::new(), spans: Vec::new() });
+            tops.push(Top { start: range.start, end: range.start, kind: top_kind(text, &tag, &range), nodes: Vec::new(), spans: Vec::new(), tex: Vec::new() });
         }
         let Some(top) = tops.last_mut() else {
             skipped += 1;
@@ -364,6 +368,12 @@ fn start(text: &Src<'_>, top: &mut Top, stack: &[Open], tag: Tag<'_>, range: Ran
             if fenced {
                 fence_markers(text, top, &range, !stack.is_empty());
             }
+            // ```` ```math ```` stays a code block (language `math`) whose text is a formula (row 94).
+            if let CodeBlockKind::Fenced(info) = &kind
+                && info.split_whitespace().next().is_some_and(|lang| lang.eq_ignore_ascii_case("math"))
+            {
+                open.what = OpenKind::MathFence { tex: String::new() };
+            }
         }
         Tag::HtmlBlock => open.node = block(top, NodeKind::Html),
         Tag::List(first) => {
@@ -432,15 +442,25 @@ fn start(text: &Src<'_>, top: &mut Top, stack: &[Open], tag: Tag<'_>, range: Ran
 
 /// Handles an `End`: a link's markers need to know where its text ended.
 fn close(text: &str, top: &mut Top, open: Open) {
-    if let OpenKind::Link { link_type, image, dest_len } = open.what {
-        link_spans(text, top, &open, link_type, image, dest_len);
+    match open.what {
+        OpenKind::Link { link_type, image, dest_len } => link_spans(text, top, &open, link_type, image, dest_len),
+        OpenKind::MathFence { tex } => top.tex.push((open.range, tex)),
+        _ => {}
     }
 }
 
 /// Handles a leaf event inside a top block.
 fn leaf(text: &str, top: &mut Top, stack: &mut [Open], event: Event<'_>, range: Range<usize>) {
     match event {
-        Event::Text(_) => {}
+        Event::Text(code) => {
+            if let Some(Open { what: OpenKind::MathFence { tex }, .. }) = stack.last_mut() {
+                tex.push_str(&code);
+            }
+        }
+        // Typora's rule, that a closing `$` followed by a digit doesn't close (`$5 and $10`, `$x$5`), and that
+        // neither `$` has a space just inside, are the vendored pulldown's own (`firstpass.rs`, `can_close`).
+        Event::InlineMath(tex) => math_span(text, top, SpanKind::InlineMath, range, 1, tex.into_string()),
+        Event::DisplayMath(tex) => math_span(text, top, SpanKind::DisplayMath, range, 2, tex.into_string()),
         Event::Code(_) => {
             span(top, SpanKind::Code, range.clone());
             let s = sub(text, range.clone());
@@ -474,13 +494,22 @@ fn leaf(text: &str, top: &mut Top, stack: &mut [Open], event: Event<'_>, range: 
             push_node(top, child_depth(stack), NodeKind::Rule, range.clone());
             marker(top, MarkerKind::Rule, without_break(text, range));
         }
-        Event::Start(_)
-        | Event::End(_)
-        | Event::Html(_)
-        | Event::SoftBreak
-        | Event::InlineMath(_)
-        | Event::DisplayMath(_) => {}
+        Event::Start(_) | Event::End(_) | Event::Html(_) | Event::SoftBreak => {}
     }
+}
+
+/// A formula with its `n` dollars at each end as markers, when they are there, and its TeX.
+fn math_span(text: &str, top: &mut Top, kind: SpanKind, range: Range<usize>, n: usize, tex: String) {
+    let s = sub(text, range.clone());
+    let lead = s.bytes().take(n).filter(|&b| b == b'$').count();
+    let trail = s.bytes().rev().take(n).filter(|&b| b == b'$').count();
+    if lead != n || trail != n || s.len() < 2 * n {
+        return;
+    }
+    span(top, kind, range.clone());
+    marker(top, MarkerKind::Math, range.start..range.start + n);
+    marker(top, MarkerKind::Math, range.end - n..range.end);
+    top.tex.push((range, tex));
 }
 
 /// A span with `n` delimiter characters at each end as markers, when they are there.
@@ -871,7 +900,7 @@ fn tile(text: &Src<'_>, tops: Vec<Top>, refdefs: Vec<(UniCase<String>, Range<usi
     let lead = match first_non_blank(text, 0, first_start) {
         Some(at) => {
             let start = text.line_start(at);
-            pieces.push(Top { start, end: first_start, kind: BlockKind::Definitions, nodes: Vec::new(), spans: Vec::new() });
+            pieces.push(Top { start, end: first_start, kind: BlockKind::Definitions, nodes: Vec::new(), spans: Vec::new(), tex: Vec::new() });
             start
         }
         None => first_start,
@@ -935,7 +964,7 @@ fn finish(text: &Src<'_>, mut top: Top, end: usize, labels: Vec<UniCase<String>>
         let node_text = top.nodes.first().map_or("", |node| sub(text, node.range.clone()));
         closed = scan::html_closed(node_text);
     }
-    mark_tags(text, &mut top);
+    subset_tags(text, &mut top);
     if let Some(first) = top.nodes.first()
         && let BlockKind::List { .. } = top.kind
         && let NodeKind::List { ordered, tight } = first.kind
@@ -959,10 +988,19 @@ fn finish(text: &Src<'_>, mut top: Top, end: usize, labels: Vec<UniCase<String>>
         .filter(|n| n.range.start >= base && n.range.start <= end)
         .map(|n| Node { kind: n.kind, range: rel(without_trailing_blank_lines(text, n.range.start..n.range.end.min(end))), depth: n.depth })
         .collect();
+    // Keyed as the spans and nodes they belong to are: a formula's range ends at its `$`, a math block's is
+    // its node's.
+    let mut tex: Vec<(Range<usize>, String)> = top
+        .tex
+        .into_iter()
+        .filter(|(r, _)| r.start >= base && r.start <= r.end && r.start <= end)
+        .map(|(r, t)| (rel(without_trailing_blank_lines(text, r.start..r.end.min(end))), t))
+        .collect();
+    tex.sort_by(|a, b| a.0.start.cmp(&b.0.start).then(b.0.end.cmp(&a.0.end)));
     let body = content(block_text);
     // An unclosed fence or HTML block holds every line to the window's end, blank ones included.
     let content_len = if closed { body.len() } else { block_text.len() };
-    BlockData { kind: top.kind, closed, nodes, spans, labels, hash: hash_of(body), content_len }
+    BlockData { kind: top.kind, closed, nodes, spans, labels, hash: hash_of(body), content_len, tex }
 }
 
 /// `range` without the line breaks and blank lines at its end (spaces on its last text line stay).
@@ -979,54 +1017,99 @@ pub(crate) fn content(block_text: &str) -> &str {
     block_text.trim_end_matches(scan::is_space)
 }
 
-/// `<mark …>` and `</mark>` tags in one paragraph, heading or table cell become a highlight with the tags as
-/// its markers, never inline HTML (D8). A close pairs with the nearest open before it in the same leaf.
-fn mark_tags(text: &str, top: &mut Top) {
-    let leaves: Vec<Range<usize>> = top
-        .nodes
-        .iter()
-        .filter(|n| matches!(n.kind, NodeKind::Paragraph | NodeKind::Heading { .. } | NodeKind::TableCell))
-        .map(|n| n.range.clone())
-        .collect();
-    let leaf_of = |pos: usize| leaves.partition_point(|r| r.start <= pos).checked_sub(1).filter(|&i| leaves.get(i).is_some_and(|r| pos < r.end));
-    let mut open: Vec<(usize, Option<usize>)> = Vec::new(); // (span index, leaf)
-    let mut pairs: Vec<(usize, usize)> = Vec::new();
+/// The inline HTML subset pile draws (D24), never inline HTML: in one paragraph, heading, table cell or tight
+/// item's text, `<mark …>`…`</mark>` becomes a highlight (D8) and `<sub>`, `<sup>`, `<u>` their spans, the tags
+/// their markers; `<br>` a break and `<img src=…>` an image, each its own marker. A close pairs with the nearest
+/// open of its element before it in the same leaf, and drops the opens after that one, so pairs nest; a tag left
+/// unpaired stays inline HTML. An HTML block of only `<img>` tags (Typora's image) holds images too.
+fn subset_tags(text: &str, top: &mut Top) {
+    let nodes = &top.nodes;
+    // The innermost node holding `pos`, if text is written straight in it: nodes are in pre-order, so it's the
+    // last one starting at or before `pos` that reaches past it.
+    let leaf_of = |pos: usize| {
+        let i = nodes.get(..nodes.partition_point(|n| n.range.start <= pos))?.iter().rposition(|n| pos < n.range.end)?;
+        nodes
+            .get(i)
+            .filter(|n| matches!(n.kind, NodeKind::Paragraph | NodeKind::Heading { .. } | NodeKind::TableCell | NodeKind::Item { .. }))
+            .map(|_| i)
+    };
+    // The unpaired opens of the leaf the last tag was in, in order, and per paired element where its opens are in
+    // that list: each tag is pushed and removed once, so pairing is linear however the tags fall. Leaves come
+    // in document order; a tag in another leaf starts afresh.
+    let mut open: Vec<(usize, usize)> = Vec::new(); // (span index, element slot)
+    let mut of: [Vec<usize>; 4] = Default::default(); // per slot, positions in `open`
+    let mut current = None;
+    let mut found: Vec<(usize, Option<usize>, scan::Element)> = Vec::new(); // (open or void tag, close, element)
     for (index, span) in top.spans.iter().enumerate() {
         if span.kind != SpanKind::HtmlInline {
             continue;
         }
-        let tag = sub(text, span.range.clone());
-        let leaf = leaf_of(span.range.start);
-        if scan::is_mark_open(tag) {
-            open.push((index, leaf));
-        } else if tag == "</mark>"
-            && leaf.is_some()
-            && let Some(at) = open.iter().rposition(|&(_, l)| l == leaf)
+        let Some((element, closes)) = scan::subset_tag(sub(text, span.range.clone())) else { continue };
+        let Some(leaf) = leaf_of(span.range.start) else { continue };
+        if current != Some(leaf) {
+            open.clear();
+            of.iter_mut().for_each(Vec::clear);
+            current = Some(leaf);
+        }
+        let slot = match element {
+            scan::Element::Break | scan::Element::Image => {
+                found.push((index, None, element));
+                continue;
+            }
+            scan::Element::Mark => 0,
+            scan::Element::Sub => 1,
+            scan::Element::Sup => 2,
+            scan::Element::Underline => 3,
+        };
+        if !closes {
+            if let Some(positions) = of.get_mut(slot) {
+                positions.push(open.len());
+            }
+            open.push((index, slot));
+        } else if let Some(at) = of.get_mut(slot).and_then(Vec::pop)
             && let Some(&(opened, _)) = open.get(at)
         {
-            pairs.push((opened, index));
+            for &(_, inner) in open.get(at + 1..).unwrap_or_default() {
+                of.get_mut(inner).and_then(Vec::pop);
+            }
             open.truncate(at);
+            found.push((opened, Some(index), element));
         }
     }
-    if pairs.is_empty() {
+    let html_blocks: Vec<Range<usize>> = top.nodes.iter().filter(|n| n.kind == NodeKind::Html).map(|n| n.range.clone()).collect();
+    for block in html_blocks {
+        for tag in scan::image_tags(sub(text, block.clone())) {
+            let range = block.start + tag.start..block.start + tag.end;
+            span(top, SpanKind::Image, range.clone());
+            marker(top, MarkerKind::Tag, range);
+        }
+    }
+    if found.is_empty() {
         return;
     }
     let mut drop = vec![false; top.spans.len()];
-    for &(o, c) in &pairs {
-        let (Some(open_tag), Some(close_tag)) = (top.spans.get(o).map(|s| s.range.clone()), top.spans.get(c).map(|s| s.range.clone()))
-        else {
-            continue;
+    for (o, c, element) in found {
+        let Some(open_tag) = top.spans.get(o).map(|s| s.range.clone()) else { continue };
+        let close_tag = c.and_then(|c| top.spans.get(c)).map(|s| s.range.clone());
+        for i in std::iter::once(o).chain(c) {
+            if let Some(d) = drop.get_mut(i) {
+                *d = true;
+            }
+        }
+        let (kind, mark) = match element {
+            scan::Element::Mark => (SpanKind::Highlight(scan::mark_colour(sub(text, open_tag.clone()))), MarkerKind::Highlight),
+            scan::Element::Sub => (SpanKind::Sub, MarkerKind::Tag),
+            scan::Element::Sup => (SpanKind::Sup, MarkerKind::Tag),
+            scan::Element::Underline => (SpanKind::Underline, MarkerKind::Tag),
+            scan::Element::Break => (SpanKind::BreakTag, MarkerKind::Tag),
+            scan::Element::Image => (SpanKind::Image, MarkerKind::Tag),
         };
-        if let Some(d) = drop.get_mut(o) {
-            *d = true;
+        let end = close_tag.as_ref().map_or(open_tag.end, |r| r.end);
+        top.spans.push(Span { kind, range: open_tag.start..end });
+        marker(top, mark, open_tag);
+        if let Some(close_tag) = close_tag {
+            marker(top, mark, close_tag);
         }
-        if let Some(d) = drop.get_mut(c) {
-            *d = true;
-        }
-        let colour = scan::mark_colour(sub(text, open_tag.clone()));
-        top.spans.push(Span { kind: SpanKind::Highlight(colour), range: open_tag.start..close_tag.end });
-        marker(top, MarkerKind::Highlight, open_tag);
-        marker(top, MarkerKind::Highlight, close_tag);
     }
     let mut index = 0;
     top.spans.retain(|_| {
@@ -1060,6 +1143,7 @@ pub(crate) fn plain(text: &str) -> Parsed {
                     labels: Vec::new(),
                     hash: 0,
                     content_len: 0,
+                    tex: Vec::new(),
                 },
             ));
         }

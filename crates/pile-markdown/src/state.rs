@@ -404,13 +404,18 @@ impl EditorState {
         }
     }
 
-    /// Replaces every selection range with `text`, leaving a caret after each.
+    /// Replaces every selection range with `text`, leaving a caret after each. On the page a range reaching into a
+    /// table keeps the table's pipes and delimiter row, and text going into a cell is written as a cell takes it
+    /// (D17, [`crate::commands::table`]'s page replacement).
     pub fn replace_selection(&self, text: &str) -> TransactionSpec {
         let insert = Text::from_str(text);
-        self.change_by_range(|range| RangeChange {
-            edits: vec![Edit::replace(range.from()..range.to(), insert.clone())],
-            range: SelRange::cursor(range.from() + insert.len()),
-            effects: Vec::new(),
+        self.change_by_range(|range| match crate::commands::table::page_replace(self, range, text) {
+            Some((edits, _, end)) => RangeChange { edits, range: SelRange::cursor(end), effects: Vec::new() },
+            None => RangeChange {
+                edits: vec![Edit::replace(range.from()..range.to(), insert.clone())],
+                range: SelRange::cursor(range.from() + insert.len()),
+                effects: Vec::new(),
+            },
         })
     }
 }

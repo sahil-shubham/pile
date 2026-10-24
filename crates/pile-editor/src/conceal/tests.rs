@@ -50,7 +50,7 @@ fn blocks(doc: &str, caret: Option<usize>, mode: LineBreaks) -> Vec<(Vec<Display
             let infos = line_infos(&text, start, block, &block_text, 0);
             let inline = InlineDecorations::for_block(&text, start, block, &reveal);
             let joins = pile_markdown::decoration::soft_breaks(block, &infos, mode);
-            (display_lines(&block_text, 0, block, &infos, &inline, &joins, false), joins)
+            (display_lines(&block_text, 0, block, &infos, &inline, &joins, false, &Extra::default()), joins)
         })
         .collect()
 }
@@ -66,7 +66,7 @@ fn source_layout(doc: &str) -> Vec<Vec<DisplayLine>> {
             let infos: Vec<LineInfo> =
                 line_infos(&text, start, block, &block_text, 0).into_iter().map(|l| LineInfo { prefix: 0, ..l }).collect();
             let inline = InlineDecorations::for_lines(&text, start, block, &Reveal::default(), &infos, 0, ViewMode::Source);
-            display_lines(&block_text, 0, block, &infos, &inline, &vec![false; infos.len()], true)
+            display_lines(&block_text, 0, block, &infos, &inline, &vec![false; infos.len()], true, &Extra::default())
         })
         .collect()
 }
@@ -230,6 +230,44 @@ fn a_widget_with_no_source_is_never_a_run() {
     assert_eq!(m.widgets(), [(2, 3..3, InlineWidget::Checkbox { checked: false })]);
     assert_eq!(m.display_len(), 4);
     assert_eq!(m.to_source(2, Bias::Left), 3);
+}
+
+#[test]
+fn an_atom_shows_as_its_placeholder_and_maps_to_its_edges() {
+    // `a $x$ b`: the formula 2..5 shown as a placeholder of 4 bytes.
+    let m = ConcealMap::with_atoms(8, 0, [], [], [(2..5, 4)]);
+    assert_eq!(m.display_len(), 9);
+    assert_eq!(m.atoms().collect::<Vec<_>>(), [(2..6, 2..5)]);
+    assert_eq!(m.to_display(2, Bias::Left), 2, "before the placeholder");
+    assert_eq!(m.to_display(3, Bias::Left), 2, "inside the source: before");
+    assert_eq!(m.to_display(5, Bias::Left), 6, "after the placeholder");
+    assert_eq!(m.to_display(7, Bias::Left), 8);
+    for d in 3..6 {
+        assert_eq!(m.to_source(d, Bias::Left), 2, "inside the placeholder, Left is the atom's start");
+        assert_eq!(m.to_source(d, Bias::Right), 5, "and Right its end");
+    }
+    assert_eq!(m.to_source(6, Bias::Left), 5);
+    assert_eq!(m.to_source(8, Bias::Left), 7);
+}
+
+#[test]
+fn an_atom_merges_with_hidden_runs_beside_it_and_a_sourceless_one_is_inserted() {
+    // `**$x$**`: the stars hide, the formula is the atom, one run of 0..7.
+    let m = ConcealMap::with_atoms(7, 0, [0..2, 5..7], [], [(2..5, 3)]);
+    assert_eq!(m.hidden(), [0..7]);
+    assert_eq!(m.display_len(), 3);
+    assert_eq!(m.to_source(0, Bias::Left), 0);
+    assert_eq!(m.to_source(0, Bias::Right), 2, "before the placeholder, Right is the atom's start");
+    assert_eq!(m.to_source(3, Bias::Left), 5);
+    assert_eq!(m.to_source(3, Bias::Right), 7);
+    // A `<br>`'s room: no source, inserted after the hidden tag, its position after it.
+    let m = ConcealMap::with_atoms(9, 0, [1..5], [], [(5..5, 3)]);
+    assert_eq!(m.display_len(), 8);
+    assert_eq!(m.to_display(5, Bias::Left), 4, "the position after the tag shows after the room");
+    assert_eq!(m.to_display(1, Bias::Left), 1, "the tag's start before it");
+    // Two atoms side by side stay apart.
+    let m = ConcealMap::with_atoms(6, 0, [], [], [(0..3, 2), (3..6, 2)]);
+    assert_eq!(m.atoms().count(), 2);
 }
 
 // Zed `test_inlay_utf8_boundaries` and `test_inlay_utf8_boundary_panic_fix` (`inlay_map.rs:2519, 2581`).

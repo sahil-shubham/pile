@@ -16,6 +16,16 @@ sum_tree = { package = "gpui-pre-sum-tree", version = "=0.3.9" }
 unicode-segmentation = "1.13"
 # Content keys for laid-out units (the hasher pile-markdown keys blocks with: a long list hashes every keystroke).
 foldhash = "0.2"
+# Math (E6): RaTeX, KaTeX-compatible and pure Rust, with the KaTeX fonts embedded. Its raster renderer hands back a
+# PNG, decoded with the `png` it encodes with into the `RenderImage` frames GPUI paints (`src/math.rs`).
+ratex-parser = "=0.1.15"
+ratex-layout = "=0.1.15"
+ratex-types = "=0.1.15"
+ratex-render = { version = "=0.1.15", features = ["embed-fonts"] }
+png = "0.17"
+# Frames for `RenderImage`s (the crate GPUI's `RenderImage` is built on), renamed so it can't be confused with this
+# crate's `image` module.
+image_frames = { package = "image", version = "0.25", default-features = false }
 
 [dev-dependencies]
 gpui = { package = "gpui-pre", version = "=0.3.9", features = ["test-support"] }
@@ -23,6 +33,8 @@ gpui = { package = "gpui-pre", version = "=0.3.9", features = ["test-support"] }
 pile-markdown = { path = "../pile-markdown", features = ["fault-injection"] }
 # The real text system and the headless Metal renderer, for layout tests, snapshot images and the frame bench.
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.9", features = ["font-kit", "test-support"] }
+# Decodes pile's image fixtures for the frame bench's page of images and the snapshot example.
+image_frames = { package = "image", version = "0.25", default-features = false, features = ["png", "jpeg"] }
 proptest = "1"
 # Reads the checked-in `StandardKeyBinding.json` in the keymap's table test.
 serde_json = "1"

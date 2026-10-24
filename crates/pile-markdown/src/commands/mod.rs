@@ -17,7 +17,7 @@ use std::ops::Range;
 use unicode_normalization::UnicodeNormalization;
 use unicode_script::{Script, UnicodeScript};
 
-use crate::change::{Assoc, Edit};
+use crate::change::{Assoc, ChangeSet, Edit};
 use crate::decoration::{self, line_prefix};
 use crate::selection::{Px, SelRange, Selection};
 use crate::state::{EditorState, RangeChange};
@@ -42,16 +42,26 @@ pub fn content_start(state: &EditorState, line: &Line) -> usize {
 }
 
 /// The furthest left the caret stands in `line`: the line's start in source (`Config::shows_source`), where the
-/// prefix shows as text; on the page, where its text starts ([`content_start`]). Motion and selection stop here.
-/// Structure rules still decide "at the text's start" by [`content_start`], so Enter, Backspace and Tab make the
-/// same bytes in both modes (`typora-bugs.md` row 14).
+/// prefix shows as text; on the page, where its text starts ([`content_start`]), or in a table row its first cell's
+/// text (pipes and padding don't show, D17). Motion and selection stop here. Structure rules still decide "at the
+/// text's start" by [`content_start`], so Enter, Backspace and Tab make the same bytes in both modes
+/// (`typora-bugs.md` row 14).
 pub fn caret_floor(state: &EditorState, line: &Line) -> usize {
-    if state.config().shows_source() { line.from } else { content_start(state, line) }
+    if state.config().shows_source() {
+        return line.from;
+    }
+    table::page_cells(state, line).map_or_else(|| content_start(state, line), |cells| cells[0].start)
+}
+
+/// The furthest right the caret stands in `line`: its end, or on the page in a table row its last cell's text end.
+pub(crate) fn caret_ceiling(state: &EditorState, line: &Line) -> usize {
+    table::page_cells(state, line).and_then(|cells| cells.last().map(|c| c.end)).unwrap_or(line.to)
 }
 
 /// `selection` with every end moved to where the page can show a caret: out of a line's hidden prefix to where
-/// its text starts, and off a line that is all hidden syntax (a setext underline, a table's delimiter row) to the
-/// end of the line above. `None` when every end already is one, or when the state shows source, where the caret
+/// its text starts, out of a table row's pipes and padding to the end of the cell before (the first cell's start
+/// before it), and off a line that is all hidden syntax (a setext underline, a table's delimiter row) to the end
+/// of the line above. `None` when every end already is one, or when the state shows source, where the caret
 /// stands anywhere. Coming back from source, and an undo on the page bringing back a selection made in source,
 /// run it.
 pub fn page_selection(state: &EditorState, selection: &Selection) -> Option<Selection> {
@@ -62,7 +72,16 @@ pub fn page_selection(state: &EditorState, selection: &Selection) -> Option<Sele
     let place = |pos: usize| -> Option<(usize, Assoc)> {
         let line = doc.line_at(pos);
         if line.number > 0 && hidden_line(state, &line) {
-            return Some((doc.line(line.number - 1).to, Assoc::Before));
+            return Some((caret_ceiling(state, &doc.line(line.number - 1)), Assoc::Before));
+        }
+        if let Some(cells) = table::page_cells(state, &line) {
+            if cells.iter().any(|c| c.start <= pos && pos <= c.end) {
+                return None;
+            }
+            return Some(match cells.iter().rposition(|c| c.end < pos) {
+                Some(i) => (cells[i].end, Assoc::Before),
+                None => (cells[0].start, Assoc::After),
+            });
         }
         let start = content_start(state, &line);
         (pos < start).then_some((start, Assoc::After))
@@ -116,12 +135,20 @@ pub(crate) fn first_line(state: &EditorState) -> usize {
 }
 
 /// One step from `pos`: the next or previous grapheme boundary in the line, or across the line break to where
-/// the adjacent line's text starts or ends. `None` at the document's edges.
+/// the adjacent line's text starts or ends. In a table row on the page it steps within a cell's text, from one
+/// cell's text to the next, and out of the row from its last cell (D17, `e6/tables.md` §0.3): never onto a pipe or
+/// padding, which don't show. `None` at the document's edges.
 pub(crate) fn step(state: &EditorState, pos: usize, forward: bool) -> Option<usize> {
     let doc = state.doc();
     let mut line = doc.line_at(pos);
+    let cells = table::page_cells(state, &line);
+    if let Some(cells) = &cells
+        && let Some(target) = step_in_row(doc, &line, cells, pos, forward)
+    {
+        return Some(target);
+    }
     let mut target = if forward {
-        if pos >= line.to {
+        if pos >= line.to || cells.is_some() {
             let next = line.number + 1;
             if next >= doc.line_count() {
                 return None;
@@ -135,12 +162,12 @@ pub(crate) fn step(state: &EditorState, pos: usize, forward: bool) -> Option<usi
         }
     } else {
         let start = caret_floor(state, &line);
-        if pos <= start {
+        if pos <= start || cells.is_some() {
             if line.number <= first_line(state) {
                 return (pos < start).then_some(start);
             }
             line = doc.line(line.number - 1);
-            line.to
+            caret_ceiling(state, &line)
         } else {
             let at = pos.min(line.to);
             if at < pos {
@@ -158,9 +185,26 @@ pub(crate) fn step(state: &EditorState, pos: usize, forward: bool) -> Option<usi
             return None;
         }
         line = doc.line(next);
-        target = if forward { caret_floor(state, &line) } else { line.to };
+        target = if forward { caret_floor(state, &line) } else { caret_ceiling(state, &line) };
     }
     Some(target)
+}
+
+/// One step from `pos` within a table row whose cells' texts are `cells`: a grapheme within a cell's text, or to
+/// the next (previous) cell's text start (end). `None` past the row's last (first) cell: the step leaves the row.
+fn step_in_row(doc: &Text, line: &Line, cells: &[Range<usize>], pos: usize, forward: bool) -> Option<usize> {
+    let text = line_text(doc, line);
+    if forward {
+        if let Some(cell) = cells.iter().find(|c| c.start <= pos && pos < c.end) {
+            return Some((line.from + next_grapheme(&text, pos - line.from)).min(cell.end));
+        }
+        cells.iter().find(|c| c.start > pos).map(|c| c.start)
+    } else {
+        if let Some(cell) = cells.iter().find(|c| c.start < pos && pos <= c.end) {
+            return Some((line.from + prev_grapheme(&text, pos - line.from)).max(cell.start));
+        }
+        cells.iter().rev().find(|c| c.end < pos).map(|c| c.end)
+    }
 }
 
 /// A caret at `pos` after moving: forward, it belongs to the character before it; backward, after.
@@ -209,18 +253,22 @@ pub fn select_char_backward(state: &EditorState) -> Option<TransactionSpec> {
     extend_by(state, |pos| step(state, pos, false))
 }
 
-/// ⌥→'s target: the end of the next word, on this line or the lines after it (AppKit's skip-separators rule).
+/// ⌥→'s target: the end of the next word, on this line or the lines after it (AppKit's skip-separators rule). A
+/// table row's words are its cells' (excess cells don't show).
 fn word_end_after(state: &EditorState, pos: usize) -> Option<usize> {
     let doc = state.doc();
     let mut line = doc.line_at(pos);
     let mut at = pos.max(caret_floor(state, &line));
     loop {
         let text = line_text(doc, &line);
-        if let Some(end) = words::next_word_end(state.config().words.as_ref(), &text, at - line.from) {
+        let ceiling = caret_ceiling(state, &line);
+        if at <= ceiling
+            && let Some(end) = words::next_word_end(state.config().words.as_ref(), &text[..ceiling - line.from], at - line.from)
+        {
             return Some(line.from + end);
         }
         if line.number + 1 >= doc.line_count() {
-            return (pos < doc.len()).then_some(doc.len());
+            return (pos < ceiling).then_some(ceiling);
         }
         line = doc.line(line.number + 1);
         at = caret_floor(state, &line);
@@ -231,7 +279,7 @@ fn word_end_after(state: &EditorState, pos: usize) -> Option<usize> {
 fn word_start_before(state: &EditorState, pos: usize) -> Option<usize> {
     let doc = state.doc();
     let mut line = doc.line_at(pos);
-    let mut at = pos.min(line.to);
+    let mut at = pos.min(caret_ceiling(state, &line));
     loop {
         let text = line_text(doc, &line);
         let start = caret_floor(state, &line);
@@ -243,7 +291,7 @@ fn word_start_before(state: &EditorState, pos: usize) -> Option<usize> {
             return (pos > start).then_some(start);
         }
         line = doc.line(line.number - 1);
-        at = line.to;
+        at = caret_ceiling(state, &line);
     }
 }
 
@@ -290,9 +338,9 @@ fn paragraph_start(state: &EditorState, pos: usize) -> Option<usize> {
     Some(caret_floor(state, &first))
 }
 
-/// ⌃E: the paragraph's end, before its line break.
+/// ⌃E: the paragraph's end, before its line break (in a table row, its last cell's text end).
 fn paragraph_end(state: &EditorState, pos: usize) -> Option<usize> {
-    Some(shown_paragraph(state, pos).1.to)
+    Some(caret_ceiling(state, &shown_paragraph(state, pos).1))
 }
 
 pub fn move_to_paragraph_start(state: &EditorState) -> Option<TransactionSpec> {
@@ -408,8 +456,11 @@ pub fn move_to_document_start(state: &EditorState) -> Option<TransactionSpec> {
     select(state, |_| caret(start, false)).map(|spec| single(state, spec))
 }
 
+/// ⌘↓: the document's end (in a table row, its last cell's text end).
 pub fn move_to_document_end(state: &EditorState) -> Option<TransactionSpec> {
-    select(state, |_| caret(state.doc().len(), true)).map(|spec| single(state, spec))
+    let doc = state.doc();
+    let end = caret_ceiling(state, &doc.line(doc.line_count() - 1));
+    select(state, |_| caret(end, true)).map(|spec| single(state, spec))
 }
 
 pub fn select_to_document_start(state: &EditorState) -> Option<TransactionSpec> {
@@ -517,34 +568,86 @@ fn decomposes(c: char) -> bool {
     )
 }
 
-/// Deletes per range: a non-empty range's text, or `target(head)` to the caret when that's something. `None` when
-/// read-only or nothing would change.
+/// What a deletion at one selection range does.
+struct Deletion {
+    /// Sorted, in the start document: deletions, and the outer pipes a table row may need ([`table::clear_range`]).
+    edits: Vec<Edit>,
+    /// The caret afterwards, in the document after `edits`.
+    caret: usize,
+    event: Delete,
+    /// Whether a table kept bytes the deletion would otherwise have taken.
+    kept: bool,
+}
+
+/// What deleting at `r` does: a non-empty range's text goes, or from the caret to `target(head)`. On the page a
+/// table keeps its pipes, its cells' padding and its delimiter row (D17, `e6/tables.md` §0.3): a caret in a cell
+/// deletes within that cell's text only (nothing at its edge, nothing in the bytes between cells), and a range
+/// reaching into a table clears the cell text it covers ([`table::clear_range`]).
+fn deletion(state: &EditorState, r: SelRange, target: &dyn Fn(usize) -> Option<usize>) -> Deletion {
+    let doc = state.doc();
+    let caret_after = |edits: &[Edit], pos: usize, assoc: Assoc| ChangeSet::of(edits.iter().cloned(), doc.len()).desc().map_pos(pos, assoc);
+    if !r.is_empty() {
+        let (from, to) = (r.from(), r.to());
+        let cleared = table::clear_range(state, from, to);
+        let kept = cleared.is_some();
+        let edits = cleared.unwrap_or_else(|| vec![Edit::delete(from..to)]);
+        let start = edits.iter().find(|e| e.from < e.to).map_or(from, |e| e.from);
+        let caret = caret_after(&edits, start, Assoc::After);
+        return Deletion { edits, caret, event: Delete::Selection, kept };
+    }
+    // A caret inside a CRLF deletes from the break's start: the break is one unit.
+    let pos = r.head().min(doc.line_at(r.head()).to);
+    let Some(t) = target(pos).filter(|&t| t != pos) else {
+        return Deletion { edits: Vec::new(), caret: pos, event: Delete::Selection, kept: false };
+    };
+    let (mut from, mut to) = (t.min(pos), t.max(pos));
+    let backward = t < pos;
+    let event = if backward { Delete::Backward } else { Delete::Forward };
+    let mut kept = false;
+    if let Some(cell) = table::page_cell(state, pos) {
+        let cell = cell.unwrap_or(pos..pos);
+        kept = from < cell.start || to > cell.end;
+        (from, to) = (from.max(cell.start), to.min(cell.end));
+    }
+    if from >= to {
+        return Deletion { edits: Vec::new(), caret: pos, event, kept };
+    }
+    let cleared = table::clear_range(state, from, to);
+    kept |= cleared.is_some();
+    let edits = cleared.unwrap_or_else(|| vec![Edit::delete(from..to)]);
+    let caret = caret_after(&edits, pos, if backward { Assoc::Before } else { Assoc::After });
+    Deletion { edits, caret, event, kept }
+}
+
+/// The edits deleting the non-empty range `r` makes, and the caret after them ([`deletion`]).
+pub(crate) fn delete_range(state: &EditorState, r: SelRange) -> (Vec<Edit>, usize) {
+    let d = deletion(state, r, &|_| None);
+    (d.edits, d.caret)
+}
+
+/// Deletes per range: a non-empty range's text, or `target(head)` to the caret when that's something
+/// ([`deletion`]). `None` when read-only or nothing would change, unless a table kept what would have gone (then
+/// the key is spent and nothing changes).
 fn delete_by(state: &EditorState, target: impl Fn(usize) -> Option<usize>) -> Option<TransactionSpec> {
     if state.config().read_only {
         return None;
     }
     let mut event = Delete::Selection;
-    let mut changed = false;
-    let doc = state.doc();
+    let (mut changed, mut kept) = (false, false);
     let spec = state.change_by_range(|r| {
-        // A caret inside a CRLF deletes from the break's start: the break is one unit.
-        let r = if r.is_empty() { SelRange::cursor(r.head().min(doc.line_at(r.head()).to)) } else { r };
-        let (from, to) = if r.is_empty() {
-            match target(r.head()) {
-                Some(t) if t != r.head() => {
-                    event = if t < r.head() { Delete::Backward } else { Delete::Forward };
-                    (t.min(r.head()), t.max(r.head()))
-                }
-                _ => (r.head(), r.head()),
-            }
-        } else {
-            (r.from(), r.to())
-        };
-        changed |= from < to;
-        let assoc = if from < r.head() { Assoc::After } else { Assoc::Before };
-        RangeChange { edits: vec![Edit::delete(from..to)], range: SelRange::cursor(from).with_assoc(Some(assoc)), effects: Vec::new() }
+        let d = deletion(state, r, &target);
+        kept |= d.kept;
+        if d.edits.is_empty() {
+            return RangeChange { edits: Vec::new(), range: if r.is_empty() { r } else { SelRange::cursor(d.caret) }, effects: Vec::new() };
+        }
+        changed = true;
+        if !matches!(d.event, Delete::Selection) {
+            event = d.event;
+        }
+        let assoc = if d.caret < r.head() { Assoc::After } else { Assoc::Before };
+        RangeChange { edits: d.edits, range: SelRange::cursor(d.caret).with_assoc(Some(assoc)), effects: Vec::new() }
     });
-    changed.then(|| spec.with_user_event(UserEvent::Delete(event)).scrolled())
+    (changed || kept).then(|| spec.with_user_event(UserEvent::Delete(event)).scrolled())
 }
 
 /// ⌫'s target: the line break before the line's text (with the line's hidden prefix), or the cluster before the
@@ -643,27 +746,31 @@ pub fn delete_backward_by_decomposing(state: &EditorState) -> Option<Transaction
         return None;
     }
     let doc = state.doc();
-    let mut changed = false;
+    let (mut changed, mut kept) = (false, false);
     let spec = state.change_by_range(|r| {
-        if !r.is_empty() {
-            changed = true;
-            return RangeChange { edits: vec![Edit::delete(r.from()..r.to())], range: SelRange::cursor(r.from()), effects: Vec::new() };
-        }
         let pos = r.head();
         let line = doc.line_at(pos);
         let start = content_start(state, &line);
-        if pos <= start {
-            return match char_before(state, pos) {
-                Some(t) => {
-                    changed = true;
-                    RangeChange { edits: vec![Edit::delete(t..pos)], range: SelRange::cursor(t), effects: Vec::new() }
-                }
-                None => RangeChange { edits: Vec::new(), range: r, effects: Vec::new() },
-            };
+        // On the page in a table: nothing at a cell's text start, between cells or in the delimiter row
+        // ([`deletion`]).
+        let cell = table::page_cell(state, pos);
+        let at_edge = match &cell {
+            Some(c) => c.as_ref().is_none_or(|c| pos <= c.start),
+            None => !state.config().shows_source() && table::Table::at(state, pos).is_some(),
+        };
+        if !r.is_empty() || pos <= start || at_edge {
+            let d = deletion(state, r, &|p| char_before(state, p));
+            kept |= d.kept;
+            if d.edits.is_empty() {
+                return RangeChange { edits: Vec::new(), range: r, effects: Vec::new() };
+            }
+            changed = true;
+            return RangeChange { edits: d.edits, range: SelRange::cursor(d.caret), effects: Vec::new() };
         }
         let text = line_text(doc, &line);
         let at = pos.min(line.to) - line.from;
-        let from = prev_grapheme(&text, at);
+        let floor = cell.flatten().map_or(0, |c| c.start - line.from);
+        let from = prev_grapheme(&text, at).max(floor);
         let mut decomposed: Vec<char> = text[from..at].nfd().collect();
         decomposed.pop();
         let replacement: String = decomposed.into_iter().collect();
@@ -671,7 +778,7 @@ pub fn delete_backward_by_decomposing(state: &EditorState) -> Option<Transaction
         let new_end = line.from + from + replacement.len();
         RangeChange { edits: vec![Edit::replace(line.from + from..pos, replacement.as_str())], range: SelRange::cursor(new_end), effects: Vec::new() }
     });
-    changed.then(|| spec.with_user_event(UserEvent::Delete(Delete::Backward)).scrolled())
+    (changed || kept).then(|| spec.with_user_event(UserEvent::Delete(Delete::Backward)).scrolled())
 }
 
 // --- ⌃O, ⌥↩, ⌥⇥, ⌃' ⌃", ⌃T. ---
@@ -689,15 +796,21 @@ pub fn line_break_at(doc: &Text, pos: usize) -> &'static str {
     ending(&line).or_else(|| ending(&doc.line(0))).unwrap_or("\n")
 }
 
+/// A line break in place of `r`, and where the caret goes, `before` or after it. On the page a range reaching
+/// into a table keeps its pipes and delimiter row, and in a cell the break is written as a cell takes it, one
+/// space ([`table::page_replace`]).
+fn break_at(state: &EditorState, r: SelRange, before: bool) -> RangeChange {
+    let brk = line_break_at(state.doc(), r.from());
+    let (edits, start, end) = table::page_replace(state, r, brk).unwrap_or_else(|| (vec![Edit::replace(r.from()..r.to(), brk)], r.from(), r.from() + brk.len()));
+    RangeChange { edits, range: SelRange::cursor(if before { start } else { end }), effects: Vec::new() }
+}
+
 /// ⌃O: a line break at each caret, which stays where it was.
 pub fn split_line(state: &EditorState) -> Option<TransactionSpec> {
     if state.config().read_only {
         return None;
     }
-    let spec = state.change_by_range(|r| {
-        let brk = line_break_at(state.doc(), r.from());
-        RangeChange { edits: vec![Edit::replace(r.from()..r.to(), brk)], range: SelRange::cursor(r.from()), effects: Vec::new() }
-    });
+    let spec = state.change_by_range(|r| break_at(state, r, true));
     Some(spec.with_user_event(UserEvent::Input(Input::Type)).scrolled())
 }
 
@@ -707,10 +820,7 @@ pub fn insert_newline_ignoring_field_editor(state: &EditorState) -> Option<Trans
     if state.config().read_only {
         return None;
     }
-    let spec = state.change_by_range(|r| {
-        let brk = line_break_at(state.doc(), r.from());
-        RangeChange { edits: vec![Edit::replace(r.from()..r.to(), brk)], range: SelRange::cursor(r.from() + brk.len()), effects: Vec::new() }
-    });
+    let spec = state.change_by_range(|r| break_at(state, r, false));
     Some(spec.with_user_event(UserEvent::Input(Input::Type)).scrolled())
 }
 
@@ -764,12 +874,17 @@ pub fn transpose(state: &EditorState) -> Option<TransactionSpec> {
     for &r in state.selection().ranges() {
         let pos = r.head();
         let line = doc.line_at(pos);
-        let pair = if pos == line.to && pos > line.from {
+        // On the page a table cell's text is the line: its end swaps the two clusters before it, and nothing
+        // crosses its edges (pipes and padding don't show, D17).
+        let cell = table::page_cell(state, pos).map(|c| c.unwrap_or(pos..pos));
+        let end = cell.as_ref().map_or(line.to, |c| c.end);
+        let pair = if pos == end && pos > cell.as_ref().map_or(line.from, |c| c.start) {
             // At a line's end: the two clusters before the caret.
             unit_before(pos).and_then(|b| unit_before(b.start).map(|a| (a, b)))
         } else {
             unit_before(pos).zip(unit_after(pos))
         };
+        let pair = pair.filter(|(a, b)| cell.as_ref().is_none_or(|c| c.start <= a.start && b.end <= c.end));
         match pair {
             Some((a, b)) if swaps.last().is_none_or(|(_, prev)| prev.end <= a.start) => {
                 carets.push(SelRange::cursor(b.end));
@@ -818,14 +933,12 @@ impl KillRing {
             let (_, last) = shown_paragraph(state, pos);
             if pos < last.to { last.to } else { last.next }
         };
-        let spec = delete_by(state, |pos| Some(target(pos)))?;
-        for r in state.selection().ranges() {
-            let range = if r.is_empty() {
-                r.head()..target(r.head())
-            } else {
-                r.from()..r.to()
-            };
-            removed.push_str(&doc.slice_to_string(range));
+        let target = |pos: usize| Some(target(pos));
+        let spec = delete_by(state, target)?;
+        for &r in state.selection().ranges() {
+            for edit in deletion(state, r, &target).edits {
+                removed.push_str(&doc.slice_to_string(edit.from..edit.to));
+            }
         }
         let main = state.selection().main();
         let appends = state.selection().ranges().len() == 1 && main.is_empty() && self.last == Some((state.version(), main.head()));

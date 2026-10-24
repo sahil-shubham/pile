@@ -211,7 +211,61 @@ Coverage: syntect labels 3,258 of 3,381 labelled blocks, two-face 3,303, tree-si
 - Preload bash, python and go on a background thread at startup to hide the 15–38 ms lazy compile.
 - tree-sitter is 8× faster but 4.6× bigger and further from the reference, under my mapping.
 - gpu-lexer's case rested on unlabelled fences, and these data argue for plain there.
-- Still to measure before deciding: a hand-labelled shell sample and the 100 unlabelled blocks (§1.3).
+- Still to measure before deciding: a hand-labelled shell sample and the 100 unlabelled blocks (§1.3). Done
+  below: the reading holds.
+
+**Hand-labelled samples** (2026-10-24, M-series Mac, release; files, scripts and rerun steps in
+`highlight-eval/`):
+
+- **Shell, 100 blocks** (the first 50 bash and 50 sh of §1.3's sample, 8,179 parts). The policy is "arguments
+  plain": the command word is a function, reserved words and `export`/`local` are keywords, quoted text and
+  here-documents are strings, `#…` is a comment, `$X`/`${…}` are constants, pipes, `&&`, `;` and redirections are
+  operators, and everything else is plain (flags, paths, numbers, `<placeholder>`s). `label_shell.py` drafts it;
+  I then read every block and fixed what the draft got wrong (`corrections.json`).
+
+  | Candidate | Agree | False colour | Missed |
+  |---|---|---|---|
+  | **pile's provider** (syntect + the scope rules below) | **96.9%** | **8.3%** | 0.3% |
+  | syntect, gpu-lexer's `classFromScopes` as in §1.4 | 86.6% | 30.0% | 5.2% |
+  | tree-sitter | 86.9% | 31.7% | 2.0% |
+  | gpu-lexer | 62.9% | 51.1% | 17.9% |
+  | Shiki (the §1.4 reference) | 71.1% | 92.0% | 0.2% |
+
+  - syntect's false colour came from three scopes. An option's `-`/`--` is `punctuation.definition.parameter`,
+    which falls through to operator (458 parts). An assignment's value is `string.unquoted.shell`, so it reads as a
+    string. The command word is `variable.function.shell`, which no rule maps, so it stays plain (272 parts).
+  - pile's provider makes the dashes plain (and a line continuation's `\`), counts an unquoted word as plain like
+    any argument (a here-document stays a string), and makes the command a function.
+  - Most of what's left is `<placeholder>`s read as redirections (about 130 of the 192 plain parts coloured as
+    operators). No grammar can tell those apart.
+- **The same rules against Shiki on §1.3's other languages:** 96.4% agree, 3.6% false colour (§1.4's table: 94.8%
+  and 2.5%).
+  - `variable.function` is a function only for shell and Go. For Go that brings agreement from 93.6% to 97.3%.
+  - Python's calls stay plain, as Shiki has them: mapping all of `variable.function` raised Python's false colour
+    from 7.7% to 27.4%.
+  - TypeScript through JavaScript's grammar: 81.5% (29.7% with no grammar).
+- **Unlabelled, 100 blocks** (§1.3's sample). I read each block and marked whether it should be coloured
+  (`unlabelled.jsonl`):
+  - **72 plain:** output, logs, trees, diagrams, tables, prose, templates, listings and CLI help.
+  - **15 either way:** console sessions mixing a command with its output, dotenv and ini, pseudo-code.
+  - **13 code:** 7 shell, 3 Python, 2 JSON and 1 YAML.
+
+  Plain is right or harmless for 87 of the 100. gpu-lexer colours 34.4% of the parts in the 72 plain blocks.
+- **Verdict:** syntect holds, with unlabelled and `text` fences plain. pile now uses it (`P/code_highlight.rs`); no
+  gpu-lexer port.
+- **Cost of pile's provider, measured:**
+  - **Binary:** +0.57 MB, from 15.93 to 16.53 MB as `scripts/bench.sh` builds it (budget 20). Only the
+    `default-syntaxes` and `regex-fancy` features are on: no themes, HTML or grammar loading. That is why it
+    costs less than the probe's +1.89 MB.
+  - **Per block, all 4,485 fences, warm:** p50 0.154 ms, p90 0.94, p99 2.69, max 9.2 ms. This runs on the
+    background executor, never in a frame.
+  - **Preload:** the grammars plus bash, Go, Python, SQL, JSON and YAML take 70.7 ms, off the UI thread when the
+    first page opens.
+  - **First use after the preload:** slowest are Markdown 45.5 ms, JavaScript 37.9 and Rust 16.4. The block
+    shows plain that long.
+  - **UI thread:** typing in a 100 KB, 1,300-line code block with a highlighter on costs p50 0.78 ms and p99
+    1.19 ms per keystroke, against 0.39 and 0.70 ms without one (`ED/../benches/frame.rs` `*_code_100kb`,
+    budget 4 ms).
 
 ### 1.5 Caret in and out, and the unholdable paragraph (row 139)
 

@@ -1,0 +1,10 @@
+flowchart LR
+  UI["Thread panel"] -- "ACP v1 session/update events" --> TB{{"ThreadBackend"}}
+  TB --> PA["PileAgent (v0)<br/>own sans-IO loop"]
+  TB -.-> AA["AcpAgent (later)<br/>Claude Code, Codex, Gemini, goose… over stdio"]
+  PA --> SK["SkillRegistry<br/>SKILL.md, agentskills.io rules"]
+  PA --> MH["McpHost (rmcp)"]
+  MH --> SB["ProcessSandbox<br/>Seatbelt profile per process"]
+  MH --> PX["Egress proxy<br/>per-process domain allowlist"]
+  AA -.-> SB
+  AA -.-> WS["Workspaces (step 1)<br/>APFS clone per thread"]

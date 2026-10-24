@@ -1,0 +1,11 @@
+flowchart LR
+  E[Editor / commands] -->|Changed ops| W[Writer thread]
+  W --> L[Edit log segments]
+  W --> F[.md file, atomic swap]
+  L --> P[pile-sync push]
+  P --> B[(Bucket: write-once chunks + manifests)]
+  B --> Q[pile-sync pull]
+  Q --> T[take_in / merge]
+  T --> L
+  T --> F
+  X[Other apps] --> F

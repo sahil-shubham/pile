@@ -1,0 +1,13 @@
+sequenceDiagram
+  participant K as Key / IME
+  participant E as pile-editor
+  participant S as pile-markdown
+  participant P as pile
+  K->>E: action or replace_text_in_range
+  E->>S: command(&state, &layout) → TransactionSpec
+  S->>S: update(): resolve, filter, Transaction
+  S->>S: apply(): doc → selection → history → syntax window → decorations
+  S-->>E: new EditorState
+  E->>E: relayout changed blocks, remap scroll anchor, paint
+  E-->>P: Changed { changes, origin }
+  P->>P: writer thread: log ops, save on its schedule

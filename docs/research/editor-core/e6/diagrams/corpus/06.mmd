@@ -1,0 +1,20 @@
+flowchart LR
+  subgraph app["pile (one process)"]
+    APP["pile-app<br/>windows · views · actions · keymap"]
+    UI["pile-ui<br/>bar + capture pad · MarkdownSurface (zorite-editor) · CodeSurface (base Editor) · highlighter"]
+    MAC["pile-macos (objc2)<br/>Services · pasteboard · panel · AX/Automation (on demand)"]
+    AG["pile-agent (no GPUI, no IO)<br/>Run state machine · tools · request builder"]
+    IO["AgentIo<br/>small tokio runtime · reqwest · SSE"]
+    CORE["pile-core<br/>file model · vault conventions · threads · reminders · skills"]
+    APP --> UI
+    APP --> MAC
+    APP <--> AG
+    AG -- "CallModel" --> IO
+    IO -- "deltas" --> APP
+    APP --> CORE
+  end
+  EXT["browser extension"] -- "native messaging → pile --native-host" --> APP
+  OSX["Services menu · pile:// · clipboard"] --> MAC
+  CORE <--> FS[("any folder: notes · assets · threads · skills")]
+  IO --> OR["openrouter.ai (zdr)"]
+  IO --> LOCAL["Ollama / any OpenAI-compatible"]

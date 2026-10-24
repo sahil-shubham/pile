@@ -63,6 +63,21 @@ pub struct HeightOracle {
     /// Source mode (`Config::shows_source`): every line has a height and every character counts, prefix and
     /// markers included, one row per source line.
     pub source: bool,
+    /// A table row's height in the grid besides its text: the cell padding and its rule (`e6/tables.md` §4.4).
+    pub table_row: f32,
+    /// A grid column's width besides its text: the cell padding and its rule.
+    pub table_column: f32,
+    /// What a grid takes besides its rows: its margins and its top rule.
+    pub table_frame: f32,
+    /// Whether image rows are drawn (the host gave an image source), and the padding above, below and between
+    /// their images (`figure.rs`).
+    pub images: bool,
+    pub image_pad: f32,
+    /// Whether display formulas get rows of their own (page mode with renders, `atom.rs`), the em they render at
+    /// and their row's padding.
+    pub math: bool,
+    pub math_em: f32,
+    pub math_pad: f32,
 }
 
 impl HeightOracle {
@@ -79,6 +94,14 @@ impl HeightOracle {
             line_breaks: LineBreaks::Shown,
             fold: None,
             source: false,
+            table_row: 0.0,
+            table_column: 0.0,
+            table_frame: 0.0,
+            images: false,
+            image_pad: 0.0,
+            math: false,
+            math_em: 0.0,
+            math_pad: 0.0,
         }
     }
 
@@ -128,8 +151,45 @@ impl HeightOracle {
         let mut height = self.block_spacing;
         let mut chars = 0.0;
         let count = |a: usize, b: usize| text.get(a..b).map_or(0, |s| s.chars().count());
+        // Image references, each counted in the unit its line ends; a unit's row at estimated sizes (`figure.rs`).
+        let refs = if self.images { crate::figure::refs_of(block, &text) } else { Vec::new() };
+        let (mut next_ref, mut images) = (0, 0);
+        // Display formulas (a math fence, `$$…$$`), each with its source's last line and its row's estimate.
+        let line_of = |pos: usize| lines.partition_point(|l| l.start <= pos).saturating_sub(1);
+        let displays: Vec<(usize, f32)> = if self.math && !self.source {
+            crate::atom::refs_of(block, line_of).into_iter().filter(|r| r.display).map(|r| (r.last, crate::atom::estimated_row(&r.tex, self.math_em, self.math_pad))).collect()
+        } else {
+            Vec::new()
+        };
+        let mut next_display = 0;
         for (n, line) in lines.iter().enumerate() {
+            let before = next_ref;
+            while refs.get(next_ref).is_some_and(|r| r.span.start < line.end + line.term) {
+                next_ref += 1;
+            }
+            images += next_ref - before;
             let collapsed = !self.source && pile_markdown::decoration::parse_hidden(block, line);
+            // A table row in the grid: as tall as its tallest cell, at equal column widths, the grid's frame above
+            // its header (the line before the collapsed delimiter row).
+            if !self.source && !collapsed && line.style.kind == LineKind::Table {
+                let header = lines.get(n + 1).is_some_and(|l| l.style.kind == LineKind::Table && pile_markdown::decoration::parse_hidden(block, l));
+                if header {
+                    height += self.table_frame;
+                }
+                while spans.get(next_span).is_some_and(|s| s.range.start < line.start) {
+                    next_span += 1;
+                }
+                let markers: Vec<&std::ops::Range<usize>> = spans[next_span..]
+                    .iter()
+                    .take_while(|s| s.range.start < line.end)
+                    .filter(|s| matches!(s.kind, SpanKind::Marker(kind) if kind != MarkerKind::RefDefLabel))
+                    .map(|s| &s.range)
+                    .collect();
+                height += self.table_row_height(&text, line, &markers);
+                chars = 0.0;
+                images = 0;
+                continue;
+            }
             if self.source {
                 chars += count(line.start, line.end) as f32;
             } else if !collapsed {
@@ -156,10 +216,44 @@ impl HeightOracle {
                 let inset = self.indent * levels;
                 let width = (self.wrap_width - inset).max(metrics.char_width);
                 height += (chars * metrics.char_width / width).ceil().max(1.0) * metrics.line_height;
+                height += crate::figure::estimated_height(images, width.max(1.0), self.image_pad);
+            }
+            // Display formulas whose source ends in this unit: their rows at estimated sizes (`atom.rs`).
+            while displays.get(next_display).is_some_and(|d| d.0 <= n) {
+                height += displays[next_display].1;
+                next_display += 1;
             }
             chars = 0.0;
+            images = 0;
+        }
+        // The virtual line under a final code block or table (row 139).
+        if !self.source && start + block.len() == doc.len() && crate::layout::has_virtual_tail(block, &text) {
+            height += self.body.line_height;
         }
         height
+    }
+
+    /// A grid row's estimated height (`e6/tables.md` §4.4): `rows = max_i ⌈chars_i · cw / (W/n − chrome)⌉` over its
+    /// cells (split as every table command splits them), `chars_i` leaving out the markers in `markers`, plus the
+    /// row's padding and rule.
+    fn table_row_height(&self, text: &str, line: &pile_markdown::decoration::LineInfo, markers: &[&std::ops::Range<usize>]) -> f32 {
+        let from = line.start + line.prefix.min(line.end - line.start);
+        let row = text.get(from..line.end).unwrap_or("");
+        let cells = pile_markdown::commands::table::split_cells(row).map(|s| s.cells).unwrap_or_default();
+        let levels = f32::from(line.style.quote_depth) + f32::from(line.style.list_depth);
+        let width = self.wrap_width - self.indent * levels - 1.0;
+        let inner = (width / cells.len().max(1) as f32 - self.table_column).max(self.body.char_width);
+        let count = |a: usize, b: usize| text.get(a..b).map_or(0, |s| s.chars().count());
+        let rows = cells
+            .iter()
+            .map(|c| {
+                let (a, b) = (from + c.content.start, from + c.content.end);
+                let hidden: usize = markers.iter().filter(|m| m.start < b && m.end > a).map(|m| count(m.start.max(a), m.end.min(b))).sum();
+                let chars = count(a, b).saturating_sub(hidden) as f32;
+                (chars * self.body.char_width / inner).ceil().max(1.0)
+            })
+            .fold(1.0f32, f32::max);
+        rows * self.body.line_height + self.table_row
     }
 }
 

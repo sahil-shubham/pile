@@ -57,15 +57,17 @@ fn shown(doc: &Text, syntax: &Syntax, reveal: &Reveal) -> String {
                 InlineDeco::Mark(_) => None,
             })
             .collect();
-        hidden.sort_by_key(|(r, _)| r.start);
+        hidden.sort_by_key(|(r, _)| (r.start, r.end));
         let mut pos = 0;
         for (range, widget) in hidden {
             if range.start < pos {
                 continue;
             }
             out.push_str(&text[pos..range.start]);
-            if let Some(InlineWidget::Checkbox { checked }) = widget {
-                out.push(if checked { '☑' } else { '☐' });
+            match widget {
+                Some(InlineWidget::Checkbox { checked }) => out.push(if checked { '☑' } else { '☐' }),
+                Some(InlineWidget::LineBreak) => out.push('⏎'),
+                None => {}
             }
             pos = range.end;
         }
@@ -157,6 +159,51 @@ fn escapes_highlights_and_code() {
     check("<mark>hi</mark> ‸", "hi ");
     check("`co‸de` x", "`code` x");
     check("`code` x‸", "code x");
+}
+
+#[test]
+fn the_html_subset_reveals_its_tags_like_mark() {
+    // Typora row 1: drawn while the caret is outside, source while it's inside (D10, D24).
+    check("H<sub>‸2</sub>O x", "H<sub>2</sub>O x");
+    check("H<sub>2</sub>O x‸", "H2O x");
+    check("x<sup>2</sup>‸ y", "x<sup>2</sup> y");
+    check("x<sup>2</sup> y‸", "x2 y");
+    check("<u>a‸</u> b", "<u>a</u> b");
+    check("<u>a</u> b‸", "a b");
+    // Nested with emphasis: the outermost reveals with everything in it.
+    check("**a <sub>b‸</sub>** c", "**a <sub>b</sub>** c");
+    check("<sub>*a‸*</sub> c", "<sub>*a*</sub> c");
+    check("<sub>*a*</sub> c‸", "a c");
+    // A `<br>` breaks the line where it stands, shown or not; at a line's end its tag just hides.
+    check("a<br>b‸", "a⏎b");
+    check("a<br‸>b", "a<br>⏎b");
+    check("a<br/>\nb‸", "a\nb");
+    check("a<sub>x<br></sub>\nb‸", "ax\nb");
+    // Unmatched and unknown tags are source, whatever the caret does.
+    check("a</sub> <b>c</b>‸", "a</sub> <b>c</b>");
+    // An `<img>` hides whole until the caret is in it.
+    check("a <img src=x.png> b‸", "a  b");
+    check("a <img src=x‸.png> b", "a <img src=x.png> b");
+    // In code it's code.
+    check("`<sub>x</sub>` y‸", "<sub>x</sub> y");
+}
+
+#[test]
+fn math_reveals_its_dollars_in_place() {
+    // Inline math reveals like any span (D10; E6 "decided": the arrows walk its source once the caret is in it).
+    check("a $x^‸2$ b", "a $x^2$ b");
+    check("a $x^2$‸ b", "a $x^2$ b");
+    check("a ‸$x^2$ b", "a $x^2$ b");
+    check("a‸ $x^2$ b", "a x^2 b");
+    check("a $x^2$ b‸", "a x^2 b");
+    // Inside a span, it reveals with it.
+    check("**a $x$ b‸**", "**a $x$ b**");
+    // Display math: the caret on any of its lines shows both `$$`.
+    check("$$\na \\\\‸ b\n$$", "$$\na \\\\ b\n$$");
+    check("$$\na \\\\ b\n$$\n\nx‸", "\na \\\\ b\n\n\nx");
+    // Text, not math: every dollar shows wherever the caret is.
+    check("$5 and $10‸", "$5 and $10");
+    check("$x$5‸", "$x$5");
 }
 
 #[test]

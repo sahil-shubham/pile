@@ -23,6 +23,14 @@ mod ime;
 mod fold;
 /// The host API E5 adds (`e5/parity.md` §2) and source mode (`e5/fold-source.md` §2).
 mod host;
+/// The table grid (D17, E6).
+mod tables;
+/// Image rows (E6).
+mod images;
+/// The line under a final code block or table (row 139).
+mod trailing;
+/// Math, line numbers and the inline HTML subset (E6).
+mod math;
 
 struct NoAssets;
 

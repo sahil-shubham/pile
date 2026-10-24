@@ -343,6 +343,7 @@ impl Style {
             quote_bar: p.faint,
             code_text: p.ink,
             code_background: p.faint.opacity(0.22),
+            code_classes: pile_editor::code_colours(self.appearance == Appearance::Dark),
             highlights: pile_markdown::Colour::ALL.map(|colour| self.tint(colour.rgb())),
             done_task: p.muted,
             list_marker: p.faint,
@@ -359,6 +360,9 @@ impl Style {
             // A nesting level is two characters, the width of a `- ` marker.
             indent: self.space.cell * 2.,
             code_padding: self.space.cell,
+            table_border: p.faint,
+            table_header_background: p.faint.opacity(0.12),
+            table_cell_padding: (self.space.cell * 0.75, self.space.cell * 0.3),
         }
     }
 

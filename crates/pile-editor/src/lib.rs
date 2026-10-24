@@ -4,13 +4,18 @@
 //! The host makes a [`MarkdownEditor`] entity, binds [`keymap::key_bindings`] (rebinding what it likes), and
 //! renders the entity; it listens to [`EditorEvent`]s.
 
+pub mod atom;
 pub mod conceal;
 pub mod editor;
 pub mod element;
+pub mod figure;
 mod fold;
 pub mod heights;
+pub mod highlight;
+pub mod image;
 pub mod keymap;
 pub mod layout;
+pub mod math;
 pub mod style;
 pub mod viewport;
 pub mod touch;
@@ -19,6 +24,9 @@ mod tests;
 
 pub use editor::{EditorEvent, HostMark, MarkdownEditor, ViewConfig};
 pub use element::EditorElement;
+pub use highlight::{CodeClass, CodeSpans, Highlighter, code_colours};
+pub use image::{ImageInfo, ImageSize, ImageSource, Images, Length};
+pub use math::{Formula, Formulas, MathRequest, MathShown, MathSlot};
 pub use layout::DisplayTransform;
 pub use style::{Blink, CaretShape, CaretStyle, EditorStyle};
 pub use touch::{SelectionEdge, TouchMenu, TouchMenuItem, TouchSelectionSnapshot};

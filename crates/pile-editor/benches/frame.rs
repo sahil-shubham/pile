@@ -12,8 +12,11 @@ use gpui::{
     AnyWindowHandle, AppContext, AssetSource, Entity, EntityInputHandler, Focusable, HeadlessAppContext, Keystroke, SharedString, Window, px,
     size,
 };
-use pile_editor::{EditorStyle, MarkdownEditor};
+use pile_editor::{CodeClass, EditorStyle, Highlighter, ImageSource, MarkdownEditor};
 use pile_markdown::{Config, Selection, Text};
+
+#[path = "support/fixture_images.rs"]
+mod fixture_images;
 
 struct NoAssets;
 
@@ -109,9 +112,87 @@ fn list_session() -> Vec<Event> {
     events
 }
 
+/// A table of `rows` body rows and `columns` columns, column `wide` holding a sentence long enough to wrap.
+fn table(rows: usize, columns: usize, wide: usize) -> String {
+    let row = |cell: &dyn Fn(usize) -> String| (0..columns).map(|c| format!("| {} ", cell(c))).collect::<String>() + "|\n";
+    let mut out = row(&|c| format!("Column {c}"));
+    out.push_str(&row(&|_| "---".to_string()));
+    for r in 0..rows {
+        out.push_str(&row(&|c| if c == wide { format!("row {r}: a longer note with **some** words that wraps in its cell") } else { format!("r{r} c{c}") }));
+    }
+    out
+}
+
+/// Typing in a table cell (`e6/tables.md` §5 B1): words, a fix, moving between rows and cells.
+fn cell_session() -> Vec<Event> {
+    let mut events: Vec<Event> = Vec::new();
+    events.extend(chars(" and some more words in this cell"));
+    events.extend(keys("backspace backspace backspace alt-backspace"));
+    // ⇧⇥ selects the cell's text (Typora); → collapses the selection to its end before typing on.
+    events.extend(keys("down down up tab shift-tab right"));
+    events.extend(chars(" edited"));
+    events
+}
+
+/// A note with one long code block: Sahil's largest fence is 103 KB and 1,290 lines (`e6/code-images.md` §1.3).
+fn code_block(bytes: usize) -> String {
+    let line = "    let total = items.iter().map(|x| x.len() * 2).sum::<usize>(); // \"count\" 42\n";
+    format!("Notes before the code.\n\n```rust\n{}```\n\nAfter it.\n", line.repeat(bytes / line.len() + 1))
+}
+
+/// Typing in the middle of the code block.
+fn code_session() -> Vec<Event> {
+    let mut events: Vec<Event> = Vec::new();
+    events.extend(chars(" + extra(1)"));
+    events.extend(keys("backspace backspace backspace alt-backspace"));
+    events.extend(keys("down down up"));
+    events.extend(chars(" // edited"));
+    events
+}
+
+/// A highlighter that classes every word, about as fine-grained as a grammar: the bench measures what the editor
+/// does on the UI thread around it (the texts sent, classes mapped through each edit, the lines reshaped when a
+/// result lands); pile's real highlighter runs off the UI thread and is measured on its own
+/// (`crates/pile/examples/highlight_eval.rs`).
+struct Words;
+
+impl Highlighter for Words {
+    fn highlight(&self, _: Option<&str>, text: &str) -> Vec<(std::ops::Range<usize>, CodeClass)> {
+        let mut out = Vec::new();
+        let mut start = None;
+        for (i, c) in text.char_indices().chain([(text.len(), ' ')]) {
+            match (start, c.is_alphanumeric()) {
+                (None, true) => start = Some(i),
+                (Some(s), false) => {
+                    let word = &text[s..i];
+                    let class = if word.starts_with(|c: char| c.is_ascii_digit()) {
+                        CodeClass::Number
+                    } else if word == "let" {
+                        CodeClass::Keyword
+                    } else {
+                        CodeClass::Function
+                    };
+                    out.push((s..i, class));
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
 /// Opens `text` with the caret at `caret`, runs `session` (one frame per event) and hands the document after it
 /// to `check`; returns (first frame, keystroke frames, composition frames).
-fn run(text: &str, caret: usize, session: &[Event], check: impl Fn(&str)) -> (Duration, Vec<Duration>, Vec<Duration>) {
+#[allow(clippy::type_complexity)]
+fn run(
+    text: &str,
+    caret: usize,
+    session: &[Event],
+    highlighter: Option<Arc<dyn Highlighter>>,
+    images: Option<Arc<dyn ImageSource>>,
+    check: impl Fn(&str),
+) -> (Duration, Vec<Duration>, Vec<Duration>) {
     let mut cx = HeadlessAppContext::with_platform(
         gpui_platform::current_platform(true).text_system(),
         Arc::new(NoAssets),
@@ -122,7 +203,12 @@ fn run(text: &str, caret: usize, session: &[Event], check: impl Fn(&str)) -> (Du
     let mut editor: Option<Entity<MarkdownEditor>> = None;
     let handle = cx
         .open_window(size(px(900.), px(820.)), |window, cx| {
-            let entity = cx.new(|cx| MarkdownEditor::new(Text::from(text), Arc::new(Config::default()), EditorStyle::default(), window, cx));
+            let entity = cx.new(|cx| {
+                let mut ed = MarkdownEditor::new(Text::from(text), Arc::new(Config::default()), EditorStyle::default(), window, cx);
+                ed.set_highlighter(highlighter, cx);
+                ed.set_image_source(images, cx);
+                ed
+            });
             editor = Some(entity.clone());
             entity
         })
@@ -214,10 +300,13 @@ fn main() {
         assert!(body.ends_with("Done for now. 日本"), "{}", &body[body.len().saturating_sub(200)..]);
         assert!(body.contains("- cut the browser extension\n- keep the edit log  today\n"), "{}", &body[body.len().saturating_sub(300)..]);
     };
+    // `FRAME_BENCH_ONLY=math,table` runs those groups only (page, list, table, code, images, math).
+    let only = std::env::var("FRAME_BENCH_ONLY").ok();
+    let on = |group: &str| only.as_deref().is_none_or(|o| o.split(',').any(|g| g == group));
     // D21: ≤ 2 ms p99 at 25 KB, ≤ 4 ms p99 at 1 MB, ≤ 50 ms to the first frame of 1 MB. A composition update is a
     // keystroke and has the keystroke's budget (row 118).
-    for (label, bytes, p99_budget, first_budget) in [("25kb", 25 * 1024, 2.0, None), ("1mb", 1024 * 1024, 4.0, Some(50.0))] {
-        let (first, mut frames, mut composing) = run(&document(bytes), 0, &session(), page_check);
+    for (label, bytes, p99_budget, first_budget) in [("25kb", 25 * 1024, 2.0, None), ("1mb", 1024 * 1024, 4.0, Some(50.0))].into_iter().filter(|_| on("page")) {
+        let (first, mut frames, mut composing) = run(&document(bytes), 0, &session(), None, None, page_check);
         report(&format!("first_render_{label}"), first, first_budget);
         report(&format!("keystroke_frame_p50_{label}"), pct(&mut frames, 0.5), None);
         report(&format!("keystroke_frame_p99_{label}"), pct(&mut frames, 0.99), Some(p99_budget));
@@ -228,14 +317,84 @@ fn main() {
     // Typing in the middle of one long list, which is one block. A keystroke reparses the whole list (D7, Lezer's
     // rule: a list continues across blank lines), budgeted at 150 KB (`parse_list_150kb_keystroke_p99_us`); the
     // 1 MB list is reported to watch that linear cost, not budgeted.
-    for (label, bytes, p99_budget) in [("150kb_list", 150 * 1024, Some(4.0)), ("1mb_list", 1024 * 1024, None)] {
+    for (label, bytes, p99_budget) in [("150kb_list", 150 * 1024, Some(4.0)), ("1mb_list", 1024 * 1024, None)].into_iter().filter(|_| on("list")) {
         let list = long_list(bytes);
         let middle = list[..list.len() / 2].rfind(" words").expect("an item") + " words".len();
-        let (first, mut frames, _) = run(&list, middle, &list_session(), |body| assert!(body.contains(" edited"), "the session typed nothing"));
+        let (first, mut frames, _) = run(&list, middle, &list_session(), None, None, |body| assert!(body.contains(" edited"), "the session typed nothing"));
         report(&format!("first_render_{label}"), first, Some(50.0));
         report(&format!("keystroke_frame_p50_{label}"), pct(&mut frames, 0.5), None);
         report(&format!("keystroke_frame_p99_{label}"), pct(&mut frames, 0.99), p99_budget);
         report(&format!("keystroke_frame_worst_{label}"), *frames.last().expect("frames"), None);
+    }
+    // A table in the grid (D17, `e6/tables.md` §5 B1): typing in the widest cell of a 100 × 6 table inside a 25 KB
+    // page, and in the last column of a 30-column table that scrolls sideways (row 71), each on the keystroke's
+    // 25 KB budget.
+    if on("table") {
+    let grid = table(100, 6, 3);
+    let page = document(12 * 1024);
+    let text = format!("{page}{grid}\n{page}");
+    let caret = text.find("row 50: a longer note").expect("the row") + "row 50: a longer note".len();
+    let (first, mut frames, _) = run(&text, caret, &cell_session(), None, None, |body| assert!(body.contains("cell edited"), "the session typed nothing"));
+    report("first_render_table_25kb", first, None);
+    report("keystroke_frame_p50_table_25kb", pct(&mut frames, 0.5), None);
+    report("keystroke_frame_p99_table_25kb", pct(&mut frames, 0.99), Some(2.0));
+    report("keystroke_frame_worst_table_25kb", *frames.last().expect("frames"), None);
+    let wide = table(20, 30, 29);
+    let caret = wide.find("row 10: a longer note").expect("the row") + "row 10: a longer note".len();
+    let (first, mut frames, _) = run(&wide, caret, &cell_session(), None, None, |body| assert!(body.contains("cell edited"), "the session typed nothing"));
+    report("first_render_table_30col", first, None);
+    report("keystroke_frame_p50_table_30col", pct(&mut frames, 0.5), None);
+    report("keystroke_frame_p99_table_30col", pct(&mut frames, 0.99), Some(2.0));
+    report("keystroke_frame_worst_table_30col", *frames.last().expect("frames"), None);
+    }
+    // Typing in the middle of a 100 KB code block with a highlighter on (D17): each keystroke maps the block's
+    // classes through the edit and sends its text off the UI thread; a result reshapes the lines whose classes
+    // changed in the next frame. One block, so held to the long list's budget.
+    if on("code") {
+    let code = code_block(100 * 1024);
+    let caret = code[..code.len() / 2].rfind(".sum").expect("a line");
+    let (first, mut frames, _) = run(&code, caret, &code_session(), Some(Arc::new(Words)), None, |body| assert!(body.contains(" // edited"), "the session typed nothing"));
+    report("first_render_code_100kb", first, Some(50.0));
+    report("keystroke_frame_p50_code_100kb", pct(&mut frames, 0.5), None);
+    report("keystroke_frame_p99_code_100kb", pct(&mut frames, 0.99), Some(4.0));
+    report("keystroke_frame_worst_code_100kb", *frames.last().expect("frames"), None);
+    // The same without a highlighter: what highlighting adds to a keystroke.
+    let (_, mut frames, _) = run(&code, caret, &code_session(), None, None, |body| assert!(body.contains(" // edited"), "the session typed nothing"));
+    report("keystroke_frame_p50_code_100kb_plain", pct(&mut frames, 0.5), None);
+    report("keystroke_frame_p99_code_100kb_plain", pct(&mut frames, 0.99), Some(4.0));
+    }
+    // A page of 85 images (row 100, `e6/code-images.md` §2.5): pile's Retina screenshot fixtures, each in a row
+    // under its line. The first frame lays them out at estimated sizes and asks for them off the UI thread, within
+    // D21's open budget; typing between them, with their sizes and pixels landing, on the keystroke's.
+    if on("images") {
+    let shots = ["screenshot-144.png", "screenshot-72.png", "screenshot-144.jpg"];
+    let page: String = (0..85).map(|i| format!("Shot {i} of the day, with a note about what it shows.\n![]({})\n\n", shots[i % 3])).collect();
+    let caret = page.find("Shot 42 of the day").expect("the line") + "Shot 42".len();
+    let images: Arc<dyn ImageSource> = Arc::new(fixture_images::FixtureImages::new());
+    let (first, mut frames, _) = run(&page, caret, &list_session(), None, Some(images), |body| assert!(body.contains(" edited"), "the session typed nothing"));
+    report("first_render_images_85", first, Some(50.0));
+    report("keystroke_frame_p50_images_85", pct(&mut frames, 0.5), None);
+    report("keystroke_frame_p99_images_85", pct(&mut frames, 0.99), Some(2.0));
+    report("keystroke_frame_worst_images_85", *frames.last().expect("frames"), None);
+    }
+    // Sahil's 228 formulas, one per paragraph (row 92, `e6/code-images.md` §3.2): typing in a note between them, and
+    // moving across their lines (each revealing its source and hiding it again), on the keystroke's budget; then
+    // typing inside a formula, its renders landing from the background executor between keystrokes.
+    if on("math") {
+    let formulas = include_str!("../tests/fixtures/math.md");
+    let middle = formulas[..formulas.len() / 2].rfind("\n\n").expect("a paragraph break") + 2;
+    let page = format!("{}A note between the formulas.\n\n{}", &formulas[..middle], &formulas[middle..]);
+    let caret = page.find("A note between").expect("the note") + "A note".len();
+    let (first, mut frames, _) = run(&page, caret, &list_session(), None, None, |body| assert!(body.contains(" edited"), "the session typed nothing"));
+    report("first_render_math_228", first, Some(50.0));
+    report("keystroke_frame_p50_math_228", pct(&mut frames, 0.5), None);
+    report("keystroke_frame_p99_math_228", pct(&mut frames, 0.99), Some(2.0));
+    report("keystroke_frame_worst_math_228", *frames.last().expect("frames"), None);
+    let caret = page.find("\\ell (\\theta").expect("a formula") + "\\ell".len();
+    let session: Vec<Event> = chars(" + x_1 + x_2").collect();
+    let (_, mut frames, _) = run(&page, caret, &session, None, None, |body| assert!(body.contains(" + x_1 + x_2"), "the session typed nothing"));
+    report("keystroke_frame_p50_math_228_in_formula", pct(&mut frames, 0.5), None);
+    report("keystroke_frame_p99_math_228_in_formula", pct(&mut frames, 0.99), Some(2.0));
     }
     std::process::exit(i32::from(failed));
 }

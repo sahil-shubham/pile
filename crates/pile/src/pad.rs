@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     App, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable,
-    IntoElement, MouseButton, Pixels, Render, RenderImage, SharedString, Subscription, TextAlign,
+    IntoElement, MouseButton, Pixels, Render, SharedString, Subscription, TextAlign,
     TextRun, Window, WindowBounds, canvas, div, font, point, px, relative,
 };
 use jiff::civil::Date;
@@ -122,24 +122,6 @@ pub enum Shown {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Layout {
     pub sidebar: bool,
-}
-
-/// The image under the caret's line: what its line refers to, and how far showing it got.
-struct ImagePreview {
-    /// The caret's line it was made for, and where in it the image shown is written, to tell
-    /// when either changes.
-    line: String,
-    at: usize,
-    target: images::Target,
-    state: PreviewState,
-}
-
-enum PreviewState {
-    /// Being read and decoded off the UI thread.
-    Loading,
-    Shown(images::Decoded),
-    /// A line of text instead: not found, on the web, or not an image pile can decode.
-    Note(SharedString),
 }
 
 /// How old the list of image names may be before a missing image lists them again.
@@ -298,17 +280,13 @@ pub struct Pad {
     vim: Option<Vim>,
     /// When `j` was last typed in Insert mode and where the caret went, for `jk` to leave it.
     jk: Option<(Instant, usize)>,
-    /// The image the caret's line refers to, shown under the line (`images`).
-    preview: Option<ImagePreview>,
     /// The `[[` list and what following links needs (`link_menu`).
     links: link_menu::Links,
     /// The right-click menu, while it's open (`context`).
     context_menu: Option<crate::context_menu::Menu>,
-    /// Image files under the window's folder by name, for references whose path no longer leads
-    /// anywhere: listed off the UI thread when one first needs it, again if one is missing and the
-    /// list is older than `NAMES_FRESH`.
-    image_names: Option<(images::Names, Instant)>,
-    listing_images: bool,
+    /// pile's images for the page's folder, handed to the editor, which draws each image in a row
+    /// under its line (`images::Source`).
+    image_source: Option<(PathBuf, Arc<images::Source>)>,
     /// The paper and ink last handed to the editor (`sync_caret`).
     page_colours: (gpui_kit::Hsla, gpui_kit::Hsla),
     _subscriptions: Vec<Subscription>,
@@ -352,13 +330,15 @@ impl Pad {
     ) -> Self {
         let style = Style::get(cx).clone();
         let mode = crate::view_mode(cx);
+        let line_numbers = crate::line_numbers(cx);
         let transform = crate::private::transform(cx);
         let editor = cx.new(|cx| {
             let config = page_config(false, true, cx);
             let mut editor =
                 MarkdownEditor::new(Text::new(), config, style.markdown_editor(mode), window, cx);
-            editor.set_view_config(view_config(embedded, &style), cx);
+            editor.set_view_config(view_config(embedded, line_numbers, &style), cx);
             editor.set_display_transform(transform, cx);
+            editor.set_highlighter(Some(crate::code_highlight::Syntect::shared(cx)), cx);
             editor
         });
         pile_core::perf::mark("editor");
@@ -416,11 +396,13 @@ impl Pad {
                 if moved {
                     this.stirred(cx);
                 }
-                this.update_preview(false, window, cx);
+                this.sync_image_source(cx);
                 this.update_link_menu(false, window, cx);
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
+                    // Images may have appeared while the window was away (there's no file watcher).
+                    this.editor.update(cx, |editor, cx| editor.images_changed(cx));
                     if this.follows_today && this.shown != Some(Shown::Day(day_of(&now()))) {
                         this.go_today(window, cx);
                     } else {
@@ -459,8 +441,9 @@ impl Pad {
             cx.observe_global::<Style>(|this, cx| {
                 let style = Style::get(cx).clone();
                 let embedded = this.embedded;
+                let line_numbers = crate::line_numbers(cx);
                 this.editor.update(cx, |editor, cx| {
-                    editor.set_view_config(view_config(embedded, &style), cx);
+                    editor.set_view_config(view_config(embedded, line_numbers, &style), cx);
                 });
                 this.sync_caret(cx);
                 this.refresh_marks(cx);
@@ -472,6 +455,16 @@ impl Pad {
                 let style = this.editor_style(cx);
                 this.editor
                     .update(cx, |editor, cx| editor.set_view_mode(mode, style, cx));
+                cx.notify();
+            }),
+            // View → Line Numbers: numbers beside the lines of code blocks, or not.
+            cx.observe_global::<crate::LineNumbers>(|this, cx| {
+                let style = Style::get(cx).clone();
+                let embedded = this.embedded;
+                let line_numbers = crate::line_numbers(cx);
+                this.editor.update(cx, |editor, cx| {
+                    editor.set_view_config(view_config(embedded, line_numbers, &style), cx);
+                });
                 cx.notify();
             }),
             // View → Private Mode: what the page shapes instead of its text.
@@ -587,14 +580,13 @@ impl Pad {
             background: Vec::new(),
             vim: crate::vim_keys(cx).then(Vim::new),
             jk: None,
-            preview: None,
             links: Default::default(),
             context_menu: None,
-            image_names: None,
-            listing_images: false,
+            image_source: None,
             _subscriptions: subscriptions,
         };
         this.load(shown, window, cx);
+        this.sync_image_source(cx);
         this.sync_caret(cx);
         if !embedded && this.is_main() {
             this.watch_the_day(window, cx);
@@ -1747,135 +1739,34 @@ impl Pad {
         Some((end, change.label(Timestamp::now()).into()))
     }
 
-    /// Where the image under the caret's line led, and whether it's decoded and ready to show.
-    pub fn image_preview(&self) -> Option<(&images::Target, bool)> {
-        let preview = self.preview.as_ref()?;
-        Some((
-            &preview.target,
-            matches!(preview.state, PreviewState::Shown(_)),
-        ))
-    }
-
-    /// Keeps the image preview in step with the caret: the image on its line it's on or nearest
-    /// to, decoded off the UI thread, or a note when it can't be shown. `force` looks again even
-    /// if nothing changed (the list of image names just arrived).
-    fn update_preview(&mut self, force: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let (line, column) = {
-            let (range, caret, line) = self.caret_line(cx);
-            (line, caret - range.start)
+    /// Every image the page lays out now: where its reference leads, and whether its size is
+    /// known (so it's drawn rather than a note about it).
+    pub fn images_shown(&self, cx: &App) -> Vec<(images::Target, bool)> {
+        let Some((_, source)) = &self.image_source else {
+            return Vec::new();
         };
-        let Some(image) = images::nearest(&line, column) else {
-            self.clear_preview(window, cx);
-            return;
-        };
-        if !force
-            && self
-                .preview
-                .as_ref()
-                .is_some_and(|p| p.line == line && p.at == image.at.start)
-        {
-            return;
-        }
-        let note_dir = self
-            .path()
-            .and_then(|p| p.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| self.root.clone());
-        let names = self.image_names.as_ref().map(|(names, _)| names);
-        let target = images::resolve(&image, &note_dir, &self.root, names);
-        if let images::Target::Missing(_) = target {
-            let stale = self
-                .image_names
-                .as_ref()
-                .is_none_or(|(_, at)| at.elapsed() > NAMES_FRESH);
-            if stale {
-                self.list_images(window, cx);
-            }
-        }
-        if let Some(preview) = self.preview.as_mut()
-            && preview.target == target
-        {
-            preview.line = line;
-            preview.at = image.at.start;
-            return;
-        }
-        self.clear_preview(window, cx);
-        let state = match &target {
-            images::Target::File(path) => {
-                self.decode_preview(path.clone(), target.clone(), window, cx);
-                PreviewState::Loading
-            }
-            images::Target::Remote(url) => {
-                PreviewState::Note(format!("Image on the web, not loaded: {url}").into())
-            }
-            images::Target::Missing(name) => {
-                PreviewState::Note(format!("Image not found: {name}").into())
-            }
-        };
-        self.preview = Some(ImagePreview {
-            line,
-            at: image.at.start,
-            target,
-            state,
-        });
-        cx.notify();
+        self.editor
+            .read(cx)
+            .laid_out_images()
+            .into_iter()
+            .filter_map(|(_, reference, shows)| {
+                let embed = images::Embed::parse(&reference)?;
+                Some((source.resolve(&embed.r), shows == pile_editor::figure::Shows::Image))
+            })
+            .collect()
     }
 
-    /// Hides the preview, freeing its image from the GPU.
-    fn clear_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(preview) = self.preview.take() {
-            if let PreviewState::Shown(decoded) = preview.state {
-                let _ = window.drop_image(decoded.image);
-                let _ = window.drop_image(decoded.mosaic);
-            }
-            cx.notify();
-        }
-    }
-
-    fn decode_preview(
-        &mut self,
-        path: PathBuf,
-        target: images::Target,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        cx.spawn_in(window, async move |this, cx| {
-            let decoded = cx
-                .background_spawn(async move { images::decode(&path) })
-                .await;
-            let _ = this.update_in(cx, |this, _, cx| {
-                // The caret may have moved on; a decoded image nobody shows was never uploaded.
-                if let Some(preview) = this.preview.as_mut().filter(|p| p.target == target) {
-                    preview.state = match decoded {
-                        Ok(decoded) => PreviewState::Shown(decoded),
-                        Err(error) => {
-                            PreviewState::Note(format!("Can't show this image: {error}").into())
-                        }
-                    };
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Lists the images under the window's folder by name, off the UI thread.
-    fn list_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.listing_images {
+    /// Hands the editor pile's images for the page shown (docs/PLAN-editor.md E6): a new source
+    /// when the page's folder changes, so its relative links resolve from there.
+    fn sync_image_source(&mut self, cx: &mut Context<Self>) {
+        let note_dir = self.note_dir();
+        if self.image_source.as_ref().is_some_and(|(dir, _)| *dir == note_dir) {
             return;
         }
-        self.listing_images = true;
-        let root = self.root.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let names = cx
-                .background_spawn(async move { images::Names::scan(&root) })
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.image_names = Some((names, Instant::now()));
-                this.listing_images = false;
-                this.update_preview(true, window, cx);
-            });
-        })
-        .detach();
+        let source = Arc::new(images::Source::new(note_dir.clone(), self.root.clone()));
+        self.image_source = Some((note_dir, source.clone()));
+        self.editor
+            .update(cx, |editor, cx| editor.set_image_source(Some(source), cx));
     }
 
     /// Files dropped on the page: images are copied into the folder's `assets/` and linked on
@@ -1970,13 +1861,10 @@ impl Pad {
         if stored.is_empty() {
             return;
         }
-        let note_dir = self
-            .path()
-            .and_then(|p| p.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| self.root.clone());
-        if let Some((names, _)) = self.image_names.as_mut() {
+        let note_dir = self.note_dir();
+        if let Some((_, source)) = &self.image_source {
             for (file, _) in &stored {
-                names.insert(file);
+                source.insert(file);
             }
         }
         let block = stored
@@ -1999,22 +1887,8 @@ impl Pad {
             cx,
         );
         self.focus_page(window, cx);
-    }
-
-    /// What the preview paints this frame, while the caret is in the page.
-    fn preview_paint(&self, window: &Window, cx: &App) -> Option<PreviewPaint> {
-        if self.card.is_some() || self.link_menu_open() || !self.editor_focused(window, cx) {
-            return None;
-        }
-        match &self.preview.as_ref()?.state {
-            PreviewState::Loading => None,
-            PreviewState::Shown(decoded) => Some(PreviewPaint::Image {
-                image: decoded.shown(crate::private::is_on(cx)),
-                width: decoded.width,
-                height: decoded.height,
-            }),
-            PreviewState::Note(text) => Some(PreviewPaint::Note(text.clone())),
-        }
+        // A reference to a name that was missing may lead to what was just stored.
+        self.editor.update(cx, |editor, cx| editor.images_changed(cx));
     }
 
     fn request_save(&mut self, cx: &mut Context<Self>) {
@@ -2699,8 +2573,9 @@ fn row_height(style: &pile_editor::EditorStyle) -> Pixels {
 
 /// How far a page scrolls past its end, and the room a card keeps under its caret: a card keeps
 /// its writing room, so the line you write on stays put and the text above it moves up instead
-/// of the caret riding the card's edge (the margin counts the caret's own row).
-fn view_config(embedded: bool, style: &Style) -> ViewConfig {
+/// of the caret riding the card's edge (the margin counts the caret's own row). Code blocks
+/// number their lines when `line_numbers` (View → Line Numbers).
+fn view_config(embedded: bool, line_numbers: bool, style: &Style) -> ViewConfig {
     let row = row_height(&style.markdown_editor(pile_markdown::ViewMode::Source));
     let rows = |n: usize| row * n as f32;
     ViewConfig {
@@ -2711,6 +2586,7 @@ fn view_config(embedded: bool, style: &Style) -> ViewConfig {
             ViewConfig::default().scroll_margin
         },
         label: Some(if embedded { "Thread note" } else { "Page" }.into()),
+        line_numbers,
     }
 }
 
@@ -2819,132 +2695,6 @@ fn render_card(card: &Card, style: &Style, cx: &mut Context<Pad>) -> impl IntoEl
 /// editor's `text_bounds` move with its scroll, so they can't say what's in view.)
 fn in_view(at: gpui_kit::Bounds<Pixels>, shown: gpui_kit::Bounds<Pixels>) -> bool {
     at.top() >= shown.top() && at.bottom() <= shown.bottom()
-}
-
-/// What `paint_image_preview` draws.
-enum PreviewPaint {
-    Image {
-        image: Arc<RenderImage>,
-        width: u32,
-        height: u32,
-    },
-    Note(SharedString),
-}
-
-/// The image (or the note about it) in a card just under the caret's line, over the text, at its
-/// own size or scaled down to fit beside the column and in under half the page's height; above
-/// the line when there's no room below. Painted after the editor, from its layout in this frame.
-fn paint_image_preview(
-    editor: Entity<MarkdownEditor>,
-    preview: PreviewPaint,
-    style: &Style,
-) -> impl IntoElement {
-    let paper = style.palette.paper;
-    let border = style.palette.faint;
-    let muted = style.palette.muted;
-    let family = style.type_.body_family.clone();
-    let small = style.type_.small_size;
-    canvas(
-        |_, _, _| (),
-        move |_, _, window, cx| {
-            let editor = editor.read(cx);
-            let line = editor.text().line_at(editor.selection().main().head());
-            let (Some(shown), Some(first), Some(last)) = (
-                editor.bounds(),
-                editor.bounds_for_offset(line.from, Assoc::After),
-                editor.bounds_for_offset(line.to, Assoc::Before),
-            ) else {
-                return;
-            };
-            if !in_view(last, shown) {
-                return;
-            }
-            let pad = px(6.);
-            let gap = px(4.);
-            let left = first.left() - pad;
-            let room = (shown.right() - first.left() - pad * 2.).max(px(0.));
-            let (inner, content): (gpui_kit::Size<Pixels>, Option<_>) = match &preview {
-                PreviewPaint::Image {
-                    image,
-                    width,
-                    height,
-                } => {
-                    let scale = window.scale_factor();
-                    let natural =
-                        gpui_kit::size(px(*width as f32 / scale), px(*height as f32 / scale));
-                    let fit = (room / natural.width)
-                        .min(shown.size.height * 0.45 / natural.height)
-                        .min(1.);
-                    (
-                        gpui_kit::size(natural.width * fit, natural.height * fit),
-                        Some(image.clone()),
-                    )
-                }
-                PreviewPaint::Note(_) => (gpui_kit::size(px(0.), small * 1.6), None),
-            };
-            let note = match &preview {
-                PreviewPaint::Note(label) => {
-                    let run = TextRun {
-                        len: label.len(),
-                        font: font(family.clone()),
-                        color: muted,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
-                    Some(
-                        window
-                            .text_system()
-                            .shape_line(label.clone(), small, &[run], None),
-                    )
-                }
-                PreviewPaint::Image { .. } => None,
-            };
-            let inner = match &note {
-                Some(line) => gpui_kit::size(line.width.min(room), inner.height),
-                None => inner,
-            };
-            let card_size = gpui_kit::size(inner.width + pad * 2., inner.height + pad * 2.);
-            let below = last.bottom() + gap;
-            let top = if below + card_size.height <= shown.bottom() {
-                below
-            } else {
-                first.top() - gap - card_size.height
-            };
-            let card = gpui_kit::Bounds::new(point(left, top), card_size);
-            window.paint_quad(
-                gpui_kit::fill(card, paper)
-                    .corner_radii(px(6.))
-                    .border_widths(px(1.))
-                    .border_color(border),
-            );
-            let inside = gpui_kit::Bounds::new(point(left + pad, top + pad), inner);
-            if let Some(image) = content {
-                let _ = window.paint_image(
-                    inside,
-                    inside,
-                    gpui_kit::Corners::all(px(3.)),
-                    image,
-                    0,
-                    false,
-                );
-            }
-            if let Some(line) = note {
-                let _ = line.paint(
-                    inside.origin,
-                    inside.size.height,
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
-            }
-        },
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_full()
 }
 
 fn image_extension(format: gpui_kit::ImageFormat) -> &'static str {
@@ -3142,9 +2892,6 @@ impl Render for Pad {
         let line_age = self.line_age(window, cx);
         let touch_menu = self.render_touch_menu(cx);
         let thread_card = self.render_thread_card(column.editor, window, cx);
-        let preview = self
-            .preview_paint(window, cx)
-            .filter(|_| thread_card.is_none());
         let link_menu = self.render_link_menu(&style, window, cx);
         let context_menu = self.render_context_menu(&style, window, cx);
         let footer = self.thread_footer(&style);
@@ -3318,9 +3065,6 @@ impl Render for Pad {
                                 .children(line_age.map(|(end, label)| {
                                     let end = end + self.body_start(cx);
                                     paint_line_age(self.editor.clone(), end, label, &style)
-                                }))
-                                .children(preview.map(|preview| {
-                                    paint_image_preview(self.editor.clone(), preview, &style)
                                 }))
                                 .children(touch_menu)
                                 .children(link_menu)

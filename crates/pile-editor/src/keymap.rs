@@ -20,7 +20,7 @@
 //!   and Markdown has nowhere to store a direction (D24). The `makeBaseWritingDirection…:` keys ⌃⌘←→↓ are
 //!   Typora's table moves instead, as in Typora, where a menu key equivalent wins over the dict.
 //! - Typora keys with no rule written down to build from (`e2/structure.md`, `research/typora`): ⌘\ Clear
-//!   Format, ⌘E Select Styled Scope, ⌥⌘P Select Block, the Delete forms ⇧⌘D ⌥⇧⌘L ⌥⇧⌘E ⌥⇧⌘P, ⌥⌘T Insert Table,
+//!   Format, ⌘E Select Styled Scope, ⌥⌘P Select Block, the Delete forms ⇧⌘D ⌥⇧⌘L ⌥⇧⌘E ⌥⇧⌘P,
 //!   ⌥⌘C ⌥⌘Q ⌥⌘O ⌥⌘U ⌥⌘X block conversions, ⌥⌘- Horizontal Line, ⌃⌘I Insert Image, ⌥⌘L ⌥⌘R link reference and
 //!   footnote, ⌃- Comment. ⌘U Underline has no CommonMark form (D24) and ⌥⌘B Math Block is out of scope.
 //!   ⇧⌘H (highlight) needs a colour, which is pile's choice: the host binds [`pile_markdown::commands::inline::highlight`].
@@ -206,11 +206,16 @@ editor_actions! {
     Indent => Pure(structure::indent),
     Outdent => Pure(structure::outdent),
     AddRowBelow => Pure(table::insert_row_below),
+    /// ⌥⌘T: Typora's Insert Table with its dialog's default, 3 columns × 4 rows (D17).
+    InsertTable => Pure(table::insert_table),
     DeleteRow => Pure(table::delete_row),
     MoveRowUp => Pure(|s| table::move_row(s, true)),
     MoveRowDown => Pure(|s| table::move_row(s, false)),
     MoveColumnLeft => Pure(|s| table::move_column(s, false)),
     MoveColumnRight => Pure(|s| table::move_column(s, true)),
+    /// Reset Column Widths (D17), the right-click menu's: the caret's table back to equal runs. No key: the host's
+    /// menu dispatches it.
+    ResetColumnWidths => Pure(|s| table::reset_widths_at(s, s.selection().main().head())),
     ToggleTaskStatus => Pure(structure::toggle_task),
     SelectWord => Pure(commands::select_word),
     /// ⌘L (Select Line/Sentence): the hard line.
@@ -337,6 +342,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         bind("cmd-shift-backspace", DeleteRow),
         bind("ctrl-cmd-up", MoveRowUp),
         bind("ctrl-cmd-down", MoveRowDown),
+        bind("alt-cmd-t", InsertTable),
         bind("ctrl-cmd-left", MoveColumnLeft),
         bind("ctrl-cmd-right", MoveColumnRight),
         bind("ctrl-x", ToggleTaskStatus),

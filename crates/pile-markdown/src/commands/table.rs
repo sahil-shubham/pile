@@ -55,10 +55,22 @@ pub struct Table {
     pub runs: Vec<usize>,
 }
 
+/// A row split into cells, positions relative to the text it was split from: the row's text after its container
+/// prefix (`> `). [`Table`]'s rows are this, moved to document positions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowSplit {
+    /// A leading separator pipe.
+    pub lead: Option<usize>,
+    /// A trailing separator pipe (only whitespace after it).
+    pub trail: Option<usize>,
+    /// Every cell, excess ones included.
+    pub cells: Vec<Cell>,
+}
+
 /// Splits a row's text into cells as pulldown does: at every `|` not preceded by `\`; empty segments before the
-/// first and after the last pipe aren't cells.
-fn split_row(doc: &Text, line: Line, start: usize) -> Option<Row> {
-    let text = doc.slice_to_string(start..line.to);
+/// first and after the last pipe aren't cells. An empty cell's content is the empty range one byte into its
+/// segment (after the padding space), or at the segment's start when it has none. `None` without any cell.
+pub fn split_cells(text: &str) -> Option<RowSplit> {
     let bytes = text.as_bytes();
     let pipes: Vec<usize> = (0..bytes.len()).filter(|&i| bytes[i] == b'|' && (i == 0 || bytes[i - 1] != b'\\')).collect();
     let mut bounds = vec![0];
@@ -70,11 +82,11 @@ fn split_row(doc: &Text, line: Line, start: usize) -> Option<Row> {
     let mut trail = None;
     if !pipes.is_empty() && segs.first().is_some_and(blank) {
         segs.remove(0);
-        lead = Some(start + pipes[0]);
+        lead = Some(pipes[0]);
     }
     if !pipes.is_empty() && segs.last().is_some_and(blank) {
         segs.pop();
-        trail = pipes.last().map(|&p| start + p);
+        trail = pipes.last().copied();
     }
     if segs.is_empty() {
         return None;
@@ -86,15 +98,39 @@ fn split_row(doc: &Text, line: Line, start: usize) -> Option<Row> {
             let lead_ws = s.len() - s.trim_start_matches([' ', '\t']).len();
             let trimmed = s.trim_matches([' ', '\t']);
             let content = if trimmed.is_empty() {
-                let at = start + r.start + (r.len()).min(1);
+                let at = r.start + r.len().min(1);
                 at..at
             } else {
-                start + r.start + lead_ws..start + r.start + lead_ws + trimmed.len()
+                r.start + lead_ws..r.start + lead_ws + trimmed.len()
             };
-            Cell { seg: start + r.start..start + r.end, content }
+            Cell { seg: r, content }
         })
         .collect();
-    Some(Row { line, start, lead, trail, cells })
+    Some(RowSplit { lead, trail, cells })
+}
+
+/// A delimiter cell's alignment and `-` count, from its content (`:--:`).
+fn delimiter_cell(content: &str) -> (Align, usize) {
+    let align = match (content.starts_with(':'), content.ends_with(':') && content.len() > 1) {
+        (true, true) => Align::Center,
+        (true, false) => Align::Left,
+        (false, true) => Align::Right,
+        (false, false) => Align::None,
+    };
+    (align, content.matches('-').count())
+}
+
+/// Each column's alignment and `-` count, from a delimiter row's text after its container prefix.
+pub fn delimiter_info(text: &str) -> (Vec<Align>, Vec<usize>) {
+    split_cells(text).map_or_else(Default::default, |split| split.cells.iter().map(|c| delimiter_cell(&text[c.content.clone()])).unzip())
+}
+
+/// [`split_cells`] for document line `line`, its text starting at `start`.
+fn split_row(doc: &Text, line: Line, start: usize) -> Option<Row> {
+    let split = split_cells(&doc.slice_to_string(start..line.to))?;
+    let at = |r: Range<usize>| start + r.start..start + r.end;
+    let cells = split.cells.into_iter().map(|c| Cell { seg: at(c.seg), content: at(c.content) }).collect();
+    Some(Row { line, start, lead: split.lead.map(|p| start + p), trail: split.trail.map(|p| start + p), cells })
 }
 
 impl Table {
@@ -116,20 +152,7 @@ impl Table {
         let rows: Vec<Row> = lines.into_iter().filter_map(|line| split_row(doc, line, content_start(state, &line))).collect();
         let columns = rows.first()?.cells.len().max(1);
         let delimiter = rows.get(1)?;
-        let (aligns, runs) = delimiter
-            .cells
-            .iter()
-            .map(|c| {
-                let s = doc.slice_to_string(c.content.clone());
-                let align = match (s.starts_with(':'), s.ends_with(':') && s.len() > 1) {
-                    (true, true) => Align::Center,
-                    (true, false) => Align::Left,
-                    (false, true) => Align::Right,
-                    (false, false) => Align::None,
-                };
-                (align, s.matches('-').count())
-            })
-            .unzip();
+        let (aligns, runs) = delimiter.cells.iter().map(|c| delimiter_cell(&doc.slice_to_string(c.content.clone()))).unzip();
         Some(Table { rows, columns, aligns, runs })
     }
 
@@ -143,6 +166,137 @@ impl Table {
         });
         Some((row, column))
     }
+}
+
+// --- The page (D17, `research/editor-core/e6/tables.md` §0.3, §4.2): pipes and padding don't show. ---
+
+/// The caret stops of `line` when it is a table row on the page: the text of each of its cells, in order, up to
+/// the header's count (excess cells don't show). `None` in source, off a table, and on the delimiter row (which
+/// doesn't show either).
+pub(crate) fn page_cells(state: &EditorState, line: &Line) -> Option<Vec<Range<usize>>> {
+    if state.config().shows_source() {
+        return None;
+    }
+    let doc = state.doc();
+    let (_, block_start, block) = state.syntax().block_at(line.from)?;
+    let nodes = block.nodes();
+    let table = nodes.iter().find(|n| {
+        n.kind == NodeKind::Table && doc.line_at(block_start + n.range.start).number <= line.number && line.from <= block_start + n.range.end
+    })?;
+    let inside = |n: &&crate::syntax::Node| n.range.start >= table.range.start && n.range.end <= table.range.end;
+    let head = nodes.iter().filter(inside).find(|n| n.kind == NodeKind::TableHead)?;
+    let header = doc.line_at(block_start + head.range.start);
+    let is_row = header.number == line.number
+        || nodes.iter().filter(inside).any(|n| n.kind == NodeKind::TableRow && doc.line_at(block_start + n.range.start).number == line.number);
+    if !is_row {
+        return None;
+    }
+    let columns = split_row(doc, header, content_start(state, &header))?.cells.len();
+    let row = split_row(doc, *line, content_start(state, line))?;
+    Some(row.cells.into_iter().take(columns.max(1)).map(|c| c.content).collect())
+}
+
+/// On the page, whether `pos` is in a table row, and then the text of the cell holding it (`None` in the hidden
+/// bytes between cells).
+pub(crate) fn page_cell(state: &EditorState, pos: usize) -> Option<Option<Range<usize>>> {
+    let cells = page_cells(state, &state.doc().line_at(pos))?;
+    Some(cells.into_iter().find(|c| c.start <= pos && pos <= c.end))
+}
+
+/// The edits that delete `from..to` on the page when it reaches into a table and doesn't take all of it
+/// (`e6/tables.md` §0.3), sorted: the text of the cells it covers goes, never a pipe, a cell's padding or the
+/// delimiter row (as [`type_in_cell`] clears them), and a row written without outer pipes gets the one it needs
+/// to keep an emptied first or last cell ([`outer_pipes`]). Outside such a table the range's bytes go as usual,
+/// except that text is never joined onto a table's first or last row: the lines between the table and the text
+/// next to it stay. `None` when no table is partly covered (nothing to keep: a plain deletion), or in source.
+pub(crate) fn clear_range(state: &EditorState, from: usize, to: usize) -> Option<Vec<Edit>> {
+    if state.config().shows_source() || from >= to {
+        return None;
+    }
+    let doc = state.doc();
+    let end = |t: &Table| t.rows.last().map_or(0, |r| r.line.to);
+    let partial = |t: &Table| from > t.rows[0].start || to < end(t);
+    let first = Table::at(state, from).filter(partial);
+    let last = Table::at(state, to).filter(|t| partial(t) && first.as_ref().is_none_or(|f| f.rows[0].line.from != t.rows[0].line.from));
+    if first.is_none() && last.is_none() {
+        return None;
+    }
+    let has_text = |line: &Line| content_start(state, line) < line.to;
+    let mut out = Vec::new();
+    let mut plain = from..to;
+    for (t, is_first) in first.iter().map(|t| (t, true)).chain(last.iter().map(|t| (t, false))) {
+        let cleared: Vec<Range<usize>> = t
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != 1)
+            .flat_map(|(_, row)| row.cells.iter().map(|c| from.max(c.content.start)..to.min(c.content.end)))
+            .filter(|r| r.start < r.end)
+            .collect();
+        out.extend(outer_pipes(t, &cleared));
+        out.extend(cleared.into_iter().map(Edit::delete));
+        // Only the lines the range covers are looked at, so a deletion inside a table never scans the document.
+        if is_first {
+            // Text after the table: from where the next line with text starts, when the range reaches it.
+            plain.start = plain.start.max(if to <= end(t) {
+                end(t)
+            } else {
+                let lines = t.rows.last()?.line.number + 1..=doc.line_at(to).number;
+                lines.map(|n| doc.line(n)).find(has_text).map_or(to, |l| content_start(state, &l))
+            });
+        } else {
+            // Text before it: up to where the last line with text ends, when the range starts there.
+            let first_line = t.rows[0].line;
+            plain.end = plain.end.min(if from >= first_line.from {
+                first_line.from
+            } else {
+                let lines = doc.line_at(from).number..first_line.number;
+                lines.rev().map(|n| doc.line(n)).find(has_text).map_or(from, |l| l.to)
+            });
+        }
+    }
+    if plain.start < plain.end {
+        out.push(Edit::delete(plain));
+    }
+    out.sort_by_key(|e| (e.from, e.to));
+    Some(out)
+}
+
+/// The outer pipes that rows written without them need once the text in `cleared` goes: a blank segment before
+/// a row's first pipe or after its last isn't a cell, so emptying the first or last cell of such a row would
+/// take the cell away (and a header's, the table). Each goes where the emptied text was, so it stays inside the
+/// range being deleted; sorted by position with the deletions, a lead pipe goes before that text and a trailing
+/// one after it.
+fn outer_pipes(table: &Table, cleared: &[Range<usize>]) -> Vec<Edit> {
+    let emptied = |c: &Cell| !c.content.is_empty() && cleared.iter().any(|r| r.start <= c.content.start && c.content.end <= r.end);
+    let mut out = Vec::new();
+    for (i, row) in table.rows.iter().enumerate() {
+        if i == 1 {
+            continue;
+        }
+        if row.lead.is_none()
+            && let Some(first) = row.cells.first().filter(|c| emptied(c))
+        {
+            out.push(Edit::insert(first.content.start, "|"));
+        }
+        if row.trail.is_none()
+            && let Some(last) = row.cells.last().filter(|c| emptied(c))
+        {
+            out.push(Edit::insert(last.content.end, "|"));
+        }
+    }
+    out
+}
+
+/// Cut on the page (D17, `e6/tables.md` §0.3): each selection range is deleted as ⌫ would, so a range reaching into
+/// a table clears the cell text it covers and keeps every pipe, padding byte and the delimiter row ([`clear_range`]).
+/// `None` when no range reaches into a table, in source, or read-only: then the plain deletion applies. The caller
+/// copies the source slice first, as for any cut.
+pub fn clear_cells(state: &EditorState) -> Option<TransactionSpec> {
+    if state.config().read_only || !state.selection().ranges().iter().any(|r| clear_range(state, r.from(), r.to()).is_some()) {
+        return None;
+    }
+    super::delete_by(state, |_| None)
 }
 
 /// Whether a row is written with spaces around its cells' text.
@@ -205,6 +359,49 @@ fn here(state: &EditorState) -> Option<(Table, usize, usize)> {
 /// The selection of a cell after a change: its content, or a caret at its content start when empty.
 fn select_cell(content: Range<usize>) -> Selection {
     if content.is_empty() { Selection::cursor(content.start) } else { Selection::range(content.start, content.end) }
+}
+
+// --- Insert Table. ---
+
+/// ⌥⌘T, Typora's Insert Table with its dialog's default: 3 columns, a header and 3 body rows (`hands.md:166`), all
+/// empty and written as Typora writes them, each column 4 wide and padded. On a line with no text the table takes
+/// the line's place; on a line with text it goes after that line's block (a paragraph, a heading). A blank line
+/// keeps it apart from text on either side, and inside a quote or list item each row carries the containers'
+/// continuation. The caret goes into the header's first cell. `None` read-only, with several ranges, unparsed, or
+/// in code, HTML or a table.
+pub fn insert_table(state: &EditorState) -> Option<TransactionSpec> {
+    if state.config().read_only || !state.config().parse || state.selection().ranges().len() != 1 {
+        return None;
+    }
+    let doc = state.doc();
+    let pos = state.selection().main().head();
+    let line = doc.line_at(pos);
+    let leaf = crate::commands::structure::leaf_at(state, pos);
+    if matches!(leaf, Some((NodeKind::Code { .. } | NodeKind::Html | NodeKind::Table, _))) {
+        return None;
+    }
+    let lb = line_break_at(doc, pos);
+    let cont = crate::commands::structure::line_continuation(state, &line);
+    let blank = cont.trim_end_matches([' ', '\t']);
+    let has_text = |l: &Line| content_start(state, l) < l.to;
+    let empty = "|      |      |      |";
+    let rows = [empty, "| ---- | ---- | ---- |", empty, empty, empty];
+    let table = rows.join(&format!("{lb}{cont}"));
+    let start = content_start(state, &line);
+    let (range, before) = if !has_text(&line) {
+        // The table on this line. Its own bullet starts an item; else text right above needs a blank line between.
+        let own_bullet = doc.slice_to_string(line.from..start) != cont;
+        let apart = !own_bullet && line.number > 0 && has_text(&doc.line(line.number - 1));
+        (start..line.to, if apart { format!("{lb}{cont}") } else { String::new() })
+    } else {
+        let last = leaf.map_or(line, |(_, r)| doc.line_at(r.end.max(r.start)));
+        (last.to..last.to, format!("{lb}{blank}{lb}{cont}"))
+    };
+    let next = doc.line_at(range.end).number + 1;
+    let after = if next < doc.line_count() && has_text(&doc.line(next)) { format!("{lb}{blank}") } else { String::new() };
+    let caret = range.start + before.len() + 2;
+    let insert = format!("{before}{table}{after}");
+    table_spec(vec![Edit::replace(range, insert.as_str())], doc, |_| Selection::cursor(caret), "insert table")
 }
 
 // --- Rows. ---
@@ -419,55 +616,92 @@ pub fn move_column(state: &EditorState, right: bool) -> Option<TransactionSpec> 
     }, "move column")
 }
 
-/// Sets the caret's column's alignment in the delimiter row: a colon takes the place of a padding space on its
-/// side, or is inserted when there's none; a colon removed gives its space back in a padded table.
+/// Sets the alignment of the caret's column, or of every column the selection covers in its table (Typora 1.4:
+/// "select multiple cols and apply text align… all at once"; a selection over several rows covers every column).
 pub fn align_column(state: &EditorState, align: Align) -> Option<TransactionSpec> {
-    let (table, _, column) = here(state)?;
-    let doc = state.doc();
-    if table.aligns.get(column) == Some(&align) {
+    let (table, row, column) = here(state)?;
+    let anchor = state.selection().main().anchor();
+    let other = Table::at(state, anchor).filter(|t| t.rows[0].line.from == table.rows[0].line.from).and_then(|t| t.cell_at(anchor));
+    let columns = match other {
+        Some((r, c)) if r == row => {
+            let c = c.min(table.columns - 1);
+            c.min(column)..c.max(column) + 1
+        }
+        Some(_) => 0..table.columns,
+        None => column..column + 1,
+    };
+    let edits = align_edits(state.doc(), &table, columns, align);
+    if edits.is_empty() {
         return None;
     }
-    let cell = table.rows[1].cells.get(column)?;
-    let seg = doc.slice_to_string(cell.seg.clone());
-    let core = doc.slice_to_string(cell.content.clone());
+    table_spec(edits, state.doc(), |changes| state.selection().map(changes.desc(), Assoc::Before), "align column")
+}
+
+/// Sets the alignment of `columns` of the table holding `pos`, wherever the caret is (a menu on the table). Nothing
+/// scrolls. `None` outside a table, read-only, or when every column already has it.
+pub fn align_columns_at(state: &EditorState, pos: usize, columns: Range<usize>, align: Align) -> Option<TransactionSpec> {
+    if state.config().read_only {
+        return None;
+    }
+    let table = Table::at(state, pos)?;
+    let edits = align_edits(state.doc(), &table, columns, align);
+    if edits.is_empty() {
+        return None;
+    }
+    table_spec(edits, state.doc(), |changes| state.selection().map(changes.desc(), Assoc::Before), "align column").map(unscrolled)
+}
+
+/// A spec that leaves the scroll position alone: an edit made on a table away from the caret.
+fn unscrolled(spec: TransactionSpec) -> TransactionSpec {
+    TransactionSpec { scroll_into_view: false, ..spec }
+}
+
+/// The delimiter row edits that give `columns` alignment `align`: a colon takes the place of a padding space on
+/// its side, or is inserted when there's none; a colon removed gives its space back in a padded table. Each side
+/// is edited on its own, and only where it differs: the dashes never change. Empty when nothing would.
+fn align_edits(doc: &Text, table: &Table, columns: Range<usize>, align: Align) -> Vec<Edit> {
     let (left, right) = match align {
         Align::None => (false, false),
         Align::Left => (true, false),
         Align::Right => (false, true),
         Align::Center => (true, true),
     };
-    let had_left = core.starts_with(':');
-    let had_right = core.ends_with(':') && core.len() > 1;
-    let lead = seg.len() - seg.trim_start().len();
-    let trail = seg.len() - seg.trim_end().len();
     let padded_table = table.rows.iter().any(|r| padded(doc, r));
-    // Left side: colon into the last lead space, or inserted; removed colon gives a space back when padded.
-    let (lead_after, left_text) = match (left, had_left) {
-        (true, true) => (lead, ":"),
-        (true, false) if lead > 0 => (lead - 1, ":"),
-        (true, false) => (0, ":"),
-        (false, true) if padded_table => (lead + 1, ""),
-        (false, _) => (lead, ""),
-    };
-    let (trail_after, right_text) = match (right, had_right) {
-        (true, true) => (trail, ":"),
-        (true, false) if trail > 0 => (trail - 1, ":"),
-        (true, false) => (0, ":"),
-        (false, true) if padded_table => (trail + 1, ""),
-        (false, _) => (trail, ""),
-    };
-    // Each side is edited on its own, and only where it differs: the dashes never change.
-    let left_old = cell.seg.start..cell.content.start + usize::from(had_left);
-    let right_old = cell.content.end - usize::from(had_right)..cell.seg.end;
-    let edits: Vec<Edit> = [
-        (left_old, format!("{}{left_text}", " ".repeat(lead_after))),
-        (right_old, format!("{right_text}{}", " ".repeat(trail_after))),
-    ]
-    .into_iter()
-    .filter_map(|(range, new)| minimal_replace(doc, range, &new))
-    .collect();
-    let pos = state.selection().main().head();
-    table_spec(edits, doc, |changes| Selection::cursor(changes.desc().map_pos(pos, Assoc::Before)), "align column")
+    let mut edits = Vec::new();
+    for column in columns.start..columns.end.min(table.columns) {
+        if table.aligns.get(column) == Some(&align) {
+            continue;
+        }
+        let Some(cell) = table.rows[1].cells.get(column) else { continue };
+        let seg = doc.slice_to_string(cell.seg.clone());
+        let core = doc.slice_to_string(cell.content.clone());
+        let had_left = core.starts_with(':');
+        let had_right = core.ends_with(':') && core.len() > 1;
+        let lead = seg.len() - seg.trim_start().len();
+        let trail = seg.len() - seg.trim_end().len();
+        let (lead_after, left_text) = match (left, had_left) {
+            (true, true) => (lead, ":"),
+            (true, false) if lead > 0 => (lead - 1, ":"),
+            (true, false) => (0, ":"),
+            (false, true) if padded_table => (lead + 1, ""),
+            (false, _) => (lead, ""),
+        };
+        let (trail_after, right_text) = match (right, had_right) {
+            (true, true) => (trail, ":"),
+            (true, false) if trail > 0 => (trail - 1, ":"),
+            (true, false) => (0, ":"),
+            (false, true) if padded_table => (trail + 1, ""),
+            (false, _) => (trail, ""),
+        };
+        let left_old = cell.seg.start..cell.content.start + usize::from(had_left);
+        let right_old = cell.content.end - usize::from(had_right)..cell.seg.end;
+        edits.extend(
+            [(left_old, format!("{}{left_text}", " ".repeat(lead_after))), (right_old, format!("{right_text}{}", " ".repeat(trail_after)))]
+                .into_iter()
+                .filter_map(|(range, new)| minimal_replace(doc, range, &new)),
+        );
+    }
+    edits
 }
 
 /// Replacing `range` with `new`, trimmed to the bytes that differ; `None` when nothing does. ASCII only.
@@ -482,22 +716,30 @@ fn minimal_replace(doc: &Text, range: Range<usize>, new: &str) -> Option<Edit> {
     Some(Edit::replace(range.start + prefix..range.end - suffix, &new[prefix..n.len() - suffix]))
 }
 
-/// Sets column widths as dash counts in the delimiter row, in proportion to `fractions` (each run at least 3);
-/// only the dash runs that change are rewritten.
-pub fn set_widths(state: &EditorState, fractions: &[f64]) -> Option<TransactionSpec> {
-    let (table, _, _) = here(state)?;
-    if fractions.len() != table.columns || fractions.iter().any(|f| !f.is_finite() || *f <= 0.0) {
-        return None;
+/// The dash runs that give columns the widths `fractions` (any positive scale), starting from `old_runs`: the
+/// widths a column drag previews are exactly the ones its release writes. The runs keep their total when it is
+/// fine enough, else grow to at least 10 per column so a step is a small share of the table (`e6/tables.md`
+/// §0.5), and to where the narrowest column gets 3; never past 120 (or 3 per column). Largest remainders round
+/// it; each run is at least 3 (GFM). Runs that already give these widths come back unchanged, as do any runs
+/// for fractions that aren't all finite and positive.
+pub fn runs_for(old_runs: &[usize], fractions: &[f64]) -> Vec<usize> {
+    let n = fractions.len();
+    if n == 0 || fractions.iter().any(|f| !f.is_finite() || *f <= 0.0) {
+        return old_runs.to_vec();
     }
     let sum: f64 = fractions.iter().sum();
     let fracs: Vec<f64> = fractions.iter().map(|f| f / sum).collect();
+    let old_total: usize = old_runs.iter().sum();
+    if old_runs.len() == n && old_total > 0 && old_runs.iter().zip(&fracs).all(|(&r, f)| (r as f64 / old_total as f64 - f).abs() < 1e-9) {
+        return old_runs.to_vec();
+    }
     let min = fracs.iter().copied().fold(f64::MAX, f64::min);
-    let total = (table.runs.iter().sum::<usize>()).max((3.0 / min).ceil() as usize).min(120.max(3 * table.columns));
+    let total = old_total.max((3.0 / min).ceil().min(1e6) as usize).max(10 * n).min(120.max(3 * n));
     // Largest remainder.
     let exact: Vec<f64> = fracs.iter().map(|f| f * total as f64).collect();
     let mut runs: Vec<usize> = exact.iter().map(|e| e.floor() as usize).collect();
-    let mut left = total - runs.iter().sum::<usize>();
-    let mut order: Vec<usize> = (0..runs.len()).collect();
+    let mut left = total.saturating_sub(runs.iter().sum::<usize>());
+    let mut order: Vec<usize> = (0..n).collect();
     order.sort_by(|&a, &b| (exact[b] - exact[b].floor()).total_cmp(&(exact[a] - exact[a].floor())));
     for &i in &order {
         if left == 0 {
@@ -506,21 +748,39 @@ pub fn set_widths(state: &EditorState, fractions: &[f64]) -> Option<TransactionS
         runs[i] += 1;
         left -= 1;
     }
-    for i in 0..runs.len() {
+    for i in 0..n {
         while runs[i] < 3 {
-            let largest = (0..runs.len()).max_by_key(|&j| runs[j]).unwrap_or(i);
+            let largest = (0..n).max_by_key(|&j| runs[j]).unwrap_or(i);
             runs[i] += 1;
             if largest != i && runs[largest] > 3 {
                 runs[largest] -= 1;
             }
         }
     }
-    write_runs(state, &table, &runs)
+    runs
 }
 
-/// Sets every column's dash run to the same length again, so columns size to their content.
-pub fn reset_widths(state: &EditorState) -> Option<TransactionSpec> {
-    let (table, _, _) = here(state)?;
+/// Sets the column widths of the table holding `pos` as dash runs in its delimiter row, in proportion to
+/// `fractions` ([`runs_for`]); only the dash runs that change are rewritten, and nothing scrolls (a border drag
+/// happens wherever the caret is). `None` outside a table, read-only, for the wrong number of fractions, or when
+/// no run changes.
+pub fn set_widths_at(state: &EditorState, pos: usize, fractions: &[f64]) -> Option<TransactionSpec> {
+    if state.config().read_only {
+        return None;
+    }
+    let table = Table::at(state, pos)?;
+    if fractions.len() != table.columns {
+        return None;
+    }
+    write_runs(state, &table, &runs_for(&table.runs, fractions))
+}
+
+/// Sets every dash run of the table holding `pos` to the same length again, so its columns size to their content.
+pub fn reset_widths_at(state: &EditorState, pos: usize) -> Option<TransactionSpec> {
+    if state.config().read_only {
+        return None;
+    }
+    let table = Table::at(state, pos)?;
     let mean = ((table.runs.iter().sum::<usize>() as f64 / table.runs.len().max(1) as f64).round() as usize).max(3);
     write_runs(state, &table, &vec![mean; table.columns])
 }
@@ -541,8 +801,7 @@ fn write_runs(state: &EditorState, table: &Table, runs: &[usize]) -> Option<Tran
     if edits.is_empty() {
         return None;
     }
-    let pos = state.selection().main().head();
-    table_spec(edits, doc, |changes| Selection::cursor(changes.desc().map_pos(pos, Assoc::Before)), "column widths")
+    table_spec(edits, doc, |changes| state.selection().map(changes.desc(), Assoc::Before), "column widths").map(unscrolled)
 }
 
 // --- Keys in a table. ---
@@ -668,9 +927,13 @@ pub fn type_in_cell(state: &EditorState, text: &str) -> Option<TransactionSpec> 
     if from < table.rows.first()?.line.from || to > table.rows.last()?.line.to {
         return None;
     }
-    let one_cell = table.rows.iter().flat_map(|r| &r.cells).any(|c| c.seg.start <= from && to <= c.seg.end);
-    let cleared: Vec<Range<usize>> = if one_cell {
-        std::iter::once(from..to).collect()
+    // A selection in one cell's segment: on the page only its text goes (the padding stays); the delimiter row is
+    // never a cell to type in.
+    let page = !state.config().shows_source();
+    let one_cell = table.rows.iter().enumerate().filter(|&(i, _)| i != 1).flat_map(|(_, r)| &r.cells).find(|c| c.seg.start <= from && to <= c.seg.end);
+    let cleared: Vec<Range<usize>> = if let Some(cell) = one_cell {
+        let text = from.max(cell.content.start)..to.min(cell.content.end);
+        vec![if !page || from == to { from..to } else if text.start < text.end { text } else { from..from }]
     } else {
         table
             .rows
@@ -682,6 +945,24 @@ pub fn type_in_cell(state: &EditorState, text: &str) -> Option<TransactionSpec> 
             .collect()
     };
     let target = cleared.first().cloned()?;
+    let (out, guard) = cell_text(doc, &target, text);
+    // Cells emptied in a row without outer pipes keep them ([`outer_pipes`]); one before the text moves it on.
+    let emptied: Vec<Range<usize>> = cleared[1..].iter().cloned().chain(out.is_empty().then(|| target.clone())).collect();
+    let pipes = outer_pipes(&table, &emptied);
+    // The caret stays before the guard space.
+    let caret = target.start + out.len() - usize::from(guard) + pipes.iter().filter(|e| e.from <= target.start).count();
+    let mut edits = vec![Edit::replace(target, out.as_str())];
+    edits.extend(cleared[1..].iter().map(|r| Edit::delete(r.clone())));
+    edits.extend(pipes);
+    edits.sort_by_key(|e| (e.from, e.to));
+    let spec = TransactionSpec::edits(edits).with_selection(Selection::cursor(caret));
+    Some(spec.with_user_event(UserEvent::Input(Input::Type)))
+}
+
+/// `text` as a cell takes it in place of `target` (`e2/tables.md` §6), and whether it ends with a guard space:
+/// a `|` is written `\|` unless the backslash run before it is odd, a line break (CRLF, CR or LF) becomes one
+/// space, and a `\` ending the text right before a separator pipe gets a space after it.
+fn cell_text(doc: &Text, target: &Range<usize>, text: &str) -> (String, bool) {
     let mut run = doc.slice_to_string(doc.line_at(target.start).from..target.start).bytes().rev().take_while(|&b| b == b'\\').count();
     let mut out = String::new();
     let mut chars = text.chars().peekable();
@@ -702,12 +983,55 @@ pub fn type_in_cell(state: &EditorState, text: &str) -> Option<TransactionSpec> 
     if guard {
         out.push(' ');
     }
-    // The caret stays before the guard space.
-    let caret = target.start + out.len() - usize::from(guard);
-    let mut edits = vec![Edit::replace(target, out.as_str())];
-    edits.extend(cleared[1..].iter().map(|r| Edit::delete(r.clone())));
-    let spec = TransactionSpec::edits(edits).with_selection(Selection::cursor(caret));
-    Some(spec.with_user_event(UserEvent::Input(Input::Type)))
+    (out, guard)
+}
+
+/// Replacing the range `r` with `text` on the page where a table is involved (D17, `e6/tables.md` §0.3), the one
+/// replacement every insertion over a selection goes through ([`EditorState::replace_selection`], ⌃O, ⌥↩): a
+/// range reaching into a table is deleted as [`clear_range`] deletes it, and `text` goes where the deleted text
+/// starts; text going into a table row is written as a cell takes it ([`cell_text`]), never onto a pipe or into
+/// the delimiter row. Returns the sorted edits, and where the inserted text starts and ends afterwards (before a
+/// guard space). `None` in source, or when no table is involved: the plain replacement.
+pub(crate) fn page_replace(state: &EditorState, r: crate::selection::SelRange, text: &str) -> Option<(Vec<Edit>, usize, usize)> {
+    if state.config().shows_source() {
+        return None;
+    }
+    let doc = state.doc();
+    let (from, to) = (r.from(), r.to());
+    let mut edits = match clear_range(state, from, to) {
+        Some(edits) => edits,
+        None if from == to && page_cell(state, from).is_some() => Vec::new(),
+        None => return None,
+    };
+    let target = match edits.iter().position(|e| e.from < e.to) {
+        Some(i) => {
+            let e = edits.remove(i);
+            e.from..e.to
+        }
+        None => {
+            // Nothing goes: the text goes in at `from`, inside a cell's segment (its padding takes it as the cell's
+            // text); never before a row's first cell or after its last, where it would make a cell, nor into the
+            // delimiter row (then the header's last cell takes it).
+            let at = Table::at(state, from).map_or(from, |t| {
+                let real = |r: &Row| r.cells[..r.cells.len().min(t.columns)].to_vec();
+                let row = t.rows.iter().enumerate().find(|(_, r)| r.line.from <= from && from <= r.line.to).filter(|(i, _)| *i != 1);
+                match row.map(|(_, r)| real(r)) {
+                    Some(cells) if from < cells[0].seg.start => cells[0].content.start,
+                    Some(cells) if from > cells[cells.len() - 1].seg.end => cells[cells.len() - 1].content.end,
+                    Some(_) => from,
+                    None => real(&t.rows[0]).last().map_or(from, |c| c.content.end),
+                }
+            });
+            at..at
+        }
+    };
+    let (out, guard) = if page_cell(state, target.start).is_some() { cell_text(doc, &target, text) } else { (text.to_string(), false) };
+    // Only the outer pipes `clear_range` adds are empty edits; one at or before the target moves the text on.
+    let start = target.start + edits.iter().filter(|e| e.from == e.to && e.from <= target.start).count();
+    let end = start + out.len() - usize::from(guard);
+    edits.push(Edit::replace(target, out.as_str()));
+    edits.sort_by_key(|e| (e.from, e.to));
+    Some((edits, start, end))
 }
 
 #[cfg(test)]

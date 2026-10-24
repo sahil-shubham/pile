@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod backup;
+pub mod code_highlight;
 pub mod history;
 pub mod context_menu;
 pub mod highlight;
@@ -109,6 +110,9 @@ actions!(
         /// View → Source Mode (⌘/): every page shown as styled source, every marker visible, as
         /// pile showed pages before it hid them (PLAN-editor D18).
         ToggleSourceMode,
+        /// View → Line Numbers: numbers beside the lines of code blocks, in every window,
+        /// remembered in `.pile/settings.json` (PLAN-editor E6).
+        ToggleLineNumbers,
     ]
 );
 
@@ -216,6 +220,7 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &ShowShortcuts, cx| shortcuts::open(cx));
     cx.on_action(|_: &TogglePrivate, cx| private::toggle(cx));
     cx.on_action(|_: &ToggleSourceMode, cx| toggle_source_mode(cx));
+    cx.on_action(|_: &ToggleLineNumbers, cx| toggle_line_numbers(cx));
 }
 
 /// Whether pages show as styled source (View → Source Mode), in every window.
@@ -257,6 +262,27 @@ pub(crate) fn toggle_vim(cx: &mut App) {
     set_menus(cx);
 }
 
+/// Whether code blocks number their lines (`editor.line_numbers` in `.pile/settings.json`), in
+/// every window.
+pub struct LineNumbers(pub bool);
+impl Global for LineNumbers {}
+
+pub fn line_numbers(cx: &App) -> bool {
+    cx.try_global::<LineNumbers>().is_some_and(|numbers| numbers.0)
+}
+
+pub(crate) fn toggle_line_numbers(cx: &mut App) {
+    let on = !line_numbers(cx);
+    cx.set_global(LineNumbers(on));
+    let pile = windows::pile(cx);
+    let mut settings = Settings::load(&pile);
+    settings.editor.line_numbers = on;
+    if let Err(error) = settings.save(&pile) {
+        eprintln!("pile: couldn't save settings: {error}");
+    }
+    set_menus(cx);
+}
+
 /// View → Bigger (`Some(true)`), Smaller (`Some(false)`), Actual Size (`None`): the page's text
 /// size, in every window, remembered in `.pile/settings.json`. Past either end of the steps
 /// (`style::TEXT_SIZES`) nothing happens.
@@ -287,12 +313,14 @@ pub fn set_menus(cx: &mut App) {
     let vim = vim_keys(cx);
     let private = private::is_on(cx);
     let source = view_mode(cx) == pile_markdown::ViewMode::Source;
-    cx.set_menus(menus(vim, private, source));
+    let numbers = line_numbers(cx);
+    cx.set_menus(menus(vim, private, source, numbers));
 }
 
-/// The menus, with Vim Keys ticked when `vim`, Private Mode when `private` and Source Mode when
-/// `source`. Help → Keyboard Shortcuts lists the same items with their keys (`shortcuts`).
-pub fn menus(vim: bool, private: bool, source: bool) -> Vec<Menu> {
+/// The menus, with Vim Keys ticked when `vim`, Private Mode when `private`, Source Mode when
+/// `source` and Line Numbers when `numbers`. Help → Keyboard Shortcuts lists the same items with
+/// their keys (`shortcuts`).
+pub fn menus(vim: bool, private: bool, source: bool, numbers: bool) -> Vec<Menu> {
     vec![
         Menu::new("pile").items([
             MenuItem::action("Settings…", settings_page::OpenSettings),
@@ -351,6 +379,7 @@ pub fn menus(vim: bool, private: bool, source: bool) -> Vec<Menu> {
             MenuItem::action("Actual Size", TextActualSize),
             MenuItem::separator(),
             MenuItem::action("Source Mode", ToggleSourceMode).checked(source),
+            MenuItem::action("Line Numbers", ToggleLineNumbers).checked(numbers),
             MenuItem::action("Private Mode", TogglePrivate).checked(private),
         ]),
         Menu::new("Help").items([MenuItem::action("Keyboard Shortcuts", ShowShortcuts)]),

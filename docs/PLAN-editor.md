@@ -1,6 +1,6 @@
 # pile-editor — a Typora-model markdown editor for GPUI, built to last
 
-Status: **Plan (2026-10-10), revised 2026-10-23. E0 built (2026-10-23), E1–E5 built (2026-10-24; pending: E4's manual input-method matrix and iPhone device run, Sahil's week on the new editor); E6–E8 not yet.**
+Status: **Plan (2026-10-10), revised 2026-10-23. E0 built (2026-10-23), E1–E6 built (2026-10-24; diagrams deferred; pending: E4's manual input-method matrix and iPhone device run, Sahil's week on the new editor); E7–E8 not yet.**
 It replaces the editor half of `PLAN-v0-core-flows.md` §4 once it lands; the rest of pile (edit log, writer,
 windows, Ask) stays as it is.
 
@@ -866,6 +866,12 @@ choice made by the caret instead of a menu:
   mermaid-rs-renderer took 5–190 ms per flowchart (its own layout), size not measured. Whatever is chosen draws
   through GPUI's SVG path (resvg), and merman's empty placeholder rects would have to be removed first: resvg paints
   them over the labels. Export (D27) uses the same output.
+- **Deferred 2026-10-24, after measuring nine renderers on 64 diagrams** (`research/editor-core/e6/diagrams.md`,
+  the diagrams in `e6/diagrams/corpus/`): mermaid.js in a hidden `WKWebView` is the only exact Mermaid but held
+  209–415 MB while alive and took 0.8–1.3 s to start; merman with flowchart and sequence only is +6.8 MB; the lean
+  ports (mermaid-svg +1.2 MB, warp's `mermaid_to_svg` +1.5 MB, git-only) clip, misplace or drop parts of real
+  diagrams. Sahil: too heavy for diagrams; ```` ```mermaid ```` stays a code card until a lean port is good enough
+  (warp's is the one to re-check when it reaches crates.io). `~/Pile` has no diagrams; pile's docs and skills have 10.
 
 ---
 
@@ -1183,8 +1189,8 @@ Tables first, as Sahil asked; then code; they stand on E0–E5.
 1. Table grid: wrapping cells, column widths from the delimiter row, dragging a border, fit and reset, horizontal
    scroll, keys, structural ops through the model, cell editing through ordinary source positions.
 2. Code card, language label, `Highlighter` provider, caret in and out, the trailing paragraph.
-3. **Diagrams (D28):** ```` ```mermaid ```` fences shown as the diagram, with the source above it while the caret
-   is in the block; the renderer chosen then (D28 has the measurements so far).
+3. ~~**Diagrams (D28)**~~ **Deferred (Sahil, 2026-10-24):** ```` ```mermaid ```` fences stay highlighted code cards.
+   No renderer was lean enough: see D28.
 4. **Math:** `$…$` (Typora's rule: no space inside the `$`, no digit after the closing one, so `$5 and $10`
    stays text), `$$…$$` and ```` ```math ```` through RaTeX (KaTeX-compatible, pure Rust): all 160 expressions in
    Sahil's notes rendered, median 0.11 ms, at most 3.8 ms; +3.6 MB. Inline math is an inline atom; the source
@@ -1209,13 +1215,49 @@ Decided with Sahil (2026-10-24, from `research/editor-core/e6/code-images.md`):
 
 Gate: Typora's table and fence scenarios (`hands.md` §4-5) as flows; byte fidelity and compatibility hold through
 every table op; a resized table renders unchanged in a stock GFM renderer. Typora's regressions (`typora-bugs.md`
-rows): the HTML subset rendered and revealed (1); `---` inside Mermaid (11); the caret through inline math and
-images (18, 40) and after inserting an image (30); a 30-column grid (71); copying from the grid gives source bytes
-(72); line numbers follow a resize (82); the fence's language word reaches the highlighter unchanged (88); `\\` in
-math (90); math and diagrams keep their last good render on an error (91, 98); many math expressions within budget
-(92); ```` ```math ```` blocks (94); many and missing images (100, 101); image paths with a `#fragment` (108);
-diagrams rendered off the UI thread (113); table and fence flows (137); the unholdable paragraph after a final code
-block (139).
+rows): the HTML subset rendered and revealed (1); the caret through inline math and images (18, 40) and after
+inserting an image (30); a 30-column grid (71); copying from the grid gives source bytes (72); line numbers follow a
+resize (82); the fence's language word reaches the highlighter unchanged (88); `\\` in math (90); math keeps its last
+good render on an error (91); many math expressions within budget (92); ```` ```math ```` blocks (94); many and
+missing images (100, 101); image paths with a `#fragment` (108); table and fence flows (137); the unholdable
+paragraph after a final code block (139). Rows 11, 98 and 113 (diagrams) wait with D28's renderer.
+
+**Built 2026-10-24** (recipes `research/editor-core/e6/tables.md`, `code-images.md`; `diagrams.md` for the deferral):
+- **Tables:** a grid per table, top-level or nested, with one conceal map per cell so empty cells keep a stop.
+  Columns size to their content and wrap, or follow the dash runs once they differ; past their minimums the table
+  scrolls sideways. Geometry is measured with nothing revealed, so the caret entering a cell never moves a column;
+  when typing changes a width, rows on screen re-lay at once and the rest when they come into view. Dragging a border
+  previews exactly the dash runs it writes (`runs_for`); double-click fits, the context menu resets. Every motion,
+  deletion and replacement in page mode is cell-aware: pipes, padding and the delimiter row are never removed unless
+  the whole table is (`table::clear_range`, `page_replace`, inside `EditorState::replace_selection`). ⌥⌘T inserts
+  Typora's 3×4 table.
+- **Code:** syntect through a host `Highlighter`, off the UI thread, cached by block content, colours carried
+  through edits until the new result lands; unlabelled fences plain; the language label while the caret is inside;
+  line numbers under View, off by default.
+- **Images:** a row under each line holding image references, sized at the file's DPI and capped to the column,
+  several side by side; the file name faintly when there's no alt text; missing and web placeholders; decoded off
+  the UI thread under a 50-megapixel cap and a shared memory budget (JPEGs at reduced scale), refreshed when the file
+  changes; pile's old preview under the caret's line is gone.
+- **Math:** `$…$`, `$$…$$` and ```` ```math ```` (pulldown's math with Typora's digit rule) rendered by RaTeX off the
+  UI thread; inline formulas are atoms of the render's width that reveal their source in place; a taller formula
+  raises its line; display math is centred under source rows that keep their height either way; the last good
+  render stays on an error. All 228 formulas in Sahil's notes render.
+- **The HTML subset:** `<sub>`, `<sup>`, `<u>`, `<br>`, `<img>` (with a source) drawn, revealed like `<mark>`; other
+  HTML stays faint source.
+- **The line after a final code block or table** (row 139): a virtual line the caret can reach; typing there
+  writes the separator with the text.
+- **Private mode** covers every new surface: formulas paint as mosaics of the same size, image notes, captions and
+  code labels go through the display transform.
+
+Not built: diagrams (deferred, D28); formulas inside table cells and inline formulas across two lines show as
+styled source; a composition started on the virtual trailing line doesn't add the separator; a `<br>` followed only
+by a space leaves a near-empty row. Checked: four reviewers over the whole diff, every finding fixed with a test
+except one declined (images outside the pile folder still show, as in Typora and Obsidian); 20,000-case properties
+including "no deletion or replacement in page mode removes table syntax"; parse and edits fuzzed 10 minutes each after
+the last syntax change. Frame bench at load under 4, keystroke p99: 100-row table in 25 KB 1.04 ms, 30-column table
+0.43 ms, 85 images 0.72 ms, the 228-formula page 1.6 ms, a 100 KB code block 1.19 ms (budgets 2–4 ms). The Mac
+release binary is 19.0 MB (15.7 at E5; syntect 0.6 MB, RaTeX with its fonts most of the rest), 1 MB under the 20 MB
+budget: the next large dependency needs that budget revisited.
 
 ### E7 — View modes and find
 

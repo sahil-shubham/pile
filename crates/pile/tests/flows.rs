@@ -870,19 +870,15 @@ fn png(w: u32, h: u32, red: u8) -> Vec<u8> {
 }
 
 impl App<'_> {
-    fn preview(&mut self) -> Option<(pile::images::Target, bool)> {
-        self.cx.update(|cx| {
-            self.pad
-                .read(cx)
-                .image_preview()
-                .map(|(target, shown)| (target.clone(), shown))
-        })
+    /// Every image the page lays out: where it leads, and whether it's drawn.
+    fn images(&mut self) -> Vec<(pile::images::Target, bool)> {
+        self.cx.update(|cx| self.pad.read(cx).images_shown(cx))
     }
 }
 
 /// ⌘V with a screenshot on the clipboard: the image is copied into `assets/` under its content's
 /// name, the page gets a relative link on its own line, logged as a paste, and the image shows
-/// under the caret's line. Pasting the same image again stores nothing new.
+/// in a row under its line. Pasting the same image again stores nothing new.
 #[gpui_kit::test]
 fn a_pasted_screenshot_is_kept_in_the_pile_and_shown(cx: &mut TestAppContext) {
     use pile::images::Target;
@@ -910,7 +906,7 @@ fn a_pasted_screenshot_is_kept_in_the_pile_and_shown(cx: &mut TestAppContext) {
         "on its own line, linked from days/ to assets/"
     );
     let file = file.canonicalize().unwrap();
-    assert_eq!(app.preview(), Some((Target::File(file), true)));
+    assert_eq!(app.images(), vec![(Target::File(file.clone()), true)]);
 
     app.keys("enter cmd-v");
     app.wait(200);
@@ -923,9 +919,10 @@ fn a_pasted_screenshot_is_kept_in_the_pile_and_shown(cx: &mut TestAppContext) {
     disk.assert_consistent(&app.body());
     assert!(disk.sources().contains(&Src::Paste));
 
-    // Off the image's line, nothing is shown.
+    // Off the image's line, it still shows: images draw in their rows wherever the caret is.
     app.keys("up up");
-    assert_eq!(app.preview(), None);
+    assert!(app.images().iter().all(|i| *i == (Target::File(file.clone()), true)));
+    assert_eq!(app.images().len(), 2);
 }
 
 /// Image files copied in Finder and pasted (the same path as dropping them): images are kept and
@@ -959,8 +956,8 @@ fn copied_files_and_old_embeds_find_their_images(cx: &mut TestAppContext) {
     assert!(!body.contains("pdf"), "only images are embedded");
     std::fs::remove_file(&photo).unwrap();
     assert!(
-        matches!(app.preview(), Some((Target::File(f), true))
-            if f.starts_with(disk.pile.root().canonicalize().unwrap())),
+        app.images().iter().any(|(t, shown)| *shown
+            && matches!(t, Target::File(f) if f.starts_with(disk.pile.root().canonicalize().unwrap()))),
         "the copy in the pile is shown, with the original gone"
     );
 
@@ -970,16 +967,18 @@ fn copied_files_and_old_embeds_find_their_images(cx: &mut TestAppContext) {
     // The file system ignores case, so `Assets/` is the `assets/` folder.
     let expected = old.canonicalize().unwrap().display().to_string();
     assert!(
-        matches!(app.preview(), Some((Target::File(f), true))
-            if f.display().to_string().eq_ignore_ascii_case(&expected)),
+        app.images().iter().any(|(t, shown)| *shown
+            && matches!(t, Target::File(f) if f.display().to_string().eq_ignore_ascii_case(&expected))),
         "{:?}",
-        app.preview()
+        app.images()
     );
 
     app.type_text("\n![gone](nowhere/lost.png)");
     app.wait(300);
-    assert_eq!(
-        app.preview(),
-        Some((Target::Missing("nowhere/lost.png".into()), false))
+    assert!(
+        app.images()
+            .contains(&(Target::Missing("nowhere/lost.png".into()), false)),
+        "{:?}",
+        app.images()
     );
 }

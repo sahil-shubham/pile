@@ -15,9 +15,10 @@ use pile_markdown::Assoc;
 use pile_markdown::commands::words::next_grapheme;
 use pile_markdown::decoration::LineKind;
 
+use crate::atom::AtomArt;
 use crate::editor::{MarkdownEditor, Placement};
 use crate::keymap::CONTEXT;
-use crate::layout::{BlockLayout, Gutter, Rect, UnitLayout};
+use crate::layout::{BlockLayout, GridFrame, Gutter, Rect, UnitLayout};
 use crate::style::{CaretShape, EditorStyle};
 
 pub struct EditorElement {
@@ -47,10 +48,23 @@ impl IntoElement for EditorElement {
 /// A laid-out block on screen.
 struct Placed {
     layout: Rc<BlockLayout>,
+    /// The block's index.
+    index: usize,
     /// The block's top in window coordinates.
     y: f32,
     /// The block's length in bytes.
     len: usize,
+    /// The language label of the code card the caret is in, and that fence's start in the block (D17).
+    label: Option<(SharedString, usize)>,
+}
+
+/// A table column border under the pointer's reach: the block, the grid in its layout, the border (column
+/// `border`'s left edge).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Border {
+    pub block: usize,
+    pub grid: usize,
+    pub border: usize,
 }
 
 /// What prepaint hands paint.
@@ -66,10 +80,16 @@ pub struct Frame {
     caret: Option<Bounds<Pixels>>,
     /// Checkbox hit areas and the document position of each box.
     checkboxes: Vec<(Hitbox, usize, bool)>,
+    /// Table column borders' hit areas (`e6/tables.md` §4.7).
+    borders: Vec<(Hitbox, Border)>,
     /// The touch selection's handles and their touch targets (`touch.rs`).
     touch: crate::touch::TouchFrame,
+    /// The image rows on screen (`figure.rs`).
+    figures: crate::figure::FigureFrame,
     hitbox: Hitbox,
     focused: bool,
+    /// Private mode (D25): formulas paint only their mosaics.
+    private: bool,
 }
 
 impl Element for EditorElement {
@@ -134,7 +154,8 @@ impl Element for EditorElement {
             if y + layout.height < screen.start || y > screen.end {
                 continue;
             }
-            blocks.push(Placed { layout: layout.clone(), y, len: block.len() });
+            let label = crate::highlight::label_for(state.doc(), start, block, &ed.reveal, state.selection(), ed.display_transform());
+            blocks.push(Placed { layout: layout.clone(), index: i, y, len: block.len(), label });
             starts.push(start);
         }
         let in_blocks = |from: usize, to: usize, text_height: bool, out: &mut dyn FnMut(Rect, f32)| {
@@ -185,7 +206,6 @@ impl Element for EditorElement {
                 in_blocks(entry.from, entry.to, false, &mut |r, y| marks.push((window_rect(r, y), color)));
             }
         }
-
         let caret_style = ed.style.caret;
         let mut caret = None;
         let main = state.selection().main();
@@ -203,7 +223,17 @@ impl Element for EditorElement {
                     _ => f32::from(caret_style.width),
                 };
                 let b = placement.to_window(bar);
-                caret = Some(Bounds::new(point(window.pixel_snap(b.origin.x), b.origin.y), size(px(width), b.size.height)));
+                // A caret in a table scrolled away from it doesn't show outside the table's viewport.
+                let (x, y) = (f32::from(b.origin.x), f32::from(b.center().y));
+                let hidden = blocks.iter().any(|placed| {
+                    placed.layout.grids.iter().any(|g| {
+                        let left = placement.column_left + g.left;
+                        placed.y + g.top <= y && y < placed.y + g.bottom && (x < left - 1.0 || x > left + g.geometry.view)
+                    })
+                });
+                if !hidden {
+                    caret = Some(Bounds::new(point(window.pixel_snap(b.origin.x), b.origin.y), size(px(width), b.size.height)));
+                }
             }
         }
 
@@ -215,8 +245,34 @@ impl Element for EditorElement {
                 checkboxes.push((hb, start + src.start, checked));
             }
         }
+        // A border's hit area is 8 px wide, the table's height, inside its viewport; source mode has no grids.
+        let mut borders = Vec::new();
+        if !state.config().read_only {
+            for placed in &blocks {
+                for (g, grid) in placed.layout.grids.iter().enumerate() {
+                    let left = placement.column_left + grid.left;
+                    for border in 1..grid.geometry.columns() {
+                        let x = left + grid.geometry.xs[border] - grid.scroll + 0.5;
+                        if x < left || x > left + grid.geometry.view {
+                            continue;
+                        }
+                        let b = Bounds::from_corners(point(px(x - 4.0), px(placed.y + grid.top)), point(px(x + 4.0), px(placed.y + grid.bottom)));
+                        borders.push((window.insert_hitbox(b, HitboxBehavior::Normal), Border { block: placed.index, grid: g, border }));
+                    }
+                }
+            }
+        }
         let touch = crate::touch::prepaint(ed, window);
-        Frame { placement, style: ed.style.clone(), blocks, marks, selections, underlines, caret, checkboxes, hitbox, focused, touch }
+        let figures = crate::figure::prepaint(ed, blocks.iter().map(|p| (&*p.layout, p.y)), placement.column_left, screen, window);
+        let private = ed.display_transform().is_some();
+        let frame = Frame { placement, style: ed.style.clone(), blocks, marks, selections, underlines, caret, checkboxes, borders, hitbox, focused, touch, figures, private };
+        // Paint asked for pixels: send for them now, and free on the GPU what the image cache let go.
+        self.editor.update(cx, |ed, cx| {
+            ed.request_images(cx);
+            ed.images.get_mut().drop_evicted(window);
+            ed.formulas.get_mut().drop_evicted(window);
+        });
+        frame
     }
 
     fn paint(
@@ -242,7 +298,13 @@ impl Element for EditorElement {
                 window.paint_quad(fill(*b, style.selection));
             }
             for placed in &frame.blocks {
-                paint_text(placed, &frame.placement, style, window, cx);
+                paint_text(placed, &frame.placement, frame.private, style, window, cx);
+            }
+            crate::figure::paint(&frame.figures, style, window, cx);
+            for placed in &frame.blocks {
+                if let Some((label, at)) = &placed.label {
+                    crate::highlight::paint_label(&placed.layout, placed.y, label, *at, &frame.placement, style, window, cx);
+                }
             }
             for b in &frame.underlines {
                 window.paint_quad(fill(*b, style.text));
@@ -260,6 +322,9 @@ impl Element for EditorElement {
         window.set_cursor_style(CursorStyle::IBeam, &frame.hitbox);
         for (hitbox, _, _) in &frame.checkboxes {
             window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+        }
+        for (hitbox, _) in &frame.borders {
+            window.set_cursor_style(CursorStyle::ResizeColumn, hitbox);
         }
         let mut context = KeyContext::new_with_defaults();
         context.add(CONTEXT);
@@ -300,6 +365,7 @@ impl EditorElement {
     fn register_mouse(&self, frame: &Frame, window: &mut Window) {
         let hitbox = frame.hitbox.clone();
         let checkboxes: Vec<(Hitbox, usize)> = frame.checkboxes.iter().map(|(h, pos, _)| (h.clone(), *pos)).collect();
+        let borders = frame.borders.clone();
         let editor = self.editor.clone();
         window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || !hitbox.is_hovered(window) || window.default_prevented() {
@@ -311,7 +377,10 @@ impl EditorElement {
             }
             match e.button {
                 MouseButton::Left => {
-                    if let Some((_, pos)) = checkboxes.iter().find(|(h, _)| h.is_hovered(window)) {
+                    if let Some((_, border)) = borders.iter().find(|(h, _)| h.is_hovered(window)) {
+                        let border = *border;
+                        editor.update(cx, |ed, cx| ed.column_press(border, e.position, e.click_count, window, cx));
+                    } else if let Some((_, pos)) = checkboxes.iter().find(|(h, _)| h.is_hovered(window)) {
                         let pos = *pos;
                         editor.update(cx, |ed, cx| ed.toggle_checkbox(pos, window, cx));
                     } else {
@@ -334,19 +403,35 @@ impl EditorElement {
         crate::touch::register(&self.editor, &frame.touch, &frame.hitbox, window);
         let editor = self.editor.clone();
         window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
-            if phase != DispatchPhase::Bubble || editor.read(cx).mouse.is_none() {
+            if phase != DispatchPhase::Bubble {
                 return;
             }
+            let ed = editor.read(cx);
+            let (selecting, resizing) = (ed.mouse.is_some(), ed.column_drag.is_some());
             // A move with the button up ends the drag (CM6 `input.ts:326`), even outside the editor.
-            if e.pressed_button == Some(MouseButton::Left) {
-                editor.update(cx, |ed, cx| ed.mouse_drag(e.position, window, cx));
-            } else {
-                editor.update(cx, |ed, cx| ed.mouse_up(cx));
+            let pressed = e.pressed_button == Some(MouseButton::Left);
+            if resizing {
+                if pressed {
+                    editor.update(cx, |ed, cx| ed.column_drag_to(e.position, cx));
+                } else {
+                    editor.update(cx, |ed, cx| ed.column_release(cx));
+                }
+            } else if selecting {
+                if pressed {
+                    editor.update(cx, |ed, cx| ed.mouse_drag(e.position, window, cx));
+                } else {
+                    editor.update(cx, |ed, cx| ed.mouse_up(cx));
+                }
             }
         });
         let editor = self.editor.clone();
         window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
-            if phase == DispatchPhase::Bubble && e.button == MouseButton::Left && editor.read(cx).mouse.is_some() {
+            if phase != DispatchPhase::Bubble || e.button != MouseButton::Left {
+                return;
+            }
+            if editor.read(cx).column_drag.is_some() {
+                editor.update(cx, |ed, cx| ed.column_release(cx));
+            } else if editor.read(cx).mouse.is_some() {
                 editor.update(cx, |ed, cx| ed.mouse_up(cx));
             }
         });
@@ -357,7 +442,7 @@ impl EditorElement {
                 return;
             }
             // Only a scroll that moved stops here, so an outer view can take the overscroll.
-            if editor.update(cx, |ed, cx| ed.scroll_wheel(e.delta, cx)) {
+            if editor.update(cx, |ed, cx| ed.scroll_wheel(e.delta, e.position, cx)) {
                 cx.stop_propagation();
             }
         });
@@ -365,31 +450,50 @@ impl EditorElement {
 }
 
 impl Placed {
-    /// The laid-out units that show in the view (a long block keeps the units it laid out before).
-    fn units<'a>(&'a self, placement: &Placement) -> impl Iterator<Item = (f32, &'a Rc<UnitLayout>)> + 'a {
+    /// The laid-out units that show in the view (a long block keeps the units it laid out before), with their
+    /// indices and tops.
+    fn units<'a>(&'a self, placement: &Placement) -> impl Iterator<Item = (usize, f32, &'a Rc<UnitLayout>)> + 'a {
         let top = f32::from(placement.bounds.origin.y) - self.y;
         let bottom = f32::from(placement.bounds.bottom()) - self.y;
         let slots = &self.layout.slots;
-        self.layout.units_in(top, bottom).filter_map(move |i| slots[i].unit.as_ref().map(|u| (slots[i].top, u)))
+        self.layout.units_in(top, bottom).filter_map(move |i| slots[i].unit.as_ref().map(|u| (i, slots[i].top, u)))
+    }
+
+    /// Grid `g`'s viewport in window coordinates: the table's outline, as wide as the column lets it be.
+    fn viewport(&self, grid: &GridFrame, placement: &Placement) -> Bounds<Pixels> {
+        let left = placement.column_left + grid.left;
+        Bounds::from_corners(point(px(left), px(self.y + grid.top)), point(px(left + grid.geometry.view), px(self.y + grid.bottom)))
     }
 }
 
-/// The code card, quote bars and rules behind a block.
+/// The code card, quote bars, rules and table grids behind a block.
 fn paint_backgrounds(placed: &Placed, placement: &Placement, style: &EditorStyle, window: &mut Window) {
     let left = placement.column_left;
     let layout = &placed.layout;
     let indent = f32::from(style.indent);
-    if let Some(card) = &layout.card {
+    if let Some(card) = layout.card.as_ref().filter(|_| !layout.card_hidden) {
         let first_code = layout.laid_units().find(|(_, u)| matches!(u.display.style().kind, LineKind::Code { .. }));
-        let inset = first_code.map_or(0.0, |(_, u)| u.inset - f32::from(style.code_padding));
+        let inset = first_code.map_or(0.0, |(_, u)| u.inset - u.number_gutter - f32::from(style.code_padding));
         let b = Bounds::from_corners(
             point(px(left + inset), px(placed.y + card.start)),
             point(px(left + placement.column_width), px(placed.y + card.end)),
         );
         window.paint_quad(quad(b, Corners::all(px(4.)), style.code_background, px(0.), style.code_background, BorderStyle::default()));
     }
-    for (top, unit) in placed.units(placement) {
-        if unit.rows() == 0 {
+    let margin = crate::layout::grid_margin(style);
+    for grid in &layout.grids {
+        paint_grid(placed, grid, placement, style, window);
+        // A nested table's quote bars run through its margins, as through its rows.
+        let depth = layout.plan.units[grid.units.start].style.quote_depth;
+        for level in 0..depth {
+            let x = left + f32::from(level) * indent + 2.0;
+            let (top, bottom) = (placed.y + grid.top - margin, placed.y + grid.bottom + margin);
+            window.paint_quad(fill(Bounds::from_corners(point(px(x), px(top)), point(px(x + 3.0), px(bottom))), style.quote_bar));
+        }
+    }
+    for (_, top, unit) in placed.units(placement) {
+        // A grid's rows have their bars drawn with its frame, above.
+        if unit.rows() == 0 || unit.row.is_some() {
             continue;
         }
         let kind = unit.display.style();
@@ -407,10 +511,68 @@ fn paint_backgrounds(placed: &Placed, placement: &Placement, style: &EditorStyle
     }
 }
 
-/// A block's laid-out units and their gutters.
-fn paint_text(placed: &Placed, placement: &Placement, style: &EditorStyle, window: &mut Window, cx: &mut App) {
+/// A table's grid (`e6/tables.md` §4.8): the header's background, then 1 px rules: the outline, under every row
+/// (the header's is its bottom rule, the delimiter row taking no height) and between columns, all inside the
+/// table's viewport and scrolled with it. A table wider than its viewport shows where it's scrolled to in a thin
+/// bar under it, so the columns past the edge are known to be there (row 71).
+fn paint_grid(placed: &Placed, grid: &GridFrame, placement: &Placement, style: &EditorStyle, window: &mut Window) {
+    let viewport = placed.viewport(grid, placement);
+    let x0 = f32::from(viewport.origin.x) - grid.scroll;
+    let geometry = &grid.geometry;
+    let (top, bottom) = (placed.y + grid.top, placed.y + grid.bottom);
+    let rule = |window: &mut Window, b: Bounds<Pixels>| window.paint_quad(fill(b, style.table_border));
+    window.with_content_mask(Some(ContentMask { bounds: viewport }), |window| {
+        let slots = &placed.layout.slots;
+        let header = &slots[grid.units.start];
+        let hb = Bounds::from_corners(point(px(x0), px(top)), point(px(x0 + geometry.content_width), px(placed.y + header.top + header.height)));
+        window.paint_quad(fill(hb, style.table_header_background));
+        rule(window, Bounds::new(point(px(x0), px(top)), size(px(geometry.content_width), px(1.))));
+        for i in grid.units.clone() {
+            let slot = &slots[i];
+            if slot.height <= 0.0 {
+                continue;
+            }
+            let y = placed.y + slot.top + slot.height - 1.0;
+            rule(window, Bounds::new(point(px(x0), px(y)), size(px(geometry.content_width), px(1.))));
+        }
+        for &x in &geometry.xs {
+            rule(window, Bounds::new(point(px(x0 + x), px(top)), size(px(1.), px(bottom - top))));
+        }
+    });
+    let max = grid.max_scroll();
+    if max > 0.0 {
+        let view = geometry.view;
+        let thumb = (view * view / geometry.content_width).max(24.0);
+        let x = f32::from(viewport.origin.x) + (view - thumb) * grid.scroll / max;
+        let b = Bounds::new(point(px(x), px(bottom + 2.0)), size(px(thumb), px(3.)));
+        window.paint_quad(quad(b, Corners::all(px(1.5)), style.table_border, px(0.), style.table_border, BorderStyle::default()));
+    }
+}
+
+/// A block's laid-out units and their gutters; a grid row's cells inside their table's viewport, aligned in their
+/// columns.
+fn paint_text(placed: &Placed, placement: &Placement, private: bool, style: &EditorStyle, window: &mut Window, cx: &mut App) {
     let left = placement.column_left;
-    for (top, unit) in placed.units(placement) {
+    for (i, top, unit) in placed.units(placement) {
+        if let Some(row) = &unit.row
+            && let Some(grid) = placed.layout.grid_of(i)
+        {
+            let viewport = placed.viewport(grid, placement);
+            let x0 = left + unit.inset - grid.scroll;
+            let y = placed.y + top + row.pad_y;
+            window.with_content_mask(Some(ContentMask { bounds: viewport }), |window| {
+                for cell in &row.cells {
+                    let c = &cell.unit;
+                    let Some(shaped) = &c.shaped else { continue };
+                    let origin = point(px(x0 + cell.x + c.inset), px(y));
+                    let lh = px(c.line_height);
+                    let width = Some(Bounds::new(origin, size(px(c.align_width), lh)));
+                    shaped.paint_background(origin, lh, c.align, width, window, cx).ok();
+                    shaped.paint(origin, lh, c.align, width, window, cx).ok();
+                }
+            });
+            continue;
+        }
         let Some(shaped) = &unit.shaped else { continue };
         let origin = point(px(left + unit.inset), px(placed.y + top));
         let lh = px(unit.line_height);
@@ -420,6 +582,106 @@ fn paint_text(placed: &Placed, placement: &Placement, style: &EditorStyle, windo
             let gap = f32::from(style.body_size) * 0.4;
             let x = left + unit.inset - gap - f32::from(marker.width());
             marker.paint(point(px(x), origin.y), lh, TextAlign::Left, None, window, cx).ok();
+        }
+        if let Some(n) = unit.number {
+            paint_number(n, left + unit.inset - f32::from(style.code_padding) / 2.0, origin.y, unit.line_height, style, window, cx);
+        }
+        paint_atoms(unit, left, placed.y + top, private, style, window, cx);
+    }
+    paint_math_rows(placed, placement, private, style, window, cx);
+}
+
+/// A code line's number, right-aligned to `right` (`e6/code-images.md` §1.2): the code font, muted.
+fn paint_number(n: u32, right: f32, top: Pixels, line_height: f32, style: &EditorStyle, window: &mut Window, cx: &mut App) {
+    let label: SharedString = n.to_string().into();
+    let run = TextRun { len: label.len(), font: gpui::font(style.code_font_family.clone()), color: style.list_marker, ..TextRun::default() };
+    let size = style.font_size(LineKind::Code { fenced: true });
+    let line = window.text_system().shape_line(label, size, &[run], None);
+    line.paint(point(px(right) - line.width, top), px(line_height), TextAlign::Left, None, window, cx).ok();
+}
+
+/// A unit's atoms (`atom.rs`) in their placeholders, on its baseline: each formula's render (a faint frame until it
+/// lands, or while private mode's mosaic does), each script shifted, and the errors of its revealed formulas.
+#[allow(clippy::too_many_arguments)]
+fn paint_atoms(unit: &UnitLayout, left: f32, top: f32, private: bool, style: &EditorStyle, window: &mut Window, cx: &mut App) {
+    let baseline = unit.baseline();
+    for (b, art) in unit.atom_boxes() {
+        let (x, y) = (left + b.left, top + b.top);
+        match art {
+            AtomArt::Formula(Some(f)) => {
+                let (w, h) = (f32::from(f.size.width), f32::from(f.size.height));
+                let fx = x + (b.width() - w) / 2.0;
+                let fy = y + baseline - f32::from(f.ascent);
+                let bounds = Bounds::new(point(px(fx), px(fy)), size(px(w), px(h)));
+                paint_formula(f, bounds, private, 2., style, window);
+            }
+            AtomArt::Formula(None) => {
+                let pad = ((unit.line_height - unit.text_height) / 2.0).max(0.0);
+                let bounds = Bounds::new(point(px(x), px(y + pad)), size(px(b.width()), px(unit.text_height)));
+                window.paint_quad(quad(bounds, Corners::all(px(2.)), style.code_background, px(0.), style.code_background, BorderStyle::default()));
+            }
+            AtomArt::Script { line, shift } => {
+                let fx = x + (b.width() - f32::from(line.width)) / 2.0;
+                let height = line.ascent + line.descent;
+                let fy = y + baseline - shift - f32::from(line.ascent);
+                line.paint(point(px(fx), px(fy)), height, TextAlign::Left, None, window, cx).ok();
+            }
+            AtomArt::Break => {}
+        }
+    }
+    for (b, error) in unit.error_boxes() {
+        paint_error(error, left + b.right, top + b.top, unit.line_height, None, style, window, cx);
+    }
+}
+
+/// A formula's error (row 91), small and muted after `x` on a row at `top`, or right-aligned to `right`; on the
+/// page's background so it reads over what's under it.
+#[allow(clippy::too_many_arguments)]
+fn paint_error(error: &SharedString, x: f32, top: f32, line_height: f32, right: Option<f32>, style: &EditorStyle, window: &mut Window, cx: &mut App) {
+    let label: SharedString = format!("⚠ {error}").into();
+    let run = TextRun { len: label.len(), font: style.base_font(LineKind::Paragraph), color: style.muted, ..TextRun::default() };
+    let line = window.text_system().shape_line(label, style.body_size * 0.8, &[run], None);
+    let width = f32::from(line.width);
+    let x = right.map_or(x + f32::from(style.body_size) * 0.5, |r| r - width);
+    let b = Bounds::new(point(px(x - 2.0), px(top)), size(px(width + 4.0), px(line_height)));
+    window.paint_quad(fill(b, style.background));
+    line.paint(point(px(x), px(top)), px(line_height), TextAlign::Left, None, window, cx).ok();
+}
+
+/// A formula's render in `bounds`: in private mode its mosaic only (D25), never the real one, and outside it never a
+/// mosaic; while the one to paint is on its way, a faint frame its size.
+fn paint_formula(f: &crate::math::Formula, bounds: Bounds<Pixels>, private: bool, radius: f32, style: &EditorStyle, window: &mut Window) {
+    if f.private == private {
+        window.paint_image(bounds, bounds, Corners::default(), f.image.clone(), 0, false).ok();
+    } else {
+        window.paint_quad(quad(bounds, Corners::all(px(radius)), style.code_background, px(0.), style.code_background, BorderStyle::default()));
+    }
+}
+
+/// A block's display formulas (`atom.rs`): each render centred in its place (a faint frame until it lands), and
+/// while the caret is in one that fails, its error under it.
+fn paint_math_rows(placed: &Placed, placement: &Placement, private: bool, style: &EditorStyle, window: &mut Window, cx: &mut App) {
+    let left = placement.column_left;
+    let screen = f32::from(placement.bounds.origin.y)..f32::from(placement.bounds.bottom());
+    for row in &placed.layout.maths {
+        let (top, bottom) = (placed.y + row.area.start, placed.y + row.area.end);
+        if bottom < screen.start || top > screen.end {
+            continue;
+        }
+        let r = row.rect;
+        let bounds = Bounds::from_corners(point(px(left + r.left), px(placed.y + r.top)), point(px(left + r.right), px(placed.y + r.bottom)));
+        match &row.render {
+            Some(f) => paint_formula(f, bounds, private, 3., style, window),
+            None if row.error.is_none() => {
+                window.paint_quad(quad(bounds, Corners::all(px(3.)), style.code_background, px(0.), style.code_background, BorderStyle::default()));
+            }
+            None => {}
+        }
+        if row.revealed
+            && let Some(error) = &row.error
+        {
+            let line_height = f32::from(style.line_height(LineKind::Paragraph));
+            paint_error(error, 0.0, bottom - line_height, line_height, Some(left + placement.column_width), style, window, cx);
         }
     }
 }

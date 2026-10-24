@@ -20,7 +20,7 @@ use pile_markdown::commands::{self, Command, KillRing, structure};
 use pile_markdown::decoration::LineKind;
 use pile_markdown::rangeset::{RangeSet, RangeValue, side};
 use pile_markdown::reveal::{Freeze, Reveal, RevealInput};
-use pile_markdown::syntax::{MarkerKind, NodeKind, ParserFault, SpanKind, Syntax};
+use pile_markdown::syntax::{BlockId, MarkerKind, NodeKind, ParserFault, SpanKind, Syntax};
 use pile_markdown::{
     Assoc, ChangeSet, Config, Edit, EditorState, Effect, HistoryPolicy, Input, Isolate, Origin, SelRange, Selection, Text,
     Transaction, TransactionSpec, UserEvent, ViewMode,
@@ -29,7 +29,7 @@ use pile_markdown::{
 use crate::element::EditorElement;
 use crate::heights::{HeightOracle, HeightTree, LineMetrics};
 use crate::keymap::{Bound, EditCommand, LayoutCommand};
-use crate::layout::{BlockLayout, DisplayTransform, LayoutCache, Measure, Need, Rect};
+use crate::layout::{BlockLayout, ColumnPreview, DisplayTransform, LayoutCache, Measure, Need, Rect};
 use crate::style::EditorStyle;
 use crate::viewport::{Autoscroll, ScrollAnchor, ScrollState, UnitAnchor, Viewport, resolve_autoscroll, viewport};
 
@@ -87,11 +87,14 @@ pub struct ViewConfig {
     pub scroll_margin: Pixels,
     /// What assistive technology names the text area (D19), as `NSAccessibility`'s label.
     pub label: Option<SharedString>,
+    /// Line numbers in code cards (PLAN E6, decided 2026-10-24: off, with a View setting), in a gutter inside the
+    /// card's left padding (`e6/code-images.md` §1.2).
+    pub line_numbers: bool,
 }
 
 impl Default for ViewConfig {
     fn default() -> Self {
-        ViewConfig { overscroll: px(200.), scroll_margin: px(140.), label: None }
+        ViewConfig { overscroll: px(200.), scroll_margin: px(140.), label: None, line_numbers: false }
     }
 }
 
@@ -110,6 +113,28 @@ pub(crate) struct MouseSelection {
     pub(crate) granularity: Granularity,
     /// The selection before a shift-press, which the drag extends.
     pub(crate) extend: Option<Selection>,
+}
+
+/// A table column border being dragged (`e6/tables.md` §4.7): width moves between the two columns beside it, and
+/// the table previews the runs the release writes.
+#[derive(Clone, Debug)]
+pub(crate) struct ColumnDrag {
+    /// The block's index, and the grid's in its layout.
+    pub(crate) block: usize,
+    pub(crate) table: usize,
+    /// The table's header line start in the document: what the release writes to.
+    pub(crate) pos: usize,
+    /// The border: column `border`'s left edge, between `border - 1` and `border`.
+    pub(crate) border: usize,
+    /// The press's window x.
+    pub(crate) x0: f32,
+    pub(crate) widths0: Vec<f32>,
+    pub(crate) runs0: Vec<usize>,
+    /// The narrowest a column gets.
+    pub(crate) floor: f32,
+    /// What the release writes, once the pointer moved.
+    pub(crate) fractions: Option<Vec<f64>>,
+    pub(crate) preview: Option<ColumnPreview>,
 }
 
 /// An input-method composition in progress (D13). The marked text is document text, but outside the undo
@@ -207,6 +232,10 @@ pub(crate) struct View {
     pub placement: Option<Placement>,
     /// The scroll top of the frame before, for the viewport's bias.
     prev_scroll_top: f32,
+    /// Tables scrolled sideways (row 71), by block and header line (block-relative): `BlockId` is stable across
+    /// edits inside the block (`e6/tables.md` §4.6). Clamped to each table's overflow when applied; a table that
+    /// stops overflowing loses its entry.
+    pub table_scroll: HashMap<(BlockId, usize), f32>,
 }
 
 pub struct MarkdownEditor {
@@ -226,6 +255,13 @@ pub struct MarkdownEditor {
     unfreeze: Option<Task<()>>,
     pub(crate) view: View,
     pub(crate) mouse: Option<MouseSelection>,
+    pub(crate) column_drag: Option<ColumnDrag>,
+    /// Code blocks' highlighting by block (D17, `highlight.rs`).
+    pub(crate) highlights: crate::highlight::Highlights,
+    /// What the host's image source said (`image.rs`), read by layout as it places image rows (`figure.rs`).
+    pub(crate) images: std::cell::RefCell<crate::image::Images>,
+    /// The formulas' renders (`math.rs`), read by layout as it lays out formulas (`atom.rs`).
+    pub(crate) formulas: std::cell::RefCell<crate::math::Formulas>,
     /// The long press's selection, its handles and edit menu (`touch.rs`, E4 item 4).
     pub(crate) touch: crate::touch::TouchSelection,
     kill_ring: KillRing,
@@ -303,8 +339,13 @@ impl MarkdownEditor {
                 autoscroll: None,
                 placement: None,
                 prev_scroll_top: 0.0,
+                table_scroll: HashMap::new(),
             },
             mouse: None,
+            column_drag: None,
+            highlights: Default::default(),
+            images: Default::default(),
+            formulas: Default::default(),
             touch: Default::default(),
             kill_ring: KillRing::default(),
             auto_pair: AutoPair::default(),
@@ -529,7 +570,8 @@ impl MarkdownEditor {
         self.apply(tr, cx);
     }
 
-    /// A new document: a new state, history, reveal and scroll.
+    /// A new document: a new state, history, reveal and scroll. What the view kept by block (tables' scroll, a
+    /// column drag, formulas' last good renders) goes: block ids start again with each parse.
     pub fn set_document(&mut self, text: Text, selection: Selection, cx: &mut Context<Self>) {
         self.state = EditorState::with_selection(text, selection, self.state.config().clone());
         self.view.heights = HeightTree::new(self.state.syntax(), self.state.doc(), &self.view.oracle);
@@ -538,10 +580,14 @@ impl MarkdownEditor {
         self.view.viewport = None;
         self.view.laid.clear();
         self.view.cache.clear();
+        self.view.table_scroll.clear();
+        self.column_drag = None;
+        self.formulas.get_mut().forget_slots();
         self.composition = None;
         self.mouse = None;
         self.host_marks = RangeSet::empty();
         self.host_text.clear();
+        self.highlights.clear();
         self.reveal = self.compute_reveal(&Reveal::default(), ChangeSet::empty(self.state.doc().len()).desc());
         self.sync_fold();
         self.parse_in_background(cx);
@@ -573,6 +619,11 @@ impl MarkdownEditor {
     }
 
     pub fn set_view_config(&mut self, config: ViewConfig, cx: &mut Context<Self>) {
+        // Line numbers move code's inset: every code unit lays out again.
+        if config.line_numbers != self.view_config.line_numbers {
+            self.epoch += 1;
+            self.view.laid.clear();
+        }
         self.view_config = config;
         cx.notify();
     }
@@ -718,6 +769,73 @@ impl MarkdownEditor {
         cx.notify();
     }
 
+    /// What is shaped instead of the text (private mode, D25), if anything.
+    pub(crate) fn display_transform(&self) -> Option<&DisplayTransform> {
+        self.display.as_ref()
+    }
+
+    /// Draws images through `source` in rows under the lines that hold them (D18, PLAN E6); `None` draws none.
+    /// What the old source said is dropped.
+    pub fn set_image_source(&mut self, source: Option<Arc<dyn crate::image::ImageSource>>, cx: &mut Context<Self>) {
+        let images = self.images.get_mut();
+        images.set_source(source);
+        if self.view.oracle.images != images.has_source() {
+            self.view.oracle.images = images.has_source();
+            self.view.heights.reestimate(self.state.syntax(), self.state.doc(), &self.view.oracle);
+        }
+        self.view.laid.clear();
+        cx.notify();
+    }
+
+    /// Files may have appeared or changed (the window was activated, the host stored an image): images that
+    /// couldn't be shown are asked about again (row 101, `e6/code-images.md` §2.5).
+    pub fn images_changed(&mut self, cx: &mut Context<Self>) {
+        self.images.get_mut().images_changed();
+        self.view.laid.clear();
+        cx.notify();
+    }
+
+    /// Sends what layout and paint asked the image source for to the background executor; each answer relays out
+    /// and repaints.
+    pub(crate) fn request_images(&mut self, cx: &mut Context<Self>) {
+        self.images.get_mut().request(cx, |ed| ed.images.get_mut(), |ed, cx| {
+            ed.view.laid.clear();
+            cx.notify();
+        });
+    }
+
+    /// Whether images are being looked up or loaded (tests and the bench wait on it).
+    pub fn images_idle(&self) -> bool {
+        self.images.borrow().is_idle()
+    }
+
+    /// Sends the formulas layout asked for to the background executor to render; each render relays out and
+    /// repaints (`math.rs`, never on the UI thread).
+    pub(crate) fn request_math(&mut self, cx: &mut Context<Self>) {
+        self.formulas.get_mut().request(cx, |ed| ed.formulas.get_mut(), |ed, cx| {
+            ed.view.laid.clear();
+            cx.notify();
+        });
+    }
+
+    /// Whether formulas are waiting to render (tests and the bench wait on it).
+    pub fn math_idle(&self) -> bool {
+        self.formulas.borrow().is_idle()
+    }
+
+    /// The images laid out now, in document order: each reference's document range, its source as written, and
+    /// what its place shows.
+    pub fn laid_out_images(&self) -> Vec<(Range<usize>, SharedString, crate::figure::Shows)> {
+        let syntax = self.state.syntax();
+        let mut blocks: Vec<(&usize, &Rc<BlockLayout>)> = self.view.laid.iter().collect();
+        blocks.sort_unstable_by_key(|(i, _)| **i);
+        blocks
+            .into_iter()
+            .filter_map(|(&i, layout)| Some((syntax.block(i)?.0, layout)))
+            .flat_map(|(start, layout)| layout.figures.iter().map(move |f| (start + f.span.start..start + f.span.end, f.source.clone(), f.shows.clone())))
+            .collect()
+    }
+
     pub fn set_host_marks(&mut self, marks: RangeSet<HostMark>, cx: &mut Context<Self>) {
         self.host_marks = marks;
         let host_text = host_text(&self.host_marks);
@@ -769,6 +887,8 @@ impl MarkdownEditor {
         if tr.doc_changed() {
             self.view.scroll = self.view.scroll.map(&changes);
             self.host_marks = self.host_marks.map(&changes);
+            self.highlights.map(old.syntax(), self.state.syntax(), &changes);
+            self.formulas.get_mut().map(&changes);
             if !self.host_text.is_empty() {
                 self.host_text = host_text(&self.host_marks);
             }
@@ -905,6 +1025,7 @@ impl MarkdownEditor {
         let syntax = self.state.syntax();
         let (start, block) = syntax.block(index)?;
         let doc_end = index + 1 == syntax.len_blocks();
+        let code = self.highlights.spans_for(self.state.doc(), start, block);
         let m = Measure {
             style: &self.style,
             text_system: window.text_system(),
@@ -913,14 +1034,48 @@ impl MarkdownEditor {
             oracle: &self.view.oracle,
             display: self.display.as_ref(),
             host_text: &self.host_text,
+            preview: self.column_drag.as_ref().and_then(|d| d.preview.as_ref()),
+            code,
+            images: Some(&self.images),
+            math: Some(&self.formulas),
+            scale: window.scale_factor(),
+            line_numbers: self.view_config.line_numbers,
         };
-        let layout = self.view.cache.layout(self.state.doc(), start, block, doc_end, &self.reveal, &m, need);
+        let mut layout = self.view.cache.layout(self.state.doc(), start, block, doc_end, &self.reveal, &m, need);
+        // The view's horizontal scroll of each table (the cached layouts hold none); a table that no longer overflows
+        // loses its entry.
+        for g in 0..layout.grids.len() {
+            let grid = &layout.grids[g];
+            let key = (block.id(), grid.line);
+            let Some(&want) = self.view.table_scroll.get(&key) else { continue };
+            let scroll = want.clamp(0.0, grid.max_scroll());
+            if grid.max_scroll() <= 0.0 {
+                self.view.table_scroll.remove(&key);
+            }
+            if (scroll - grid.scroll).abs() > f32::EPSILON {
+                layout = Rc::new(layout.scrolled(g, scroll));
+            }
+        }
         let heights = &mut self.view.heights;
         if !heights.is_measured(index) || (heights.height(index) - layout.height).abs() > 0.01 {
             heights.set_measured(index, layout.height);
         }
         self.view.laid.insert(index, layout.clone());
         Some(layout)
+    }
+
+    /// Scrolls grid `g` of block `index` sideways to `scroll` (clamped to its overflow); whether it moved.
+    pub(crate) fn scroll_table(&mut self, index: usize, g: usize, scroll: f32) -> bool {
+        let Some(layout) = self.view.laid.get(&index) else { return false };
+        let grid = &layout.grids[g];
+        let scroll = scroll.clamp(0.0, grid.max_scroll());
+        if (scroll - grid.scroll).abs() < 0.01 {
+            return false;
+        }
+        self.view.table_scroll.insert((layout.id(), grid.line), scroll);
+        let next = Rc::new(layout.scrolled(g, scroll));
+        self.view.laid.insert(index, next);
+        true
     }
 
     /// Lays out the unit holding document position `pos`.
@@ -998,8 +1153,8 @@ impl MarkdownEditor {
         if !same_modes {
             self.view.laid.clear();
         }
-        let fold = self.view.oracle.fold;
-        self.view.oracle = HeightOracle { fold, ..oracle_for(&self.style, window, width, &config) };
+        let (fold, images) = (self.view.oracle.fold, self.view.oracle.images);
+        self.view.oracle = HeightOracle { fold, images, ..oracle_for(&self.style, window, width, &config) };
         self.view.oracle_for = (self.epoch, width);
         self.view.heights.reestimate(self.state.syntax(), self.state.doc(), &self.view.oracle);
     }
@@ -1008,6 +1163,8 @@ impl MarkdownEditor {
     /// lay out its units, until heights stop moving (the bounded loop, `e3/layout.md` §4.4). Returns the placement
     /// and the laid-out blocks to paint, in order.
     pub(crate) fn prepare_frame(&mut self, bounds: Bounds<Pixels>, window: &Window, cx: &mut Context<Self>) -> (Placement, Vec<usize>) {
+        self.images.get_mut().begin_frame();
+        self.formulas.get_mut().begin_frame();
         let style = &self.style;
         let width = f32::from(bounds.size.width);
         let pad = f32::from(style.padding);
@@ -1031,6 +1188,20 @@ impl MarkdownEditor {
                 && let Some(layout) = self.ensure(i, Need::Pos(req.pos - start), window)
                 && let Some(rect) = layout.row_box(req.pos - start, req.assoc)
             {
+                // A caret in a table that scrolls sideways comes into its viewport, 2 em from its edges (row 71,
+                // `e6/tables.md` §4.6), with the geometry just laid out.
+                if let Some((g, x)) = layout.grid_caret(req.pos - start, req.assoc) {
+                    let grid = &layout.grids[g];
+                    let m = (2.0 * f32::from(self.style.body_size)).min(grid.geometry.view / 4.0);
+                    let target = if x < grid.scroll + m {
+                        x - m
+                    } else if x > grid.scroll + grid.geometry.view - m {
+                        x - grid.geometry.view + m
+                    } else {
+                        grid.scroll
+                    };
+                    self.scroll_table(i, g, target);
+                }
                 let rect = rect.offset(0.0, self.view.heights.top_of(i) + pad);
                 let margin = f32::from(self.view_config.scroll_margin);
                 if let Some(new_top) = resolve_autoscroll(req.strategy, rect.top, rect.bottom, scroll_top, view_height, margin) {
@@ -1053,9 +1224,11 @@ impl MarkdownEditor {
                 let before = self.view.heights.height(i);
                 let top = self.view.heights.top_of(i);
                 // The units within the over-render margin of the screen: a block can be far taller than the
-                // viewport (a long list is one block), and only these are shaped and painted.
+                // viewport (a long list is one block), and only these are shaped and painted. Table rows a change of
+                // column widths left stale re-lay only once on screen (`e6/tables.md` §4.3).
                 let rows = visible.start - crate::viewport::MARGIN - top..visible.end + crate::viewport::MARGIN - top;
-                if self.ensure(i, Need::Rows(rows), window).is_some() {
+                let screen = visible.start - top..visible.end - top;
+                if self.ensure(i, Need::Screen { rows, screen }, window).is_some() {
                     laid_out.push(i);
                 }
                 moved |= (self.view.heights.height(i) - before).abs() > 0.5;
@@ -1095,6 +1268,12 @@ impl MarkdownEditor {
         }
         laid_out.sort_unstable();
         laid_out.dedup();
+        self.request_highlights(cx);
+        // A formula's last good render goes with its block's layout (a block gone, or long scrolled away).
+        let cache = &self.view.cache;
+        self.formulas.get_mut().retain_blocks(|block| cache.has_block(block));
+        self.request_images(cx);
+        self.request_math(cx);
         (placement, laid_out)
     }
 
@@ -1129,11 +1308,117 @@ impl MarkdownEditor {
         true
     }
 
-    pub(crate) fn scroll_wheel(&mut self, delta: ScrollDelta, cx: &mut Context<Self>) -> bool {
+    /// A wheel or trackpad scroll at window point `p`: its x delta scrolls the table under the pointer sideways when
+    /// that table overflows (row 71, `e6/tables.md` §4.6), its y delta the page. Returns whether anything moved.
+    pub(crate) fn scroll_wheel(&mut self, delta: ScrollDelta, p: Point<Pixels>, cx: &mut Context<Self>) -> bool {
         let line = self.style.line_height(LineKind::Paragraph);
-        // Positive y moves the content down, i.e. scrolls up (Zed `mouse.rs:553-557`).
-        let dy = -f32::from(delta.pixel_delta(line).y);
-        self.scroll_by(dy, cx)
+        // Positive deltas move the content down or right, i.e. scroll up or left (Zed `mouse.rs:553-557`).
+        let d = delta.pixel_delta(line);
+        let (dx, dy) = (-f32::from(d.x), -f32::from(d.y));
+        let mut moved = false;
+        if dx != 0.0
+            && let Some((i, g)) = self.grid_under(p)
+        {
+            let scroll = self.view.laid[&i].grids[g].scroll;
+            if self.scroll_table(i, g, scroll + dx) {
+                moved = true;
+                cx.notify();
+            }
+        }
+        if dy != 0.0 || dx == 0.0 {
+            moved |= self.scroll_by(dy, cx);
+        }
+        moved
+    }
+
+    /// The table under window point `p` that scrolls sideways: its block's index and its grid's.
+    fn grid_under(&self, p: Point<Pixels>) -> Option<(usize, usize)> {
+        let placement = self.view.placement?;
+        let (x, y) = placement.to_doc(p);
+        if y < 0.0 || y >= self.view.heights.total() {
+            return None;
+        }
+        let (i, top) = self.view.heights.block_at_y(y);
+        let layout = self.view.laid.get(&i)?;
+        let g = layout.grid_at(x, y - top)?;
+        (layout.grids[g].max_scroll() > 0.0).then_some((i, g))
+    }
+
+    // --- Table columns (`e6/tables.md` §4.7). ---
+
+    /// A left press on a table's column border: one click starts dragging it, a double click fits the column left of
+    /// it to its content (D17), the other columns sharing what's left in proportion. The reveal freezes while the
+    /// pointer is down (I5).
+    pub(crate) fn column_press(&mut self, at: crate::element::Border, p: Point<Pixels>, click_count: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_composition(End::Commit, cx);
+        window.focus(&self.focus, cx);
+        let Some(layout) = self.view.laid.get(&at.block).cloned() else { return };
+        let (Some(grid), Some((start, _))) = (layout.grids.get(at.grid), self.state.syntax().block(at.block)) else { return };
+        let pos = start + grid.line;
+        let geometry = &grid.geometry;
+        let widths = geometry.widths();
+        if click_count >= 2 {
+            self.column_drag = None;
+            let c = at.border - 1;
+            let fit = geometry.max[c];
+            let rest: f32 = widths.iter().enumerate().filter(|&(j, _)| j != c).map(|(_, w)| w).sum();
+            let room = (geometry.view - 1.0 - fit).max(0.0);
+            let fractions = fractions(widths.iter().enumerate().map(|(j, &w)| if j == c { fit } else { w * room / rest.max(1.0) }));
+            let spec = commands::table::set_widths_at(&self.state, pos, &fractions);
+            self.dispatch(spec, cx);
+            return;
+        }
+        let pad_x = f32::from(self.style.table_cell_padding.0);
+        let floor = 3.0 * f32::from(self.style.body_size) + 2.0 * pad_x + 1.0;
+        let runs0 = layout.plan.tables[grid.table].runs.clone();
+        self.unfreeze = None;
+        self.pointer_frozen = true;
+        self.column_drag =
+            Some(ColumnDrag { block: at.block, table: at.grid, pos, border: at.border, x0: f32::from(p.x), widths0: widths, runs0, floor, fractions: None, preview: None });
+    }
+
+    /// The border being dragged moved to `p`: width moves between the two columns beside it, each kept at least
+    /// `floor`, and the table previews the runs that width gives once written (`runs_for`), so letting go changes
+    /// nothing on screen (`e6/tables.md` §0.5).
+    pub(crate) fn column_drag_to(&mut self, p: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(drag) = self.column_drag.as_mut() else { return };
+        let Some(layout) = self.view.laid.get(&drag.block) else { return };
+        let Some(grid) = layout.grids.get(drag.table) else { return };
+        let (l, r) = (drag.border - 1, drag.border);
+        let pair = drag.widths0[l] + drag.widths0[r];
+        let left = (drag.widths0[l] + f32::from(p.x) - drag.x0).clamp(drag.floor, (pair - drag.floor).max(drag.floor));
+        let mut widths = drag.widths0.clone();
+        widths[l] = left;
+        widths[r] = pair - left;
+        let fractions = fractions(widths.into_iter());
+        let runs = commands::table::runs_for(&drag.runs0, &fractions);
+        let preview = ColumnPreview { block: layout.id(), line: grid.line, runs };
+        drag.fractions = Some(fractions);
+        if drag.preview.as_ref() != Some(&preview) {
+            drag.preview = Some(preview);
+            self.view.laid.remove(&drag.block);
+            cx.notify();
+        }
+    }
+
+    /// The drag ended: the widths it previews are written to the delimiter row, one edit that ⌘Z takes back
+    /// (`table::set_widths_at`, nothing when the runs didn't change); the reveal unfreezes after the tail.
+    pub(crate) fn column_release(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.column_drag.take() else { return };
+        self.view.laid.remove(&drag.block);
+        if let Some(fractions) = &drag.fractions {
+            let spec = commands::table::set_widths_at(&self.state, drag.pos, fractions);
+            self.dispatch(spec, cx);
+        }
+        self.mouse_up(cx);
+        cx.notify();
+    }
+
+    /// Reset Column Widths (D17, the right-click menu): the table at `pos` back to equal runs, sized by its content.
+    /// `false` when `pos` isn't in a table or the runs are equal already.
+    pub fn reset_table_widths(&mut self, pos: usize, cx: &mut Context<Self>) -> bool {
+        let spec = commands::table::reset_widths_at(&self.state, pos);
+        self.dispatch(spec, cx)
     }
 
     // --- Mouse (`e3/interaction.md` §4). ---
@@ -1358,7 +1643,10 @@ impl MarkdownEditor {
                 }
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 if command == EditCommand::Cut && !self.state.config().read_only {
-                    let spec = self.state.replace_selection("").with_user_event(UserEvent::Delete(pile_markdown::Delete::Cut)).scrolled();
+                    // Inside a table, per cell: the cells' text goes, their pipes stay (`e6/tables.md` §0.3).
+                    let spec = commands::table::clear_cells(&self.state).unwrap_or_else(|| {
+                        self.state.replace_selection("").with_user_event(UserEvent::Delete(pile_markdown::Delete::Cut)).scrolled()
+                    });
                     self.dispatch(Some(spec), cx);
                 }
                 true
@@ -1408,10 +1696,40 @@ impl MarkdownEditor {
             return false;
         }
         let source = self.state.config().shows_source();
+        if let Some(spec) = self.trailing_insert(text) {
+            return self.dispatch(Some(spec), cx);
+        }
         let spec = inline::type_text(&self.state, text, self.auto_pair)
             .or_else(|| (!source).then(|| commands::table::type_in_cell(&self.state, text)).flatten())
             .unwrap_or_else(|| self.state.replace_selection(text).with_user_event(UserEvent::Input(Input::Type)).scrolled());
         self.dispatch(Some(spec), cx)
+    }
+
+    /// Typing on the line under a final code block or table (row 139, `e6/code-images.md` §1.5): the separator
+    /// that makes it a paragraph of its own and the text, in one transaction. The line writes nothing until then;
+    /// under a block with no final line break it's virtual, the caret at the document's end on its `After` side.
+    fn trailing_insert(&self, text: &str) -> Option<TransactionSpec> {
+        let state = &self.state;
+        let main = state.selection().main();
+        let doc = state.doc();
+        if state.config().shows_source() || state.selection().ranges().len() != 1 || !main.is_empty() || main.head() != doc.len() {
+            return None;
+        }
+        let syntax = state.syntax();
+        let (start, block) = syntax.block(syntax.len_blocks().checked_sub(1)?)?;
+        let bytes = doc.slice_to_string(start..doc.len());
+        let separator = crate::layout::trailing_separator(block, &bytes)?;
+        if !bytes.ends_with('\n') && main.assoc() != Some(Assoc::After) {
+            return None;
+        }
+        let insert = format!("{separator}{text}");
+        let end = doc.len() + insert.len();
+        Some(
+            TransactionSpec::edits([Edit::replace(doc.len()..doc.len(), insert.as_str())])
+                .with_selection(Selection::cursor(end))
+                .with_user_event(UserEvent::Input(Input::Type))
+                .scrolled(),
+        )
     }
 
     // --- Composition (D13). ---
@@ -1475,6 +1793,18 @@ impl MarkdownEditor {
             self.dispatch(Some(spec), cx);
             r = r.start..r.start;
         }
+        // Nor across a table's cells: the selection's cells are cleared first as typing in them clears them, pipes
+        // kept, and the composition lives in the first cell (`e6/tables.md` §4.5).
+        let main = self.state.selection().main();
+        if self.composition.is_none()
+            && r == (main.from()..main.to())
+            && self.crosses_cells(&r)
+            && let Some(spec) = commands::table::clear_cells(&self.state)
+        {
+            self.dispatch(Some(spec), cx);
+            let caret = self.state.selection().main().head();
+            r = caret..caret;
+        }
         self.compose(r, text, selected, cx);
     }
 
@@ -1483,6 +1813,15 @@ impl MarkdownEditor {
         let syntax = self.state.syntax();
         let block = |pos: usize| syntax.block_at(pos).map(|(i, _, _)| i);
         r.end > r.start && block(r.start) != block(r.end - 1)
+    }
+
+    /// Whether `r` runs from one table cell into another (page mode; source has no cells).
+    fn crosses_cells(&self, r: &Range<usize>) -> bool {
+        if r.is_empty() || self.state.config().shows_source() {
+            return false;
+        }
+        let Some(table) = commands::table::Table::at(&self.state, r.start) else { return false };
+        table.cell_at(r.start) != table.cell_at(r.end)
     }
 
     /// Shows `text` as the composition over `range`, with the input method's selection inside it (`selected`, bytes
@@ -1599,6 +1938,13 @@ impl MarkdownEditor {
     }
 }
 
+/// Column widths as fractions of their sum: what `table::set_widths_at` writes as dash runs.
+fn fractions(widths: impl Iterator<Item = f32>) -> Vec<f64> {
+    let widths: Vec<f64> = widths.map(f64::from).collect();
+    let total: f64 = widths.iter().sum::<f64>().max(f64::EPSILON);
+    widths.iter().map(|w| w / total).collect()
+}
+
 /// Whether `changes` replace or insert anything strictly inside `range` (an insertion at its edges doesn't).
 fn edits_inside(changes: &pile_markdown::ChangeDesc, range: &Range<usize>) -> bool {
     changes.changed_ranges(true).iter().any(|&(from, to, _, _)| {
@@ -1645,6 +1991,14 @@ fn oracle_for(style: &EditorStyle, window: &Window, width: f32, config: &Config)
         line_breaks: config.line_breaks,
         fold: None,
         source: config.shows_source(),
+        table_row: crate::layout::row_chrome(style),
+        table_column: 2.0 * f32::from(style.table_cell_padding.0) + 1.0,
+        table_frame: 2.0 * crate::layout::grid_margin(style) + 1.0,
+        images: false,
+        image_pad: crate::figure::pad(style),
+        math: true,
+        math_em: style.body_size.into(),
+        math_pad: crate::atom::display_pad(style),
     }
 }
 
@@ -1722,6 +2076,13 @@ impl Layout for DocLayout<'_> {
             let Some(layout) = ed.view.laid.get(&i) else {
                 return self.estimate(start, block.len(), (y - top) / heights.height(i).max(1.0));
             };
+            // A click on an image puts the caret at the end of its reference, which shows its source (D10); one on
+            // a display formula shown alone, at the end of its TeX.
+            if scan.is_none()
+                && let Some(end) = layout.figure_at(p.x, y - top).or_else(|| layout.math_at(p.x, y - top))
+            {
+                return (start + end, Assoc::Before);
+            }
             match layout.unit_at_y(y - top, scan) {
                 Some(k) => {
                     if let Some((rel, assoc)) = layout.hit_unit(k, p.x, y - top) {

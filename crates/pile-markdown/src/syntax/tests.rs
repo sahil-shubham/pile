@@ -335,6 +335,131 @@ fn texts_of(doc: &str, kind: SpanKind) -> Vec<String> {
         .collect()
 }
 
+// --- The inline HTML subset (D24, Typora row 1). ---
+
+#[test]
+fn the_html_subset_is_spans_with_tag_markers() {
+    let doc = "H<sub>2</sub>O x<sup>2</sup> <u>u</u> a<br>b <img src=\"a.png\" width=300>";
+    assert_eq!(texts_of(doc, SpanKind::Sub), ["<sub>2</sub>"]);
+    assert_eq!(texts_of(doc, SpanKind::Sup), ["<sup>2</sup>"]);
+    assert_eq!(texts_of(doc, SpanKind::Underline), ["<u>u</u>"]);
+    assert_eq!(texts_of(doc, SpanKind::BreakTag), ["<br>"]);
+    assert_eq!(texts_of(doc, SpanKind::Image), ["<img src=\"a.png\" width=300>"]);
+    assert_eq!(
+        texts_of(doc, SpanKind::Marker(MarkerKind::Tag)),
+        ["<sub>", "</sub>", "<sup>", "</sup>", "<u>", "</u>", "<br>", "<img src=\"a.png\" width=300>"]
+    );
+    assert!(texts_of(doc, SpanKind::HtmlInline).is_empty());
+    let img = &texts_of(doc, SpanKind::Image)[0];
+    assert_eq!((tag_attribute(img, "src"), tag_attribute(img, "WIDTH")), (Some("a.png"), Some("300")));
+    // Any case, `<br/>` and `<br />`, attributes on the paired tags, a tag over two lines.
+    assert_eq!(texts_of("<SUB class=a>x</Sub>", SpanKind::Sub), ["<SUB class=a>x</Sub>"]);
+    assert_eq!(texts_of("a<br/>b<BR />c", SpanKind::BreakTag), ["<br/>", "<BR />"]);
+    assert_eq!(texts_of("a <img src=\"x.png\"\nwidth=3> b", SpanKind::Image), ["<img src=\"x.png\"\nwidth=3>"]);
+    // A `<br>` on its own line inside a paragraph is inline: a tag can't interrupt a paragraph.
+    assert_eq!(texts_of("a\n<br>\nb", SpanKind::BreakTag), ["<br>"]);
+}
+
+#[test]
+fn html_subset_nests_with_emphasis_and_itself() {
+    let doc = "**a<sub>b *c*</sub>** <sup>*x*</sup> *<u>y</u>*";
+    assert_eq!(texts_of(doc, SpanKind::Sub), ["<sub>b *c*</sub>"]);
+    assert_eq!(texts_of(doc, SpanKind::Strong), ["**a<sub>b *c*</sub>**"]);
+    assert_eq!(texts_of(doc, SpanKind::Emphasis), ["*c*", "*x*", "*<u>y</u>*"]);
+    assert_eq!(texts_of(doc, SpanKind::Sup), ["<sup>*x*</sup>"]);
+    assert_eq!(texts_of(doc, SpanKind::Underline), ["<u>y</u>"]);
+    // Pairs nest; a close drops the opens inside it, which stay HTML.
+    assert_eq!(texts_of("<u><sub>a</sub></u>", SpanKind::Underline), ["<u><sub>a</sub></u>"]);
+    assert_eq!(texts_of("<u><sub>a</sub></u>", SpanKind::Sub), ["<sub>a</sub>"]);
+    assert_eq!(texts_of("<sub><u>a</sub></u>", SpanKind::Sub), ["<sub><u>a</sub>"]);
+    assert_eq!(texts_of("<sub><u>a</sub></u>", SpanKind::HtmlInline), ["<u>", "</u>"]);
+    assert_eq!(texts_of("<sub><sub>a</sub></sub>", SpanKind::Sub), ["<sub><sub>a</sub></sub>", "<sub>a</sub>"]);
+    // Emphasis that crosses a tag: both stand, as pulldown and the tags read them.
+    assert_eq!(texts_of("*a<sub>b*</sub>", SpanKind::Sub), ["<sub>b*</sub>"]);
+    assert_eq!(texts_of("*a<sub>b*</sub>", SpanKind::Emphasis), ["*a<sub>b*"]);
+    // With a highlight, both ways.
+    assert_eq!(texts_of("<mark><sub>a</sub></mark>", SpanKind::Sub), ["<sub>a</sub>"]);
+    assert_eq!(highlights("<sup><mark>a</mark></sup>"), [("a".into(), Colour::Yellow)]);
+    // The Highlightr style in any case.
+    assert_eq!(highlights("<MARK STYLE=\"BACKGROUND: #BBFABBA6;\">a</MARK>"), [("a".into(), Colour::Green)]);
+    // Many unpaired opens and closes of other elements: each close finds its element's opens directly.
+    assert_eq!(texts_of("<sub><sub></u></u><u>a</u></sub>", SpanKind::Sub), ["<sub></u></u><u>a</u></sub>"]);
+    assert_eq!(texts_of("<sub><sub></u></u><u>a</u></sub>", SpanKind::Underline), ["<u>a</u>"]);
+    assert_eq!(texts_of("<sub><u><sup>a</sub></sup></u>", SpanKind::HtmlInline), ["<u>", "<sup>", "</sup>", "</u>"]);
+}
+
+#[test]
+fn unmatched_and_malformed_tags_stay_html_or_text() {
+    for (doc, html) in [
+        ("a</sub> b<sub>c", &["</sub>", "<sub>"][..]),
+        ("a<sub>b</sup>", &["<sub>", "</sup>"]),
+        ("a</br>b", &["</br>"]),
+        ("a<sub/>b", &["<sub/>"]),
+        ("a</img>", &["</img>"]),
+        ("a <img alt=x> b", &["<img alt=x>"]),
+        ("a <img src=\"\"> b", &["<img src=\"\">"]),
+        ("<subway>a</subway>", &["<subway>", "</subway>"]),
+        ("a <sub>b\n\nc</sub>", &["<sub>", "</sub>"]),
+    ] {
+        let syntax = parse(doc);
+        let kinds: Vec<SpanKind> = syntax.blocks().flat_map(|(_, b)| b.spans().iter().map(|s| s.kind)).collect();
+        assert!(
+            !kinds.iter().any(|k| matches!(k, SpanKind::Sub | SpanKind::Sup | SpanKind::Underline | SpanKind::BreakTag | SpanKind::Image | SpanKind::Marker(MarkerKind::Tag))),
+            "{doc:?}: {kinds:?}"
+        );
+        assert_eq!(texts_of(doc, SpanKind::HtmlInline), html, "{doc:?}");
+    }
+    // Not tags at all: plain text.
+    for doc in ["a <sub x=>b</sub", "a <sub", "a < sub>b</sub >", "a <br", "<img src=\"a>"] {
+        let syntax = parse(doc);
+        assert!(
+            syntax.blocks().all(|(_, b)| b.spans().iter().all(|s| !matches!(s.kind, SpanKind::Sub | SpanKind::BreakTag | SpanKind::Image))),
+            "{doc:?}"
+        );
+    }
+}
+
+#[test]
+fn html_subset_across_a_soft_break_in_code_and_in_containers() {
+    assert_eq!(texts_of("<sub>a\nb</sub>", SpanKind::Sub), ["<sub>a\nb</sub>"]);
+    assert_eq!(texts_of("> <u>a\n> b</u>", SpanKind::Underline), ["<u>a\n> b</u>"]);
+    // In code they're code.
+    for doc in ["`<sub>x</sub>`", "```\n<sub>x</sub><br>\n```\n", "    <u>x</u>\n"] {
+        let syntax = parse(doc);
+        assert!(
+            syntax.blocks().all(|(_, b)| b.spans().iter().all(|s| !matches!(s.kind, SpanKind::Sub | SpanKind::Underline | SpanKind::BreakTag | SpanKind::HtmlInline))),
+            "{doc:?}"
+        );
+    }
+    // In tables, within a cell, never across one.
+    let doc = "| H<sub>2</sub>O | a<br>b |\n|---|---|\n| <sup>x</sup> | <u>y |\n| z</u> | q |\n";
+    assert_eq!(texts_of(doc, SpanKind::Sub), ["<sub>2</sub>"]);
+    assert_eq!(texts_of(doc, SpanKind::BreakTag), ["<br>"]);
+    assert_eq!(texts_of(doc, SpanKind::Sup), ["<sup>x</sup>"]);
+    assert!(texts_of(doc, SpanKind::Underline).is_empty());
+    assert_eq!(texts_of("| <sub>a | b</sub> |\n|---|---|\n", SpanKind::HtmlInline), ["<sub>", "</sub>"]);
+    // In a tight item, a heading and a quote.
+    assert_eq!(texts_of("- H<sub>2</sub>O\n- x<sup>2</sup>\n  - <u>n</u>\n", SpanKind::Sub), ["<sub>2</sub>"]);
+    assert_eq!(texts_of("- H<sub>2</sub>O\n- x<sup>2</sup>\n  - <u>n</u>\n", SpanKind::Underline), ["<u>n</u>"]);
+    assert_eq!(texts_of("- a<sub>b\n- c</sub>\n", SpanKind::Sub), Vec::<String>::new(), "not across items");
+    assert_eq!(texts_of("# x<sup>2</sup>", SpanKind::Sup), ["<sup>2</sup>"]);
+}
+
+#[test]
+fn an_html_block_of_images_holds_images() {
+    // Typora writes an image as an `<img>` on its own line: an HTML block.
+    let doc = "<img src=\"a.png\" style=\"zoom:50%;\" />\n<img src=b.png>\n\ntext\n";
+    let syntax = parse(doc);
+    let (_, block) = syntax.blocks().next().unwrap();
+    assert!(matches!(block.kind(), BlockKind::Html { .. }));
+    assert_eq!(texts_of(doc, SpanKind::Image), ["<img src=\"a.png\" style=\"zoom:50%;\" />", "<img src=b.png>"]);
+    assert_eq!(texts_of(doc, SpanKind::Marker(MarkerKind::Tag)), texts_of(doc, SpanKind::Image));
+    // Any other HTML in the block keeps it source.
+    for doc in ["<div><img src=a.png></div>\n", "<p>\n<img src=a.png>\n</p>\n", "<img src=a.png>\n<br>\n", "<img alt=x>\n", "<img src=\"\" />\n"] {
+        assert!(texts_of(doc, SpanKind::Image).is_empty(), "{doc:?}");
+    }
+}
+
 #[test]
 fn wikilinks_and_embeds_follow_obsidian() {
     assert_eq!(texts_of("see [[Note]] and [[Note#Part|that part]]", SpanKind::Link), ["[[Note]]", "[[Note#Part|that part]]"]);
@@ -351,6 +476,131 @@ fn wikilinks_and_embeds_follow_obsidian() {
     assert_eq!(texts_of("x ![[a.png]]](u)", SpanKind::Image), ["![[a.png]]"]);
     // Ordinary links are unchanged by the wikilink option.
     assert_eq!(texts_of("[a](u) [b][c]\n\n[c]: /c", SpanKind::Link), ["[a](u)", "[b][c]"]);
+}
+
+// --- Math: Typora's `$` rule (`e6/code-images.md` §3.2, rows 90 and 94). ---
+
+/// Each formula in `doc`: its source, whether it's display math, and its TeX.
+fn formulas(doc: &str) -> Vec<(String, bool, String)> {
+    let syntax = parse(doc);
+    syntax
+        .blocks()
+        .flat_map(|(start, b)| {
+            b.spans()
+                .iter()
+                .filter(|s| matches!(s.kind, SpanKind::InlineMath | SpanKind::DisplayMath))
+                .map(|s| {
+                    let tex = b.tex(&s.range).expect("every formula has its TeX").to_string();
+                    (doc[start + s.range.start..start + s.range.end].to_string(), s.kind == SpanKind::DisplayMath, tex)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn inline(source: &str, tex: &str) -> (String, bool, String) {
+    (source.into(), false, tex.into())
+}
+
+#[test]
+fn inline_math_is_a_span_with_its_dollars_as_markers() {
+    assert_eq!(formulas("$x$"), [inline("$x$", "x")]);
+    assert_eq!(texts_of("a $x$ b", SpanKind::Marker(MarkerKind::Math)), ["$", "$"]);
+    assert_eq!(formulas("so $\\frac{a}{b}$ and $y_2$."), [inline("$\\frac{a}{b}$", "\\frac{a}{b}"), inline("$y_2$", "y_2")]);
+    // In a list item, a quote, a heading and a table cell.
+    for doc in ["- $x$", "> $x$", "## $x$", "| $x$ |\n|---|"] {
+        assert_eq!(formulas(doc), [inline("$x$", "x")], "{doc:?}");
+    }
+}
+
+#[test]
+fn a_dollar_after_math_with_a_digit_is_text() {
+    assert!(formulas("$x$5").is_empty(), "a digit right after the closing `$`");
+    assert_eq!(formulas("$x$ 5"), [inline("$x$", "x")]);
+    assert_eq!(formulas("$x$a"), [inline("$x$", "x")], "only a digit stops it");
+    assert!(formulas("$5 and $10").is_empty(), "prices");
+    assert!(formulas("costs $5 and $10 today").is_empty());
+    // Text it is, all of it: no span or marker is left behind.
+    let syntax = parse("$x$5");
+    assert!(syntax.blocks().all(|(_, b)| b.spans().is_empty() && b.data().tex.is_empty()));
+    // The rule stops the parser, not a filter after it: what's between the dollars parses as it would without
+    // them (Typora: a link).
+    assert_eq!(texts_of("$[label](url)$5", SpanKind::Link), ["[label](url)"]);
+    assert_eq!(texts_of("$**b**$5", SpanKind::Strong), ["**b**"]);
+    assert!(formulas("$[label](url)$5").is_empty());
+}
+
+#[test]
+fn a_space_just_inside_either_dollar_is_text() {
+    for doc in ["$ x$", "$x $", "$ x $", "a $ b", "$$", "$ $"] {
+        assert!(formulas(doc).is_empty(), "{doc:?}");
+    }
+    assert!(formulas("\\$x$").is_empty(), "an escaped opening dollar");
+    assert!(formulas("`$x$`").is_empty(), "not in code");
+    assert!(formulas("```\n$x$\n```").is_empty(), "not in a code block");
+}
+
+#[test]
+fn display_math_with_a_double_backslash_is_one_span() {
+    // Row 90: the TeX reaches the renderer as written, `\\` and line breaks included.
+    let doc = "$$\na \\\\ b\n$$";
+    assert_eq!(formulas(doc), [(doc.to_string(), true, "\na \\\\ b\n".to_string())]);
+    assert_eq!(texts_of(doc, SpanKind::Marker(MarkerKind::Math)), ["$$", "$$"]);
+    assert_eq!(parse(doc).blocks().next().map(|(_, b)| b.kind()), Some(BlockKind::Paragraph));
+    // On one line, in running text.
+    assert_eq!(formulas("a $$x^2$$ b"), [("$$x^2$$".into(), true, "x^2".into())]);
+    // Container prefixes after a line break aren't TeX.
+    assert_eq!(formulas("> $$\n> a \\\\ b\n> $$"), [("$$\n> a \\\\ b\n> $$".into(), true, "\na \\\\ b\n".into())]);
+    assert_eq!(formulas("- $$\n  a\n  $$"), [("$$\n  a\n  $$".into(), true, "\na\n".into())]);
+}
+
+#[test]
+fn a_blank_line_breaks_display_math() {
+    // pulldown's math is inline: a blank line ends the paragraph (PLAN "Out": display math across blank lines).
+    assert!(formulas("$$\na\n\nb\n$$").is_empty());
+    assert!(formulas("$x\n\ny$").is_empty());
+    // A soft line break doesn't.
+    assert_eq!(formulas("$x\ny$"), [inline("$x\ny$", "x\ny")]);
+}
+
+#[test]
+fn raw_angle_brackets_inside_math_stay_math() {
+    // `notes-corpus.md` §1.3: `<v^2>` is TeX, not HTML.
+    let doc = "$\\frac{1}{3}n<v^2>\\tau C_v$";
+    assert_eq!(formulas(doc), [inline(doc, "\\frac{1}{3}n<v^2>\\tau C_v")]);
+    assert!(texts_of(doc, SpanKind::HtmlInline).is_empty());
+    // A `<sub>` beside math is a subscript beside math.
+    let doc = "E<sub>x</sub> = $\\frac{1}{ne}B_0J_0$";
+    assert_eq!(texts_of(doc, SpanKind::Sub), ["<sub>x</sub>"]);
+    assert_eq!(formulas(doc), [inline("$\\frac{1}{ne}B_0J_0$", "\\frac{1}{ne}B_0J_0")]);
+}
+
+#[test]
+fn math_inside_other_spans_and_their_syntax_inside_math() {
+    assert_eq!(formulas("**$x$**"), [inline("$x$", "x")]);
+    assert!(texts_of("$a*b*c$", SpanKind::Emphasis).is_empty(), "no emphasis inside math");
+    assert!(texts_of("$[a](b)$", SpanKind::Link).is_empty(), "no link inside math");
+    // A table cell's escaped pipe is a pipe in the TeX.
+    assert_eq!(formulas("| $\\|x\\|$ |\n|---|"), [inline("$\\|x\\|$", "|x|")]);
+}
+
+#[test]
+fn a_math_fence_is_a_code_block_with_its_tex() {
+    // Row 94: ```` ```math ```` stays a fenced code block (language `math`); its text is the TeX.
+    let doc = "```math\na \\\\ b\nc\n```\n";
+    let syntax = parse(doc);
+    let (_, block) = syntax.blocks().next().unwrap();
+    assert_eq!(block.kind(), BlockKind::Code { fenced: true });
+    assert!(block.spans().iter().all(|s| !matches!(s.kind, SpanKind::InlineMath | SpanKind::DisplayMath)));
+    let node = block.nodes()[0].range.clone();
+    assert_eq!(block.tex(&node), Some("a \\\\ b\nc\n"));
+    // In a list, without the item's indentation; `Math` in any case; other languages have none.
+    let syntax = parse("- ```Math\n  x\n  ```\n");
+    let (_, block) = syntax.blocks().next().unwrap();
+    let code = block.nodes().iter().find(|n| n.kind == NodeKind::Code { fenced: true }).unwrap();
+    assert_eq!(block.tex(&code.range), Some("x\n"));
+    let syntax = parse("```tex\nx\n```\n");
+    assert!(syntax.blocks().all(|(_, b)| b.data().tex.is_empty()));
 }
 
 // --- Range goldens: one per span kind, enforced by an exhaustive match (comrak's sourcepos tests). ---
@@ -371,7 +621,13 @@ fn golden(kind: SpanKind) -> (&'static str, &'static str) {
         SpanKind::RefDef => ("[a]: /url \"t\"\n\nsee [a]", "[a]: /url \"t\""),
         SpanKind::Escape => ("a \\* b", "\\*"),
         SpanKind::HtmlInline => ("a <b>c</b> d", "<b>"),
+        SpanKind::Sub => ("H<sub>2</sub>O", "<sub>2</sub>"),
+        SpanKind::Sup => ("x<sup>2</sup>", "<sup>2</sup>"),
+        SpanKind::Underline => ("a <u>b</u>", "<u>b</u>"),
+        SpanKind::BreakTag => ("a<br/>b", "<br/>"),
         SpanKind::HardBreak => ("a\\\nb", "\\\n"),
+        SpanKind::InlineMath => ("a $x^2$ b", "$x^2$"),
+        SpanKind::DisplayMath => ("$$\na \\\\ b\n$$", "$$\na \\\\ b\n$$"),
         SpanKind::Marker(marker) => match marker {
             MarkerKind::Heading => ("## h ##", "## "),
             MarkerKind::Quote => ("> q", "> "),
@@ -381,6 +637,7 @@ fn golden(kind: SpanKind) -> (&'static str, &'static str) {
             MarkerKind::Strong => ("__s__", "__"),
             MarkerKind::Strike => ("~s~", "~"),
             MarkerKind::Highlight => ("<mark>m</mark>", "</mark>"),
+            MarkerKind::Tag => ("a<sub>m</sub>", "</sub>"),
             MarkerKind::Code => ("``c``", "``"),
             MarkerKind::LinkOpen => ("[l](u)", "["),
             MarkerKind::ImageOpen => ("![[a.png]]", "![["),
@@ -394,6 +651,7 @@ fn golden(kind: SpanKind) -> (&'static str, &'static str) {
             MarkerKind::Rule => ("* * *\n", "* * *"),
             MarkerKind::Escape => ("\\#", "\\"),
             MarkerKind::Frontmatter => ("---\nk: v\n...\n", "..."),
+            MarkerKind::Math => ("a $$x$$ b", "$$"),
         },
     }
 }
@@ -412,7 +670,13 @@ const ALL_KINDS: &[SpanKind] = &[
     SpanKind::RefDef,
     SpanKind::Escape,
     SpanKind::HtmlInline,
+    SpanKind::Sub,
+    SpanKind::Sup,
+    SpanKind::Underline,
+    SpanKind::BreakTag,
     SpanKind::HardBreak,
+    SpanKind::InlineMath,
+    SpanKind::DisplayMath,
     SpanKind::Marker(MarkerKind::Heading),
     SpanKind::Marker(MarkerKind::Quote),
     SpanKind::Marker(MarkerKind::ListBullet),
@@ -421,6 +685,7 @@ const ALL_KINDS: &[SpanKind] = &[
     SpanKind::Marker(MarkerKind::Strong),
     SpanKind::Marker(MarkerKind::Strike),
     SpanKind::Marker(MarkerKind::Highlight),
+    SpanKind::Marker(MarkerKind::Tag),
     SpanKind::Marker(MarkerKind::Code),
     SpanKind::Marker(MarkerKind::LinkOpen),
     SpanKind::Marker(MarkerKind::ImageOpen),
@@ -434,6 +699,7 @@ const ALL_KINDS: &[SpanKind] = &[
     SpanKind::Marker(MarkerKind::Rule),
     SpanKind::Marker(MarkerKind::Escape),
     SpanKind::Marker(MarkerKind::Frontmatter),
+    SpanKind::Marker(MarkerKind::Math),
 ];
 
 #[test]
@@ -526,14 +792,19 @@ fn edits(doc: &str, steps: &[(usize, usize, &str)]) -> (Text, Syntax) {
 
 #[test]
 fn hazards_match_a_full_parse() {
-    let doc = "para one\n\n# head\n\npara two\nline\n\n- a\n- b\n\n    code\n\n> q\n\n| t |\n|---|\n\nend\n";
-    let len = doc.len();
-    for at in (0..=len).filter(|&i| doc.is_char_boundary(i)) {
-        for token in HAZARDS {
-            edits(doc, &[(at, at, token)]);
-        }
-        if at < len {
-            edits(doc, &[(at, at + 1, "")]);
+    let docs = [
+        "para one\n\n# head\n\npara two\nline\n\n- a\n- b\n\n    code\n\n> q\n\n| t |\n|---|\n\nend\n",
+        "a $x$ b $5 and $10\n\n$$\nx \\\\ y\n$$\n\n- $a_1$\n\n```math\nz\n```\n",
+    ];
+    for doc in docs {
+        let len = doc.len();
+        for at in (0..=len).filter(|&i| doc.is_char_boundary(i)) {
+            for token in HAZARDS {
+                edits(doc, &[(at, at, token)]);
+            }
+            if at < len {
+                edits(doc, &[(at, at + 1, "")]);
+            }
         }
     }
 }
@@ -717,11 +988,15 @@ fn no_pattern_is_super_linear() {
     let patterns = [
         "a ", "*a ", "**", "[a](", "[", "![", "<a ", "`", "~~", "==", "- ", "> ", "1. ", "| a ", "\\*", "<!--", "[a]: b\n",
         "_a", "a_", "<mark>", "](", "https://a.b ", "![[a.png", "\n", "    ", "&amp;", "<http://", "*a*", "[]",
+        // The HTML subset: unclosed opens pile a stack per leaf; closes search it.
+        "<sub>", "</sub>", "<u><sup>", "<br>", "<img src=a ", "<sub></u>", "<u><sub></sup>",
         // Found quadratic while building this: one long line of nested quotes, of `<mark`, of `==`, of embeds,
         // of trailing brackets.
         "<mark ", "==a", "![[", "https://a)", "> - ", "- > ",
         // GitHub autolinks: failing candidates must not rescan.
         "www.", "http://", "a@", "mailto:*", "a@b.", "www.a_b.", "http://a_",
+        // Math: unclosed dollars, braces (pulldown tracks brace depth for `$`), digits after a close.
+        "$", "$a", "$a$", "$a$1", "$$", "$$a", "{", "}", "${", "$}", "{$", "\\$",
     ];
     for pattern in patterns {
         // The best of five runs, so a scheduling hiccup (other tests run in parallel) doesn't read as growth.
@@ -756,7 +1031,7 @@ fn no_pattern_is_super_linear() {
 const HAZARDS: &[&str] = &[
     "\n", "\n\n", "\r\n", "\r", ">", "x", "-", "```", "~~~", "    ", "\t", "<!--", "-->", "<div>", "<script>", "- ", "* ", "1. ", "2) ",
     "> ", "|", "|---|", "---", "===", "[a]: /u", "[a]", "[^a]", "$$", "==", "<mark>", "`", "*", "_", "[", "]", "(", ")", "![[a.png]]",
-    "https://x.y", "www.x.y", "a@b.c", "[[a|b]]", "[[", "]]", "\u{c}",
+    "https://x.y", "www.x.y", "a@b.c", "[[a|b]]", "[[", "]]", "\u{c}", "$", "$x$", "5", " ", "{", "}", "\\", "```math\n",
 ];
 
 fn examples(spec: &str) -> Vec<String> {
@@ -806,7 +1081,7 @@ fn sweep(stride: usize, tokens: &[&str]) {
 
 #[test]
 fn spec_sweep_sampled() {
-    sweep(7, &["\n", "```", "- ", "[a]: /u", "    ", ">", "|---|"]);
+    sweep(7, &["\n", "```", "- ", "[a]: /u", "    ", ">", "|---|", "$", "$$"]);
 }
 
 /// The whole sweep: ~700 examples × every offset × every hazard. `cargo test -p pile-markdown --release --
@@ -822,7 +1097,8 @@ fn spec_sweep_full() {
 fn token() -> impl Strategy<Value = &'static str> {
     prop_oneof![
         proptest::sample::select(HAZARDS),
-        proptest::sample::select(&["a", "b c", "é", "😀", " ", "**b**", "[x](y)", "# ", "\n- [ ] ", "<!-- c -->", "\u{feff}"][..]),
+        proptest::sample::select(&["a", "b c", "é", "😀", " ", "**b**", "[x](y)", "# ", "\n- [ ] ", "<!-- c -->", "\u{feff}", "$x$", "$\\frac{a}{b}$", "$$\nx\n$$", "1"][..]),
+        proptest::sample::select(&["<sub>", "</sub>", "<sup>", "</sup>", "<u>", "</u>", "</mark>", "<br>", "<br/>", "<img src=a.png>", "<SUB a=\"b\">", "\n<img src=b>\n"][..]),
     ]
 }
 

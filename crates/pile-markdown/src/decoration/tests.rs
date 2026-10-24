@@ -17,7 +17,7 @@ fn lines(doc: &str) -> Vec<LineStyle> {
                 .iter()
                 .filter_map(|e| match &e.value {
                     BlockDeco::Line(style) => Some(*style),
-                    BlockDeco::Widget(_) => None,
+                    BlockDeco::Widget(_) | BlockDeco::Math(_) => None,
                 })
                 .collect::<Vec<_>>()
         })
@@ -62,7 +62,7 @@ fn widgets(doc: &str) -> Vec<BlockWidget> {
                 .iter()
                 .filter_map(|e| match &e.value {
                     BlockDeco::Widget(w) => Some(w.clone()),
-                    BlockDeco::Line(_) => None,
+                    BlockDeco::Line(_) | BlockDeco::Math(_) => None,
                 })
                 .collect::<Vec<_>>()
         })
@@ -97,6 +97,60 @@ fn a_table_grid_is_equal_across_typing_in_a_cell() {
     assert!(widget.set().entries().iter().any(|e| before.iter().any(|b| e.value == BlockDeco::Widget(b.clone()))));
 }
 
+/// Each formula of `doc` as its block decorations give it: its source, TeX and display flag.
+fn math(doc: &str) -> Vec<(String, String, bool)> {
+    let text = Text::from_str(doc);
+    let syntax = Syntax::parse(&text);
+    syntax
+        .blocks()
+        .flat_map(|(start, block)| {
+            BlockDecorations::for_block(&text, start, block)
+                .math()
+                .map(|(range, m)| (doc[start + range.start..start + range.end].to_string(), m.tex.clone(), m.display))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+#[test]
+fn every_formula_is_a_block_decoration_with_its_tex() {
+    let doc = "a $x^2$ and $5 and $10\n\n$$\na \\\\ b\n$$\n\n```math\n\\int f\n```\n\n```python\nx = 1\n```\n";
+    assert_eq!(
+        math(doc),
+        [
+            ("$x^2$".into(), "x^2".into(), false),
+            ("$$\na \\\\ b\n$$".into(), "\na \\\\ b\n".into(), true),
+            ("```math\n\\int f\n```".into(), "\\int f\n".into(), true),
+        ]
+    );
+    // A math block is still a code card, with its language as written (row 94).
+    assert!(widgets("```math\nx\n```\n").contains(&BlockWidget::CodeCard { fenced: true, language: Some("math".into()) }));
+}
+
+#[test]
+fn formulas_come_from_the_parse_and_not_the_caret() {
+    // I4: what a formula's line is sized by can't depend on the caret; the reveal only shows its `$`s.
+    let doc = "see $\\frac{a}{b}$ here";
+    let text = Text::from_str(doc);
+    let syntax = Syntax::parse(&text);
+    let (start, block) = syntax.blocks().next().unwrap();
+    let blocks = BlockDecorations::for_block(&text, start, block);
+    assert_eq!(blocks.math().count(), 1);
+    let none = crate::change::ChangeSet::empty(text.len());
+    let styles = |caret: usize| {
+        let reveal = Reveal::compute(&syntax, &Selection::cursor(caret), crate::reveal::RevealInput { freeze: None }, &Reveal::default(), none.desc());
+        let decos = InlineDecorations::for_block(&text, start, block, &reveal);
+        decos.set().entries().iter().map(|e| (e.from..e.to, e.value.clone())).collect::<Vec<_>>()
+    };
+    let (inside, outside) = (styles(8), styles(0));
+    let math = InlineDeco::Mark(InlineStyle::Math);
+    for decos in [&inside, &outside] {
+        assert!(decos.contains(&(4..17, math.clone())), "{decos:?}");
+    }
+    assert!(inside.contains(&(4..5, InlineDeco::Mark(InlineStyle::Marker))) && inside.contains(&(16..17, InlineDeco::Mark(InlineStyle::Marker))));
+    assert!(outside.contains(&(4..5, InlineDeco::Replace(None))) && outside.contains(&(16..17, InlineDeco::Replace(None))));
+}
+
 #[test]
 #[should_panic(expected = "crosses a line break")]
 fn nothing_inline_may_cross_a_line_break() {
@@ -119,6 +173,70 @@ fn a_style_over_two_lines_is_a_mark_per_line() {
     assert_eq!(marks, [(0, 3), (4, 7)]);
 }
 
+/// The inline decorations of `doc`'s first block with no reveal, as `(text, value)`.
+fn page_decorations(doc: &str) -> Vec<(String, InlineDeco)> {
+    let text = Text::from_str(doc);
+    let syntax = Syntax::parse(&text);
+    let (start, block) = syntax.blocks().next().unwrap();
+    let decos = InlineDecorations::for_block(&text, start, block, &Reveal::default());
+    decos.set().entries().iter().map(|e| (doc[start + e.from..start + e.to].to_string(), e.value.clone())).collect()
+}
+
+#[test]
+fn the_html_subset_is_styled_and_its_tags_hide() {
+    let decos = page_decorations("H<sub>2</sub>O x<sup>*2*</sup> <u>u</u> <b>no</b>");
+    let has = |s: &str, v: InlineDeco| decos.contains(&(s.to_string(), v));
+    assert!(has("<sub>2</sub>", InlineDeco::Mark(InlineStyle::Sub)));
+    assert!(has("<sup>*2*</sup>", InlineDeco::Mark(InlineStyle::Sup)));
+    assert!(has("*2*", InlineDeco::Mark(InlineStyle::Emphasis)));
+    assert!(has("<u>u</u>", InlineDeco::Mark(InlineStyle::Underline)));
+    for tag in ["<sub>", "</sub>", "<sup>", "</sup>", "<u>", "</u>"] {
+        assert!(has(tag, InlineDeco::Replace(None)), "{tag} hides");
+    }
+    // Other HTML is faint source.
+    assert!(has("<b>", InlineDeco::Mark(InlineStyle::Html)) && has("</b>", InlineDeco::Mark(InlineStyle::Html)));
+    // A subscript over a soft break is a mark per line.
+    let decos = page_decorations("<sub>a\nb</sub>");
+    let subs: Vec<&str> = decos.iter().filter(|(_, v)| *v == InlineDeco::Mark(InlineStyle::Sub)).map(|(s, _)| s.as_str()).collect();
+    assert_eq!(subs, ["<sub>a", "b</sub>"]);
+}
+
+#[test]
+fn a_br_breaks_where_it_stands_unless_it_ends_its_line() {
+    let breaks = |doc: &str| -> Vec<usize> {
+        let text = Text::from_str(doc);
+        let syntax = Syntax::parse(&text);
+        let (start, block) = syntax.blocks().next().unwrap();
+        let decos = InlineDecorations::for_block(&text, start, block, &Reveal::default());
+        let widgets = decos.set().entries().iter().filter(|e| e.value == InlineDeco::Replace(Some(InlineWidget::LineBreak)));
+        widgets.inspect(|e| assert_eq!(e.from, e.to, "a point")).map(|e| e.from).collect()
+    };
+    assert_eq!(breaks("a<br>b"), [5]);
+    assert_eq!(breaks("a<br><br/>b"), [5, 10]);
+    assert_eq!(breaks("a<br>\nb"), [] as [usize; 0], "the line's own break serves");
+    assert_eq!(breaks("a<br></sub>"), [5], "an unmatched tag is text");
+    assert_eq!(breaks("a<sub>b<br></sub>"), [] as [usize; 0]);
+    assert_eq!(breaks("a<sub>x<br></sub>\nb"), [] as [usize; 0], "only markers follow it");
+    assert_eq!(breaks("| a<br>b |\n|---|\n"), [7], "in a cell");
+    assert_eq!(breaks("`a<br>b`"), [] as [usize; 0], "in code it's code");
+    // Under joined line breaks, a `<br>` ending its line keeps the next line apart, as a hard break does.
+    let joins = |doc: &str| {
+        let text = Text::from_str(doc);
+        let syntax = Syntax::parse(&text);
+        let (start, block) = syntax.blocks().next().unwrap();
+        let infos = line_infos(&text, start, block, doc, 0);
+        soft_breaks(block, &infos, LineBreaks::Joined)
+    };
+    assert_eq!(joins("a<br>\nb"), [false, false]);
+    assert_eq!(joins("a<u>x<br/></u>\nb"), [false, false]);
+    assert_eq!(joins("a<br>c\nb"), [true, false]);
+    assert_eq!(joins("a\nb"), [true, false]);
+    // Source mode shows the tag and breaks nowhere.
+    for (block_text, decos) in source_decorations("a<br>b <sub>x</sub>") {
+        assert!(decos.set().entries().iter().all(|e| matches!(e.value, InlineDeco::Mark(_))), "{block_text:?}");
+    }
+}
+
 /// Every block's inline decorations in source mode.
 fn source_decorations(doc: &str) -> Vec<(String, InlineDecorations)> {
     let text = Text::from_str(doc);
@@ -135,7 +253,7 @@ fn source_decorations(doc: &str) -> Vec<(String, InlineDecorations)> {
 
 #[test]
 fn source_mode_hides_nothing_and_marks_every_marker() {
-    let doc = "# Title\n\n- [x] done **b** [l](https://u)\n  > quote\n\nSetext\n---\n\n| a | b |\n|---|---|\n| c | d |\n\n```rs\nx\n```\n\n***\n";
+    let doc = "# Title\n\n- [x] done **b** [l](https://u) H<sub>2</sub>O a<br>b\n  > quote\n\nSetext\n---\n\n| a | b |\n|---|---|\n| c | d |\n\n```rs\nx\n```\n\n***\n";
     let text = Text::from_str(doc);
     let syntax = Syntax::parse(&text);
     for ((block_text, decos), (_, block)) in source_decorations(doc).into_iter().zip(syntax.blocks()) {
@@ -177,7 +295,8 @@ fn token() -> impl Strategy<Value = &'static str> {
     proptest::sample::select(
         &[
             "a", " ", "\n", "\r\n", "\r", "**", "*", "_", "`", "==", "<mark>", "</mark>", "[", "]", "(", ")", "# ", "- ", "> ", "[ ] ",
-            "```", "|", "|---|", "\\", "https://x.y", "[[a|b]]", "![[a.png]]", "[a]: /u", "\n\n", "é",
+            "```", "|", "|---|", "\\", "https://x.y", "[[a|b]]", "![[a.png]]", "[a]: /u", "\n\n", "é", "<sub>", "</sub>", "<sup>", "</sup>",
+            "<u>", "</u>", "<br>", "<br/>", "<img src=a.png>",
         ][..],
     )
 }
@@ -233,7 +352,7 @@ proptest! {
                 .set()
                 .entries()
                 .iter()
-                .filter_map(|e| match e.value { BlockDeco::Line(s) => Some(s), BlockDeco::Widget(_) => None })
+                .filter_map(|e| match e.value { BlockDeco::Line(s) => Some(s), BlockDeco::Widget(_) | BlockDeco::Math(_) => None })
                 .collect();
             prop_assert_eq!(infos.iter().map(|l| l.style).collect::<Vec<_>>(), styles);
             for line in &infos {

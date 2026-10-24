@@ -1,0 +1,8 @@
+flowchart LR
+  F["files: days/*.md, notes, reading/*.md<br/>(what you typed, or explicit logged appends)"]
+  V["view definitions: agent/views/day.md, reading.md<br/>sections = query blocks + agent sections"]
+  S["skills, triggers, MCP, agents<br/>(declared in files, trusted per device)"]
+  P["pile renders a view:<br/>the writable file, plus computed sections"]
+  F --> P
+  V --> P
+  S -->|"writes through the editor:<br/>undoable, logged, attributed"| F

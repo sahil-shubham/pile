@@ -584,10 +584,14 @@ fn put_text(state: &EditorState, text: &str, plain: bool, input: Input) -> Optio
     if text.is_empty() {
         return None;
     }
-    // In source mode a cell takes the text as written, as typing there does.
+    // In source mode a cell takes the text as written, as typing there does. On the page a selection reaching into
+    // a table takes the text through the table's replacement (`EditorState::replace_selection`), never as a link
+    // or as lines.
+    let into_table = !state.config().shows_source() && state.selection().ranges().iter().any(|&r| super::table::page_replace(state, r, "").is_some());
     let spec = (!state.config().shows_source())
         .then(|| super::table::type_in_cell(state, &text))
         .flatten()
+        .or_else(|| into_table.then(|| state.replace_selection(&text)))
         .or_else(|| (!plain && state.config().link_pasted_urls).then(|| paste_url(state, &text)).flatten())
         .or_else(|| structure::paste_lines(state, &text))
         .unwrap_or_else(|| state.replace_selection(&text));
@@ -614,7 +618,17 @@ fn paste_url(state: &EditorState, text: &str) -> Option<TransactionSpec> {
     let (_, start, block) = syntax.block_at(from)?;
     let quiet = |pos: usize| {
         block.spans().iter().any(|s| {
-            matches!(s.kind, SpanKind::Code | SpanKind::Link | SpanKind::Image | SpanKind::Autolink | SpanKind::HtmlInline | SpanKind::RefDef)
+            matches!(
+                s.kind,
+                SpanKind::Code
+                    | SpanKind::Link
+                    | SpanKind::Image
+                    | SpanKind::Autolink
+                    | SpanKind::HtmlInline
+                    | SpanKind::BreakTag
+                    | SpanKind::Marker(MarkerKind::Tag)
+                    | SpanKind::RefDef
+            )
                 && start + s.range.start < pos.max(from + 1)
                 && pos <= start + s.range.end
                 && !(start + s.range.start == pos || start + s.range.end == pos)

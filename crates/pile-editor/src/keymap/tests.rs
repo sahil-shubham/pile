@@ -75,6 +75,7 @@ const TYPORA_KEYS: &[(&str, &str)] = &[
     ("cmd-[", "Outdent"),
     ("cmd-enter", "AddRowBelow"),
     ("cmd-shift-backspace", "DeleteRow"),
+    ("alt-cmd-t", "InsertTable"),
     ("ctrl-cmd-up", "MoveRowUp"),
     ("ctrl-x", "ToggleTaskStatus"),
     ("cmd-d", "SelectWord"),
@@ -92,7 +93,6 @@ const NOT_BUILT: &[(&str, &str)] = &[
     ("alt-shift-cmd-l", "Delete Line/Sentence"),
     ("alt-shift-cmd-e", "Delete Styled Scope"),
     ("alt-shift-cmd-p", "Delete Paragraph/Block"),
-    ("alt-cmd-t", "Insert Table"),
     ("alt-cmd-c", "Code Fences"),
     ("alt-cmd-q", "Quote"),
     ("alt-cmd-o", "Ordered List"),
@@ -336,13 +336,20 @@ fn no_printable_key_is_bound() {
     }
 }
 
+/// Actions with no key, for a host's menu to dispatch, by name.
+fn unbound() -> Vec<(TypeId, &'static str)> {
+    vec![(TypeId::of::<ResetColumnWidths>(), "ResetColumnWidths")]
+}
+
 #[test]
 fn action_table_covers_every_action_once() {
     let table = action_table();
     let ids: HashSet<TypeId> = table.iter().map(|(id, _)| *id).collect();
     assert_eq!(ids.len(), table.len(), "an action is in the table twice");
     let bound: HashSet<TypeId> = key_bindings().iter().map(|b| b.action().as_any().type_id()).collect();
-    assert_eq!(ids, bound, "every action has a key and every bound action is in the table");
+    let unbound: HashSet<TypeId> = unbound().into_iter().map(|(id, _)| id).collect();
+    assert!(bound.is_disjoint(&unbound), "a menu-only action has a key");
+    assert_eq!(ids, &bound | &unbound, "every action has a key or is menu-only, and every bound action is in the table");
 }
 
 /// What each action must run. Layout and editor commands by value; pure ones by what they do to [`fixtures`].
@@ -441,11 +448,13 @@ fn wiring() -> Vec<(&'static str, Bound)> {
         ("Indent", Pure(structure::indent)),
         ("Outdent", Pure(structure::outdent)),
         ("AddRowBelow", Pure(table::insert_row_below)),
+        ("InsertTable", Pure(table::insert_table)),
         ("DeleteRow", Pure(table::delete_row)),
         ("MoveRowUp", Pure(|s| table::move_row(s, true))),
         ("MoveRowDown", Pure(|s| table::move_row(s, false))),
         ("MoveColumnLeft", Pure(|s| table::move_column(s, false))),
         ("MoveColumnRight", Pure(|s| table::move_column(s, true))),
+        ("ResetColumnWidths", Pure(|s| table::reset_widths_at(s, s.selection().main().head()))),
         ("ToggleTaskStatus", Pure(structure::toggle_task)),
         ("SelectWord", Pure(commands::select_word)),
         ("SelectLine", Pure(commands::select_line)),
@@ -463,6 +472,7 @@ fn fixtures() -> Vec<EditorState> {
         "a «word» here\n\n> quote",
         "| a | b |\n|---|---|\n| c‸ | d |\n| e | f |",
         "| a | b |\n|---|---|\n| c | d |\n| e | f‸ |",
+        "| a‸ | b |\n|---|------|",
         "αβ\ncd‸",
         "‸start",
     ];
@@ -490,7 +500,8 @@ fn outcome(state: &EditorState, command: Command) -> Option<(String, Vec<(usize,
 
 #[test]
 fn actions_run_their_commands() {
-    let names: HashMap<TypeId, &str> = key_bindings().iter().map(|b| (b.action().as_any().type_id(), name_of(b))).collect();
+    let names: HashMap<TypeId, &str> =
+        key_bindings().iter().map(|b| (b.action().as_any().type_id(), name_of(b))).chain(unbound()).collect();
     let actual: HashMap<&str, Bound> = action_table().into_iter().map(|(id, bound)| (names[&id], bound)).collect();
     let wiring = wiring();
     assert_eq!(wiring.len(), actual.len(), "every action is in `wiring`");

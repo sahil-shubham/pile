@@ -8,7 +8,7 @@
 //! shortcuts close it and run as usual. The page keeps the keyboard throughout, so the selection
 //! stays drawn and a chosen command acts on it.
 
-use pile_editor::keymap::{Copy, Cut, Paste};
+use pile_editor::keymap::{Copy, Cut, Paste, ResetColumnWidths};
 use gpui_kit::{
     AnyElement, App, ClipboardItem, Context, InteractiveElement, IntoElement, KeystrokeEvent,
     MouseButton, ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled,
@@ -50,6 +50,15 @@ impl Pad {
         items.push(Item::action("Cut", Cut, selected && editable));
         items.push(Item::action("Copy", Copy, selected));
         items.push(Item::action("Paste", Paste, editable));
+
+        // A resized table (its dash runs differ) can go back to content sizing (D17).
+        let resized = !editor.state().config().shows_source()
+            && pile_markdown::commands::table::Table::at(editor.state(), main.head())
+                .is_some_and(|t| t.runs.windows(2).any(|w| w[0] != w[1]));
+        if editable && resized {
+            items.push(Item::Separator);
+            items.push(Item::action("Reset Column Widths", ResetColumnWidths, true));
+        }
 
         let roles = markdown::marks(&text);
         let quiet = |i: usize| {

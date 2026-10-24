@@ -62,8 +62,9 @@ fn estimate_rule_table() {
         ("- abcdefgh", &[20.0], "the bullet is prefix: 8 characters in 80 px"),
         ("- abcdefghi", &[40.0], "one level of indent narrows the width to 80 px"),
         ("Title\n===", &[40.0], "a setext underline collapses"),
-        ("a|b\n-|-\nc|d", &[40.0], "a table's delimiter row collapses"),
-        ("```\nx\n```", &[54.0], "code rows; fence lines keep their rows (they show with the card)"),
+        // These end in a line break: a final table or code block without one gets a virtual line under it (row 139).
+        ("a|b\n-|-\nc|d\n", &[40.0], "a table's delimiter row collapses"),
+        ("```\nx\n```\n", &[54.0], "code rows; fence lines keep their rows (they show with the card)"),
         ("---", &[20.0], "a rule is one row"),
     ];
     for &(doc, want, why) in cases {
@@ -81,7 +82,8 @@ fn estimate_without_wrapping_is_one_row_per_unit() {
     assert_eq!(estimates("a\nb\nc", &flat()), [60.0], "line breaks shown: a row per source line");
     assert_eq!(estimates("a\nb\nc", &joined), [20.0], "joined: a paragraph's three source lines flow as one");
     assert_eq!(estimates("a  \nb\\\nc", &joined), [60.0], "hard breaks keep their rows");
-    assert_eq!(estimates("```\na\nb\n```", &joined), [80.0], "code keeps one row per line");
+    assert_eq!(estimates("```\na\nb\n```\n", &joined), [80.0], "code keeps one row per line");
+    assert_eq!(estimates("```\na\n```", &flat()), [80.0], "and a final one with no line break, a virtual line under it");
 }
 
 /// CM6 `test-heightmap.ts:134-140` "materializes lines for measured heights".

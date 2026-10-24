@@ -143,7 +143,7 @@ pub enum SpanKind {
     Highlight(Colour),
     Code,
     Link,
-    /// `![alt](src)`, or Obsidian's `![[name.png]]`.
+    /// `![alt](src)`, Obsidian's `![[name.png]]`, or an `<img …>` tag (D24), the whole tag its marker.
     Image,
     /// `<https://…>`, or an address written bare.
     Autolink,
@@ -155,8 +155,21 @@ pub enum SpanKind {
     RefDef,
     /// `\*`: the backslash and the character it escapes.
     Escape,
+    /// Inline HTML pile doesn't render, shown as source (D24).
     HtmlInline,
+    /// `<sub>text</sub>`, its tags markers, paired within one paragraph, heading or cell (D24).
+    Sub,
+    /// `<sup>text</sup>`, as `<sub>`.
+    Sup,
+    /// `<u>text</u>`, as `<sub>`.
+    Underline,
+    /// `<br>`, `<br/>` or `<br />`: the tag, also its own marker. It shows as a line break (D24).
+    BreakTag,
     HardBreak,
+    /// `$x$`: inline math by Typora's rule (no space inside either `$`, no digit after the closing one).
+    InlineMath,
+    /// `$$…$$`, on one line or several with no blank line between.
+    DisplayMath,
 }
 
 /// Which syntax a marker is.
@@ -175,6 +188,9 @@ pub enum MarkerKind {
     Strike,
     /// `==`, `<mark …>`, `</mark>`.
     Highlight,
+    /// A tag of the inline HTML subset pile draws (D24): `<sub>`, `</sub>`, `<sup>`, `</sup>`, `<u>`, `</u>`,
+    /// `<br>`, or a whole `<img …>`.
+    Tag,
     /// A code span's backticks.
     Code,
     /// `[` of a link, `[[` of a wikilink.
@@ -201,6 +217,8 @@ pub enum MarkerKind {
     Escape,
     /// A frontmatter `---` line.
     Frontmatter,
+    /// The `$` or `$$` at either end of a formula.
+    Math,
 }
 
 /// A top block's contents. Shared, so cloning a block for the tree is cheap.
@@ -218,6 +236,10 @@ pub struct BlockData {
     pub(crate) hash: u64,
     /// Bytes from the block's start to the end of its text, without the blank lines that join it from below.
     pub(crate) content_len: usize,
+    /// Each formula's TeX as the parser decoded it (container prefixes after a line break removed, `\|` in a
+    /// table cell read as `|`), by the formula's range: `$…$` and `$$…$$` spans, and ```` ```math ```` code
+    /// blocks by their node's range. Sorted by start.
+    pub(crate) tex: Vec<(Range<usize>, String)>,
 }
 
 /// One top-level block in the tree.
@@ -259,6 +281,14 @@ impl TopBlock {
 
     pub fn data(&self) -> &BlockData {
         &self.data
+    }
+
+    /// The TeX of the formula at `range` (a math span's range, or a ```` ```math ```` block's node range), as
+    /// the parser decoded it: what a renderer is given, unchanged.
+    pub fn tex(&self, range: &Range<usize>) -> Option<&str> {
+        let all = &self.data.tex;
+        let at = all.partition_point(|(r, _)| r.start < range.start);
+        all.get(at..)?.iter().take_while(|(r, _)| r.start == range.start).find(|(r, _)| r == range).map(|(_, t)| t.as_str())
     }
 
     /// A hash of the block's text without the whitespace at its end (blank lines, trailing spaces): the same
@@ -356,6 +386,18 @@ pub(crate) fn is_blank_line(line: &str) -> bool {
     scan::is_blank(line)
 }
 
+/// The value of attribute `name` (any case) in an HTML tag as written (`<img src="a.png" width=300>`), quotes
+/// removed and entities left as written; `Some("")` for one without a value. For an `<img>` span's source and size.
+pub fn tag_attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    scan::tag_attribute(tag, name)
+}
+
+/// The options pile parses with, for the fuzz targets' raw parser runs.
+#[cfg(feature = "fuzz")]
+pub(crate) fn parser_options() -> crate::pulldown::Options {
+    ingest::options()
+}
+
 /// Documents above this size widen to a full parse on a background task instead of in the keystroke (D7, I10).
 pub const SYNC_PARSE_LIMIT: usize = 2 * 1024 * 1024;
 
@@ -378,7 +420,7 @@ impl fmt::Debug for Syntax {
 }
 
 fn data(kind: BlockKind, nodes: Vec<Node>, spans: Vec<Span>) -> BlockData {
-    BlockData { kind, closed: true, nodes, spans, labels: Vec::new(), hash: 0, content_len: 0 }
+    BlockData { kind, closed: true, nodes, spans, labels: Vec::new(), hash: 0, content_len: 0, tex: Vec::new() }
 }
 
 /// Blank lines at the start of the document, `len` bytes of them.

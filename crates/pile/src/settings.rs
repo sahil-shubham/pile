@@ -27,6 +27,10 @@ pub struct EditorSettings {
     /// before it existed read as the actual size.
     #[serde(default = "actual_text_size")]
     pub text_size: f32,
+    /// Line numbers in code blocks (View → Line Numbers). Settings written before it existed
+    /// read as off.
+    #[serde(default)]
+    pub line_numbers: bool,
 }
 
 impl Default for EditorSettings {
@@ -34,6 +38,7 @@ impl Default for EditorSettings {
         EditorSettings {
             vim: false,
             text_size: actual_text_size(),
+            line_numbers: false,
         }
     }
 }

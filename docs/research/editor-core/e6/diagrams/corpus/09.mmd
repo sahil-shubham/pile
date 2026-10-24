@@ -1,0 +1,6 @@
+flowchart TB
+  L0["Layer 0: host substrate<br/>durability · T2 lifetimes · node DNS/TLS · cgroups (systemd driver)"]
+  L1["Layer 1: platform primitives<br/>principals + resource classes · collector/streams/metrics · declarative apply · service exports + wake-on-connect"]
+  L2["Layer 2: add-ons<br/>observability · caches · LLM gateway · artifacts · forge · backup"]
+  L3["Layer 3: multinode<br/>schnapp box joins · placement · one domain · add-ons as cluster services"]
+  L0 --> L1 --> L2 --> L3

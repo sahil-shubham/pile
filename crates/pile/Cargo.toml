@@ -23,9 +23,16 @@ serde_json = "1"
 pulldown-cmark = { git = "https://github.com/pulldown-cmark/pulldown-cmark", rev = "953e44a", default-features = false, features = ["std"] }
 nucleo-matcher = "0.3.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
+# JPEGs decoded at the size they're drawn: its scaled IDCT reads a 48 MP photo at 1/8 the pixels (`images::decode_to`),
+# which image's zune-jpeg can't. ImageIO's `CGImageSourceCreateThumbnailAtIndex` scales every format, HEIC too, and is
+# the route if HEIC appears; it's platform FFI with a second path for other systems, so pure Rust for now.
+jpeg-decoder = { version = "0.3", default-features = false }
 smallvec = "1"
 blake3 = "1"
 getrandom = "0.2"
+# Code blocks' colours (docs/PLAN-editor.md D17, e6/code-images.md §1.4): Sublime's default grammars with the
+# pure-Rust regex engine (what `default-fancy` measured), without themes, HTML or grammar loading from files.
+syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "regex-fancy"] }
 
 [dev-dependencies]
 pile-agent = { workspace = true, features = ["test-support"] }
