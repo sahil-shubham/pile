@@ -430,7 +430,7 @@ fn read_only_states_do_not_edit() {
 
 // --- Byte fidelity over a corpus (D20, the E2 gate): any command at any caret in real documents. ---
 
-mod corpus {
+pub(crate) mod corpus {
     use std::sync::{Arc, LazyLock};
 
     use proptest::prelude::*;
@@ -442,7 +442,7 @@ mod corpus {
     use crate::syntax::Syntax;
 
     /// pile's own docs, and the CommonMark and GFM spec examples.
-    static DOCS: LazyLock<Vec<String>> = LazyLock::new(|| {
+    pub(crate) static DOCS: LazyLock<Vec<String>> = LazyLock::new(|| {
         let mut docs = Vec::new();
         let mut dirs = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs"))];
         while let Some(dir) = dirs.pop() {

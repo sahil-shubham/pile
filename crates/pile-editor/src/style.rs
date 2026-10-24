@@ -89,6 +89,9 @@ pub struct EditorStyle {
     /// Painted behind selected text. Selections hug the text, with a space-wide stub for a selected line break
     /// (Typora's look, `e3/interaction.md` §1.4 option b).
     pub selection: Hsla,
+    /// Focus mode's veil (D25, `e7/modes-find.md` §1.3): painted over everything outside the caret's block, so it
+    /// all fades toward the page in proportion, images and bullets with the text. The page's colour at about 70 %.
+    pub focus_veil: Hsla,
     pub caret: CaretStyle,
 
     /// Space left and right of the text column, and above the first line.
@@ -144,6 +147,7 @@ impl Default for EditorStyle {
             list_marker: muted,
             rule: faint,
             selection: accent.opacity(0.18),
+            focus_veil: hex(0xFBFAF7).opacity(0.7),
             caret: CaretStyle { color: accent, width: px(2.), width_scales: false, shape: CaretShape::Bar, blink: None },
             padding: px(32.),
             max_width: Some(px(760.)),

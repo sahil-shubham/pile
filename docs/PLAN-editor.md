@@ -767,13 +767,18 @@ learn or carry.
 All three change only how the page is painted or scrolled, never its layout or its bytes (I4). Each is a View menu
 item with a key, and none is saved in the file. They come after tables (E7).
 
-- **Focus.** Every leaf block but the caret's is drawn in the muted colour; in a table the caret's row stays, in
-  code the caret's line. The swap is instant, with no fade to wait for, and lifted while the wheel scrolls so you
-  can read around (Typora, `research/typora/source.md` §2).
-- **Typewriter.** The caret's line stays at the middle of the window: half a viewport of room above the first line
-  and below the last; the page re-centres about 200 ms after typing pauses rather than on every keystroke, which
-  makes it judder; and wheel input is ignored for a moment after an automatic scroll, so the two don't fight
-  (Typora's numbers, `source.md` §3).
+- **Focus** (built 2026-10-25, View → Focus Mode, F8). Everything outside the caret's leaf block (a selection lights
+  its ends' blocks and all between) fades under a veil of the page's colour at 70 %, painted before the caret
+  (`e7/modes-find.md` §1): in a table the caret's row stays, in code the caret's line, in a list the item's own
+  text. The swap is instant, with no fade to wait for. A wheel or page-key scroll lifts it so you can read around,
+  in focus mode alone too (Typora only with typewriter on), and so does the outline's jump; the next selection
+  change or edit brings it back.
+- **Typewriter** (built 2026-10-25, View → Typewriter Mode, F9). The caret's row stays at the middle of the window:
+  half a viewport of room above the first line and below the last, from padding and overscroll, never layout;
+  arrows, Enter, undo and find jumps centre at once, typing re-centres about 200 ms after it pauses rather than on
+  every keystroke, which makes it judder, and clicks, drags, the wheel and edits from elsewhere never centre (row
+  35); wheel input is ignored until it has been quiet for 60 ms after an automatic scroll, so the two don't fight
+  (Typora's numbers, `source.md` §3); turning it on or off keeps the top line (row 138).
 - **Private,** for showing pile to people without them reading real notes (Sahil's feedback, 2026-10-23, after
   fold.money's and Arc's demo modes). The page has to look **used**, not hidden, or nobody can judge the tool, so
   every word is shown as a **made-up word of the same shape**: the same length and capitals, built from syllables so
@@ -1269,6 +1274,24 @@ Gate: the D20 view-mode tests; a screen of the private mode reviewed by Sahil be
 Typora's regressions (`typora-bugs.md` rows): clicks in typewriter mode (35) and its flows (124); replace next to
 HTML entities (55); find in table cells and code (75, 85) and on a 5 MB page (114); Copy as Rich Text (105); a
 first-use explanation of focus and typewriter modes (123); view modes keep the selection and top line (138).
+
+**In progress (2026-10-25)** (research `research/editor-core/e7/`: `modes-find.md`, `export.md`, `pdf.md`, `caret.md`):
+- **Built:** focus mode (F8: a veil of the page colour at α 0.7 over everything outside the caret's block, lifted by
+  scrolling until the next caret move or edit) and typewriter mode (F9: the caret's row centred, typing re-centring
+  200 ms after a pause, arrows and Enter at once, clicks never; half a view of room from padding, no height
+  change); both in the View menu, remembered, explained once. In pile-markdown: `focus_ranges` and the find and
+  replace core (`search`): it matches the page as shown, markers transparent, addresses and TeX as hidden pieces,
+  raw bytes in source mode; case folding by Unicode's simple folds, accents one-way as Safari (an option),
+  Whole Word and Regex; replace takes the first character's place and style; replace-all is one undo step and
+  changes no byte outside its matches. Measured at load ~50: a 1 MB index in 17 ms, plain queries under 1 ms per MB.
+- **Caret** (`caret.md`, measured in TextEdit, Typora, Obsidian and Zed): the bar stays 2 px and as tall as the
+  line's letters; Vim's block is the next character's own cell, or the line's own `0` at its end and on empty lines.
+- **Not yet:** the find bar and its editor half (highlight layer, jumps, ⌘F/⌘G/⌥⌘F); Vim's `/` on the shared
+  matcher; export, waiting on Sahil's choices (`pdf.md`, `export.md`: profiles in `~/Pile/export/<name>/` with CSS,
+  minijinja templates and declarative transforms as the one control surface for HTML and PDF; PDF printed by a
+  WebKit view that lives only for the export, or Typst at +27 MB).
+- Choices Sahil will try (`modes-find.md` §5): the focus unit and veil strength, scrolling lifting focus, which
+  moves re-centre, find through markers and accent folding, the replace rule, centring on a jump, F8/F9.
 
 ### E8 — Accessibility, bidi, publishing
 

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
-    Modifiers, Pixels, Point, Render, ScrollDelta, SharedString, Subscription, Task, TextInputConfiguration, UTF16Selection,
+    Modifiers, Pixels, Point, Render, ScrollDelta, SharedString, Subscription, Task, TextInputConfiguration, TouchPhase, UTF16Selection,
     Window, point, px,
 };
 use pile_markdown::commands::inline::{self, AutoPair};
@@ -90,11 +90,16 @@ pub struct ViewConfig {
     /// Line numbers in code cards (PLAN E6, decided 2026-10-24: off, with a View setting), in a gutter inside the
     /// card's left padding (`e6/code-images.md` §1.2).
     pub line_numbers: bool,
+    /// Focus mode (D25): everything outside the caret's block under [`EditorStyle::focus_veil`] (`modes.rs`).
+    pub focus: bool,
+    /// Typewriter mode (D25): the caret's row kept at the view's middle, with half a view of room above the first
+    /// line and below the last (`modes.rs`).
+    pub typewriter: bool,
 }
 
 impl Default for ViewConfig {
     fn default() -> Self {
-        ViewConfig { overscroll: px(200.), scroll_margin: px(140.), label: None, line_numbers: false }
+        ViewConfig { overscroll: px(200.), scroll_margin: px(140.), label: None, line_numbers: false, focus: false, typewriter: false }
     }
 }
 
@@ -276,6 +281,8 @@ pub struct MarkdownEditor {
     blink_task: Option<Task<()>>,
     parse_task: Option<Task<()>>,
     pub(crate) bindings: Rc<Vec<(std::any::TypeId, Bound)>>,
+    /// Focus and typewriter modes' state (`modes.rs`).
+    pub(crate) modes: crate::modes::Modes,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -357,6 +364,7 @@ impl MarkdownEditor {
             blink_task: None,
             parse_task: None,
             bindings: Rc::new(crate::keymap::action_table()),
+            modes: Default::default(),
             _subscriptions: subscriptions,
         };
         editor.sync_fold();
@@ -597,6 +605,7 @@ impl MarkdownEditor {
         self.host_marks = RangeSet::empty();
         self.host_text.clear();
         self.highlights.clear();
+        self.reset_modes();
         self.reveal = self.compute_reveal(&Reveal::default(), ChangeSet::empty(self.state.doc().len()).desc());
         self.sync_fold();
         self.parse_in_background(cx);
@@ -627,11 +636,22 @@ impl MarkdownEditor {
         }
     }
 
+    /// New view settings. Turning typewriter mode on or off changes the room above the first line, which moves
+    /// nothing on screen: the next frame keeps the top row where it was (row 138), and the caret isn't centred
+    /// until the next key (Typora's toggle, `e7/modes-find.md` §2.4).
     pub fn set_view_config(&mut self, config: ViewConfig, cx: &mut Context<Self>) {
         // Line numbers move code's inset: every code unit lays out again.
         if config.line_numbers != self.view_config.line_numbers {
             self.epoch += 1;
             self.view.laid.clear();
+        }
+        // Each mode's state starts over only when that mode is turned on or off (a pending centring survives
+        // toggling focus; a lifted veil survives toggling typewriter).
+        if config.focus != self.view_config.focus {
+            self.reset_focus();
+        }
+        if config.typewriter != self.view_config.typewriter {
+            self.reset_typewriter();
         }
         self.view_config = config;
         cx.notify();
@@ -671,6 +691,7 @@ impl MarkdownEditor {
             self.view.heights.reestimate(self.state.syntax(), self.state.doc(), &self.view.oracle);
             self.view.laid.clear();
         }
+        self.modes.ranges = None;
         self.sync_fold();
         cx.notify();
     }
@@ -944,8 +965,11 @@ impl MarkdownEditor {
         if tr.scroll_into_view() {
             let main = self.state.selection().main();
             let assoc = main.assoc().unwrap_or(Assoc::After);
-            self.view.autoscroll = Some(AutoscrollRequest { pos: main.head(), assoc, strategy: Autoscroll::Fit });
+            let strategy = self.caret_scroll(tr.user_event());
+            self.view.autoscroll = strategy.map(|strategy| AutoscrollRequest { pos: main.head(), assoc, strategy });
         }
+        let selected = !old.selection().eq_with(self.state.selection(), true);
+        self.modes_after(tr.user_event(), tr.origin().remote, tr.doc_changed() || selected, cx);
         if tr.doc_changed() {
             cx.emit(EditorEvent::Changed { changes: tr.changes().clone(), origin: tr.origin(), version: self.state.version() });
             self.parse_in_background(cx);
@@ -957,7 +981,7 @@ impl MarkdownEditor {
         {
             cx.emit(EditorEvent::ParserFault(fault.clone()));
         }
-        if !old.selection().eq_with(self.state.selection(), true) {
+        if selected {
             cx.emit(EditorEvent::SelectionChanged);
         }
         self.restart_blink(cx);
@@ -1105,8 +1129,10 @@ impl MarkdownEditor {
         }
     }
 
-    fn max_scroll(&self, view_height: f32, pad: f32) -> f32 {
-        (pad + self.view.heights.total() + f32::from(self.view_config.overscroll) - view_height).max(0.0)
+    /// The furthest the view scrolls: the document between its rooms above and below ([`Self::rooms`]).
+    fn max_scroll(&self, view_height: f32) -> f32 {
+        let (pad, bottom) = self.rooms(view_height);
+        (pad + self.view.heights.total() + bottom - view_height).max(0.0)
     }
 
     /// The scroll top the scroll position gives now, clamped to `0..=max`. An anchor inside a laid-out block is
@@ -1176,10 +1202,25 @@ impl MarkdownEditor {
         self.formulas.get_mut().begin_frame();
         let style = &self.style;
         let width = f32::from(bounds.size.width);
-        let pad = f32::from(style.padding);
-        let column_width = style.max_width.map_or(width - 2.0 * pad, |m| f32::from(m).min(width - 2.0 * pad)).max(f32::from(style.body_size));
+        let side = f32::from(style.padding);
+        let column_width = style.max_width.map_or(width - 2.0 * side, |m| f32::from(m).min(width - 2.0 * side)).max(f32::from(style.body_size));
         let column_left = f32::from(bounds.origin.x) + (width - column_width) / 2.0;
         let view_height = f32::from(bounds.size.height);
+        let (pad, _) = self.rooms(view_height);
+        // The room above changing (typewriter mode turned on or off, the view resized in it) would move the page by
+        // the change: a caret the mode centred is centred again, else the top row stays where it was (row 138).
+        if let Some(prev) = self.view.placement
+            && self.view.autoscroll.is_none()
+            && self.view.scroll != ScrollState::Bottom
+        {
+            if self.view_config.typewriter && self.modes.centred && prev.bounds.size != bounds.size {
+                self.centre_caret();
+            } else if (prev.pad - pad).abs() > 0.01
+                && let Some((pos, dy)) = self.top_row()
+            {
+                self.view.autoscroll = Some(AutoscrollRequest { pos, assoc: Assoc::After, strategy: Autoscroll::Keep { dy } });
+            }
+        }
         let resized = self.view.placement.is_none_or(|p| p.column_width != column_width);
         if resized {
             self.view.laid.clear();
@@ -1190,7 +1231,7 @@ impl MarkdownEditor {
         let mut scrolled = false;
         let mut laid_out = Vec::new();
         for pass in 0..MAX_PASSES {
-            let max = self.max_scroll(view_height, pad);
+            let max = self.max_scroll(view_height);
             let mut scroll_top = self.resolve_scroll(max);
             if let Some(req) = self.view.autoscroll
                 && let Some((i, start, _)) = self.state.syntax().block_at(req.pos)
@@ -1213,10 +1254,24 @@ impl MarkdownEditor {
                 }
                 let rect = rect.offset(0.0, self.view.heights.top_of(i) + pad);
                 let margin = f32::from(self.view_config.scroll_margin);
-                if let Some(new_top) = resolve_autoscroll(req.strategy, rect.top, rect.bottom, scroll_top, view_height, margin) {
-                    scroll_top = new_top.min(self.max_scroll(view_height, pad));
+                // Typewriter mode's centring leaves a view within a couple of pixels of it alone, and holds off a
+                // wheel stream already running once it moved the view (`modes.rs`).
+                let centring = self.view_config.typewriter && req.strategy == Autoscroll::Center;
+                let to = resolve_autoscroll(req.strategy, rect.top, rect.bottom, scroll_top, view_height, margin)
+                    .map(|t| t.min(self.max_scroll(view_height)))
+                    .filter(|t| !centring || (t - scroll_top).abs() > crate::modes::CENTRE_SLACK);
+                if let Some(new_top) = to {
+                    scroll_top = new_top;
                     self.view.scroll = self.anchor_at(scroll_top, max, false);
                     scrolled = true;
+                    if centring {
+                        self.lock_wheel();
+                    }
+                }
+                if centring {
+                    self.modes.centred = true;
+                } else if to.is_some() {
+                    self.modes.centred = false;
                 }
             }
             placement.scroll_top = scroll_top;
@@ -1253,7 +1308,7 @@ impl MarkdownEditor {
                 }
             }
             self.view.viewport = Some(vp);
-            let resolved = self.resolve_scroll(self.max_scroll(view_height, pad));
+            let resolved = self.resolve_scroll(self.max_scroll(view_height));
             let converged = !moved && (resolved - scroll_top).abs() < 0.5;
             if converged {
                 self.view.autoscroll = None;
@@ -1267,7 +1322,7 @@ impl MarkdownEditor {
         // Re-anchor where the view is: to the unit under it now that its block is laid out, and where the document
         // shrank under the scroll. The bottom stays the bottom.
         if self.view.scroll != ScrollState::Bottom {
-            let max = self.max_scroll(view_height, pad);
+            let max = self.max_scroll(view_height);
             self.view.scroll = self.anchor_at(placement.scroll_top.min(max), max, false);
         }
         self.view.prev_scroll_top = placement.scroll_top;
@@ -1283,6 +1338,12 @@ impl MarkdownEditor {
         self.formulas.get_mut().retain_blocks(|block| cache.has_block(block));
         self.request_images(cx);
         self.request_math(cx);
+        self.refresh_focus();
+        // Opening the frontmatter kept the page in this frame (D26); typewriter mode centres the caret in the next.
+        if std::mem::take(&mut self.modes.deferred) {
+            self.centre_caret();
+            cx.notify();
+        }
         (placement, laid_out)
     }
 
@@ -1297,7 +1358,7 @@ impl MarkdownEditor {
     /// `editorview.ts:428`); reaching the end pins the view to the bottom.
     pub(crate) fn scroll_by(&mut self, dy: f32, cx: &mut Context<Self>) -> bool {
         let Some(p) = self.view.placement else { return false };
-        let max = self.max_scroll(f32::from(p.bounds.size.height), p.pad);
+        let max = self.max_scroll(f32::from(p.bounds.size.height));
         let current = self.resolve_scroll(max);
         let target = (current + dy).clamp(0.0, max);
         if (target - current).abs() < 0.01 {
@@ -1318,12 +1379,15 @@ impl MarkdownEditor {
     }
 
     /// A wheel or trackpad scroll at window point `p`: its x delta scrolls the table under the pointer sideways when
-    /// that table overflows (row 71, `e6/tables.md` §4.6), its y delta the page. Returns whether anything moved.
-    pub(crate) fn scroll_wheel(&mut self, delta: ScrollDelta, p: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+    /// that table overflows (row 71, `e6/tables.md` §4.6), its y delta the page. A page scroll lifts focus mode's
+    /// veil; right after typewriter mode scrolled, a stream of wheel events already running is swallowed
+    /// (`modes.rs`). Returns whether anything moved or was swallowed.
+    pub(crate) fn scroll_wheel(&mut self, delta: ScrollDelta, phase: TouchPhase, p: Point<Pixels>, cx: &mut Context<Self>) -> bool {
         let line = self.style.line_height(LineKind::Paragraph);
         // Positive deltas move the content down or right, i.e. scroll up or left (Zed `mouse.rs:553-557`).
         let d = delta.pixel_delta(line);
         let (dx, dy) = (-f32::from(d.x), -f32::from(d.y));
+        let passes = self.wheel_passes(phase, cx.background_executor().now());
         let mut moved = false;
         if dx != 0.0
             && let Some((i, g)) = self.grid_under(p)
@@ -1334,8 +1398,21 @@ impl MarkdownEditor {
                 cx.notify();
             }
         }
+        if dy != 0.0 && !passes {
+            return true;
+        }
         if dy != 0.0 || dx == 0.0 {
-            moved |= self.scroll_by(dy, cx);
+            moved |= self.user_scroll(dy, cx);
+        }
+        moved
+    }
+
+    /// A scroll by the user that moves the page and not the caret (the wheel, a page key): reading around, so it
+    /// lifts focus mode's veil and typewriter mode forgets its centring (`modes.rs`). Whether the page moved.
+    fn user_scroll(&mut self, dy: f32, cx: &mut Context<Self>) -> bool {
+        let moved = self.scroll_by(dy, cx);
+        if moved {
+            self.user_scrolled();
         }
         moved
     }
@@ -1624,8 +1701,8 @@ impl MarkdownEditor {
                 LayoutCommand::DeleteToBeginningOfLine => motion::delete_to_line_boundary(state, &layout, false),
                 LayoutCommand::MovePage { up, select: false } => motion::move_vertically(state, &layout, !up, Some(page)),
                 LayoutCommand::MovePage { up, select: true } => motion::select_vertically(state, &layout, !up, Some(page)),
-                LayoutCommand::ScrollPage { up } => return self.scroll_by(if up { -page } else { page }, cx),
-                LayoutCommand::ScrollToDocumentEdge { start } => return self.scroll_by(if start { f32::MIN } else { f32::MAX / 4.0 }, cx),
+                LayoutCommand::ScrollPage { up } => return self.user_scroll(if up { -page } else { page }, cx),
+                LayoutCommand::ScrollToDocumentEdge { start } => return self.user_scroll(if start { f32::MIN } else { f32::MAX / 4.0 }, cx),
                 LayoutCommand::CenterSelection => {
                     let main = self.state.selection().main();
                     self.view.autoscroll =

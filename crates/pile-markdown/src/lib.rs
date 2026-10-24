@@ -11,12 +11,14 @@ pub mod change;
 pub mod colour;
 pub mod commands;
 pub mod decoration;
+pub mod focus;
 #[cfg(feature = "fuzz")]
 #[doc(hidden)]
 pub mod fuzz;
 pub mod history;
 pub mod rangeset;
 pub mod reveal;
+pub mod search;
 pub mod selection;
 pub mod state;
 pub mod syntax;

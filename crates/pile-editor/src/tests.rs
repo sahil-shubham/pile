@@ -33,6 +33,8 @@ mod trailing;
 mod math;
 /// The caret's size and place in each context.
 mod caret;
+/// Focus and typewriter modes (D25, E7).
+mod modes;
 
 struct NoAssets;
 

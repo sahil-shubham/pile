@@ -5773,6 +5773,8 @@ dependencies = [
  "memchr",
  "proptest",
  "pulldown-cmark-escape 0.11.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "regex",
+ "regex-syntax",
  "ropey",
  "smallvec",
  "unicase",

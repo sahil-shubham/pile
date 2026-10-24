@@ -90,6 +90,8 @@ pub struct Frame {
     focused: bool,
     /// Private mode (D25): formulas paint only their mosaics.
     private: bool,
+    /// Focus mode's veil (D25): the element less the focus bands, painted before the caret.
+    veil: Vec<Bounds<Pixels>>,
 }
 
 /// The caret as paint draws it: its box, and on a block the grapheme under it, each glyph at its window origin (x
@@ -280,7 +282,12 @@ impl Element for EditorElement {
         let touch = crate::touch::prepaint(ed, window);
         let figures = crate::figure::prepaint(ed, blocks.iter().map(|p| (&*p.layout, p.y)), placement.column_left, screen, window);
         let private = ed.display_transform().is_some();
-        let frame = Frame { placement, style: ed.style.clone(), blocks, marks, selections, underlines, caret, checkboxes, borders, hitbox, focused, touch, figures, private };
+        let veil = match &ed.modes.ranges {
+            Some(ranges) if ed.focus_veiled() => focus_veil(bounds, &blocks, ranges, syntax),
+            _ => Vec::new(),
+        };
+        let frame =
+            Frame { placement, style: ed.style.clone(), blocks, marks, selections, underlines, caret, checkboxes, borders, hitbox, focused, touch, figures, private, veil };
         // Paint asked for pixels: send for them now, and free on the GPU what the image cache let go.
         self.editor.update(cx, |ed, cx| {
             ed.request_images(cx);
@@ -326,6 +333,10 @@ impl Element for EditorElement {
             }
             for (hitbox, _, checked) in &frame.checkboxes {
                 paint_checkbox(hitbox.bounds, *checked, style, window, cx);
+            }
+            // Over everything but the caret and the touch handles, so the caret never dims.
+            for b in &frame.veil {
+                window.paint_quad(fill(*b, style.focus_veil));
             }
             if let Some(caret) = &frame.caret {
                 window.with_content_mask(caret.clip.map(|bounds| ContentMask { bounds }), |window| {
@@ -400,6 +411,9 @@ impl EditorElement {
             if e.first_mouse {
                 return;
             }
+            // Pointing: typewriter mode drops a centring waiting for typing to pause, even if the press selects
+            // nothing new (`modes.rs`).
+            editor.update(cx, |ed, _| ed.pointer_pressed());
             match e.button {
                 MouseButton::Left => {
                     if let Some((_, border)) = borders.iter().find(|(h, _)| h.is_hovered(window)) {
@@ -466,8 +480,9 @@ impl EditorElement {
             if phase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
                 return;
             }
-            // Only a scroll that moved stops here, so an outer view can take the overscroll.
-            if editor.update(cx, |ed, cx| ed.scroll_wheel(e.delta, e.position, cx)) {
+            // Only a scroll that moved (or that typewriter mode swallowed) stops here, so an outer view can take
+            // the overscroll.
+            if editor.update(cx, |ed, cx| ed.scroll_wheel(e.delta, e.touch_phase, e.position, cx)) {
                 cx.stop_propagation();
             }
         });
@@ -489,6 +504,43 @@ impl Placed {
         let left = placement.column_left + grid.left;
         Bounds::from_corners(point(px(left), px(self.y + grid.top)), point(px(left + grid.geometry.view), px(self.y + grid.bottom)))
     }
+}
+
+/// Focus mode's veil (`e7/modes-find.md` §1.3): the element's bounds less a band per lit range, as full-width quads.
+/// A band runs from the first lit unit's slot top to the next unit's (or the block's end), so the image rows placed
+/// under a lit unit, a code card's padding between lit lines, a list's bullet and a table row's rules stay clear; a
+/// block a range spans in full is clear whole. A lit block that isn't on screen has no band: all of the view is
+/// veiled.
+fn focus_veil(bounds: Bounds<Pixels>, blocks: &[Placed], ranges: &[std::ops::Range<usize>], syntax: &pile_markdown::syntax::Syntax) -> Vec<Bounds<Pixels>> {
+    let mut bands: SmallVec<[(f32, f32); 2]> = SmallVec::new();
+    for r in ranges {
+        let (Some((first, _, _)), Some((last, _, _))) = (syntax.block_at(r.start), syntax.block_at(r.end)) else { continue };
+        for placed in blocks.iter().filter(|p| first <= p.index && p.index <= last) {
+            let (Some((start, _)), slots) = (syntax.block(placed.index), &placed.layout.slots) else { continue };
+            let unit = |pos: usize| placed.layout.plan.unit_at(pos - start);
+            let top = if placed.index == first && !slots.is_empty() { slots[unit(r.start)].top } else { 0.0 };
+            let bottom = if placed.index == last { slots.get(unit(r.end) + 1).map_or(placed.layout.height, |s| s.top) } else { placed.layout.height };
+            bands.push((placed.y + top, placed.y + bottom));
+        }
+    }
+    bands.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut veil = Vec::with_capacity(bands.len() + 1);
+    let mut y = f32::from(bounds.top());
+    let (left, right, end) = (bounds.left(), bounds.right(), f32::from(bounds.bottom()));
+    for (top, bottom) in bands {
+        if top > y {
+            veil.push(Bounds::from_corners(point(left, px(y)), point(right, px(top.min(end)))));
+        }
+        y = y.max(bottom);
+        if y >= end {
+            break;
+        }
+    }
+    if y < end {
+        veil.push(Bounds::from_corners(point(left, px(y)), point(right, px(end))));
+    }
+    veil.retain(|b| b.size.height > px(0.));
+    veil
 }
 
 /// The code card, quote bars, rules and table grids behind a block.

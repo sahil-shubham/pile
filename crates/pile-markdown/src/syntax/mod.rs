@@ -283,6 +283,12 @@ impl TopBlock {
         &self.data
     }
 
+    /// The block's contents as shared: the same `Arc` while the block isn't reparsed, so a cache can key a
+    /// block's derived data by it (find's search text, `search.rs`).
+    pub fn shared_data(&self) -> &Arc<BlockData> {
+        &self.data
+    }
+
     /// The TeX of the formula at `range` (a math span's range, or a ```` ```math ```` block's node range), as
     /// the parser decoded it: what a renderer is given, unchanged.
     pub fn tex(&self, range: &Range<usize>) -> Option<&str> {

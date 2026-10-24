@@ -10,7 +10,9 @@
 //! table, scrolled sideways into view); then, from `tests/fixtures/images.md` with pile's screenshot fixtures,
 //! `images.png` (image rows under their lines, side by side, a file name as the caption of an image with no alt
 //! text, missing and remote placeholders) and `images-revealed.png` (the caret in a reference, its source shown and
-//! the row unmoved); then the math shots; then, from `tests/fixtures/caret.md` in pile's page style,
+//! the row unmoved); then the math shots; then `focus-light.png` and `focus-dark.png` (focus mode's veil over all
+//! but the list item the caret is in, on the light page and pile's dark one) and `typewriter.png` (typewriter mode,
+//! the caret's row in the middle of the view); then, from `tests/fixtures/caret.md` in pile's page style,
 //! `caret-bar-<context>.png` and `caret-block-<context>.png`: the caret's surroundings in each context
 //! (`docs/research/editor-core/e7/caret.md`).
 //! `--joined` shows soft line breaks as spaces (CommonMark's rendering); by default each line break shows, as in
@@ -83,13 +85,20 @@ fn main() {
     cx.update(|cx| editor.update(cx, |ed, cx| ed.set_image_source(Some(images), cx)));
 
     let doc = text.as_str();
-    // Line numbers in code cards for the shots after it's set.
+    // Line numbers in code cards for the shots after it's set; focus and typewriter mode, and a new style, likewise.
     let numbers = std::cell::Cell::new(false);
+    let modes = std::cell::Cell::new((false, false));
+    let restyle: std::cell::RefCell<Option<EditorStyle>> = Default::default();
     let mut shot = |name: &str, text: Option<&str>, selection: Selection, scroll: bool| {
         cx.update_window(window, |_, window, cx| {
             editor.update(cx, |ed, cx| {
-                if numbers.get() != ed.view_config().line_numbers {
-                    ed.set_view_config(pile_editor::ViewConfig { line_numbers: numbers.get(), ..ed.view_config().clone() }, cx);
+                let ((focus, typewriter), line_numbers) = (modes.get(), numbers.get());
+                let config = pile_editor::ViewConfig { line_numbers, focus, typewriter, ..ed.view_config().clone() };
+                if &config != ed.view_config() {
+                    ed.set_view_config(config, cx);
+                }
+                if let Some(style) = restyle.borrow_mut().take() {
+                    ed.set_style(style, cx);
                 }
                 if let Some(text) = text {
                     ed.set_document(Text::from(text), Selection::cursor(0), cx);
@@ -147,6 +156,19 @@ fn main() {
     let sub = math.find("<sub>").unwrap_or(0);
     shot("subset-revealed.png", None, Selection::cursor(sub + 5), false);
     shot("math-page.png", Some(include_str!("../tests/fixtures/math.md")), Selection::cursor(0), false);
+
+    // Focus mode (D25): the veil over everything but the caret's block, in the light page and in pile's dark one;
+    // then typewriter mode, the caret's row centred.
+    numbers.set(false);
+    let in_list = doc.find("Second item").map_or(0, |i| i + 3);
+    modes.set((true, false));
+    shot("focus-light.png", Some(doc), Selection::cursor(in_list), false);
+    restyle.replace(Some(dark()));
+    shot("focus-dark.png", None, Selection::cursor(in_list), false);
+    restyle.replace(Some(EditorStyle::default()));
+    modes.set((false, true));
+    shot("typewriter.png", None, Selection::cursor(plain), true);
+    cx.update(|cx| editor.update(cx, |ed, cx| ed.set_view_config(pile_editor::ViewConfig::default(), cx)));
 
     // The caret in each context (`docs/research/editor-core/e7/caret.md`) on pile's page: one monospaced family
     // (Iosevka, else Menlo) at 16 px and 1.65 line height, Typora's heading scale; a bar, then Vim's block. Each
@@ -219,5 +241,36 @@ fn main() {
             crop.save(&path).expect("save the image");
             println!("{}: {}x{}", path.display(), crop.width(), crop.height());
         }
+    }
+}
+
+/// pile's dark page (`crates/pile/src/style.rs`'s dark palette, as `Style::markdown_editor` maps it), at this
+/// example's sizes.
+fn dark() -> EditorStyle {
+    let hex = |value: u32| -> gpui::Hsla { gpui::rgb(value).into() };
+    let (paper, ink, muted, faint, accent) = (hex(0x1B1A18), hex(0xE8E5DF), hex(0x9A958C), hex(0x5E5A54), hex(0x86AEDB));
+    EditorStyle {
+        text: ink,
+        heading: ink,
+        muted,
+        background: paper,
+        marker: faint,
+        link: accent,
+        url: faint,
+        image: hex(0xB7A3E0),
+        quote_text: ink.opacity(0.78),
+        quote_bar: faint,
+        code_text: ink,
+        code_background: faint.opacity(0.22),
+        code_classes: pile_editor::code_colours(true),
+        done_task: muted,
+        list_marker: faint,
+        rule: faint,
+        selection: accent.opacity(0.28),
+        focus_veil: paper.opacity(0.7),
+        caret: CaretStyle { color: accent, ..EditorStyle::default().caret },
+        table_border: faint,
+        table_header_background: faint.opacity(0.12),
+        ..EditorStyle::default()
     }
 }

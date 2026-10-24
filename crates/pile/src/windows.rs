@@ -73,6 +73,10 @@ pub fn init(pile: PileDir, cx: &mut App) {
     let settings = crate::settings::Settings::load(&pile);
     cx.set_global(crate::VimKeys(settings.editor.vim));
     cx.set_global(crate::LineNumbers(settings.editor.line_numbers));
+    cx.set_global(crate::WritingModes {
+        focus: settings.editor.focus,
+        typewriter: settings.editor.typewriter,
+    });
     crate::style::set_text_size(settings.editor.text_size, cx);
     crate::agent::init(&pile, cx);
     cx.set_global(Windows {

@@ -36,6 +36,9 @@ pub enum Input {
     Compose,
     Paste,
     Drop,
+    /// Find's replace, one match or all of them in one transaction (CM6's `input.replace`; E7,
+    /// `e7/modes-find.md` §3.4). Isolated: one undo step each.
+    Replace,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -55,6 +58,9 @@ pub enum Select {
     Redo,
     /// Opening the host's folded frontmatter: the one selection change allowed to put an end inside it (D26).
     Unfold,
+    /// Find going to a match (Enter, ⌘G, Esc on the bar): a jump, so typewriter mode centres it (E7,
+    /// `e7/modes-find.md` §3.5).
+    Search,
 }
 
 impl UserEvent {

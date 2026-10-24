@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc dc58df47858cc1779d6412189a92ff5577d6da0288a0412af5a259a40ec9c8b2 # shrinks to doc = 386, modes = 0, pick = 0, len = 0, flags = 4, with = 0
+cc 26a750e13e1af2b11d884a49a68ebd1cdbb1774871f753095cd53e825ac3acf4 # shrinks to doc = 5687, modes = 0, pick = 2864, len = 36, flags = 0, with = 0
+cc d54d52c0b7a8f7d3a1784001a15dd92fedab27f7534da91c0295c9672f5bdae1 # shrinks to doc = 3980, modes = 2, pick = 6750, len = 0, flags = 0, with = 0
+cc c392c59dd2bb0c1051c70cd16de59eb6a65f40ab44473f68c50d3b3e26669790 # shrinks to doc = 8527, modes = 0, pick = 5386, len = 5, flags = 0, with = 1

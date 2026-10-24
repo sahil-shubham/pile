@@ -113,6 +113,12 @@ actions!(
         /// View → Line Numbers: numbers beside the lines of code blocks, in every window,
         /// remembered in `.pile/settings.json` (PLAN-editor E6).
         ToggleLineNumbers,
+        /// View → Focus Mode (F8, Typora's key): everything outside the caret's block fades, in
+        /// every window, remembered in `.pile/settings.json` (PLAN-editor D25).
+        ToggleFocusMode,
+        /// View → Typewriter Mode (F9, Typora's key): the caret's line kept at the window's
+        /// middle, in every window, remembered in `.pile/settings.json` (PLAN-editor D25).
+        ToggleTypewriterMode,
     ]
 );
 
@@ -191,6 +197,8 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-0", TextActualSize, Some(PAGE)),
         KeyBinding::new("ctrl-cmd-p", TogglePrivate, None),
         KeyBinding::new("cmd-/", ToggleSourceMode, None),
+        KeyBinding::new("f8", ToggleFocusMode, None),
+        KeyBinding::new("f9", ToggleTypewriterMode, None),
         // Home and End move the caret to the line's ends, as pile's page always has (AppKit's, and
         // pile-editor's, only scroll).
         KeyBinding::new("home", pile_editor::keymap::MoveToLeftEndOfLine, Some(PAGE)),
@@ -221,6 +229,8 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &TogglePrivate, cx| private::toggle(cx));
     cx.on_action(|_: &ToggleSourceMode, cx| toggle_source_mode(cx));
     cx.on_action(|_: &ToggleLineNumbers, cx| toggle_line_numbers(cx));
+    cx.on_action(|_: &ToggleFocusMode, cx| toggle_writing_mode(WritingMode::Focus, cx));
+    cx.on_action(|_: &ToggleTypewriterMode, cx| toggle_writing_mode(WritingMode::Typewriter, cx));
 }
 
 /// Whether pages show as styled source (View → Source Mode), in every window.
@@ -283,6 +293,78 @@ pub(crate) fn toggle_line_numbers(cx: &mut App) {
     set_menus(cx);
 }
 
+/// Focus and typewriter modes (`editor.focus`, `editor.typewriter` in `.pile/settings.json`), in
+/// every window. Thread notes never take them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WritingModes {
+    pub focus: bool,
+    pub typewriter: bool,
+}
+impl Global for WritingModes {}
+
+pub fn writing_modes(cx: &App) -> WritingModes {
+    cx.try_global::<WritingModes>().copied().unwrap_or_default()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WritingMode {
+    Focus,
+    Typewriter,
+}
+
+/// Turns `mode` on or off in every window and remembers it. The first time it's turned on, the
+/// window in front says what it does (row 123: Typora's users took the modes for bugs, and
+/// Typora added a banner).
+fn toggle_writing_mode(mode: WritingMode, cx: &mut App) {
+    let mut modes = writing_modes(cx);
+    let on = match mode {
+        WritingMode::Focus => {
+            modes.focus = !modes.focus;
+            modes.focus
+        }
+        WritingMode::Typewriter => {
+            modes.typewriter = !modes.typewriter;
+            modes.typewriter
+        }
+    };
+    cx.set_global(modes);
+    let pile = windows::pile(cx);
+    let mut settings = Settings::load(&pile);
+    settings.editor.focus = modes.focus;
+    settings.editor.typewriter = modes.typewriter;
+    let explained = match mode {
+        WritingMode::Focus => &mut settings.editor.focus_explained,
+        WritingMode::Typewriter => &mut settings.editor.typewriter_explained,
+    };
+    let explain = on && !*explained;
+    *explained |= on;
+    if let Err(error) = settings.save(&pile) {
+        eprintln!("pile: couldn't save settings: {error}");
+    }
+    set_menus(cx);
+    if explain {
+        let text = match mode {
+            WritingMode::Focus => {
+                "Focus Mode: all but the paragraph you're in fades; scrolling shows it all. F8 turns it off."
+            }
+            WritingMode::Typewriter => {
+                "Typewriter Mode: the line you write on stays in the middle. F9 turns it off."
+            }
+        };
+        // The window in front; its pad directly, as a key's action runs inside its window.
+        let active = cx.active_window();
+        let pads = windows::pads(cx);
+        let front = pads
+            .iter()
+            .find(|w| Some(w.window) == active)
+            .or_else(|| pads.first());
+        if let Some(w) = front {
+            w.pad
+                .update(cx, |pad, cx| pad.say(text, pad::Lasts::Briefly, cx));
+        }
+    }
+}
+
 /// View → Bigger (`Some(true)`), Smaller (`Some(false)`), Actual Size (`None`): the page's text
 /// size, in every window, remembered in `.pile/settings.json`. Past either end of the steps
 /// (`style::TEXT_SIZES`) nothing happens.
@@ -314,13 +396,13 @@ pub fn set_menus(cx: &mut App) {
     let private = private::is_on(cx);
     let source = view_mode(cx) == pile_markdown::ViewMode::Source;
     let numbers = line_numbers(cx);
-    cx.set_menus(menus(vim, private, source, numbers));
+    cx.set_menus(menus(vim, private, source, numbers, writing_modes(cx)));
 }
 
 /// The menus, with Vim Keys ticked when `vim`, Private Mode when `private`, Source Mode when
-/// `source` and Line Numbers when `numbers`. Help → Keyboard Shortcuts lists the same items with
-/// their keys (`shortcuts`).
-pub fn menus(vim: bool, private: bool, source: bool, numbers: bool) -> Vec<Menu> {
+/// `source`, Line Numbers when `numbers` and Focus and Typewriter Mode as `modes` says. Help →
+/// Keyboard Shortcuts lists the same items with their keys (`shortcuts`).
+pub fn menus(vim: bool, private: bool, source: bool, numbers: bool, modes: WritingModes) -> Vec<Menu> {
     vec![
         Menu::new("pile").items([
             MenuItem::action("Settings…", settings_page::OpenSettings),
@@ -379,6 +461,8 @@ pub fn menus(vim: bool, private: bool, source: bool, numbers: bool) -> Vec<Menu>
             MenuItem::action("Actual Size", TextActualSize),
             MenuItem::separator(),
             MenuItem::action("Source Mode", ToggleSourceMode).checked(source),
+            MenuItem::action("Focus Mode", ToggleFocusMode).checked(modes.focus),
+            MenuItem::action("Typewriter Mode", ToggleTypewriterMode).checked(modes.typewriter),
             MenuItem::action("Line Numbers", ToggleLineNumbers).checked(numbers),
             MenuItem::action("Private Mode", TogglePrivate).checked(private),
         ]),

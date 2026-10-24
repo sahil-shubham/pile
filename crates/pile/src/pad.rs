@@ -330,13 +330,12 @@ impl Pad {
     ) -> Self {
         let style = Style::get(cx).clone();
         let mode = crate::view_mode(cx);
-        let line_numbers = crate::line_numbers(cx);
         let transform = crate::private::transform(cx);
         let editor = cx.new(|cx| {
             let config = page_config(false, true, cx);
             let mut editor =
                 MarkdownEditor::new(Text::new(), config, style.markdown_editor(mode), window, cx);
-            editor.set_view_config(view_config(embedded, line_numbers, &style), cx);
+            editor.set_view_config(view_config(embedded, cx), cx);
             editor.set_display_transform(transform, cx);
             editor.set_highlighter(Some(crate::code_highlight::Syntect::shared(cx)), cx);
             editor
@@ -439,12 +438,9 @@ impl Pad {
             }),
             // Whatever changes the style (the appearance, the text size), the editor follows.
             cx.observe_global::<Style>(|this, cx| {
-                let style = Style::get(cx).clone();
-                let embedded = this.embedded;
-                let line_numbers = crate::line_numbers(cx);
-                this.editor.update(cx, |editor, cx| {
-                    editor.set_view_config(view_config(embedded, line_numbers, &style), cx);
-                });
+                let config = view_config(this.embedded, cx);
+                this.editor
+                    .update(cx, |editor, cx| editor.set_view_config(config, cx));
                 this.sync_caret(cx);
                 this.refresh_marks(cx);
                 cx.notify();
@@ -459,12 +455,17 @@ impl Pad {
             }),
             // View → Line Numbers: numbers beside the lines of code blocks, or not.
             cx.observe_global::<crate::LineNumbers>(|this, cx| {
-                let style = Style::get(cx).clone();
-                let embedded = this.embedded;
-                let line_numbers = crate::line_numbers(cx);
-                this.editor.update(cx, |editor, cx| {
-                    editor.set_view_config(view_config(embedded, line_numbers, &style), cx);
-                });
+                let config = view_config(this.embedded, cx);
+                this.editor
+                    .update(cx, |editor, cx| editor.set_view_config(config, cx));
+                cx.notify();
+            }),
+            // View → Focus Mode, Typewriter Mode: the page's veil and centring, keeping what's in
+            // view and the selection (row 138).
+            cx.observe_global::<crate::WritingModes>(|this, cx| {
+                let config = view_config(this.embedded, cx);
+                this.editor
+                    .update(cx, |editor, cx| editor.set_view_config(config, cx));
                 cx.notify();
             }),
             // View → Private Mode: what the page shapes instead of its text.
@@ -799,6 +800,16 @@ impl Pad {
     /// How far the page is scrolled down from its top.
     pub fn scroll_top(&self, cx: &App) -> Pixels {
         px(self.editor.read(cx).scroll_top())
+    }
+
+    /// Whether focus mode's veil is over the page now (on, and not lifted by a scroll or a jump).
+    pub fn focus_veiled(&self, cx: &App) -> bool {
+        self.editor.read(cx).focus_veiled()
+    }
+
+    /// The page's view settings as the editor has them (focus and typewriter mode among them).
+    pub fn view_config(&self, cx: &App) -> ViewConfig {
+        self.editor.read(cx).view_config().clone()
     }
 
     /// The height of a row of the page's body text (`None` before the first layout).
@@ -1377,6 +1388,10 @@ impl Pad {
                                 // The outline is made from the body (`update_sidebar`).
                                 let at = *offset + this.body_start(cx);
                                 this.select(Selection::cursor(at), true, cx);
+                                // A jump to read there: focus mode shows the page around it
+                                // until the next key (`e7/modes-find.md` §1.4).
+                                this.editor
+                                    .update(cx, |editor, cx| editor.lift_focus(cx));
                                 this.focus_page(window, cx);
                             }
                             SidebarEvent::Thread(id) => this.open_card(id, window, cx),
@@ -2574,10 +2589,13 @@ fn row_height(style: &pile_editor::EditorStyle) -> Pixels {
 /// How far a page scrolls past its end, and the room a card keeps under its caret: a card keeps
 /// its writing room, so the line you write on stays put and the text above it moves up instead
 /// of the caret riding the card's edge (the margin counts the caret's own row). Code blocks
-/// number their lines when `line_numbers` (View → Line Numbers).
-fn view_config(embedded: bool, line_numbers: bool, style: &Style) -> ViewConfig {
+/// number their lines with View → Line Numbers; the page (never a card) takes View → Focus Mode
+/// and Typewriter Mode.
+fn view_config(embedded: bool, cx: &App) -> ViewConfig {
+    let style = Style::get(cx);
     let row = row_height(&style.markdown_editor(pile_markdown::ViewMode::Source));
     let rows = |n: usize| row * n as f32;
+    let modes = crate::writing_modes(cx);
     ViewConfig {
         overscroll: rows(if embedded { thread::CARD_ROOM } else { 12 }),
         scroll_margin: if embedded {
@@ -2586,7 +2604,9 @@ fn view_config(embedded: bool, line_numbers: bool, style: &Style) -> ViewConfig 
             ViewConfig::default().scroll_margin
         },
         label: Some(if embedded { "Thread note" } else { "Page" }.into()),
-        line_numbers,
+        line_numbers: crate::line_numbers(cx),
+        focus: modes.focus && !embedded,
+        typewriter: modes.typewriter && !embedded,
     }
 }
 

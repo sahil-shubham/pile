@@ -16,6 +16,7 @@ pub mod image;
 pub mod keymap;
 pub mod layout;
 pub mod math;
+mod modes;
 pub mod style;
 pub mod viewport;
 pub mod touch;

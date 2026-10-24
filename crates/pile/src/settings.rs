@@ -31,6 +31,20 @@ pub struct EditorSettings {
     /// read as off.
     #[serde(default)]
     pub line_numbers: bool,
+    /// Focus mode (View → Focus Mode): everything outside the caret's block fades. Settings
+    /// written before it existed read as off.
+    #[serde(default)]
+    pub focus: bool,
+    /// Typewriter mode (View → Typewriter Mode): the caret's line kept at the window's middle.
+    #[serde(default)]
+    pub typewriter: bool,
+    /// Whether turning focus mode on has been explained once (row 123: Typora's users took the
+    /// modes for bugs).
+    #[serde(default)]
+    pub focus_explained: bool,
+    /// The same for typewriter mode.
+    #[serde(default)]
+    pub typewriter_explained: bool,
 }
 
 impl Default for EditorSettings {
@@ -39,6 +53,10 @@ impl Default for EditorSettings {
             vim: false,
             text_size: actual_text_size(),
             line_numbers: false,
+            focus: false,
+            typewriter: false,
+            focus_explained: false,
+            typewriter_explained: false,
         }
     }
 }

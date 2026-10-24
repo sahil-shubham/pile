@@ -12,7 +12,7 @@ use gpui::{
     AnyWindowHandle, AppContext, AssetSource, Entity, EntityInputHandler, Focusable, HeadlessAppContext, Keystroke, SharedString, Window, px,
     size,
 };
-use pile_editor::{CodeClass, EditorStyle, Highlighter, ImageSource, MarkdownEditor};
+use pile_editor::{CodeClass, EditorStyle, Highlighter, ImageSource, MarkdownEditor, ViewConfig};
 use pile_markdown::{Config, Selection, Text};
 
 #[path = "support/fixture_images.rs"]
@@ -193,6 +193,20 @@ fn run(
     images: Option<Arc<dyn ImageSource>>,
     check: impl Fn(&str),
 ) -> (Duration, Vec<Duration>, Vec<Duration>) {
+    run_with(ViewConfig::default(), text, caret, session, highlighter, images, check)
+}
+
+/// [`run`] with the view's settings `view` (focus and typewriter mode).
+#[allow(clippy::type_complexity)]
+fn run_with(
+    view: ViewConfig,
+    text: &str,
+    caret: usize,
+    session: &[Event],
+    highlighter: Option<Arc<dyn Highlighter>>,
+    images: Option<Arc<dyn ImageSource>>,
+    check: impl Fn(&str),
+) -> (Duration, Vec<Duration>, Vec<Duration>) {
     let mut cx = HeadlessAppContext::with_platform(
         gpui_platform::current_platform(true).text_system(),
         Arc::new(NoAssets),
@@ -207,6 +221,7 @@ fn run(
                 let mut ed = MarkdownEditor::new(Text::from(text), Arc::new(Config::default()), EditorStyle::default(), window, cx);
                 ed.set_highlighter(highlighter, cx);
                 ed.set_image_source(images, cx);
+                ed.set_view_config(view, cx);
                 ed
             });
             editor = Some(entity.clone());
@@ -300,7 +315,7 @@ fn main() {
         assert!(body.ends_with("Done for now. 日本"), "{}", &body[body.len().saturating_sub(200)..]);
         assert!(body.contains("- cut the browser extension\n- keep the edit log  today\n"), "{}", &body[body.len().saturating_sub(300)..]);
     };
-    // `FRAME_BENCH_ONLY=math,table` runs those groups only (page, list, table, code, images, math).
+    // `FRAME_BENCH_ONLY=math,table` runs those groups only (page, list, table, code, images, math, focus).
     let only = std::env::var("FRAME_BENCH_ONLY").ok();
     let on = |group: &str| only.as_deref().is_none_or(|o| o.split(',').any(|g| g == group));
     // D21: ≤ 2 ms p99 at 25 KB, ≤ 4 ms p99 at 1 MB, ≤ 50 ms to the first frame of 1 MB. A composition update is a
@@ -395,6 +410,24 @@ fn main() {
     let (_, mut frames, _) = run(&page, caret, &session, None, None, |body| assert!(body.contains(" + x_1 + x_2"), "the session typed nothing"));
     report("keystroke_frame_p50_math_228_in_formula", pct(&mut frames, 0.5), None);
     report("keystroke_frame_p99_math_228_in_formula", pct(&mut frames, 0.99), Some(2.0));
+    }
+    // Focus mode (D25, `e7/modes-find.md` §1.6): the page session with the veil painted, each frame cutting it around
+    // the caret's block, on the keystroke's budgets; then, with typewriter mode too, ↓ through the middle of the
+    // 1 MB document, every frame scrolling a row with the veil on, on D21's scroll budget (4 ms).
+    if on("focus") {
+        let focus = ViewConfig { focus: true, ..ViewConfig::default() };
+        for (label, bytes, p99_budget) in [("25kb", 25 * 1024, 2.0), ("1mb", 1024 * 1024, 4.0)] {
+            let (_, mut frames, _) = run_with(focus.clone(), &document(bytes), 0, &session(), None, None, page_check);
+            report(&format!("keystroke_frame_p50_{label}_focus"), pct(&mut frames, 0.5), None);
+            report(&format!("keystroke_frame_p99_{label}_focus"), pct(&mut frames, 0.99), Some(p99_budget));
+        }
+        let text = document(1024 * 1024);
+        let middle = text[..text.len() / 2].rfind("Morning pages").expect("a paragraph");
+        let downs: Vec<Event> = std::iter::repeat_n(Event::Key("down"), 120).collect();
+        let both = ViewConfig { focus: true, typewriter: true, ..ViewConfig::default() };
+        let (_, mut frames, _) = run_with(both, &text, middle, &downs, None, None, |_| {});
+        report("scroll_frame_p50_1mb_focus_typewriter", pct(&mut frames, 0.5), None);
+        report("scroll_frame_p99_1mb_focus_typewriter", pct(&mut frames, 0.99), Some(4.0));
     }
     std::process::exit(i32::from(failed));
 }

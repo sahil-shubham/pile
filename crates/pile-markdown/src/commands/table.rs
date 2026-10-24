@@ -267,7 +267,7 @@ pub(crate) fn clear_range(state: &EditorState, from: usize, to: usize) -> Option
 /// take the cell away (and a header's, the table). Each goes where the emptied text was, so it stays inside the
 /// range being deleted; sorted by position with the deletions, a lead pipe goes before that text and a trailing
 /// one after it.
-fn outer_pipes(table: &Table, cleared: &[Range<usize>]) -> Vec<Edit> {
+pub(crate) fn outer_pipes(table: &Table, cleared: &[Range<usize>]) -> Vec<Edit> {
     let emptied = |c: &Cell| !c.content.is_empty() && cleared.iter().any(|r| r.start <= c.content.start && c.content.end <= r.end);
     let mut out = Vec::new();
     for (i, row) in table.rows.iter().enumerate() {
@@ -962,7 +962,7 @@ pub fn type_in_cell(state: &EditorState, text: &str) -> Option<TransactionSpec> 
 /// `text` as a cell takes it in place of `target` (`e2/tables.md` §6), and whether it ends with a guard space:
 /// a `|` is written `\|` unless the backslash run before it is odd, a line break (CRLF, CR or LF) becomes one
 /// space, and a `\` ending the text right before a separator pipe gets a space after it.
-fn cell_text(doc: &Text, target: &Range<usize>, text: &str) -> (String, bool) {
+pub(crate) fn cell_text(doc: &Text, target: &Range<usize>, text: &str) -> (String, bool) {
     let mut run = doc.slice_to_string(doc.line_at(target.start).from..target.start).bytes().rev().take_while(|&b| b == b'\\').count();
     let mut out = String::new();
     let mut chars = text.chars().peekable();
