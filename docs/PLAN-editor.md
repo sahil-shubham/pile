@@ -1,6 +1,6 @@
 # pile-editor — a Typora-model markdown editor for GPUI, built to last
 
-Status: **Plan (2026-10-10), revised 2026-10-23. E0 built (2026-10-23), E1–E5 built (2026-10-24; pending: E4's manual input-method matrix and iPhone device run, E5's launch timings and Sahil's week on the new editor); E6–E8 not yet.**
+Status: **Plan (2026-10-10), revised 2026-10-23. E0 built (2026-10-23), E1–E5 built (2026-10-24; pending: E4's manual input-method matrix and iPhone device run, Sahil's week on the new editor); E6–E8 not yet.**
 It replaces the editor half of `PLAN-v0-core-flows.md` §4 once it lands; the rest of pile (edit log, writer,
 windows, Ask) stays as it is.
 
@@ -597,6 +597,13 @@ against Muya's test names (`research/block-editor/muya.md` §4, §10).
   SQL 3.5% (gpu-lexer's weak spots include his most common). E6 measures each on that corpus: binary size, p99
   latency per block, agreement with a reference labelling, and the false-colour rate on plain tokens (the "calm"
   measure). A grammar for labelled fences plus the model for unlabelled ones is a possible outcome.
+- **Measured and chosen (E6, 2026-10-24): syntect.** On 1,003 of Sahil's labelled fences against Shiki, syntect agrees
+  on 94.8% of parts and false-colours 2.5% of plain ones; tree-sitter 68.1% / 32.7%; gpu-lexer 77.4% / 35.9%. On 100
+  hand-labelled shell blocks (arguments plain), pile's provider agrees on 96.9% and false-colours 8.3%. Of 100
+  unlabelled fences, 72 are plain by nature (output, trees, prose), so unlabelled and `text` fences stay plain and
+  no gpu-lexer port is made. Remeasured counts: 4,485 fences, 24.6% unlabelled; bash and sh 47.5% of the labelled.
+  +0.57 MB; p99 2.7 ms per block, always off the UI thread (`research/editor-core/e6/code-images.md` §1.4,
+  `e6/highlight-eval/`).
 - **Caret in and out:** ↑ on the first line and ↓ on the last leave the block keeping `goal_x`; an empty paragraph
   is always available after a code block or table at the end of the document, written to disk only when it gets
   text (Typora's "unholdable" paragraph, `source.md` §7).
@@ -1163,8 +1170,10 @@ load 2.5, medians of 3) against today's editor at 47a4603:
 | Mac binary (release) | 12.5 MB | 15.7 MB | 20 MB |
 
 Of the binary's 3.2 MB, the editor is 0.65 MiB and `panic = "unwind"` 2.4 MiB (D23 layer 4; R11 estimated 2.2 MB).
-Launch to typing: the journal's first round 186 → 182 ms; the rest, and the iPhone's release size, are pending (the
-screen was locked; no phone attached). Still to come for the gate: Sahil's week on his own notes before the old path
+Launch to typing, p50 (3 rounds of 12 at load under 4, alternating with 47a4603): the journal 189 → 183 ms, a 2.4 KB
+note 266 → 275 ms (noise: pile's own phases are 17 ms), a 104 KB note 370 → 205 ms (its first draw went from 156 to 4
+ms); idle memory 7–12 MB lower on notes. Keystroke → painted p99 is 17–19 ms both before and after (the 16 ms
+tripwire was already missed). The iPhone's release size is pending (no phone attached). Still to come for the gate: Sahil's week on his own notes before the old path
 and the vendored patches it needed are deleted.
 
 ### E6 — Blocks: tables, code, images
@@ -1182,6 +1191,21 @@ Tables first, as Sahil asked; then code; they stand on E0–E5.
    shows while the caret is in it.
 5. Images through `ImageSource` with estimated heights until loaded (replacing today's preview under the caret's
    line); the inline HTML subset (D24); task checkboxes; rules; frontmatter block.
+
+Decided with Sahil (2026-10-24, from `research/editor-core/e6/code-images.md`):
+- **An image draws in its own row under the line that holds it**, several on one line side by side; the line stays
+  editable source showing the alt text as a caption. Screenshots share lines with text in his notes (26 of 63), so
+  an inline atom would shrink them to a line's height. No height depends on the caret (I4).
+- **An image shows at its own DPI**: a Retina screenshot (144 dpi) at the size it had on screen, as Preview and Notes
+  do, capped to the column; `![[x.png|500]]`, `<img width>` and `zoom` as written. Display only; bytes unchanged.
+- **`![](x.png)` alone on its line** shows the file name faintly as its caption row (the caret's stop for editing it).
+- **Line numbers in code:** off, with a View setting.
+- **Inline math reveals in place** like any span (D10): the arrows walk its source once the caret reaches it. Row
+  18/40's "one stop" wording becomes: every stop is a visible grapheme, and typing inside or right after `$…$` moves
+  the caret by what was typed. For images, ↑/↓ cross the image row in one step.
+- **A formula taller than a line raises that line's height** (from the text and the render, never the caret).
+- **Table columns re-lay on screen first:** when typing changes a column's width, rows on screen re-lay at once and
+  rows off screen when they come into view (`e6/tables.md` §4.3), so typing stays within budget.
 
 Gate: Typora's table and fence scenarios (`hands.md` §4-5) as flows; byte fidelity and compatibility hold through
 every table op; a resized table renders unchanged in a stock GFM renderer. Typora's regressions (`typora-bugs.md`
@@ -1309,7 +1333,7 @@ Deferred work (math, diagrams, rich paste, spell check, multi-cursor UI) gets it
    viewport but costs per frame in proportion to the document (GPUI rebuilds the tree every frame). Lean:
    viewport plus a "read all" path that lays out ahead on demand. Decide in E8 with measurements.
 4. ~~Which highlighter?~~ **Decided 2026-10-10:** measured in E6 on Sahil's fences (D17): syntect, tree-sitter, and a
-   CPU port of gpu-lexer, behind one nine-class `CodeClass` vocabulary.
+   CPU port of gpu-lexer, behind one nine-class `CodeClass` vocabulary. **Measured 2026-10-24: syntect** (D17).
 5. ~~CJK and Thai word boundaries?~~ **Decided 2026-10-10:** each platform's own segmenter (D14): `CFStringTokenizer`
    on macOS, ICU in Windows, `icu_segmenter` dictionaries on Linux, UAX #29 as the portable default.
 6. **`DefaultKeyBinding.dict`.** Honouring users' custom key bindings needs GPUI to pass the selector through
