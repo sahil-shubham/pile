@@ -46,7 +46,17 @@ impl Harness {
         Harness::with_style(text, width, height, EditorStyle { max_width: None, ..EditorStyle::default() })
     }
 
+    /// With soft breaks joined, as CommonMark shows them (`LineBreaks::Joined`).
+    fn joined(text: &str, width: f32, height: f32) -> Harness {
+        let config = Config { line_breaks: pile_markdown::LineBreaks::Joined, ..Config::default() };
+        Harness::build(text, width, height, EditorStyle { max_width: None, ..EditorStyle::default() }, config)
+    }
+
     fn with_style(text: &str, width: f32, height: f32, style: EditorStyle) -> Harness {
+        Harness::build(text, width, height, style, Config::default())
+    }
+
+    fn build(text: &str, width: f32, height: f32, style: EditorStyle, config: Config) -> Harness {
         let mut cx = HeadlessAppContext::with_platform(
             Arc::new(gpui_apple::AppleTextSystem::new()),
             Arc::new(NoAssets),
@@ -56,7 +66,7 @@ impl Harness {
         let mut editor = None;
         let handle = cx
             .open_window(size(px(width), px(height)), |window, cx| {
-                let e = cx.new(|cx| MarkdownEditor::new(Text::from(text), Arc::new(Config::default()), style, window, cx));
+                let e = cx.new(|cx| MarkdownEditor::new(Text::from(text), Arc::new(config), style, window, cx));
                 editor = Some(e.clone());
                 e
             })
@@ -679,7 +689,7 @@ fn cmd_click_on_a_link_reports_it_without_moving_the_caret() {
 #[test]
 fn a_paragraphs_source_lines_flow_as_one_and_hard_breaks_keep_rows() {
     let doc = "one\ntwo\nthree\n\nfour  \nfive\n";
-    let mut h = Harness::new(doc, 600., 400.);
+    let mut h = Harness::joined(doc, 600., 400.);
     let row = caret_y(h.caret(0, Assoc::After));
     assert_eq!(caret_y(h.caret(4, Assoc::After)), row, "`two` follows `one` on its row");
     assert!(caret_x(h.caret(4, Assoc::After)) > caret_x(h.caret(3, Assoc::Before)), "after the soft break's space");
@@ -693,7 +703,7 @@ fn a_paragraphs_source_lines_flow_as_one_and_hard_breaks_keep_rows() {
 #[test]
 fn clicking_and_moving_through_a_joined_paragraph() {
     let doc = "alpha\nbeta\ngamma";
-    let mut h = Harness::new(doc, 600., 400.);
+    let mut h = Harness::joined(doc, 600., 400.);
     let p = h.point_at(doc.find("beta").unwrap() + 1);
     h.click(p, 1);
     assert_eq!(h.head(), 7, "a click lands in the second source line");
@@ -914,4 +924,499 @@ fn scrolling_toward_the_end_at_the_end_pins_the_bottom() {
     assert!(matches!(h.read(|ed| ed.scroll_state()), crate::viewport::ScrollState::Anchored { .. }));
     h.wheel(-50.);
     assert_eq!(h.read(|ed| ed.scroll_state()), crate::viewport::ScrollState::Bottom, "a scroll toward the end at the end");
+}
+
+// --- Typora's bug history (`docs/research/editor-core/typora-bugs.md`): the regressions it had to fix. ---
+
+fn clipboard(h: &mut Harness) -> Option<String> {
+    h.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+}
+
+#[test]
+fn typing_a_quote_or_a_task_keeps_the_caret_after_the_typing() {
+    // Typora 0.9.63 "cursor jump when input block quotes or task lists".
+    for (prefix, words) in [("> ", "a quote"), ("- [ ] ", "a task"), ("1. ", "first")] {
+        let mut h = Harness::new("", 600., 400.);
+        h.input(prefix);
+        assert_eq!((h.text(), h.head()), (prefix.to_string(), prefix.len()), "{prefix:?}");
+        let mut last = caret_x(h.caret_now());
+        for (i, c) in words.char_indices() {
+            h.input(&c.to_string());
+            let len = prefix.len() + i + c.len_utf8();
+            assert_eq!(h.head(), len, "{prefix:?} + {:?}", &words[..=i]);
+            let x = caret_x(h.caret_now());
+            assert!(x > last, "{prefix:?} + {:?}: the caret moved right, {last} → {x}", &words[..=i]);
+            last = x;
+        }
+        assert_eq!(h.text(), format!("{prefix}{words}"));
+    }
+}
+
+/// ⇧⏎ at `at` in `doc`, then a character: where the caret was drawn after ⇧⏎, and where the character landed.
+fn line_break_then_type(doc: &str, at: usize) -> (Bounds<Pixels>, Bounds<Pixels>) {
+    let mut h = Harness::new(doc, 600., 400.);
+    h.select(Selection::cursor(at));
+    h.press("shift-enter");
+    assert_eq!(h.head(), at + 1);
+    let before = h.caret_now();
+    h.input("x");
+    assert_eq!(h.head(), at + 2);
+    (before, h.caret(at + 1, Assoc::After))
+}
+
+#[test]
+fn after_a_line_break_inside_a_paragraph_the_caret_is_where_the_next_character_lands() {
+    // Typora 0.9.71 "cursor jump when ... press Shift + Enter".
+    let (before, landed) = line_break_then_type("ab cd", 2);
+    assert!((caret_y(landed) - caret_y(before)).abs() < 1.0 && (caret_x(landed) - caret_x(before)).abs() < 1.0, "{before:?} vs {landed:?}");
+}
+
+#[test]
+fn after_a_line_break_at_a_paragraphs_end_the_caret_is_where_the_next_character_lands() {
+    // Typora 0.9.71 "cursor jump when ... press Shift + Enter" (`typora-bugs.md` row 21): at a paragraph's end the
+    // caret drops to a row of its own, and what's typed next lands there. Line breaks show (Typora's default), so
+    // the new line is a row; with them joined it would flow back onto `ab`'s row under the caret.
+    let (before, landed) = line_break_then_type("ab", 2);
+    assert!((caret_y(landed) - caret_y(before)).abs() < 1.0 && (caret_x(landed) - caret_x(before)).abs() < 1.0, "{before:?} vs {landed:?}");
+    let mut h = Harness::new("ab", 600., 400.);
+    let row = caret_y(h.caret(0, Assoc::After));
+    h.press("cmd-down shift-enter");
+    assert!(caret_y(h.caret_now()) > row, "the caret is a row below `ab`");
+}
+
+#[test]
+fn typing_and_deleting_next_to_emoji_keeps_the_caret_after_it() {
+    // Typora 0.9.71, 0.11, 1.7 and 1.8: the caret jumped or was misplaced when typing after an emoji or deleting
+    // one.
+    let mut h = Harness::new("", 600., 400.);
+    h.input("a");
+    let after_a = caret_x(h.caret_now());
+    ime(&mut h, |ed, w, cx| ed.replace_text_in_range(None, "👍🏽", w, cx));
+    assert_eq!(h.head(), "a👍🏽".len());
+    let after_emoji = caret_x(h.caret_now());
+    assert!(after_emoji > after_a);
+    h.input("b");
+    assert_eq!((h.text().as_str(), h.head()), ("a👍🏽b", "a👍🏽b".len()));
+    assert!(caret_x(h.caret_now()) > after_emoji);
+    h.press("left backspace");
+    assert_eq!((h.text().as_str(), h.head()), ("ab", 1), "the emoji goes whole");
+    assert!((caret_x(h.caret_now()) - after_a).abs() < 1.0, "the caret is back after `a`");
+}
+
+#[test]
+fn typing_inside_a_styled_link_moves_the_caret_by_what_was_typed() {
+    // Typora 1.6 "Fix cursor when typing inside styled links".
+    let doc = "see **[the site](https://example.com)** here";
+    let mut h = Harness::new(doc, 600., 400.);
+    let at = doc.find("site").unwrap() + 2;
+    h.select(Selection::cursor(at));
+    let mut last = caret_x(h.caret_now());
+    for (i, c) in "xyz".chars().enumerate() {
+        h.input(&c.to_string());
+        assert_eq!(h.head(), at + i + 1);
+        let x = caret_x(h.caret_now());
+        assert!(x > last && x - last < 20.0, "one character to the right: {last} → {x}");
+        last = x;
+    }
+    assert_eq!(h.text(), "see **[the sixyzte](https://example.com)** here");
+}
+
+#[test]
+fn a_click_in_the_margins_lands_on_the_nearest_caret_stop() {
+    // Typora 0.9.71 "cursor jump when ... click border area".
+    let doc = "First line here.\n\n- an item\n\nLast paragraph.";
+    let mut h = Harness::new(doc, 600., 400.);
+    let bounds = h.read(|ed| ed.bounds().unwrap());
+    let item = doc.find("an item").unwrap();
+    let row = px(caret_y(h.caret(item, Assoc::After)));
+    h.click(point(bounds.left() + px(4.), row), 1);
+    assert_eq!(h.head(), item, "left of an item: its text's start, not its hidden bullet");
+    h.click(point(bounds.right() - px(4.), row), 1);
+    assert_eq!(h.head(), item + "an item".len(), "right of it: its end");
+    h.click(point(px(100.), bounds.top() + px(4.)), 1);
+    assert_eq!(h.head(), 0, "above the first line: the document's start");
+    h.click(point(px(100.), bounds.bottom() - px(4.)), 1);
+    assert_eq!(h.head(), doc.len(), "below the last: its end");
+}
+
+#[test]
+fn the_click_that_activates_the_window_leaves_the_caret() {
+    // Typora 0.9.84: the cursor moved when the window was refocused.
+    let doc = "alpha beta gamma";
+    let mut h = Harness::new(doc, 600., 400.);
+    h.select(Selection::cursor(3));
+    let p = h.point_at(12);
+    h.event(MouseMoveEvent { position: p, pressed_button: None, modifiers: Modifiers::default() });
+    h.event(MouseDownEvent { button: MouseButton::Left, position: p, modifiers: Modifiers::default(), click_count: 1, first_mouse: true });
+    h.up(p, 1);
+    assert_eq!((h.head(), h.main().is_empty()), (3, true));
+}
+
+#[test]
+fn down_from_a_paragraph_joined_at_soft_breaks_goes_to_the_next_row() {
+    // Typora 0.9.84 "Up/Down around soft breaks": lines joined at a soft break are one row, so ↓ leaves them.
+    let doc = "alpha\nbeta\n\ngamma delta";
+    let mut h = Harness::joined(doc, 600., 400.);
+    h.select(Selection::cursor(2));
+    let goal = caret_x(h.caret_now());
+    h.press("down");
+    assert_eq!(h.head(), doc.find("\n\n").unwrap() + 1, "the blank line under the joined row, not `beta`");
+    h.press("down");
+    let gamma = doc.find("gamma").unwrap();
+    assert!(h.head() >= gamma, "{}", h.head());
+    assert!((caret_x(h.caret_now()) - goal).abs() < 12.0);
+    h.press("up up");
+    assert!(h.head() < "alpha".len(), "back on the joined row's first line: {}", h.head());
+    assert!((caret_x(h.caret_now()) - goal).abs() < 12.0);
+}
+
+#[test]
+fn shift_arrows_at_a_line_end_then_an_arrow() {
+    // Typora 0.9.84 "Shift+arrow at line end" and 1.7 "shift + arrow key then press arrow key on macOS".
+    let doc = "one two\n\nthree four";
+    let mut h = Harness::new(doc, 600., 400.);
+    h.select(Selection::cursor(7));
+    h.press("shift-right");
+    assert_eq!((h.main().anchor(), h.main().head()), (7, 8), "the line break, whole");
+    h.press("shift-left");
+    assert_eq!((h.main().anchor(), h.main().head()), (7, 7));
+    h.press("shift-down");
+    let selected = h.main();
+    assert_eq!(selected.anchor(), 7);
+    assert!(selected.head() > 7, "{selected:?}");
+    h.press("right");
+    assert_eq!((h.main().is_empty(), h.head()), (true, selected.to()), "→ collapses to the end");
+    h.select(Selection::cursor(7));
+    h.press("shift-left shift-left left");
+    assert_eq!((h.main().is_empty(), h.head()), (true, 5), "← collapses to the start");
+}
+
+#[test]
+fn shift_down_through_task_items_keeps_the_anchor_and_the_column() {
+    // Typora 1.7 "Fix shift + down on task lists".
+    let doc = "- [ ] first task\n- [ ] second task\n- [ ] third task\n";
+    let mut h = Harness::new(doc, 600., 400.);
+    let start = doc.find("task").unwrap();
+    h.select(Selection::cursor(start));
+    let goal = caret_x(h.caret_now());
+    let second = doc.find("second").unwrap()..doc.find("\n- [ ] third").unwrap();
+    let third = doc.find("third").unwrap()..doc.len() - 1;
+    for expected in [second, third] {
+        h.press("shift-down");
+        let main = h.main();
+        assert_eq!(main.anchor(), start);
+        assert!(expected.contains(&main.head()), "{main:?} in {expected:?}");
+        assert!((caret_x(h.caret_now()) - goal).abs() < 12.0, "the column is kept");
+    }
+    h.press("shift-up shift-up");
+    assert_eq!((h.main().anchor(), h.main().head()), (start, start));
+}
+
+#[test]
+fn triple_click_in_code_selects_that_code_line() {
+    // Typora 1.4 "Fix triple click on code block".
+    let doc = "Intro.\n\n```\nlet a = 1;\nlet b = 2;\n```\n\nAfter.";
+    let mut h = Harness::new(doc, 600., 400.);
+    let line = doc.find("let b").unwrap();
+    let p = h.point_at(line + 4);
+    h.click(p, 3);
+    assert_eq!((h.main().from(), h.main().to()), (line, line + "let b = 2;\n".len()));
+}
+
+#[test]
+fn triple_click_selects_the_paragraph_as_it_shows() {
+    // Typora 1.3 "Correct range for triple click" (`typora-bugs.md` row 31): a triple-click takes the paragraph as
+    // it shows, with its break, as ⌃A/⌃E and ⌥↑/⌥↓ do. With line breaks shown that's the source line; with them
+    // joined, the lines joined at soft breaks.
+    let doc = "alpha\nbeta\ngamma\n\nnext";
+    let beta = doc.find("beta").unwrap();
+    let mut h = Harness::new(doc, 600., 400.);
+    let p = h.point_at(beta + 1);
+    h.click(p, 3);
+    assert_eq!((h.main().from(), h.main().to()), (beta, beta + "beta\n".len()));
+    let mut h = Harness::joined(doc, 600., 400.);
+    let p = h.point_at(beta + 1);
+    h.click(p, 3);
+    assert_eq!((h.main().from(), h.main().to()), (0, "alpha\nbeta\ngamma\n".len()));
+}
+
+#[test]
+fn select_all_then_copy_puts_the_documents_bytes_on_the_clipboard() {
+    // Typora 0.9.54 "select all not work when first/last element is image or styled text", and 1.7 "indent in
+    // code blocks not kept when paste into other web apps".
+    let doc = "![i](a.png)\n\n```\n    indented\n\tand tabbed\n```\n\n- [ ] task\n\n**end**";
+    let mut h = Harness::new(doc, 600., 400.);
+    h.press("cmd-a cmd-c");
+    assert_eq!(clipboard(&mut h).as_deref(), Some(doc));
+    let code = doc.find("    indented").unwrap();
+    let end = doc.find("```\n\n-").unwrap();
+    h.select(Selection::single(SelRange::range(code, end)));
+    h.press("cmd-c");
+    assert_eq!(clipboard(&mut h).as_deref(), Some("    indented\n\tand tabbed\n"));
+}
+
+#[test]
+fn copy_and_cut_with_nothing_selected_change_nothing() {
+    // Typora 1.1: "Copy with no selection will do nothing" (it used to put an empty string on the clipboard).
+    let mut h = Harness::new("some text", 600., 400.);
+    h.cx.update(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into())));
+    h.select(Selection::cursor(4));
+    h.press("cmd-c");
+    assert_eq!(clipboard(&mut h).as_deref(), Some("before"));
+    h.press("cmd-x");
+    assert_eq!(clipboard(&mut h).as_deref(), Some("before"));
+    assert_eq!((h.text().as_str(), h.head()), ("some text", 4));
+}
+
+#[test]
+fn cut_puts_the_selection_on_the_clipboard_and_undo_brings_it_back() {
+    // Typora 1.5 "Fix cut not save data to clipboard", 1.7 "cut line glitch".
+    let mut h = Harness::new("some **bold** text", 600., 400.);
+    h.select(Selection::single(SelRange::range(5, 13)));
+    h.press("cmd-x");
+    assert_eq!(clipboard(&mut h).as_deref(), Some("**bold**"));
+    assert_eq!((h.text().as_str(), h.head()), ("some  text", 5));
+    h.press("cmd-z");
+    assert_eq!(h.text(), "some **bold** text");
+    assert_eq!((h.main().from(), h.main().to()), (5, 13));
+}
+
+#[test]
+fn nested_lists_and_quotes_inset_their_text() {
+    // Typora 1.13 "indentation rendering issue affecting lists and block quotes", 1.14 "list rendering
+    // regression": each level of nesting insets the text by one step, and an item's later paragraph lines up
+    // with its first.
+    let doc = "para\n\n- item\n  - nested\n    - deeper\n\n> quote\n> > inner\n\n- loose\n\n  second paragraph\n";
+    let mut h = Harness::new(doc, 600., 400.);
+    let x = |h: &mut Harness, word: &str| caret_x(h.caret(doc.find(word).unwrap(), Assoc::After));
+    let [para, item, nested, deeper, quote, inner, loose, second] =
+        ["para", "item", "nested", "deeper", "quote", "inner", "loose", "second"].map(|w| x(&mut h, w));
+    let step = item - para;
+    assert!(step > 10.0, "{step}");
+    for (a, b, what) in [(item, nested, "nested"), (nested, deeper, "deeper"), (para, quote, "quote"), (quote, inner, "inner")] {
+        assert!((b - a - step).abs() < 1.0, "{what}: {a} → {b}, step {step}");
+    }
+    assert!((second - loose).abs() < 1.0, "an item's second paragraph: {second} vs {loose}");
+}
+
+#[test]
+fn table_keys_undo_to_the_exact_bytes() {
+    // Typora 0.9.54 "Fix `Return` key and related undo/redo on tables": each table key that edits is one step
+    // back to the bytes and the caret before it. (Enter elsewhere in a table only moves; at the last row of a
+    // table that ends the document it adds the paragraph to leave into.)
+    let doc = "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |";
+    let first = doc.find('1').unwrap();
+    let last = doc.find('4').unwrap() + 1;
+    for (keys, at) in [("cmd-enter", first), ("cmd-shift-backspace", first), ("ctrl-cmd-down", first), ("enter", last)] {
+        let mut h = Harness::new(doc, 600., 400.);
+        h.select(Selection::cursor(at));
+        h.press(keys);
+        assert_ne!(h.text(), doc, "{keys} edits");
+        h.input("x");
+        h.press("cmd-z cmd-z");
+        assert_eq!(h.text(), doc, "{keys}: undone to the bytes before");
+        assert_eq!(h.head(), at, "{keys}: and the caret");
+        h.press("cmd-shift-z cmd-shift-z");
+        assert!(h.text().contains('x'), "{keys}: and redone");
+    }
+}
+
+#[test]
+fn every_edit_reports_a_change_that_rebuilds_the_text() {
+    // Typora 0.9.58 "pasting texts into table may cause data lose", 0.11 "editing table may not save edited
+    // changes", 1.3 "Fix save detection when editing inside code blocks": what the host saves is the stream of
+    // `Changed` events, so replaying them on the opened text must give the text shown, in code and tables too.
+    let doc = "```\ncode\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n- [ ] task\n";
+    let mut h = Harness::new(doc, 600., 400.);
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sink = events.clone();
+    let editor = h.editor.clone();
+    h.cx.update(|cx| {
+        cx.subscribe(&editor, move |_, e: &crate::EditorEvent, _| {
+            if let crate::EditorEvent::Changed { changes, .. } = e {
+                sink.borrow_mut().push(changes.clone());
+            }
+        })
+        .detach()
+    });
+    h.select(Selection::cursor(doc.find("code").unwrap() + 4));
+    h.input("x");
+    h.press("tab enter");
+    h.input("y");
+    let cell = h.text().find("| 1").unwrap() + 3;
+    h.select(Selection::cursor(cell));
+    h.cx.update(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("p|q\nr".into())));
+    h.press("cmd-v cmd-enter");
+    h.input("z");
+    let task = h.text().find("task").unwrap();
+    h.select(Selection::cursor(task));
+    h.press("ctrl-x cmd-z cmd-z cmd-shift-z");
+    let replayed = events.borrow().iter().fold(Text::from(doc), |text, changes| changes.apply(&text));
+    assert_eq!(replayed.to_string(), h.text());
+    assert_ne!(h.text(), doc);
+}
+
+#[test]
+fn typing_in_a_code_block_in_view_does_not_scroll() {
+    // Typora 1.2 "unnecessary scroll when code fences is involved", 0.9.54 "window will scroll to incorrect
+    // position when user input code or math block".
+    let mut doc: String = (0..40).map(|i| format!("Paragraph {i}.\n\n")).collect();
+    doc.push_str("```\nfn main() {\n    let x = 1;\n}\n```\n\n");
+    doc.extend((40..80).map(|i| format!("Paragraph {i}.\n\n")));
+    let mut h = Harness::new(&doc, 600., 500.);
+    let code = doc.find("let x = 1;").unwrap() + "let x = 1;".len();
+    h.update(|ed, cx| ed.scroll_into_view(code, crate::Autoscroll::Center, cx));
+    let top = h.read(|ed| ed.scroll_top());
+    assert!(top > 0.0);
+    h.select(Selection::cursor(code));
+    h.input("2");
+    h.press("enter");
+    h.input("y");
+    h.press("tab backspace");
+    assert!((h.read(|ed| ed.scroll_top()) - top).abs() < 0.5, "{top} → {}", h.read(|ed| ed.scroll_top()));
+}
+
+#[test]
+fn moving_into_a_code_block_keeps_the_text_below_in_place() {
+    // I4, Typora's reveal (`hands.md` §1: "There is no vertical jump"): the fences that show while the caret is
+    // in the code move nothing below.
+    let doc = "Intro paragraph.\n\n```rust\nlet x = 1;\n```\n\nBelow the code.";
+    let mut h = Harness::new(doc, 600., 400.);
+    let below = doc.find("Below").unwrap();
+    let y = caret_y(h.caret(below, Assoc::After));
+    h.select(Selection::cursor(doc.find("x =").unwrap()));
+    assert_eq!(caret_y(h.caret(below, Assoc::After)), y, "caret in the code");
+    h.select(Selection::cursor(doc.find("```rust").unwrap()));
+    assert_eq!(caret_y(h.caret(below, Assoc::After)), y, "caret on the fence line");
+}
+
+#[test]
+fn a_composition_freezes_the_reveal_until_it_commits() {
+    // I5; Typora's caret jumps around rendered spans during IME input (`releases.md` §3): while text is marked,
+    // the markers shown stay as they were.
+    let doc = "x **bold** y";
+    let mut h = Harness::new(doc, 600., 400.);
+    h.select(Selection::cursor(10));
+    assert_eq!(h.read(|ed| ed.reveal.spans().to_vec()), vec![2..10]);
+    ime(&mut h, |ed, w, cx| ed.replace_and_mark_text_in_range(None, "k", None, w, cx));
+    ime(&mut h, |ed, w, cx| ed.replace_and_mark_text_in_range(None, "か", None, w, cx));
+    assert_eq!(h.read(|ed| ed.reveal.spans().to_vec()), vec![2..10], "frozen while composing");
+    ime(&mut h, |ed, w, cx| ed.replace_text_in_range(None, "書", w, cx));
+    assert_eq!(h.text(), "x **bold**書 y");
+    assert!(h.read(|ed| ed.reveal.spans().is_empty()), "recomputed after the commit: the caret left the span");
+}
+
+#[test]
+fn fullwidth_brackets_and_quotes_go_in_as_typed() {
+    // Typora 0.9.71 "user cannot input Chinese quotes and brackets using Chinese IME".
+    let mut h = Harness::new("", 600., 400.);
+    let commit = |h: &mut Harness, s: &'static str| ime(h, move |ed, w, cx| ed.replace_text_in_range(None, s, w, cx));
+    commit(&mut h, "（");
+    ime(&mut h, |ed, w, cx| ed.replace_and_mark_text_in_range(None, "ni", None, w, cx));
+    commit(&mut h, "你");
+    for s in ["）", "“", "引", "”", "【", "】", "「", "」"] {
+        commit(&mut h, s);
+    }
+    let expected = "（你）“引”【】「」";
+    assert_eq!((h.text().as_str(), h.head()), (expected, expected.len()));
+}
+
+#[test]
+fn a_dead_key_composes_one_character_and_never_pairs() {
+    // Typora 0.9.54 "Input bug using ... Spanish keyboard": a dead key is marked text until the next key, and
+    // what it commits goes in as one character, a quote or backtick unpaired (D13).
+    let mut h = Harness::new("", 600., 400.);
+    for (dead, commit) in [("´", "é"), ("\"", "\""), ("`", "`"), ("~", "ñ")] {
+        ime(&mut h, move |ed, w, cx| ed.replace_and_mark_text_in_range(None, dead, None, w, cx));
+        ime(&mut h, move |ed, w, cx| ed.replace_text_in_range(None, commit, w, cx));
+    }
+    assert_eq!((h.text().as_str(), h.head()), ("é\"`ñ", "é\"`ñ".len()));
+    assert_eq!(h.read(|ed| ed.marked_range()), None);
+}
+
+#[test]
+fn korean_syllables_compose_and_commit_in_order() {
+    // Typora 0.9.54 "Input bug using Korean IME": each syllable is recomposed as its jamo arrive, committed when
+    // the next one starts.
+    let mut h = Harness::new("", 600., 400.);
+    let mut last = caret_x(h.caret_now());
+    for (marks, commit) in [(["ㅎ", "하", "한"], "한"), (["ㄱ", "그", "글"], "글")] {
+        for m in marks {
+            ime(&mut h, move |ed, w, cx| ed.replace_and_mark_text_in_range(None, m, None, w, cx));
+        }
+        ime(&mut h, move |ed, w, cx| ed.replace_text_in_range(None, commit, w, cx));
+        let x = caret_x(h.caret_now());
+        assert!(x > last, "{last} → {x}");
+        last = x;
+    }
+    assert_eq!((h.text().as_str(), h.head()), ("한글", "한글".len()));
+}
+
+#[test]
+fn resizing_the_window_rewraps_and_moves_what_follows() {
+    // Typora 1.4 "Fix code block height not auto changed when enter or exit fullscreen mode".
+    let doc = "```\nA line of code long enough to wrap when the window gets much narrower than it is now.\n```\n\nNext.";
+    let mut h = Harness::new(doc, 900., 400.);
+    let next = doc.find("Next").unwrap();
+    let wide = caret_y(h.caret(next, Assoc::After));
+    let resize = |h: &mut Harness, width: f32| {
+        h.with_window(|_, window, cx| {
+            window.resize(size(px(width), px(400.)));
+            window.bounds_changed(cx);
+        })
+    };
+    resize(&mut h, 300.);
+    h.frame();
+    assert_eq!(h.read(|ed| ed.bounds().unwrap().size.width), px(300.));
+    let narrow = caret_y(h.caret(next, Assoc::After));
+    assert!(narrow > wide + 10.0, "the code card grew: {wide} → {narrow}");
+    resize(&mut h, 900.);
+    h.frame();
+    assert!((caret_y(h.caret(next, Assoc::After)) - wide).abs() < 1.0, "and shrank back");
+}
+
+// --- Line-break modes. ---
+
+#[test]
+fn with_line_breaks_shown_each_source_line_is_a_row() {
+    // Typora's and Obsidian's default: a single line break inside a paragraph shows as one.
+    let doc = "one\ntwo\nthree\n\nnext";
+    let mut h = Harness::new(doc, 600., 400.);
+    let rows: Vec<f32> = [0, 4, 8].iter().map(|&p| caret_y(h.caret(p, Assoc::After))).collect();
+    assert!(rows[0] < rows[1] && rows[1] < rows[2], "{rows:?}");
+    h.press("cmd-right");
+    assert_eq!(h.head(), 3, "⌘→ ends the first source line");
+    h.press("down");
+    assert!((4..=7).contains(&h.head()), "↓ goes to `two`: {}", h.head());
+}
+
+#[test]
+fn switching_the_line_break_mode_relayouts_every_paragraph() {
+    let doc = "one\ntwo\nthree\n\nnext";
+    let mut h = Harness::new(doc, 600., 400.);
+    let shown = h.read(|ed| ed.content_height());
+    let two = caret_y(h.caret(4, Assoc::After));
+    h.update(|ed, cx| ed.set_config(Arc::new(Config { line_breaks: pile_markdown::LineBreaks::Joined, ..Config::default() }), cx));
+    assert_eq!(caret_y(h.caret(4, Assoc::After)), caret_y(h.caret(0, Assoc::After)), "`two` now flows on `one`'s row");
+    assert!(caret_y(h.caret(4, Assoc::After)) < two);
+    assert!(h.read(|ed| ed.content_height()) < shown, "the paragraph is shorter, and its height follows");
+}
+
+#[test]
+fn a_mode_switch_takes_effect_before_the_next_frame() {
+    // A command right after `set_config`, with no frame between, lays out in the new mode. Run directly: a
+    // keystroke would draw a frame first (GPUI draws a dirty window before dispatching a key).
+    let doc = "alpha\nbeta\n\ngamma";
+    let mut h = Harness::new(doc, 600., 400.);
+    h.select(Selection::cursor(2));
+    h.with_window(|ed, window, cx| {
+        ed.update(cx, |ed, cx| {
+            ed.set_config(Arc::new(Config { line_breaks: pile_markdown::LineBreaks::Joined, ..Config::default() }), cx);
+            let down = crate::keymap::Bound::Layout(crate::keymap::LayoutCommand::MoveVertically { up: false, select: false });
+            ed.run_bound(&down, window, cx);
+        })
+    });
+    assert_eq!(h.head(), doc.find("\n\n").unwrap() + 1, "↓ leaves the joined row for the blank line, not `beta`");
+    let (alpha, beta) = h.read(|ed| (ed.bounds_for_offset(0, Assoc::After), ed.bounds_for_offset(6, Assoc::After)));
+    assert_eq!(caret_y(alpha.unwrap()), caret_y(beta.unwrap()), "`beta` is on `alpha`'s row");
 }

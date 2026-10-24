@@ -611,6 +611,60 @@ fn a_keystroke_in_a_paragraph_reparses_only_its_block() {
 }
 
 #[test]
+fn a_keystroke_on_a_code_blocks_last_line_reparses_only_that_block() {
+    // Typora 1.10 "Fix typing on last line of code block may make the app hangs": typing at a fence's last line,
+    // closed or (at the end of the document) not, stays local and keeps the parse exact.
+    let mut doc = String::new();
+    for i in 0..200 {
+        doc.push_str(&format!("Paragraph {i} with *some* words.\n\n"));
+    }
+    doc.push_str("```rust\nfn main() {}\nlet x = 1;\n```\n\nafter\n");
+    let text = Text::from_str(&doc);
+    let syntax = Syntax::parse(&text);
+    let at = doc.find("let x = 1;").unwrap() + "let x = 1;".len();
+    let (_, after) = edit(&text, &syntax, at, at, "x");
+    let reparse = after.last_reparse().unwrap();
+    assert!(!reparse.full);
+    assert!(reparse.old_blocks.len() <= 2, "{reparse:?}");
+    // An unclosed fence at the end: its last line is the document's.
+    let open = format!("{}```\ncode", "Paragraph with words.\n\n".repeat(200));
+    let mut doc = Text::from_str(&open);
+    let mut syntax = Syntax::parse(&doc);
+    for c in ["x", "y", "\n", "z"] {
+        let at = doc.len();
+        (doc, syntax) = edit(&doc, &syntax, at, at, c);
+        let reparse = syntax.last_reparse().unwrap();
+        assert!(!reparse.full && reparse.old_blocks.len() <= 2, "{c:?}: {reparse:?}");
+    }
+}
+
+#[test]
+fn a_byte_order_mark_before_a_heading_keeps_it() {
+    // Typora 0.9.90 "UTF-8 BOM": a file saved with a BOM keeps it (I1) and reads as the same blocks.
+    let syntax = parse("\u{feff}# Title\n\nbody\n");
+    assert_eq!(syntax.blocks().next().unwrap().1.kind(), BlockKind::Heading { level: 1, setext: false });
+}
+
+#[test]
+fn a_byte_order_mark_before_frontmatter_keeps_it() {
+    let syntax = parse("\u{feff}---\nk: v\n---\n\nbody\n");
+    assert_eq!(syntax.blocks().next().unwrap().1.kind(), BlockKind::Frontmatter);
+}
+
+#[test]
+fn a_byte_order_mark_follows_edits_like_a_full_parse() {
+    // Typed into the frontmatter after a BOM, and a BOM put before a `---` line: the window parse agrees.
+    let (_, syntax) = edits("\u{feff}---\nk: v\n---\n\nbody\n", &[(9, 9, "x")]);
+    assert_eq!(syntax.blocks().next().unwrap().1.kind(), BlockKind::Frontmatter);
+    let (_, syntax) = edits("---\nk: v\n---\n", &[(0, 0, "\u{feff}")]);
+    assert_eq!(syntax.blocks().next().unwrap().1.kind(), BlockKind::Frontmatter);
+    // Later in the document a BOM is text, even at the start of the window a reparse reads (pulldown drops
+    // one that starts its input). Found by the edit-script fuzzer.
+    edits("\n\n\n- [ ] -->>===😀[a]", &[(1, 3, "\u{feff}---")]);
+    edits("a\n\nb\n", &[(3, 3, "\u{feff}---")]);
+}
+
+#[test]
 fn block_ids_survive_edits_elsewhere_and_in_the_block() {
     let doc = "a\n\nb\n\nc\n\nd\n";
     let text = Text::from_str(doc);
@@ -782,12 +836,13 @@ fn spec_sweep_full() {
 fn token() -> impl Strategy<Value = &'static str> {
     prop_oneof![
         proptest::sample::select(HAZARDS),
-        proptest::sample::select(&["a", "b c", "é", "😀", " ", "**b**", "[x](y)", "# ", "\n- [ ] ", "<!-- c -->"][..]),
+        proptest::sample::select(&["a", "b c", "é", "😀", " ", "**b**", "[x](y)", "# ", "\n- [ ] ", "<!-- c -->", "\u{feff}"][..]),
     ]
 }
 
+/// Hazard tokens, sometimes after a byte order mark (row 120: frontmatter still opens after one).
 fn doc_strategy() -> impl Strategy<Value = String> {
-    proptest::collection::vec(token(), 0..40).prop_map(|t| t.concat())
+    (proptest::bool::ANY, proptest::collection::vec(token(), 0..40)).prop_map(|(bom, t)| format!("{}{}", if bom { "\u{feff}" } else { "" }, t.concat()))
 }
 
 proptest! {

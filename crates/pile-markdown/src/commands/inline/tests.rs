@@ -92,6 +92,21 @@ fn highlight_in_a_colour_and_remove() {
 }
 
 #[test]
+fn a_selection_ending_at_a_paragraphs_start_leaves_that_paragraph_alone() {
+    // Typora 1.5 "select range and make quote will include unselected paragraphs": a range that ends where the
+    // next paragraph begins (a triple-click or ⇧↓ leaves it there) formats only what it covers.
+    let doc = |state: &EditorState| state.doc().to_string();
+    let after = |before: &str, f: &dyn Fn(&EditorState) -> Option<TransactionSpec>| {
+        let state = state_of(before);
+        doc(&state.update(f(&state).expect("formats")).state())
+    };
+    assert_eq!(after("«one\n\n»two", &|s| toggle(s, Format::Strong)), "**one**\n\ntwo");
+    assert_eq!(after("«one\n»two\n\nthree", &|s| toggle(s, Format::Emphasis)), "*one*\ntwo\n\nthree");
+    assert_eq!(after("- «a\n- »b", &|s| toggle(s, Format::Strike)), "- ~~a~~\n- b");
+    assert_eq!(after("«one\n\n»two", &|s| highlight(s, Some(Colour::Yellow))), "==one==\n\ntwo");
+}
+
+#[test]
 fn headings_by_number() {
     run("Ti‸tle", |s| set_heading(s, 2), "## Ti‸tle");
     run("## Ti‸tle", |s| set_heading(s, 2), "Ti‸tle");

@@ -242,7 +242,7 @@ impl MarkdownEditor {
                 cx.notify();
             }),
         ];
-        let oracle = oracle_for(&style, window, 700.0);
+        let oracle = oracle_for(&style, window, 700.0, state.config().line_breaks);
         let heights = HeightTree::new(state.syntax(), state.doc(), &oracle);
         let anchor = ScrollAnchor::from_scroll_top(state.syntax(), &heights, 0.0);
         let reveal = Reveal::compute(state.syntax(), state.selection(), RevealInput { freeze: None }, &Reveal::default(), ChangeSet::empty(state.doc().len()).desc());
@@ -502,7 +502,15 @@ impl MarkdownEditor {
 
     /// A new state configuration (read-only, word breaker, history); document, selection and history stay.
     pub fn set_config(&mut self, config: Arc<Config>, cx: &mut Context<Self>) {
+        let relayout = config.line_breaks != self.state.config().line_breaks;
         self.state = self.state.reconfigure(config);
+        // How soft breaks show decides every paragraph's units and heights, so the oracle (whose metrics don't
+        // depend on it) takes the new mode now: a command or geometry query before the next frame lays out in it.
+        if relayout {
+            self.view.oracle.line_breaks = self.state.config().line_breaks;
+            self.view.heights.reestimate(self.state.syntax(), self.state.doc(), &self.view.oracle);
+            self.view.laid.clear();
+        }
         cx.notify();
     }
 
@@ -754,13 +762,18 @@ impl MarkdownEditor {
         ScrollState::Anchored { anchor, unit }
     }
 
-    /// Re-measures the oracle when the style or the width changed enough to matter (`e3/layout.md` §3.4).
+    /// Re-measures the oracle when the style, the line-break mode or the width changed enough to matter
+    /// (`e3/layout.md` §3.4).
     fn refresh_oracle(&mut self, window: &Window, width: f32) {
         let (epoch, old_width) = self.view.oracle_for;
-        if epoch == self.epoch && (old_width - width).abs() <= self.view.oracle.body.char_width {
+        let line_breaks = self.state.config().line_breaks;
+        if epoch == self.epoch && (old_width - width).abs() <= self.view.oracle.body.char_width && self.view.oracle.line_breaks == line_breaks {
             return;
         }
-        self.view.oracle = oracle_for(&self.style, window, width);
+        if self.view.oracle.line_breaks != line_breaks {
+            self.view.laid.clear();
+        }
+        self.view.oracle = oracle_for(&self.style, window, width, line_breaks);
         self.view.oracle_for = (self.epoch, width);
         self.view.heights.reestimate(self.state.syntax(), self.state.doc(), &self.view.oracle);
     }
@@ -1269,7 +1282,7 @@ fn link_at(state: &EditorState, pos: usize) -> Option<String> {
 }
 
 /// The oracle's metrics from the style and the real fonts (`e3/layout.md` §3.4).
-fn oracle_for(style: &EditorStyle, window: &Window, width: f32) -> HeightOracle {
+fn oracle_for(style: &EditorStyle, window: &Window, width: f32, line_breaks: pile_markdown::LineBreaks) -> HeightOracle {
     let ts = window.text_system();
     let metrics = |kind: LineKind| {
         let size = style.font_size(kind);
@@ -1284,6 +1297,7 @@ fn oracle_for(style: &EditorStyle, window: &Window, width: f32) -> HeightOracle 
         wrap_width: width,
         indent: style.indent.into(),
         block_spacing: 0.0,
+        line_breaks,
     }
 }
 

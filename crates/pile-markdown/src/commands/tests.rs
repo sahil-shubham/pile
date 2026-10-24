@@ -4,10 +4,16 @@
 use std::sync::Arc;
 
 use super::*;
+use crate::decoration::LineBreaks;
 use crate::state::Config;
 
-/// A state from a marked document; several carets allowed.
+/// A state from a marked document; several carets allowed. Line breaks show (the default).
 pub(crate) fn state_of(marked: &str) -> EditorState {
+    state_with(marked, LineBreaks::Shown)
+}
+
+/// [`state_of`] with line breaks shown as `line_breaks` says.
+pub(crate) fn state_with(marked: &str, line_breaks: LineBreaks) -> EditorState {
     let mut doc = String::new();
     let mut ranges = Vec::new();
     let mut anchor: Option<(usize, bool)> = None;
@@ -28,7 +34,7 @@ pub(crate) fn state_of(marked: &str) -> EditorState {
     if ranges.is_empty() {
         ranges.push(SelRange::cursor(0));
     }
-    let config = Config { multiple_selections: true, ..Config::default() };
+    let config = Config { multiple_selections: true, line_breaks, ..Config::default() };
     EditorState::with_selection(Text::from_str(&doc), Selection::new(ranges, 0), Arc::new(config))
 }
 
@@ -61,9 +67,20 @@ pub(crate) fn marked(state: &EditorState) -> String {
 
 #[track_caller]
 pub(crate) fn check(before: &str, command: Command, after: &str) {
-    let state = state_of(before);
+    check_with(LineBreaks::Shown, before, command, after);
+}
+
+/// [`check`] with soft breaks joined, as CommonMark shows them.
+#[track_caller]
+fn check_joined(before: &str, command: Command, after: &str) {
+    check_with(LineBreaks::Joined, before, command, after);
+}
+
+#[track_caller]
+fn check_with(line_breaks: LineBreaks, before: &str, command: Command, after: &str) {
+    let state = state_with(before, line_breaks);
     let result = command(&state).map_or_else(|| marked(&state), |spec| marked(&state.update(spec).state()));
-    assert_eq!(result, after, "{before:?}");
+    assert_eq!(result, after, "{before:?} ({line_breaks:?})");
 }
 
 #[track_caller]
@@ -119,10 +136,14 @@ fn word_motion_follows_appkit() {
 
 #[test]
 fn paragraph_and_document_edges() {
-    // A paragraph is what shows as one: lines joined at soft breaks, ended by a hard break or a blank line.
-    check("ab‸c\ndef", move_to_paragraph_end, "abc\ndef‸");
-    check("abc\nd‸ef", move_to_paragraph_start, "‸abc\ndef");
-    check("ab‸c  \ndef", move_to_paragraph_end, "abc  ‸\ndef");
+    // A paragraph is what shows as one. With line breaks shown (Typora's default), each source line is one.
+    check("ab‸c\ndef", move_to_paragraph_end, "abc‸\ndef");
+    check("abc\nd‸ef", move_to_paragraph_start, "abc\n‸def");
+    // Joined: lines joined at soft breaks, ended by a hard break or a blank line.
+    check_joined("ab‸c\ndef", move_to_paragraph_end, "abc\ndef‸");
+    check_joined("abc\nd‸ef", move_to_paragraph_start, "‸abc\ndef");
+    check_joined("ab‸c  \ndef", move_to_paragraph_end, "abc  ‸\ndef");
+    check_joined("abc\n\nd‸ef", move_to_paragraph_start, "abc\n\n‸def");
     check("abc\n\nd‸ef", move_to_paragraph_start, "abc\n\n‸def");
     check("abc\n\nd‸ef", select_to_paragraph_start, "abc\n\n»d«ef");
     check("- a‸b\n- cd", move_to_paragraph_end, "- ab‸\n- cd");
@@ -158,10 +179,14 @@ fn paragraph_motion_follows_appkit() {
     check("- ab\n- »cd\n- e«f\n- gh", select_paragraph_forward, "- ab\n- cd\n- »e«f\n- gh");
     check("- ab\n- cd\n- »e«f\n- gh", select_paragraph_forward, "- ab\n- cd\n- e‸f\n- gh");
     check("- a‸\n- b", select_paragraph_forward, "- a«\n- »b");
-    // Lines joined at a soft break are one paragraph, as they show; a hard break or a blank line ends one.
-    check("ab\nc‸d\n\nef", move_paragraph_backward, "‸ab\ncd\n\nef");
-    check("‸ab\ncd\n\nef", move_paragraph_forward, "ab\ncd‸\n\nef");
-    check("ab  \nc‸d", move_paragraph_backward, "ab  \n‸cd");
+    // Joined, lines joined at a soft break are one paragraph, as they show; a hard break or a blank line ends one.
+    check_joined("ab\nc‸d\n\nef", move_paragraph_backward, "‸ab\ncd\n\nef");
+    check_joined("‸ab\ncd\n\nef", move_paragraph_forward, "ab\ncd‸\n\nef");
+    check_joined("ab  \nc‸d", move_paragraph_backward, "ab  \n‸cd");
+    // Shown, each source line is its own, as the probe's lines were.
+    check("ab\nc‸d\n\nef", move_paragraph_backward, "ab\n‸cd\n\nef");
+    check("‸ab\ncd\n\nef", move_paragraph_forward, "ab‸\ncd\n\nef");
+    check("ab\nc‸d\nef", select_paragraph_forward, "ab\nc«d\n»ef");
 }
 
 #[test]
@@ -227,7 +252,8 @@ fn word_deletion() {
 fn paragraph_start_deletion() {
     check("abc‸def", delete_to_paragraph_start, "‸def");
     check("x\n\n‸def", delete_to_paragraph_start, "x\n‸def");
-    check("x\nd‸ef", delete_to_paragraph_start, "‸ef");
+    check("x\nd‸ef", delete_to_paragraph_start, "x\n‸ef");
+    check_joined("x\nd‸ef", delete_to_paragraph_start, "‸ef");
     check("- ab‸c", delete_to_paragraph_start, "- ‸c");
 }
 
@@ -296,11 +322,50 @@ fn select_word_takes_the_word_on_the_carets_side() {
 }
 
 #[test]
+fn select_line_from_a_lines_start_takes_that_line() {
+    // Typora 1.3 "Correct range for select line when caret is at the beginning of a line" (`typora-bugs.md`).
+    check("‸ab\ncd\nef", select_line, "«ab\n»cd\nef");
+    check("ab\n‸cd\nef", select_line, "ab\n«cd\n»ef");
+    check("ab\ncd\n‸ef", select_line, "ab\ncd\n«ef»");
+    check("- a\n- ‸b", select_line, "- a\n- «b»");
+}
+
+#[test]
+fn select_all_takes_every_byte_whatever_is_at_the_edges() {
+    // Typora 0.9.54 "select all not work when first/last element is image or styled text".
+    check("**bold** mid *em*‸", select_all, "«**bold** mid *em*»");
+    check("![i](a.png)\n\nx‸\n\n![[b.png]]", select_all, "«![i](a.png)\n\nx\n\n![[b.png]]»");
+    check("# H‸\n\n- [ ] task", select_all, "«# H\n\n- [ ] task»");
+}
+
+#[test]
+fn triple_click_takes_the_paragraph_as_it_shows() {
+    // Typora 1.3 "Correct range for triple click" (`typora-bugs.md` row 31): the paragraph as it shows, with its
+    // break, from where its text starts.
+    let line = |state: &EditorState, pos: usize| {
+        let r = line_at(state, pos);
+        (r.from(), r.to())
+    };
+    let doc = "alpha\nbeta\ngamma\n\nnext";
+    assert_eq!(line(&state_of(doc), 7), (6, 11), "shown: the source line");
+    assert_eq!(line(&state_with(doc, LineBreaks::Joined), 7), (0, 17), "joined: the lines joined at soft breaks");
+    assert_eq!(line(&state_with("- a\n  b\n- c", LineBreaks::Joined), 6), (2, 8), "an item's text, not the next item");
+}
+
+#[test]
 fn kill_and_yank_use_their_own_buffer() {
     // Zed's kill ring tests (`editor_tests.rs:10685-10792`), with Markdown paragraphs: ⌃K kills to the end of the
-    // paragraph as it shows (soft-broken lines are one), then its line break.
+    // paragraph as it shows, then its line break. Shown, that's one source line, then its break.
     let mut ring = KillRing::default();
     let mut state = state_of("‸one\ntwo\n\nthree");
+    for _ in 0..2 {
+        state = state.update(ring.kill(&state).unwrap()).state();
+    }
+    assert_eq!(marked(&state), "‸two\n\nthree");
+    assert_eq!(ring.text(), "one\n");
+    // Joined, the soft-broken lines are one paragraph.
+    let mut ring = KillRing::default();
+    let mut state = state_with("‸one\ntwo\n\nthree", LineBreaks::Joined);
     for _ in 0..2 {
         state = state.update(ring.kill(&state).unwrap()).state();
     }
@@ -326,6 +391,19 @@ fn kill_and_yank_use_their_own_buffer() {
     assert_eq!(ring.text(), "cd", "moving away starts a new kill");
 
     no_op_kill("ab‸");
+}
+
+#[test]
+fn kill_on_an_empty_line_takes_its_break() {
+    // Typora 1.7 "app not responsive when do line-wise cut on empty line".
+    let mut ring = KillRing::default();
+    let state = state_of("a\n‸\nb");
+    let next = state.update(ring.kill(&state).unwrap()).state();
+    assert_eq!(marked(&next), "a\n‸b");
+    assert_eq!(ring.text(), "\n");
+    let mut ring = KillRing::default();
+    let state = state_of("a\n\n‸");
+    assert!(ring.kill(&state).is_none(), "nothing after the caret: nothing to kill");
 }
 
 fn no_op_kill(before: &str) {

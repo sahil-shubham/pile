@@ -376,11 +376,23 @@ fn hash_text(doc: &Text, range: Range<usize>) -> u64 {
 
 /// Parses a window, containing a panic as plain paragraphs and a fault (D23). Only in a host built with
 /// `panic = "unwind"`: under `abort` a panic ends the process before this runs (pile switches at E5).
+/// `at_start` says the window starts the document.
 fn parse_window(
     text: &str,
+    at_start: bool,
     outside: &dyn Fn(&UniCase<String>) -> bool,
     earlier: &dyn Fn(&UniCase<String>) -> bool,
 ) -> (Parsed, Option<ParserFault>) {
+    // pulldown drops a byte order mark that starts its input, as not part of the document; later in the
+    // document it is text. So a window starting with one there reads it after a blank line, taken off again.
+    if !at_start && text.starts_with('\u{feff}') {
+        let (mut parsed, fault) = parse_window(&format!("\n{text}"), true, outside, earlier);
+        parsed.lead = parsed.lead.saturating_sub(1);
+        for (start, _) in &mut parsed.blocks {
+            *start = start.saturating_sub(1);
+        }
+        return (parsed, fault.map(|f| ParserFault { text: text.to_string(), message: f.message }));
+    }
     match catch_unwind(AssertUnwindSafe(|| ingest::parse(text, outside, earlier))) {
         Ok(parsed) => (parsed, None),
         Err(payload) => {
@@ -507,7 +519,7 @@ impl Syntax {
         self.frontmatter = frontmatter::scan(doc);
         let base = self.frontmatter.as_ref().map_or(0, Frontmatter::end);
         let body = doc.slice_to_string(base..doc.len());
-        let (parsed, fault) = parse_window(&body, &|_| false, &|_| false);
+        let (parsed, fault) = parse_window(&body, base == 0, &|_| false, &|_| false);
         let mut starts = Vec::new();
         let mut datas = Vec::new();
         let first_end = base + parsed.lead;
@@ -758,7 +770,7 @@ impl Syntax {
             let before_window = labels_in(0..i);
             let outside: HashSet<&UniCase<String>> = before_window.union(&labels_in(covered..count)).copied().collect();
             let window_text = new.slice_to_string(s..e_new);
-            let (parsed, fault) = parse_window(&window_text, &|label| outside.contains(label), &|label| before_window.contains(label));
+            let (parsed, fault) = parse_window(&window_text, s == 0, &|label| outside.contains(label), &|label| before_window.contains(label));
 
             // Text before the window's first block (reference definitions) belongs to the block before the window,
             // whose text then changes: start one block earlier.
@@ -789,7 +801,7 @@ impl Syntax {
                     next.stale = true;
                     let (index, end) = candidates.last().map_or((count, new.len()), |&(index, start, _)| (index, map(start)));
                     let (parsed, fault) =
-                        parse_window(&new.slice_to_string(s..end), &|label| outside.contains(label), &|label| before_window.contains(label));
+                        parse_window(&new.slice_to_string(s..end), s == 0, &|label| outside.contains(label), &|label| before_window.contains(label));
                     (index, end, parsed, fault)
                 }
                 None => {

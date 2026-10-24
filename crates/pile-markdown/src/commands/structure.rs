@@ -5,13 +5,13 @@
 
 use std::ops::Range;
 
-use crate::change::Edit;
+use crate::change::{Assoc, ChangeSet, Edit};
 use crate::commands::{content_start, line_break_at, line_text};
-use crate::selection::Selection;
+use crate::selection::{SelRange, Selection};
 use crate::state::EditorState;
 use crate::syntax::{MarkerKind, NodeKind, Span, SpanKind, TopBlock};
 use crate::text::{Line, Text};
-use crate::transaction::{HistoryPolicy, Isolate, TransactionSpec, UserEvent};
+use crate::transaction::{Changes, HistoryPolicy, Isolate, TransactionSpec, UserEvent};
 
 /// One piece of a line's container prefix.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -324,18 +324,27 @@ pub fn soft_break(state: &EditorState) -> Option<TransactionSpec> {
 
 /// The task box (`[ ]`, `[x]`) of the innermost list item holding `pos`, in document positions.
 fn task_box(state: &EditorState, pos: usize) -> Option<Range<usize>> {
-    let line = item_first_line(state, pos)?;
-    let task = pieces(state, &line).into_iter().rev().find_map(|p| match p {
+    item_task_box(state, &item_first_line(state, pos)?)
+}
+
+/// The task box of the innermost item starting on `line`.
+fn item_task_box(state: &EditorState, line: &Line) -> Option<Range<usize>> {
+    let task = pieces(state, line).into_iter().rev().find_map(|p| match p {
         Piece::Bullet { task, .. } => Some(task),
         _ => None,
     })??;
     Some(task.start..task.start + 3)
 }
 
-/// The one-byte edit that checks an empty box and empties a checked one (`[X]` too); Typora writes `x`.
-fn flip(doc: &Text, task: &Range<usize>) -> Edit {
+/// Whether a box is checked (`[x]` or `[X]`).
+fn is_checked(doc: &Text, task: &Range<usize>) -> bool {
+    doc.byte(task.start + 1) != b' '
+}
+
+/// The one-byte edit that checks or empties a box; Typora writes `x`.
+fn set_box(task: &Range<usize>, checked: bool) -> Edit {
     let mid = task.start + 1;
-    Edit::replace(mid..mid + 1, if doc.byte(mid) == b' ' { "x" } else { " " })
+    Edit::replace(mid..mid + 1, if checked { "x" } else { " " })
 }
 
 /// A click on a checkbox (`e3/interaction.md` §3.3): flips the box of the item holding `pos`, as its own undo
@@ -346,26 +355,65 @@ pub fn toggle_task_at(state: &EditorState, pos: usize) -> Option<TransactionSpec
     }
     let task = task_box(state, pos)?;
     Some(
-        TransactionSpec::edits([flip(state.doc(), &task)])
+        TransactionSpec::edits([set_box(&task, !is_checked(state.doc(), &task))])
             .with_user_event(UserEvent::Structure("toggle task"))
             .with_history(HistoryPolicy::Isolate(Isolate::Full)),
     )
 }
 
-/// Typora's ⌃X (Toggle Task Status, `research/typora/style.md` §8): flips the box of each caret's item, once per
-/// item. `None` when no caret is in a task item.
+/// Typora's ⌃X (Toggle Task Status, `research/typora/style.md` §8): each selection range sets the task items it
+/// touches, each once, to the opposite of the first one's state, so a caret flips its item and a selection over
+/// mixed items makes them agree (Typora 1.10 fixed a selection hitting the wrong items, typora-bugs.md row 58,
+/// but says nothing of mixed ones; this is the common editors' rule). `None` when no range touches a task item.
 pub fn toggle_task(state: &EditorState) -> Option<TransactionSpec> {
     if state.config().read_only {
         return None;
     }
-    let mut tasks: Vec<Range<usize>> = state.selection().ranges().iter().filter_map(|r| task_box(state, r.head())).collect();
-    tasks.sort_by_key(|t| t.start);
-    tasks.dedup();
-    if tasks.is_empty() {
+    let doc = state.doc();
+    let mut seen: Vec<Range<usize>> = Vec::new();
+    let mut edits = Vec::new();
+    for range in state.selection().ranges() {
+        let boxes: Vec<Range<usize>> =
+            touched_items(state, range, true).iter().filter_map(|line| item_task_box(state, line)).filter(|t| !seen.contains(t)).collect();
+        let Some(first) = boxes.first() else { continue };
+        let checked = !is_checked(doc, first);
+        edits.extend(boxes.iter().filter(|t| is_checked(doc, t) != checked).map(|t| set_box(t, checked)));
+        seen.extend(boxes);
+    }
+    if seen.is_empty() {
         return None;
     }
+    Some(structural(TransactionSpec::edits(edits), "toggle task"))
+}
+
+/// The lines `range` covers; a non-empty range ending at a line's start leaves that line out.
+fn covered_lines(doc: &Text, range: &SelRange) -> std::ops::RangeInclusive<usize> {
+    let first = doc.line_at(range.from()).number;
+    let end = doc.line_at(range.to());
+    let last = if range.to() > range.from() && range.to() == end.from && end.number > first { end.number - 1 } else { end.number };
+    first..=last
+}
+
+/// The first lines of the innermost list items `range` touches, in document order: the item at its start, and
+/// the one holding each further line's text. A line in code touches its item only when `in_code`.
+fn touched_items(state: &EditorState, range: &SelRange, in_code: bool) -> Vec<Line> {
     let doc = state.doc();
-    Some(structural(TransactionSpec::edits(tasks.iter().map(|t| flip(doc, t))), "toggle task"))
+    let lines = covered_lines(doc, range);
+    let first = *lines.start();
+    let mut out: Vec<Line> = Vec::new();
+    for n in lines {
+        let pos = if n == first { range.from() } else { content_start(state, &doc.line(n)) };
+        if !in_code && matches!(leaf_at(state, pos), Some((NodeKind::Code { .. }, _))) {
+            continue;
+        }
+        if let Some(item) = item_first_line(state, pos)
+            && !out.contains(&item)
+        {
+            out.push(item);
+        }
+    }
+    out.sort_by_key(|l| l.number);
+    out
 }
 
 /// Whether `line` opens a fenced code block that has no closing fence.
@@ -795,8 +843,11 @@ fn renumber_from(state: &EditorState, from: usize, column: usize, first: i64) ->
 
 // --- Tab and Shift-Tab. ---
 
-/// Tab (⇥): in a table, the next cell (D17); nests a list item under its previous sibling by the list's indent
-/// unit, with everything in it; in code inserts the block's indent unit (D17); in a paragraph inserts a tab.
+/// Tab (⇥): in a table, the next cell (D17). Over list items, nests each item the selection touches under its
+/// previous sibling by the list's indent unit, with everything in it (typora-bugs.md row 57); a run of touched
+/// siblings nests under the sibling before the run. Otherwise a caret inserts the block's indent unit in code
+/// (D17) and a tab in a paragraph; a selection, even within one line, indents each line it covers instead, its
+/// text kept (row 80). The selection maps through the change.
 pub fn indent(state: &EditorState) -> Option<TransactionSpec> {
     if state.config().read_only || state.selection().ranges().len() != 1 {
         return None;
@@ -805,57 +856,28 @@ pub fn indent(state: &EditorState) -> Option<TransactionSpec> {
         return Some(spec);
     }
     let doc = state.doc();
-    let pos = state.selection().main().head();
-    if let Some(item_line) = item_first_line(state, pos)
-        && !matches!(leaf_at(state, pos), Some((NodeKind::Code { .. }, _)))
-    {
-        let item_pieces = pieces(state, &item_line);
-        let Some(Piece::Bullet { range, marker, .. }) = item_pieces.iter().rev().find(|p| matches!(p, Piece::Bullet { .. })).cloned() else {
-            return None;
-        };
-        let column = marker.start - item_line.from;
-        let Some(sibling) = previous_sibling(state, &item_line, column) else {
-            // The first item: nothing to nest under. The key is used up (T4).
-            return Some(TransactionSpec::default());
-        };
-        let unit = indent_unit(state, &sibling, column);
-        let last = item_last_line(state, &item_line);
-        let quote_len = range.start - item_line.from;
-        let mut edits = Vec::new();
-        for n in item_line.number..=last.number {
-            let l = doc.line(n);
-            if crate::syntax::is_blank_line(&line_text(doc, &l)) {
-                continue;
-            }
-            let at = if n == item_line.number { range.start } else { (l.from + quote_len).min(l.to) };
-            edits.push(Edit::insert(at, unit.as_str()));
-        }
-        edits.extend(renumber_after(state, &item_line, &range, &marker, -1));
-        let caret = pos + unit.len();
-        return edit(edits, caret, "indent");
+    let range = state.selection().main();
+    let items = touched_items(state, &range, false);
+    if !items.is_empty() {
+        return Some(nest_items(state, &items));
     }
-    // In code, the block's own indent unit (D17): a tab if its lines indent with tabs, else the smallest run of
-    // spaces they indent by, else four spaces.
-    if let Some((NodeKind::Code { .. }, code)) = leaf_at(state, pos) {
-        let doc = state.doc();
-        let (first, last) = (doc.line_at(code.start).number, doc.line_at(code.end.saturating_sub(1).max(code.start)).number);
-        let indents: Vec<String> = (first..=last)
-            .map(|n| line_text(doc, &doc.line(n)))
-            .filter(|t| !t.trim().is_empty())
-            .map(|t| t[..t.len() - t.trim_start_matches([' ', '\t']).len()].to_string())
-            .collect();
-        let unit = if indents.iter().any(|i| i.starts_with('\t')) {
-            "\t".to_string()
-        } else {
-            " ".repeat(indents.iter().map(String::len).filter(|&n| n > 0).min().unwrap_or(4).min(8))
+    // A caret takes the unit or a tab; a selection, even of one line, indents its lines and keeps its text.
+    if range.is_empty() {
+        let unit = match leaf_at(state, range.head()) {
+            Some((NodeKind::Code { .. }, code)) => code_unit(state, &code),
+            _ => "\t".to_string(),
         };
         return Some(structural(state.replace_selection(&unit), "indent"));
     }
-    Some(structural(state.replace_selection("\t"), "indent"))
+    let lines = covered_lines(doc, &range);
+    let edits: Vec<Edit> = lines.filter_map(|n| line_indent(state, &doc.line(n))).map(|(at, unit, _)| Edit::insert(at, unit.as_str())).collect();
+    Some(mapped(state, edits, "indent"))
 }
 
-/// Shift-Tab (⇧⇥): in a table, the previous cell; moves a nested list item out to its parent's level, renumbered
-/// after the parent; in a paragraph or code removes one tab or up to two (code: four) spaces from the line.
+/// Shift-Tab (⇧⇥): in a table, the previous cell. Over list items, moves each item the selection touches out
+/// to its parent's level, with everything in it, an ordered one renumbered after its parent (row 57). Otherwise
+/// it removes one tab, or up to two spaces (code: the block's indent unit), from the start of each line the
+/// selection covers (row 80). The selection maps through the change.
 pub fn outdent(state: &EditorState) -> Option<TransactionSpec> {
     if state.config().read_only || state.selection().ranges().len() != 1 {
         return None;
@@ -864,23 +886,119 @@ pub fn outdent(state: &EditorState) -> Option<TransactionSpec> {
         return Some(spec);
     }
     let doc = state.doc();
-    let pos = state.selection().main().head();
-    let line = doc.line_at(pos);
-    let in_code = matches!(leaf_at(state, pos), Some((NodeKind::Code { .. }, _)));
-    if !in_code && let Some(item_line) = item_first_line(state, pos) {
-        let item_pieces = pieces(state, &item_line);
-        let Some(Piece::Bullet { range, marker, .. }) = item_pieces.iter().rev().find(|p| matches!(p, Piece::Bullet { .. })).cloned() else {
-            return None;
-        };
-        let Some((parent, Piece::Bullet { marker: pm, .. })) = parent_line(state, &item_line, marker.start) else {
-            // A top-level item: nothing to do (T9).
-            return Some(TransactionSpec::default());
-        };
-        let shift = (marker.start - item_line.from) - (pm.start - parent.from);
-        let last = item_last_line(state, &item_line);
-        let quote_len = range.start - item_line.from;
-        let mut edits = Vec::new();
-        for n in item_line.number..=last.number {
+    let range = state.selection().main();
+    let items = touched_items(state, &range, false);
+    if !items.is_empty() {
+        return Some(lift_items(state, &items));
+    }
+    let mut edits = Vec::new();
+    for n in covered_lines(doc, &range) {
+        let line = doc.line(n);
+        let Some((at, _, spaces)) = line_indent(state, &line) else { continue };
+        let text = doc.slice_to_string(at..line.to);
+        let removable = if text.starts_with('\t') { 1 } else { text.bytes().take(spaces).take_while(|b| *b == b' ').count() };
+        if removable > 0 {
+            edits.push(Edit::delete(at..at + removable));
+        }
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    Some(mapped(state, edits, "outdent"))
+}
+
+/// `edits` as one structural step, the selection mapped through them.
+fn mapped(state: &EditorState, edits: Vec<Edit>, name: &'static str) -> TransactionSpec {
+    let changes = ChangeSet::of(edits, state.doc().len());
+    let selection = state.selection().map(changes.desc(), Assoc::After);
+    structural(TransactionSpec { changes: Changes::Set(changes), ..TransactionSpec::default() }.with_selection(selection), name)
+}
+
+/// The innermost bullet on `line`: its range (indentation and spacing included) and its marker.
+fn bullet_of(state: &EditorState, line: &Line) -> Option<(Range<usize>, Range<usize>)> {
+    pieces(state, line).into_iter().rev().find_map(|p| match p {
+        Piece::Bullet { range, marker, .. } => Some((range, marker)),
+        _ => None,
+    })
+}
+
+/// Nests each of `items` (first lines, in order) under its previous sibling, with everything in it. A run of
+/// them nests under the sibling before the run, by that sibling's unit, and the items after the run renumber; an
+/// item inside one that moves goes with it. When none has a sibling to nest under, the key is used up (T4).
+fn nest_items(state: &EditorState, items: &[Line]) -> TransactionSpec {
+    let doc = state.doc();
+    let mut edits = Vec::new();
+    let mut moved: Vec<(usize, usize)> = Vec::new();
+    // Per run: the sibling it nests under, its last item, and its length.
+    let mut runs: Vec<(usize, Line, i64)> = Vec::new();
+    for item in items {
+        if moved.iter().any(|&(first, last)| first < item.number && item.number <= last) {
+            continue;
+        }
+        let Some((range, marker)) = bullet_of(state, item) else { continue };
+        let column = marker.start - item.from;
+        let mut sibling = previous_sibling(state, item, column);
+        while let Some(s) = sibling
+            && items.contains(&s)
+        {
+            sibling = previous_sibling(state, &s, column);
+        }
+        // The list's first item: nothing to nest under.
+        let Some(sibling) = sibling else { continue };
+        let unit = indent_unit(state, &sibling, column);
+        let last = item_last_line(state, item);
+        let quote_len = range.start - item.from;
+        for n in item.number..=last.number {
+            let l = doc.line(n);
+            if crate::syntax::is_blank_line(&line_text(doc, &l)) {
+                continue;
+            }
+            let at = if n == item.number { range.start } else { (l.from + quote_len).min(l.to) };
+            edits.push(Edit::insert(at, unit.as_str()));
+        }
+        moved.push((item.number, last.number));
+        match runs.last_mut() {
+            Some((under, last, len)) if *under == sibling.number => {
+                *last = *item;
+                *len += 1;
+            }
+            _ => runs.push((sibling.number, *item, 1)),
+        }
+    }
+    if edits.is_empty() {
+        return TransactionSpec::default();
+    }
+    for (_, last, len) in &runs {
+        if let Some((range, marker)) = bullet_of(state, last) {
+            edits.extend(renumber_after(state, last, &range, &marker, -*len));
+        }
+    }
+    mapped(state, edits, "indent")
+}
+
+/// Moves each of `items` (first lines, in order) out to its parent's level, with everything in it; an ordered
+/// one takes the number after its parent's, the k-th moved out of one parent the parent's plus k, and the
+/// contiguous ordered siblings after it at that level number on. An item inside one that moves goes with it.
+/// When all are top-level, nothing changes (T9).
+fn lift_items(state: &EditorState, items: &[Line]) -> TransactionSpec {
+    let doc = state.doc();
+    let mut edits = Vec::new();
+    // Per moved item: its first and last line numbers.
+    let mut moved: Vec<(usize, usize)> = Vec::new();
+    // Per parent that ordered items moved out of: its line number, its bullet's column, the number the next
+    // sibling at its level takes, and the last line moved there.
+    let mut parents: Vec<(usize, usize, i64, usize)> = Vec::new();
+    for item in items {
+        if moved.iter().any(|&(first, last)| first < item.number && item.number <= last) {
+            continue;
+        }
+        let Some((range, marker)) = bullet_of(state, item) else { continue };
+        let Some((parent, Piece::Bullet { marker: pm, .. })) = parent_line(state, item, marker.start) else { continue };
+        let parent_column = pm.start - parent.from;
+        let shift = (marker.start - item.from) - parent_column;
+        let last = item_last_line(state, item);
+        let quote_len = range.start - item.from;
+        for n in item.number..=last.number {
             let l = doc.line(n);
             let at = (l.from + quote_len).min(l.to);
             let text = doc.slice_to_string(at..l.to);
@@ -889,24 +1007,86 @@ pub fn outdent(state: &EditorState) -> Option<TransactionSpec> {
                 edits.push(Edit::delete(at..at + removable));
             }
         }
-        let ordered = doc.slice_to_string(marker.clone()).starts_with(|c: char| c.is_ascii_digit());
-        if ordered {
-            let parent_number: i64 = doc.slice_to_string(pm.clone()).chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0);
-            let digits = doc.slice_to_string(marker.clone()).chars().take_while(char::is_ascii_digit).count();
-            edits.push(Edit::replace(marker.start..marker.start + digits, (parent_number + 1).to_string().as_str()));
+        let digits = doc.slice_to_string(marker.clone()).chars().take_while(char::is_ascii_digit).count();
+        if digits > 0 {
+            let number = match parents.iter_mut().find(|p| p.0 == parent.number) {
+                Some(p) => {
+                    p.3 = last.number;
+                    p.2 += 1;
+                    p.2 - 1
+                }
+                None => {
+                    let parent_number: i64 = doc.slice_to_string(pm.clone()).chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0);
+                    parents.push((parent.number, parent_column, parent_number + 2, last.number));
+                    parent_number + 1
+                }
+            };
+            edits.push(Edit::replace(marker.start..marker.start + digits, number.to_string().as_str()));
         }
-        let changes = crate::change::ChangeSet::of(edits.clone(), doc.len());
-        let caret = changes.desc().map_pos(pos, crate::change::Assoc::After);
-        let spec = TransactionSpec::edits(edits).with_selection(Selection::cursor(caret));
-        return Some(structural(spec, "outdent"));
+        moved.push((item.number, last.number));
     }
-    let max = if in_code { 4 } else { 2 };
-    let text = line_text(doc, &line);
-    let removable = if text.starts_with('\t') { 1 } else { text.bytes().take(max).take_while(|b| *b == b' ').count() };
-    if removable == 0 {
+    if moved.is_empty() {
+        return TransactionSpec::default();
+    }
+    for &(_, column, next, last) in &parents {
+        edits.extend(renumber_from(state, last + 1, column, next));
+    }
+    mapped(state, edits, "outdent")
+}
+
+/// Where Tab and Shift-Tab indent `line` outside list items, by what, and how many spaces Shift-Tab takes off at
+/// most: a code line at its text start by its block's unit (D17), any other line after its quote markers by a
+/// tab, two spaces at most. `None` for a line with no text or a fence line.
+fn line_indent(state: &EditorState, line: &Line) -> Option<(usize, String, usize)> {
+    let doc = state.doc();
+    let start = content_start(state, line);
+    if crate::syntax::is_blank_line(&doc.slice_to_string(start..line.to)) || is_fence_line(state, line) {
         return None;
     }
-    edit(vec![Edit::delete(line.from..line.from + removable)], pos.saturating_sub(removable).max(line.from), "outdent")
+    if let Some((NodeKind::Code { .. }, code)) = leaf_at(state, start) {
+        let unit = code_unit(state, &code);
+        let spaces = if unit == "\t" { 4 } else { unit.len() };
+        return Some((start, unit, spaces));
+    }
+    let at = pieces(state, line)
+        .iter()
+        .rev()
+        .find_map(|p| match p {
+            Piece::Quote(r) => Some(r.end),
+            _ => None,
+        })
+        .unwrap_or(line.from);
+    Some((at, "\t".to_string(), 2))
+}
+
+/// Whether `line` holds a code fence.
+fn is_fence_line(state: &EditorState, line: &Line) -> bool {
+    block_at(state, line.from).is_some_and(|(start, block)| {
+        block.spans().iter().any(|s| s.kind == SpanKind::Marker(MarkerKind::Fence) && (line.from..=line.to).contains(&(start + s.range.start)))
+    })
+}
+
+/// The indent unit of the code block at `code` (D17): a tab if its lines indent with tabs, else the smallest run
+/// of spaces they indent by, else four spaces. Indentation counts from each line's text start, fences left out.
+fn code_unit(state: &EditorState, code: &Range<usize>) -> String {
+    let doc = state.doc();
+    let (first, last) = (doc.line_at(code.start).number, doc.line_at(code.end.saturating_sub(1).max(code.start)).number);
+    let mut tabs = false;
+    let mut least: Option<usize> = None;
+    for n in first..=last {
+        let line = doc.line(n);
+        if is_fence_line(state, &line) {
+            continue;
+        }
+        let text = doc.slice_to_string(content_start(state, &line)..line.to);
+        let indent = text.len() - text.trim_start_matches([' ', '\t']).len();
+        if indent == 0 || indent == text.len() {
+            continue;
+        }
+        tabs |= text.starts_with('\t');
+        least = Some(least.map_or(indent, |l| l.min(indent)));
+    }
+    if tabs { "\t".to_string() } else { " ".repeat(least.unwrap_or(4).min(8)) }
 }
 
 /// The previous item of the same list as the item at `line` (bullet at `column`), if any.

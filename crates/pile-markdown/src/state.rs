@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use crate::change::{ChangeSet, Edit};
 use crate::commands::words::{Uax29, WordBreaker};
+use crate::decoration::LineBreaks;
 use crate::history::{History, HistoryConfig};
 use crate::selection::{SelRange, Selection};
 use crate::syntax::{SYNC_PARSE_LIMIT, Syntax};
@@ -72,6 +73,9 @@ pub struct Config {
     pub sync_parse_limit: usize,
     /// Where words are, for word motion, deletion and double-click (D14).
     pub words: Arc<dyn WordBreaker>,
+    /// How a line break inside a paragraph shows, which decides what a paragraph is to ⌃A/⌃E/⌃K, ⌥↑/⌥↓ and a
+    /// triple-click, as to the layout.
+    pub line_breaks: LineBreaks,
 }
 
 impl Default for Config {
@@ -86,6 +90,7 @@ impl Default for Config {
             invert_effects: Vec::new(),
             sync_parse_limit: SYNC_PARSE_LIMIT,
             words: Arc::new(Uax29),
+            line_breaks: LineBreaks::default(),
         }
     }
 }
@@ -100,6 +105,7 @@ impl fmt::Debug for Config {
             .field("transaction_filters", &self.transaction_filters.len())
             .field("invert_effects", &self.invert_effects.len())
             .field("sync_parse_limit", &self.sync_parse_limit)
+            .field("line_breaks", &self.line_breaks)
             .finish()
     }
 }

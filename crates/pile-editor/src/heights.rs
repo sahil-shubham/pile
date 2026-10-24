@@ -14,7 +14,7 @@ mod tests;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use pile_markdown::Text;
+use pile_markdown::{LineBreaks, Text};
 use pile_markdown::decoration::{LineKind, line_infos};
 use pile_markdown::syntax::{BlockId, MarkerKind, Reparse, SpanKind, Syntax, TopBlock};
 use sum_tree::{Bias, ContextLessSummary, Dimension, Dimensions, Item, SeekTarget, SumTree};
@@ -37,8 +37,8 @@ pub struct LineMetrics {
 /// `rows = max(1, ceil(visible_chars · char_width(kind) / (wrap_width − indent)))`.
 ///
 /// Only the parse feeds it (I4): no reveal state, so moving the caret never changes an estimate. The host sets
-/// the fields from its style and calls [`HeightTree::reestimate`] when they change (a new style epoch, or a
-/// wrap-width change larger than a body character, CM6 `viewstate.ts:337`).
+/// the fields from its style and its config, and calls [`HeightTree::reestimate`] when they change (a new style
+/// epoch, a new line-break mode, or a wrap-width change larger than a body character, CM6 `viewstate.ts:337`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HeightOracle {
     /// Paragraphs, list items, quotes, tables, definitions, blank lines and HTML.
@@ -53,13 +53,16 @@ pub struct HeightOracle {
     pub indent: f32,
     /// Added once per block (D9: blocks own their spacing; there are no external margins).
     pub block_spacing: f32,
+    /// Whether a paragraph's soft-broken lines show as rows of their own or flow as one (the editor's
+    /// `Config::line_breaks`): rows are counted per display unit, as layout makes them.
+    pub line_breaks: LineBreaks,
 }
 
 impl HeightOracle {
     /// One metric for every kind, no indent and no spacing: the oracle of a single-font document.
     pub fn uniform(line_height: f32, char_width: f32, wrap_width: f32) -> HeightOracle {
         let m = LineMetrics { line_height, char_width };
-        HeightOracle { body: m, headings: [m; 6], code: m, wrap_width, indent: 0.0, block_spacing: 0.0 }
+        HeightOracle { body: m, headings: [m; 6], code: m, wrap_width, indent: 0.0, block_spacing: 0.0, line_breaks: LineBreaks::Shown }
     }
 
     pub fn metrics(&self, kind: LineKind) -> LineMetrics {
@@ -86,7 +89,7 @@ impl HeightOracle {
     pub fn estimate(&self, doc: &Text, start: usize, block: &TopBlock) -> f32 {
         let text = doc.slice_to_string(start..start + block.len());
         let lines = line_infos(doc, start, block, &text, 0);
-        let joins = pile_markdown::decoration::soft_breaks(block, &lines);
+        let joins = pile_markdown::decoration::soft_breaks(block, &lines, self.line_breaks);
         let spans = block.spans();
         let mut next_span = 0;
         let mut height = self.block_spacing;

@@ -4,6 +4,7 @@
 use std::ops::Range;
 
 use pile_markdown::decoration::{InlineDecorations, InlineStyle, InlineWidget, LineKind, LineStyle, line_infos};
+use pile_markdown::LineBreaks;
 use pile_markdown::reveal::{Reveal, RevealInput};
 use pile_markdown::syntax::Syntax;
 use pile_markdown::{ChangeSet, Selection, Text};
@@ -28,14 +29,14 @@ fn line(src: &str, map: ConcealMap) -> DisplayLine {
     DisplayLine { src: 0..src.len(), term: 0, text: cut(src, &map), marks: Vec::new(), map, style: PLAIN, collapsed: false }
 }
 
-/// Every block's display lines for `doc`, with the caret at `caret` (`None`: nothing revealed), joined where the
-/// soft breaks are.
+/// Every block's display lines for `doc`, with the caret at `caret` (`None`: nothing revealed), each source line
+/// shown as a line (the default).
 fn layout(doc: &str, caret: Option<usize>) -> Vec<Vec<DisplayLine>> {
-    blocks(doc, caret).into_iter().map(|(lines, _)| lines).collect()
+    blocks(doc, caret, LineBreaks::Shown).into_iter().map(|(lines, _)| lines).collect()
 }
 
-/// Every block's display lines and soft-break joins.
-fn blocks(doc: &str, caret: Option<usize>) -> Vec<(Vec<DisplayLine>, Vec<bool>)> {
+/// Every block's display lines and soft-break joins under `mode`.
+fn blocks(doc: &str, caret: Option<usize>, mode: LineBreaks) -> Vec<(Vec<DisplayLine>, Vec<bool>)> {
     let text = Text::from_str(doc);
     let syntax = Syntax::parse(&text);
     let reveal = match caret {
@@ -48,15 +49,19 @@ fn blocks(doc: &str, caret: Option<usize>) -> Vec<(Vec<DisplayLine>, Vec<bool>)>
             let block_text = text.slice_to_string(start..start + block.len());
             let infos = line_infos(&text, start, block, &block_text, 0);
             let inline = InlineDecorations::for_block(&text, start, block, &reveal);
-            let joins = pile_markdown::decoration::soft_breaks(block, &infos);
+            let joins = pile_markdown::decoration::soft_breaks(block, &infos, mode);
             (display_lines(&block_text, 0, block, &infos, &inline, &joins), joins)
         })
         .collect()
 }
 
-/// Every block's units.
+/// Every block's units, soft breaks joined.
 fn unit_texts(doc: &str) -> Vec<Vec<String>> {
-    blocks(doc, None).into_iter().map(|(lines, joins)| units(lines, &joins).into_iter().map(|u| u.text).collect()).collect()
+    unit_texts_in(doc, LineBreaks::Joined)
+}
+
+fn unit_texts_in(doc: &str, mode: LineBreaks) -> Vec<Vec<String>> {
+    blocks(doc, None, mode).into_iter().map(|(lines, joins)| units(lines, &joins).into_iter().map(|u| u.text).collect()).collect()
 }
 
 fn texts(lines: &[DisplayLine]) -> Vec<&str> {
@@ -369,6 +374,7 @@ proptest! {
 
 // --- Soft breaks: a paragraph's lines as one unit (D11, CommonMark's soft break as a space). ---
 
+/// Under `LineBreaks::Joined` (CommonMark's rendering).
 #[test]
 fn a_paragraphs_lines_join_at_soft_breaks_with_one_space() {
     assert_eq!(unit_texts("one\ntwo\nthree\n"), [["one two three"]]);
@@ -383,6 +389,15 @@ fn a_paragraphs_lines_join_at_soft_breaks_with_one_space() {
 }
 
 #[test]
+fn with_line_breaks_shown_each_source_line_is_its_own_unit() {
+    // Typora's and Obsidian's default: a single line break inside a paragraph shows as one.
+    assert_eq!(unit_texts_in("one\ntwo\nthree\n", LineBreaks::Shown), [["one", "two", "three"]]);
+    assert_eq!(unit_texts_in("one \n   two\n", LineBreaks::Shown), [["one ", "two"]], "the space before the break shows");
+    assert_eq!(unit_texts_in("- a\n  b\n- c\n", LineBreaks::Shown), [["a", "b", "c"]]);
+    assert_eq!(unit_texts_in("> a\n> b\n", LineBreaks::Shown), [["a", "b"]]);
+}
+
+#[test]
 fn hard_breaks_code_and_blank_lines_keep_their_rows() {
     assert_eq!(unit_texts("a  \nb\n"), [["a  ", "b"]], "two trailing spaces");
     assert_eq!(unit_texts("a\\\nb\n"), [["a", "b"]], "a backslash, which hides like an escape's");
@@ -393,7 +408,7 @@ fn hard_breaks_code_and_blank_lines_keep_their_rows() {
 
 #[test]
 fn the_space_of_a_soft_break_maps_to_each_lines_edge() {
-    let (lines, joins) = blocks("one\ntwo\n", None).remove(0);
+    let (lines, joins) = blocks("one\ntwo\n", None, LineBreaks::Joined).remove(0);
     let unit = units(lines, &joins).remove(0);
     assert_eq!(unit.text, "one two");
     // Before the space is the first line's end, after it the second line's start.
@@ -405,7 +420,7 @@ fn the_space_of_a_soft_break_maps_to_each_lines_edge() {
     assert_eq!(unit.to_display(4, Bias::Left), 4);
     assert_eq!(unit.clip(3, Bias::Right), 3);
     // A CRLF's middle is no stop.
-    let (lines, joins) = blocks("one\r\ntwo\r\n", None).remove(0);
+    let (lines, joins) = blocks("one\r\ntwo\r\n", None, LineBreaks::Joined).remove(0);
     let unit = units(lines, &joins).remove(0);
     assert_eq!(unit.clip(4, Bias::Left), 3);
     assert_eq!(unit.clip(4, Bias::Right), 5);
@@ -413,7 +428,7 @@ fn the_space_of_a_soft_break_maps_to_each_lines_edge() {
 
 #[test]
 fn a_style_across_a_soft_break_covers_its_space() {
-    let (lines, joins) = blocks("**one\ntwo**\n", None).remove(0);
+    let (lines, joins) = blocks("**one\ntwo**\n", None, LineBreaks::Joined).remove(0);
     let unit = units(lines, &joins).remove(0);
     assert_eq!(unit.text, "one two");
     assert!(unit.marks.contains(&(0..7, InlineStyle::Strong)), "{:?}", unit.marks);
@@ -422,13 +437,18 @@ fn a_style_across_a_soft_break_covers_its_space() {
 proptest! {
     #![proptest_config(crate::proptest_config(300))]
 
-    /// Joined units round-trip as lines do: every display offset maps to a source position that maps back, every
-    /// source position clips to a char boundary that is its own round trip, and the text is the lines' texts
-    /// joined by one space.
+    /// Units round-trip as lines do, in both modes: every display offset maps to a source position that maps back,
+    /// every source position clips to a stop that is its own clip, and the text is the lines' texts joined by one
+    /// space (one line per unit when line breaks show).
     #[test]
-    fn joined_units_round_trip(parts in proptest::collection::vec(prop_oneof![token(), proptest::sample::select(&["\n", "  - ", "a b", "  \n"][..])], 0..40)) {
+    fn joined_units_round_trip(
+        parts in proptest::collection::vec(prop_oneof![token(), proptest::sample::select(&["\n", "  - ", "a b", "  \n"][..])], 0..40),
+        joined in any::<bool>(),
+    ) {
         let doc: String = parts.concat();
-        for (lines, joins) in blocks(&doc, None) {
+        let mode = if joined { LineBreaks::Joined } else { LineBreaks::Shown };
+        for (lines, joins) in blocks(&doc, None, mode) {
+            prop_assert!(joined || !joins.contains(&true));
             let texts: Vec<String> = lines.iter().map(|l| l.text.clone()).collect();
             let mut at = 0;
             for unit in units(lines, &joins) {

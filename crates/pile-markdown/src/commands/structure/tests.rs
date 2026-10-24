@@ -166,6 +166,51 @@ fn shift_tab_moves_items_out() {
 }
 
 #[test]
+fn tab_over_several_items_nests_each() {
+    // Typora 1.5 "Fix indent behavior for multiple list items": every item the selection touches moves in.
+    check("- a\n- «b\n- c»", indent, "- a\n  - «b\n  - c»");
+    check("- a\n  - «b\n  - c»", outdent, "- a\n- «b\n- c»");
+    // A run of siblings nests under the one before it, by its unit, and the items after renumber.
+    check("1. a\n2. «b\n3. c»\n4. d", indent, "1. a\n   2. «b\n   3. c»\n2. d");
+    check("1. a\n   1. «b\n   2. c»", outdent, "1. a\n2. «b\n3. c»");
+    // Ordered siblings after the parent number on past the items moved out to their level.
+    check("1. a\n   1. «b\n   2. c»\n2. d", outdent, "1. a\n2. «b\n3. c»\n4. d");
+    check("1. a\n   1. b‸\n2. c\n\nx", outdent, "1. a\n2. b‸\n3. c\n\nx");
+    // An item's children go with it, once; the list's first item holds the run back; a selection ending at a
+    // line's start leaves that line's item alone.
+    check("- a\n- «b\n  - c»", indent, "- a\n  - «b\n    - c»");
+    check("- «a\n- b»", indent, "- «a\n- b»");
+    check("- a\n- «b\n»- c", indent, "- a\n  - «b\n»- c");
+    check("- «a\n  - b»", outdent, "- «a\n- b»");
+}
+
+#[test]
+fn tab_and_shift_tab_over_selected_code_lines_indent_each_line() {
+    // Typora 1.5 "Shift + Tab will outdent selected contents in code block": a selection of code lines is
+    // indented or outdented line by line, its text kept.
+    check("```\n«a\nb»\n```", indent, "```\n    «a\n    b»\n```");
+    check("```\n    «a\n    b»\n```", outdent, "```\n«a\nb»\n```");
+    // Fences stay; code in a quote or an item keeps its container prefix.
+    check("«```\na\n```»", indent, "«```\n    a\n```»");
+    check("> ```\n> «a\n> b»\n> ```", indent, "> ```\n>     «a\n>     b»\n> ```");
+    check("> ```\n>     «a\n>     b»\n> ```", outdent, "> ```\n> «a\n> b»\n> ```");
+    check("- a\n  ```\n  «x\n  y»\n  ```", indent, "- a\n  ```\n      «x\n      y»\n  ```");
+    // Over several paragraph lines, each line moves in by a tab after its quote markers, never replaced.
+    check("> «a\n> b»", indent, "> \t«a\n> \tb»");
+    check("> \t«a\n> \tb»", outdent, "> «a\n> b»");
+    // A selection within one line, or of one whole line, indents that line too: Tab never deletes it.
+    check("```\n«a\n»b\n```", indent, "```\n    «a\n»b\n```");
+    check("```\na«b»c\n```", indent, "```\n    a«b»c\n```");
+    check("a«b»c", indent, "\ta«b»c");
+}
+
+#[test]
+fn shift_tab_in_code_outdents_the_carets_line() {
+    check("```\n    x‸\n```", outdent, "```\nx‸\n```");
+    check("```\n\tx‸\n```", outdent, "```\nx‸\n```");
+}
+
+#[test]
 fn toggle_task_flips_the_carets_item() {
     check("- [ ] a‸", toggle_task, "- [x] a‸");
     check("- [x] a‸", toggle_task, "- [ ] a‸");
@@ -183,4 +228,14 @@ fn toggle_task_flips_the_carets_item() {
     // A click on a box: that item's, the selection untouched.
     check("- [ ] a\n- [ ] b‸", |s| toggle_task_at(s, 2), "- [x] a\n- [ ] b‸");
     assert!(toggle_task_at(&state_of("a‸"), 0).is_none());
+}
+
+#[test]
+fn toggle_task_over_a_selection_flips_the_items_it_covers() {
+    // Typora 1.10 "Fix select lists items and toggle list type be applied on wrong blocks": a selection from
+    // one item into the next flips both, and nothing outside it.
+    check("- [ ] a\n- [ ] «b\n- [ ] c»\n- [ ] d", toggle_task, "- [ ] a\n- [x] «b\n- [x] c»\n- [ ] d");
+    // Mixed boxes take the opposite of the first one's state; an item without a box is skipped.
+    check("- [x] «a\n- [ ] b»", toggle_task, "- [ ] «a\n- [ ] b»");
+    check("- [ ] «a\n- b\n- [ ] c»", toggle_task, "- [x] «a\n- b\n- [x] c»");
 }

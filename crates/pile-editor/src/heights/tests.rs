@@ -76,10 +76,12 @@ fn estimate_rule_table() {
 
 #[test]
 fn estimate_without_wrapping_is_one_row_per_unit() {
+    let joined = HeightOracle { line_breaks: LineBreaks::Joined, ..flat() };
     assert_eq!(estimates(&"word ".repeat(400), &flat()), [20.0]);
-    assert_eq!(estimates("a\nb\nc", &flat()), [20.0], "a paragraph's three source lines flow as one");
-    assert_eq!(estimates("a  \nb\\\nc", &flat()), [60.0], "hard breaks keep their rows");
-    assert_eq!(estimates("```\na\nb\n```", &flat()), [80.0], "code keeps one row per line");
+    assert_eq!(estimates("a\nb\nc", &flat()), [60.0], "line breaks shown: a row per source line");
+    assert_eq!(estimates("a\nb\nc", &joined), [20.0], "joined: a paragraph's three source lines flow as one");
+    assert_eq!(estimates("a  \nb\\\nc", &joined), [60.0], "hard breaks keep their rows");
+    assert_eq!(estimates("```\na\nb\n```", &joined), [80.0], "code keeps one row per line");
 }
 
 /// CM6 `test-heightmap.ts:134-140` "materializes lines for measured heights".

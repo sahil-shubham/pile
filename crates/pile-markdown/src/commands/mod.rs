@@ -210,16 +210,20 @@ pub fn select_word_backward(state: &EditorState) -> Option<TransactionSpec> {
     extend_by(state, |pos| word_start_before(state, pos))
 }
 
-/// The first and last source lines of the paragraph `pos` is in, as it shows: a paragraph's lines joined at soft
-/// breaks flow as one (CommonMark renders a soft break as a space; [`decoration::soft_breaks`], which the layout
-/// uses too), so ⌃A, ⌃E, ⌃K and ⌥↑/⌥↓ take them as one paragraph, as AppKit does a paragraph of its text.
+/// The first and last source lines of the paragraph `pos` is in, as it shows: one source line under
+/// [`LineBreaks::Shown`](decoration::LineBreaks::Shown); under `Joined`, a paragraph's lines joined at soft breaks
+/// flow as one ([`decoration::soft_breaks`], which the layout uses too). ⌃A, ⌃E, ⌃K, ⌥↑/⌥↓ and a triple-click
+/// take it as one paragraph, as AppKit does a paragraph of its text.
 fn shown_paragraph(state: &EditorState, pos: usize) -> (Line, Line) {
     let doc = state.doc();
     let line = doc.line_at(pos);
+    if state.config().line_breaks == decoration::LineBreaks::Shown {
+        return (line, line);
+    }
     let Some((_, start, block)) = state.syntax().block_at(pos) else { return (line, line) };
     let text = doc.slice_to_string(start..start + block.len());
     let infos = decoration::line_infos(doc, start, block, &text, 0);
-    let joins = decoration::soft_breaks(block, &infos);
+    let joins = decoration::soft_breaks(block, &infos, state.config().line_breaks);
     let Some(i) = infos.iter().position(|l| start + l.start == line.from) else { return (line, line) };
     let first = (0..i).rev().take_while(|&j| joins[j]).last().unwrap_or(i);
     let last = (i..infos.len()).find(|&j| !joins.get(j).copied().unwrap_or(false)).unwrap_or(i);
@@ -370,10 +374,12 @@ pub fn word_at(state: &EditorState, pos: usize, assoc: Assoc) -> SelRange {
     SelRange::range((line.from + segment.start).max(start), line.from + segment.end)
 }
 
-/// The hard line at `pos` with its break (triple-click), from where its text starts.
+/// The paragraph at `pos` as it shows, with its break (triple-click, Typora 1.3 "Correct range for triple
+/// click"), from where its text starts: the source line under `LineBreaks::Shown`, the lines joined at soft breaks
+/// under `Joined`.
 pub fn line_at(state: &EditorState, pos: usize) -> SelRange {
-    let line = state.doc().line_at(pos);
-    SelRange::range(content_start(state, &line), line.next)
+    let (first, last) = shown_paragraph(state, pos);
+    SelRange::range(content_start(state, &first), last.next)
 }
 
 /// Selects each range's lines whole, with their breaks; a range ending at a line's start leaves that line out.

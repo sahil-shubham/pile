@@ -29,7 +29,7 @@ use gpui::{SharedString, ShapedLine, TextRun, WindowTextSystem, WrappedLine, px}
 use pile_markdown::decoration::{InlineDecorations, InlineWidget, LineInfo, LineKind, LineStyle, line_infos};
 use pile_markdown::reveal::Reveal;
 use pile_markdown::syntax::{BlockId, MarkerKind, SpanKind, TopBlock};
-use pile_markdown::{Assoc, Text};
+use pile_markdown::{Assoc, LineBreaks, Text};
 use smallvec::SmallVec;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -278,20 +278,22 @@ pub struct BlockPlan {
     /// The block it was made from: holding it keeps its parse alive, so comparing the parse by address is sound.
     block: TopBlock,
     doc_end: bool,
+    /// How soft breaks show: they decide the units, so a mode change replans every block.
+    line_breaks: LineBreaks,
     lines: Vec<LineInfo>,
     joins: Vec<bool>,
     pub units: Vec<UnitPlan>,
 }
 
 impl BlockPlan {
-    fn new(doc: &Text, start: usize, block: &TopBlock, doc_end: bool) -> BlockPlan {
+    fn new(doc: &Text, start: usize, block: &TopBlock, doc_end: bool, line_breaks: LineBreaks) -> BlockPlan {
         let text = doc.slice_to_string(start..start + block.len());
         let mut lines = line_infos(doc, start, block, &text, 0);
         // The document's final line break opens a line of its own (the caret at the end of `"a\n"` is below `a`).
         if doc_end && lines.last().is_some_and(|l| l.term > 0) {
             lines.push(conceal::terminal_line(block.len()));
         }
-        let joins = pile_markdown::decoration::soft_breaks(block, &lines);
+        let joins = pile_markdown::decoration::soft_breaks(block, &lines, line_breaks);
         let spans = block.spans();
         let mut next_span = 0;
         // Spans already passed that may still reach into later units (a style across a hard break).
@@ -327,15 +329,17 @@ impl BlockPlan {
             units.push(UnitPlan { src, term: b.term, lines: first..i + 1, style: a.style, collapsed, content: h.finish(), chars, context });
             first = i + 1;
         }
-        BlockPlan { block: block.clone(), doc_end, lines, joins, units }
+        BlockPlan { block: block.clone(), doc_end, line_breaks, lines, joins, units }
     }
 
-    /// Whether this plan is `block`'s, in a document whose last block it is (`doc_end`) or not.
-    fn is_for(&self, block: &TopBlock, doc_end: bool) -> bool {
+    /// Whether this plan is `block`'s, in a document whose last block it is (`doc_end`) or not, with soft breaks
+    /// shown as `line_breaks` says.
+    fn is_for(&self, block: &TopBlock, doc_end: bool, line_breaks: LineBreaks) -> bool {
         std::ptr::eq(self.block.data(), block.data())
             && self.block.text_hash() == block.text_hash()
             && self.block.len() == block.len()
             && self.doc_end == doc_end
+            && self.line_breaks == line_breaks
     }
 
     /// The unit holding block-relative `pos`, a position in a terminator counting as its unit's.
@@ -537,7 +541,7 @@ pub struct Measure<'a> {
     /// The text column's width; lines wrap at it less their inset.
     pub width: f32,
     pub epoch: u64,
-    /// For the heights of units not laid out yet.
+    /// For the heights of units not laid out yet, and how soft breaks show (`oracle.line_breaks`).
     pub oracle: &'a HeightOracle,
 }
 
@@ -589,13 +593,17 @@ impl LayoutCache {
         let width_bits = m.width.to_bits();
         let frame = self.frame;
         let fresh = self.blocks.get(&block.id()).is_some_and(|e| {
-            e.layout.plan.is_for(block, doc_end) && e.reveal == reveal_in && e.fences == fences && e.width_bits == width_bits && e.epoch == m.epoch
+            e.layout.plan.is_for(block, doc_end, m.oracle.line_breaks)
+                && e.reveal == reveal_in
+                && e.fences == fences
+                && e.width_bits == width_bits
+                && e.epoch == m.epoch
         });
         if !fresh {
             let old = self.blocks.remove(&block.id());
             let plan = match &old {
-                Some(e) if e.layout.plan.is_for(block, doc_end) => e.layout.plan.clone(),
-                _ => Rc::new(BlockPlan::new(doc, start, block, doc_end)),
+                Some(e) if e.layout.plan.is_for(block, doc_end, m.oracle.line_breaks) => e.layout.plan.clone(),
+                _ => Rc::new(BlockPlan::new(doc, start, block, doc_end, m.oracle.line_breaks)),
             };
             let layout = self.relayout(plan, old.as_ref().map(|e| &*e.layout), &reveal_in, fences, m);
             self.blocks.insert(block.id(), Entry { layout: Rc::new(layout), reveal: reveal_in.clone(), fences, width_bits, epoch: m.epoch, used: frame });

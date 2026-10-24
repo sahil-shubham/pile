@@ -401,6 +401,12 @@ CM6 enforces "selection-dependent decorations may not add block widgets or hide 
   `clip(pos, Bias)` semantics: a position inside a hidden range snaps to its start with `Left` and its end with
   `Right` (Zed `fold_map.rs:1079-1100`). Hit-testing, caret placement, `bounds_for_range` and AccessKit all go
   through it. Blocks are small, so the map is a sorted vector per block, not a global tree.
+- **A line break inside a paragraph shows as a line break** (`LineBreaks::Shown`, the default), as Typora and
+  Obsidian show it in the editor (`research/typora/hands.md:312`; Obsidian's "Strict line breaks" is off by
+  default), and as Sahil's notes are written; ⇧⏎ inserts one and the caret stays on the new row (Typora 0.9.71's
+  caret jump, `typora-bugs.md` row 21). `LineBreaks::Joined` is CommonMark's and GitHub's rendering: a paragraph's
+  lines flow as one, each soft break a space. Paragraph keys (⌃A, ⌃E, ⌃K, ⌥↑/⌥↓, triple-click) take the paragraph
+  as it shows in either mode (decided 2026-10-24, after the E3 headful run showed both sides).
 - **Caret stops are visible graphemes.** Motion steps, then clips; motion code never knows about hiding (Zed
   `movement.rs:39-47`). Because the reveal rule shows markers next to the caret, the caret never needs to enter a
   hidden range, which avoids CM6's two-stops-per-atom problem (`cm6-view.md` §1.3).
@@ -1021,7 +1027,10 @@ inserted a tab instead of the block's indent unit (D17); a backslash hard break 
 
 Gate: IME sequences in headless GPUI; the manual matrix (Japanese Kotoeri, Chinese Pinyin, Korean, dead keys on a
 US International layout, emoji picker, dictation) passes on the real app; on the iPhone, long-press selection,
-handles, autocorrect and dictation pass on a device.
+handles, autocorrect and dictation pass on a device. Typora's regressions to not repeat (`research/editor-core/
+typora-bugs.md`, rows): the caret's byte and painted position after every marked-text update (119); macOS Text
+Replacement inside code (52); real input methods and dictation (115, 117, 122,
+in the matrix); a composition step in the frame bench (118); `DefaultKeyBinding.dict` (133).
 
 ### E5 — pile switches to the new editor
 
@@ -1054,7 +1063,12 @@ until E6, as it is today.
 5. Benchmarks against today: keystroke and launch numbers in `docs/SPIKES.md` must not regress.
 
 Gate: pile's whole flow suite and the iPhone's UI tests green on the new editor; Sahil uses it on his own notes and
-skill files for a week before the old path is deleted.
+skill files for a week before the old path is deleted. Typora's regressions (`typora-bugs.md` rows): source mode and
+back keep the selection and the top line (12, 13) and run the same Enter/Backspace/Tab rules (14); moving a
+paragraph or item once the ⌥↑/⌥↓ clash is settled (46); multi-line paste into a list item, decided first (56);
+paste into a cell, switch pages, bytes saved (68); control and zero-width characters in a paste, decided first
+(102); a 1 MB paste within budget (103); the scroll-frame budget measured (112); byte-order-mark and CRLF files
+round-trip through save (121); two windows on one page (127).
 
 ### E6 — Blocks: tables, code, images
 
@@ -1073,7 +1087,14 @@ Tables first, as Sahil asked; then code; they stand on E0–E5.
    line); the inline HTML subset (D24); task checkboxes; rules; frontmatter block.
 
 Gate: Typora's table and fence scenarios (`hands.md` §4-5) as flows; byte fidelity and compatibility hold through
-every table op; a resized table renders unchanged in a stock GFM renderer.
+every table op; a resized table renders unchanged in a stock GFM renderer. Typora's regressions (`typora-bugs.md`
+rows): the HTML subset rendered and revealed (1); `---` inside Mermaid (11); the caret through inline math and
+images (18, 40) and after inserting an image (30); a 30-column grid (71); copying from the grid gives source bytes
+(72); line numbers follow a resize (82); the fence's language word reaches the highlighter unchanged (88); `\\` in
+math (90); math and diagrams keep their last good render on an error (91, 98); many math expressions within budget
+(92); ```` ```math ```` blocks (94); many and missing images (100, 101); image paths with a `#fragment` (108);
+diagrams rendered off the UI thread (113); table and fence flows (137); the unholdable paragraph after a final code
+block (139).
 
 ### E7 — View modes and find
 
@@ -1082,6 +1103,9 @@ every table op; a resized table renders unchanged in a stock GFM renderer.
 3. **Export (D27).**
 
 Gate: the D20 view-mode tests; a screen of the private mode reviewed by Sahil before he shows it to anyone.
+Typora's regressions (`typora-bugs.md` rows): clicks in typewriter mode (35) and its flows (124); replace next to
+HTML entities (55); find in table cells and code (75, 85) and on a 5 MB page (114); Copy as Rich Text (105); a
+first-use explanation of focus and typewriter modes (123); view modes keep the selection and top line (138).
 
 ### E8 — Accessibility, bidi, publishing
 
@@ -1090,7 +1114,7 @@ Gate: the D20 view-mode tests; a screen of the private mode reviewed by Sahil be
 3. `NOTICE`, docs.rs docs, the example app, CHANGELOG; publish `pile-markdown 0.1.0` and `pile-editor 0.1.0`.
 
 Gate: VoiceOver reads and navigates a fixture document; an RTL fixture places the caret correctly; `cargo publish
---dry-run` clean for both crates.
+--dry-run` clean for both crates. Typora's regression: VoiceOver (`typora-bugs.md` row 132).
 
 ---
 

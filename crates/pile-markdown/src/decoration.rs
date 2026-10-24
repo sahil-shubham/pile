@@ -572,13 +572,30 @@ fn infos(block: &TopBlock, text: &str, base: usize, line_start_of: impl Fn(usize
     out
 }
 
+/// How a line break inside a paragraph shows: an editor setting (`Config::line_breaks`), not syntax.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LineBreaks {
+    /// Each source line break shows as a line break: Typora's and Obsidian's default (`research/typora/hands.md`
+    /// "Single LFs render as line breaks"; Typora joins them only on export), and what ⇧⏎ needs to show.
+    #[default]
+    Shown,
+    /// CommonMark's and GitHub's rendering: a soft break shows as a space, so a hard-wrapped paragraph flows as one
+    /// (Obsidian's "Strict line breaks").
+    Joined,
+}
+
 /// Which lines join the next one at a soft line break: `joins[i]` says line `i` and line `i + 1` are one
-/// paragraph that wraps as one (CommonMark renders a soft break as a space; D11 shapes a paragraph as one unit).
+/// paragraph that wraps as one (D11 shapes a paragraph as one unit). Under [`LineBreaks::Shown`] none do.
 ///
-/// Two lines join when both are text of the same paragraph-like leaf (a paragraph, a list item's text, a heading's
-/// lines), neither is blank or parse-hidden, the second doesn't start a list item, and the first doesn't end in a
-/// hard break (two spaces or a backslash). Code, HTML, tables and fences keep one unit per line.
-pub fn soft_breaks(block: &TopBlock, infos: &[LineInfo]) -> Vec<bool> {
+/// Under [`LineBreaks::Joined`], two lines join when both are text of the same paragraph-like leaf (a paragraph,
+/// a list item's text, a heading's lines), neither is blank or parse-hidden, the second doesn't start a list item,
+/// and the first doesn't end in a hard break (two spaces or a backslash). Code, HTML, tables and fences keep one
+/// unit per line.
+pub fn soft_breaks(block: &TopBlock, infos: &[LineInfo], mode: LineBreaks) -> Vec<bool> {
+    let mut joins = vec![false; infos.len()];
+    if mode == LineBreaks::Shown {
+        return joins;
+    }
     let nodes = block.nodes();
     let spans = block.spans();
     // The innermost node holding a line's text start: nodes are in pre-order, sorted by start, so it's the last
@@ -595,7 +612,6 @@ pub fn soft_breaks(block: &TopBlock, infos: &[LineInfo]) -> Vec<bool> {
         let from = spans.partition_point(|s| s.range.start < line.start);
         spans[from..].iter().take_while(|s| s.range.start <= line.end).any(|s| s.kind == SpanKind::HardBreak)
     };
-    let mut joins = vec![false; infos.len()];
     for i in 0..infos.len().saturating_sub(1) {
         let (a, b) = (&infos[i], &infos[i + 1]);
         joins[i] = a.term > 0
