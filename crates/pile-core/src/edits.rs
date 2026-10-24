@@ -579,6 +579,7 @@ mod tests {
             len: first.len(),
             why: SnapWhy::First,
             v: None,
+            sv: None,
         }];
         for (n, pair) in states.windows(2).enumerate() {
             let op = log::diff(pair[0], pair[1]).unwrap();
@@ -792,6 +793,7 @@ mod tests {
             len: text.len(),
             why: SnapWhy::Base,
             v,
+            sv: None,
         };
         let write = |writer: &str, records: &[Record]| {
             let dir = private.join("log/doc").join(writer);
@@ -929,6 +931,7 @@ mod tests {
             len: text.len(),
             why: SnapWhy::Base,
             v,
+            sv: None,
         }
     }
 

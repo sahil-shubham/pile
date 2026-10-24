@@ -41,6 +41,9 @@ kept forever rather than folded back in, and in being text.
 
 - **Every segment starts with a `snap`.** Any segment replays on its own, and deleting old segments never
   breaks newer ones.
+- **The day only moves forward.** A new segment starts when the local date passes the open segment's. When it
+  goes back (flying west across midnight, a clock set back), the open segment goes on, so the newest segment by
+  name always holds the latest state.
 - **Doc identity**:
   - pile's own pages use the `id` in their frontmatter.
   - Any other file gets an id derived from its path (`doc_id` in `crates/pile-core/src/doc.rs`).
@@ -82,7 +85,7 @@ clocks can jump.
 
 | `k` | Meaning | Fields |
 |---|---|---|
-| `snap` | State `s` in full | `obj` (BLAKE3 of content, stored in `objects/`), `len`, `why`: `first` · `segment` · `every` · `ext` · `damaged` · `base` (log v2: where the writer's mergeable history starts), `v` (on a `base`: the other writers' version it starts from) |
+| `snap` | State `s` in full | `obj` (BLAKE3 of content, stored in `objects/`), `len`, `why`: `first` · `segment` · `every` · `ext` · `damaged` · `base` (log v2: where the writer's mergeable history starts), `v` (on a `base`: the other writers' version it starts from), `sv` (on a segment's opening snap, since 2026-10-25: the last `save` before it as `[s, h]`, or `null` if none; older readers ignore it) |
 | `edit` | State `s−1` → `s` | `t0` (first change of the batch), `src`, `ops`, `h` (BLAKE3 of the resulting state, 64-bit prefix) |
 | `merge` | Log v2: other writers' edits taken in; state `s` (unchanged) → the text at version `v` | `v` (sorted `[writer, s]` heads), `ops`, `h` (`PLAN-sync.md`) |
 | `save` | The file on disk now equals state `s` | `h`, `path`, `ino`, `mtime`, `by`: `pile` or `ext` |
@@ -144,7 +147,11 @@ e2a9f330 {"k":"edit","s":2,"t":"2026-10-08T09:14:03.512+05:30","t0":"2026-10-08T
    starts again with the verified lines before the damage, byte for byte (written whole and synced, never over a
    file), then `snap why:"damaged"`. History stays continuous, so merging goes on, and what sync already sent of
    the segment stays the same.
-3. Replay to the last valid state **L**, and note the last `save` state **S**.
+3. Replay to the last valid state **L**, and note the last `save` state **S**. A segment that records no `save`
+   (the day's first record was opening the page, or typing after midnight) has S in its opening snap's `sv`.
+   One written before `sv` existed takes S from the latest `save` at or before L in the segments before it,
+   newest first, stopping at an opening snap with `sv`. Without those segments S is unknown, and L ahead of F
+   reads as the last row below: nothing is lost, the typing is kept aside.
 
 | Situation | Meaning | pile does |
 |---|---|---|
@@ -216,7 +223,7 @@ In `crates/pile-core/src/log.rs` unless noted:
 | **Crash matrix**: between log and file write; between rename and `save` record | `crash_between_log_and_file_write_recovers_the_typing`, `crash_between_rename_and_save_record_is_clean`, `day_page_that_was_never_written_is_clean_or_unsaved`. *Planned:* mid-rename |
 | **External changes** while closed, and with unsaved typing | `external_change_while_closed_is_folded_in`, `external_change_with_unsaved_typing_keeps_both`. *Planned:* while open |
 | **Any point equals saved files** | `every_save_record_matches_the_bytes_written`, `state_at_time_picks_the_last_edit_before_it` |
-| **Segment independence** and daily roll | `segments_roll_daily_and_replay_independently` |
+| **Segment independence** and daily roll; **across midnight** each segment carries S (older logs take it from the days before), and a day that goes back keeps its segment | `segments_roll_daily_and_replay_independently`, `typing_after_midnight_that_never_reached_the_file_is_recovered`, `each_segment_says_what_the_file_was_last_saved_as`, `a_segment_from_before_snaps_said_what_was_saved_takes_it_from_the_ones_before`, `a_day_that_goes_back_keeps_writing_the_segment_it_is_in`; `doc.rs`: `typing_after_midnight_logged_but_not_saved_is_recovered_on_reopen` |
 | **Snaps bound replay** | `periodic_snaps_bound_replay` |
 | **Writer order and failures** | `writer.rs`: `commands_run_in_order_and_saves_report_how_many_updates_they_hold`, `closing_saves_what_was_only_in_the_log`, `a_failed_save_is_reported_and_the_next_one_retries` |
 | **Moves**: history follows a file moved while pile was closed; copies, ambiguous matches and a missing or damaged index start fresh, losing nothing | `doc.rs`: `history_follows_a_file_moved_while_pile_was_closed`, `a_case_only_rename_keeps_history`, `a_copy_or_an_ambiguous_move_starts_fresh`, `without_a_usable_index_a_moved_file_opens_fresh`; `index.rs`: `a_damaged_index_reads_as_empty_and_is_replaced_on_write` |

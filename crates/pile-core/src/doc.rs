@@ -966,6 +966,27 @@ mod tests {
     }
 
     #[test]
+    fn typing_after_midnight_logged_but_not_saved_is_recovered_on_reopen() {
+        let (_dir, pile, day) = setup();
+        let t1 = at("2026-10-08T23:50[Asia/Kolkata]");
+        let (mut doc, _) = Doc::open_day(&pile, day, &t1).unwrap();
+        doc.update("saved", Src::Key, &t1, &t1).unwrap();
+        doc.close(&t1).unwrap();
+        // Opened again after midnight: the history goes on in a new day's segment.
+        let t2 = at("2026-10-09T00:09[Asia/Kolkata]");
+        let (mut doc, _) = Doc::open_day(&pile, day, &t2).unwrap();
+        doc.update("saved, then typed", Src::Key, &t2, &t2).unwrap();
+        drop(doc); // killed before the debounced save
+
+        let (doc, opened) =
+            Doc::open_day(&pile, day, &at("2026-10-09T00:19[Asia/Kolkata]")).unwrap();
+        assert_eq!(opened, Opened::Recovered);
+        assert_eq!(doc.body(), "saved, then typed");
+        let on_disk = Page::parse(&std::fs::read_to_string(pile.day_page(day)).unwrap());
+        assert_eq!(on_disk.body(), "saved, then typed");
+    }
+
+    #[test]
     fn history_holds_every_state_including_meta() {
         let (_dir, pile, day) = setup();
         let t1 = at("2026-10-08T09:00[Asia/Kolkata]");

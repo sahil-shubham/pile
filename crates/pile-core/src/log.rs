@@ -167,6 +167,15 @@ pub enum Record {
         /// writers' edits it took in (sorted).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         v: Option<Vec<LogId>>,
+        /// On a segment's opening snap: the last `save` before it, `(s, h)`, or `null` when there
+        /// was none, so a segment knows what the file was saved as without the ones before it.
+        /// Absent on other snaps, and on opening snaps written before it existed (2026-10-25).
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        sv: Option<Option<(u64, String)>>,
     },
     Edit {
         s: u64,
@@ -213,6 +222,16 @@ pub enum Record {
         from: String,
         to: String,
     },
+}
+
+/// Deserializes a field that's there, even as `null`, as `Some`: with `#[serde(default)]`, an
+/// absent field stays `None`.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 impl Record {
@@ -529,10 +548,13 @@ fn replay_pass(
             return Some(Some((state, i)));
         }
         let ok = match record {
-            Record::Snap { s, obj, len, .. } => match get_object(objects, obj, *len) {
+            Record::Snap {
+                s, obj, len, sv, ..
+            } => match get_object(objects, obj, *len) {
                 Some(text) if i == 0 => {
                     state.seq = *s;
                     state.text = text;
+                    state.saved = sv.clone().flatten().filter(|(saved, _)| saved <= s);
                     true
                 }
                 Some(text) => *s == state.seq && text == state.text,
@@ -876,15 +898,22 @@ impl DocLog {
     /// Loads the writer's newest usable segment. Truncates a torn tail. Mid-file damage (or a
     /// record that doesn't verify) is set aside, and a segment of the same name starts again
     /// with the verified records before it, byte for byte, then a `Damaged` snap: the history
-    /// stays continuous, and what sync already sent of the segment stays the same.
+    /// stays continuous, and what sync already sent of the segment stays the same. The segment's
+    /// opening snap says what the file was last saved as before it (`sv`); one written before
+    /// snaps said so, recording no `save`, takes it from the segments before it (`last_save_in`).
     fn load(doc: &Path, dir: &Path, objects: &Path, now: &Zoned) -> io::Result<Option<DocLog>> {
-        for path in writer_segments(doc, dir)?.into_iter().rev() {
-            let bytes = fs::read(&path)?;
+        let paths = writer_segments(doc, dir)?;
+        for (i, path) in paths.iter().enumerate().rev() {
+            let bytes = fs::read(path)?;
             let scan = scan(&bytes);
-            let Some((state, applied)) = replay(objects, &scan.records, |_| false) else {
-                set_aside(&path)?;
+            let Some((mut state, applied)) = replay(objects, &scan.records, |_| false) else {
+                set_aside(path)?;
                 continue;
             };
+            let says_saved = matches!(scan.records.first(), Some(Record::Snap { sv: Some(_), .. }));
+            if state.saved.is_none() && !says_saved {
+                state.saved = last_save_in(&paths[..i], state.seq)?;
+            }
             let mut log = DocLog {
                 dir: dir.to_owned(),
                 objects: objects.to_owned(),
@@ -894,24 +923,24 @@ impl DocLog {
             };
             if scan.damage == Damage::Mid || applied < scan.records.len() {
                 let verified = &bytes[..scan.ends[applied - 1]];
-                set_aside(&path)?;
+                set_aside(path)?;
                 // Written whole and synced before it's used, never over a file that appeared.
-                if save::write_new(&path, verified)?.is_none() {
+                if save::write_new(path, verified)?.is_none() {
                     return Err(io::Error::new(
                         io::ErrorKind::AlreadyExists,
                         format!("{} appeared while it was set aside", path.display()),
                     ));
                 }
-                log.file = Some(Segment::new(OpenOptions::new().append(true).open(&path)?));
-                log.segment = segment_date(&path);
+                log.file = Some(Segment::new(OpenOptions::new().append(true).open(path)?));
+                log.segment = segment_date(path);
                 log.snap(SnapWhy::Damaged, now)?;
             } else {
-                let file = OpenOptions::new().append(true).open(&path)?;
+                let file = OpenOptions::new().append(true).open(path)?;
                 if scan.damage == Damage::TornTail {
                     file.set_len(scan.good_len as u64)?;
                 }
                 log.file = Some(Segment::new(file));
-                log.segment = segment_date(&path);
+                log.segment = segment_date(path);
             }
             return Ok(Some(log));
         }
@@ -956,17 +985,24 @@ impl DocLog {
         self.file.as_mut().expect("segment is open").append(&line)
     }
 
-    /// Opens today's segment if the current one is from another day (or none is open), starting it
-    /// with a snap of the current state.
+    /// Opens today's segment if the current one is from an earlier day (or none is open), starting
+    /// it with a snap of the current state.
     fn roll(&mut self, now: &Zoned, why: SnapWhy) -> io::Result<()> {
         self.roll_at(now, why, None)
     }
 
+    /// Whether `now` is past the open segment's day, or none is open. The day only moves forward:
+    /// when the local date goes back (a clock set back at midnight, flying west across it) the
+    /// segment in use goes on, so the newest segment by name always holds the latest state.
+    fn rolls(&self, now: &Zoned) -> bool {
+        self.segment.is_none_or(|day| day < now.date())
+    }
+
     fn roll_at(&mut self, now: &Zoned, why: SnapWhy, v: Option<Vec<LogId>>) -> io::Result<()> {
-        let today = now.date();
-        if self.segment == Some(today) {
+        if !self.rolls(now) {
             return Ok(());
         }
+        let today = now.date();
         fs::create_dir_all(&self.dir)?;
         let path = self.dir.join(format!("{today}.log"));
         if path.exists() {
@@ -979,11 +1015,11 @@ impl DocLog {
                 .open(&path)?,
         ));
         self.segment = Some(today);
-        self.write_snap_at(now, why, v)
+        self.write_snap_at(now, why, v, true)
     }
 
     fn write_snap(&mut self, now: &Zoned, why: SnapWhy) -> io::Result<()> {
-        self.write_snap_at(now, why, None)
+        self.write_snap_at(now, why, None, false)
     }
 
     fn write_snap_at(
@@ -991,6 +1027,7 @@ impl DocLog {
         now: &Zoned,
         why: SnapWhy,
         v: Option<Vec<LogId>>,
+        opening: bool,
     ) -> io::Result<()> {
         let obj = put_object(&self.objects, &self.state.text)?;
         let record = Record::Snap {
@@ -1000,6 +1037,7 @@ impl DocLog {
             len: self.state.text.len(),
             why,
             v,
+            sv: opening.then(|| self.state.saved.clone()),
         };
         self.write(&record)?;
         self.state.edits_since_snap = 0;
@@ -1009,7 +1047,7 @@ impl DocLog {
 
     /// Records a full copy of the current state.
     pub fn snap(&mut self, why: SnapWhy, now: &Zoned) -> io::Result<()> {
-        if self.segment != Some(now.date()) {
+        if self.rolls(now) {
             return self.roll(now, why);
         }
         self.write_snap(now, why)
@@ -1233,6 +1271,30 @@ fn read_segments(paths: Vec<PathBuf>) -> io::Result<Vec<Record>> {
         out.extend(scan(&fs::read(path)?).records);
     }
     Ok(out)
+}
+
+/// The latest `save` at or before state `seq` in `paths` (segments, oldest first): what the file
+/// was last saved as, for a segment written before opening snaps carried it (`sv`) that records
+/// no `save` of its own. Without it, typing that reached the log after the day changed but not
+/// the file would read as the file changed elsewhere. Stops at an opening snap that carries it.
+fn last_save_in(paths: &[PathBuf], seq: u64) -> io::Result<Option<(u64, String)>> {
+    for path in paths.iter().rev() {
+        for record in scan(&fs::read(path)?).records.into_iter().rev() {
+            match record {
+                // A later state's save (a segment named for an earlier day can hold one, from
+                // before the day only moved forward) says nothing about this state's file.
+                Record::Save { s, h, .. } if s <= seq => return Ok(Some((s, h))),
+                // A segment that says what came before it ends the search.
+                Record::Snap {
+                    s, sv: Some(sv), ..
+                } if s <= seq => {
+                    return Ok(sv.filter(|(saved, _)| *saved <= seq));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Whether a document has a history folder (even one holding only set-aside segments).
@@ -1673,6 +1735,202 @@ mod tests {
         let (log, _) = DocLog::open(&f.private, W, "doc", &f.page, &next_day).unwrap();
         assert_eq!(log.text(), "late, then early");
         assert_eq!(log.seq(), 2);
+    }
+
+    /// The names in this writer's history folder, sorted.
+    fn segment_names(f: &Fixture) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(f.private.join("log/doc").join(W))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn typing_after_midnight_that_never_reached_the_file_is_recovered() {
+        // Local midnight, wherever UTC's midnight falls; the day's first record either the
+        // page being opened (a new segment holding no `save`) or the typing itself.
+        for zone in ["Asia/Kolkata", "UTC", "America/Los_Angeles"] {
+            for open_first in [true, false] {
+                let f = fixture();
+                let t = |s: &str| at(&format!("2026-10-{s}:00[{zone}]"));
+                let (mut log, _) =
+                    DocLog::open(&f.private, W, "doc", &f.page, &t("08T23:50")).unwrap();
+                log.record("written", Src::Key, &t("08T23:51"), &t("08T23:51"))
+                    .unwrap();
+                save(&mut log, &f.page, &t("08T23:51"));
+                drop(log);
+
+                let (mut log, recovery) =
+                    DocLog::open(&f.private, W, "doc", &f.page, &t("09T00:05")).unwrap();
+                assert_eq!(recovery, Recovery::Clean, "{zone}");
+                if open_first {
+                    log.opened(&t("09T00:05")).unwrap();
+                }
+                log.record(
+                    "written, then more",
+                    Src::Key,
+                    &t("09T00:06"),
+                    &t("09T00:06"),
+                )
+                .unwrap();
+                drop(log); // crash: the file still says "written"
+                assert_eq!(segment_names(&f), ["2026-10-08.log", "2026-10-09.log"]);
+
+                let (log, recovery) =
+                    DocLog::open(&f.private, W, "doc", &f.page, &t("09T00:20")).unwrap();
+                assert_eq!(
+                    recovery,
+                    Recovery::Unsaved { saved_seq: Some(1) },
+                    "{zone} {open_first}"
+                );
+                assert_eq!(log.text(), "written, then more");
+                assert_eq!(log.last_save(), Some((1, state_hash("written").as_str())));
+            }
+        }
+    }
+
+    #[test]
+    fn each_segment_says_what_the_file_was_last_saved_as() {
+        let f = fixture();
+        let day =
+            |d: u32, h: u32, m: u32| at(&format!("2026-10-{d:02}T{h:02}:{m:02}:00[Asia/Kolkata]"));
+        let (mut log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day(8, 9, 0)).unwrap();
+        log.record("written", Src::Key, &day(8, 9, 1), &day(8, 9, 1))
+            .unwrap();
+        save(&mut log, &f.page, &day(8, 9, 1));
+        drop(log);
+        // Only opened the next day: its segment records no `save`.
+        let (mut log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day(9, 9, 0)).unwrap();
+        log.opened(&day(9, 9, 0)).unwrap();
+        drop(log);
+        let (mut log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day(10, 9, 0)).unwrap();
+        log.record(
+            "written, then more",
+            Src::Key,
+            &day(10, 9, 1),
+            &day(10, 9, 1),
+        )
+        .unwrap();
+        drop(log); // crash: the file still says "written"
+
+        let first_line = |name: &str| {
+            let bytes = fs::read(segment(&f, name)).unwrap();
+            String::from_utf8(bytes)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap()
+                .to_owned()
+        };
+        assert!(first_line("2026-10-08").contains(r#""sv":null"#));
+        let carried = format!(r#""sv":[1,"{}"]"#, state_hash("written"));
+        assert!(first_line("2026-10-09").contains(&carried));
+        assert!(first_line("2026-10-10").contains(&carried));
+
+        // Reading the newest segment is enough: the ones before it can go.
+        fs::remove_file(segment(&f, "2026-10-08")).unwrap();
+        fs::remove_file(segment(&f, "2026-10-09")).unwrap();
+        let (log, recovery) = DocLog::open(&f.private, W, "doc", &f.page, &day(10, 9, 5)).unwrap();
+        assert_eq!(recovery, Recovery::Unsaved { saved_seq: Some(1) });
+        assert_eq!(log.text(), "written, then more");
+    }
+
+    #[test]
+    fn a_segment_from_before_snaps_said_what_was_saved_takes_it_from_the_ones_before() {
+        let f = fixture();
+        let objects = f.private.join("objects");
+        let t = "2026-10-08T09:00:00.000+05:30".to_owned();
+        let snap = |s: u64, text: &str| Record::Snap {
+            s,
+            t: t.clone(),
+            obj: put_object(&objects, text).unwrap(),
+            len: text.len(),
+            why: SnapWhy::Segment,
+            v: None,
+            sv: None,
+        };
+        let edit = |s: u64, from: usize, text: &str, after: &str| Record::Edit {
+            s,
+            t: t.clone(),
+            t0: t.clone(),
+            src: Src::Key,
+            ops: vec![Op::replace(from, from, text)],
+            h: state_hash(after),
+        };
+        let saved = |s: u64, text: &str| Record::Save {
+            s,
+            t: t.clone(),
+            h: state_hash(text),
+            path: f.page.display().to_string(),
+            ino: 0,
+            mtime: t.clone(),
+            by: By::Pile,
+        };
+        let write = |day: &str, records: &[Record]| {
+            let path = segment(&f, day);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, records.iter().flat_map(encode).collect::<Vec<u8>>()).unwrap();
+        };
+        // As the day going back used to leave it: the segment named for the 8th holds states after
+        // the newest segment's (the 9th's), saved at 3; the 7th saved state 1, as the file holds.
+        write(
+            "2026-10-07",
+            &[snap(0, ""), edit(1, 0, "a", "a"), saved(1, "a")],
+        );
+        write("2026-10-09", &[snap(1, "a"), edit(2, 1, " b", "a b")]);
+        write(
+            "2026-10-08",
+            &[snap(2, "a b"), edit(3, 3, " c", "a b c"), saved(3, "a b c")],
+        );
+        fs::create_dir_all(f.page.parent().unwrap()).unwrap();
+        fs::write(&f.page, "a").unwrap();
+
+        let (log, recovery) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 0)).unwrap();
+        assert_eq!(recovery, Recovery::Unsaved { saved_seq: Some(1) });
+        assert_eq!(log.text(), "a b");
+        drop(log);
+
+        // Without the segment holding that save, nothing is assumed: the typing is kept aside.
+        fs::remove_file(segment(&f, "2026-10-07")).unwrap();
+        let (log, recovery) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 1)).unwrap();
+        assert_eq!(recovery, Recovery::Both { unsaved_seq: 2 });
+        assert_eq!(log.text(), "a");
+    }
+
+    #[test]
+    fn a_day_that_goes_back_keeps_writing_the_segment_it_is_in() {
+        let f = fixture();
+        let (mut log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(23, 50)).unwrap();
+        log.record("a", Src::Key, &day1(23, 51), &day1(23, 51))
+            .unwrap();
+        save(&mut log, &f.page, &day1(23, 51));
+        // 19:00 UTC, then flying west: 19:30 UTC is still the 8th in London.
+        let past_midnight = at("2026-10-09T00:30:00[Asia/Kolkata]");
+        log.record("a b", Src::Key, &past_midnight, &past_midnight)
+            .unwrap();
+        save(&mut log, &f.page, &past_midnight);
+        let west = at("2026-10-08T20:30:00[Europe/London]");
+        assert!(west.timestamp() > past_midnight.timestamp() && west.date() < past_midnight.date());
+        log.record("a b c", Src::Key, &west, &west).unwrap();
+        drop(log); // crash: the file still says "a b"
+
+        assert_eq!(
+            segment_names(&f),
+            ["2026-10-08.log", "2026-10-09.log"],
+            "nothing set aside"
+        );
+        let (log, recovery) = DocLog::open(&f.private, W, "doc", &f.page, &west).unwrap();
+        assert_eq!(recovery, Recovery::Unsaved { saved_seq: Some(2) });
+        assert_eq!(log.text(), "a b c");
+        let seqs: Vec<u64> = history(&f.private, W, "doc")
+            .unwrap()
+            .iter()
+            .map(Record::seq)
+            .collect();
+        assert!(seqs.is_sorted(), "history reads in order: {seqs:?}");
+        assert_eq!(seqs.last(), Some(&3));
     }
 
     #[test]
