@@ -15,6 +15,7 @@ The `PLAN-v0-*` documents describe what v0 built.
 | `PLAN-threads.md` | Threads as built (T1–T3) and next |
 | `PLAN-stems.md` | Links and stems off the day page |
 | `PLAN-editor.md` | pile-editor: the Typora-model editor as two crates (`pile-markdown`, `pile-editor`): invariants, decisions with evidence, tranches E0–E7, risks, open questions |
+| `PLAN-guarantees.md` | What never gets lost and how we know: the guarantees (crash, power loss, lost disk, pile's own bugs), where simulation, model checking and proofs go (log core, sync, merge), every tool judged, order. Parked until the editor work is mostly done |
 | `reviews/` | Outside code reviews and the response to each finding (`review2-response.md`: verdict, change, test) |
 | `SPIKES.md` | Spike answers and the perf baseline, Mac and iPhone (launch to typing, idle cost, keystroke frames, edit log); re-measure with `scripts/bench.sh` and `scripts/ios.sh bench`. `bench/budgets.json` and `bench/budgets-ios.json` hold tripwires, not targets |
 | `../vendor/README.md` | Vendored gpui-kit, gpui-base and gpui-mobile: which patches and why, and how to upgrade |
