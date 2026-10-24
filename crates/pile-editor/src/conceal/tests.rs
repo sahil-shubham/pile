@@ -48,7 +48,7 @@ fn blocks(doc: &str, caret: Option<usize>) -> Vec<(Vec<DisplayLine>, Vec<bool>)>
             let block_text = text.slice_to_string(start..start + block.len());
             let infos = line_infos(&text, start, block, &block_text, 0);
             let inline = InlineDecorations::for_block(&text, start, block, &reveal);
-            let joins = soft_breaks(block, &infos);
+            let joins = pile_markdown::decoration::soft_breaks(block, &infos);
             (display_lines(&block_text, 0, block, &infos, &inline, &joins), joins)
         })
         .collect()
@@ -385,7 +385,7 @@ fn a_paragraphs_lines_join_at_soft_breaks_with_one_space() {
 #[test]
 fn hard_breaks_code_and_blank_lines_keep_their_rows() {
     assert_eq!(unit_texts("a  \nb\n"), [["a  ", "b"]], "two trailing spaces");
-    assert_eq!(unit_texts("a\\\nb\n"), [["a\\", "b"]], "a backslash");
+    assert_eq!(unit_texts("a\\\nb\n"), [["a", "b"]], "a backslash, which hides like an escape's");
     assert_eq!(unit_texts("```\nx\ny\n```\n"), [["", "x", "y", ""]], "code keeps one unit per line");
     assert_eq!(unit_texts("a\n\n"), [["a", ""]], "a blank line is its own");
     assert_eq!(unit_texts("- a\n  - b\n"), [["a", "b"]], "a nested item is another leaf");

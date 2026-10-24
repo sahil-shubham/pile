@@ -18,7 +18,7 @@ use unicode_normalization::UnicodeNormalization;
 use unicode_script::{Script, UnicodeScript};
 
 use crate::change::{Assoc, Edit};
-use crate::decoration::line_prefix;
+use crate::decoration::{self, line_prefix};
 use crate::selection::{SelRange, Selection};
 use crate::state::{EditorState, RangeChange};
 use crate::syntax::{MarkerKind, SpanKind};
@@ -210,14 +210,31 @@ pub fn select_word_backward(state: &EditorState) -> Option<TransactionSpec> {
     extend_by(state, |pos| word_start_before(state, pos))
 }
 
-/// ⌃A: where the paragraph's (hard line's) text starts.
-fn paragraph_start(state: &EditorState, pos: usize) -> Option<usize> {
-    Some(content_start(state, &state.doc().line_at(pos)))
+/// The first and last source lines of the paragraph `pos` is in, as it shows: a paragraph's lines joined at soft
+/// breaks flow as one (CommonMark renders a soft break as a space; [`decoration::soft_breaks`], which the layout
+/// uses too), so ⌃A, ⌃E, ⌃K and ⌥↑/⌥↓ take them as one paragraph, as AppKit does a paragraph of its text.
+fn shown_paragraph(state: &EditorState, pos: usize) -> (Line, Line) {
+    let doc = state.doc();
+    let line = doc.line_at(pos);
+    let Some((_, start, block)) = state.syntax().block_at(pos) else { return (line, line) };
+    let text = doc.slice_to_string(start..start + block.len());
+    let infos = decoration::line_infos(doc, start, block, &text, 0);
+    let joins = decoration::soft_breaks(block, &infos);
+    let Some(i) = infos.iter().position(|l| start + l.start == line.from) else { return (line, line) };
+    let first = (0..i).rev().take_while(|&j| joins[j]).last().unwrap_or(i);
+    let last = (i..infos.len()).find(|&j| !joins.get(j).copied().unwrap_or(false)).unwrap_or(i);
+    (doc.line_at(start + infos[first].start), doc.line_at(start + infos[last].start))
 }
 
-/// ⌃E: the end of the hard line, before its break.
+/// ⌃A: where the paragraph's text starts.
+fn paragraph_start(state: &EditorState, pos: usize) -> Option<usize> {
+    let (first, _) = shown_paragraph(state, pos);
+    Some(content_start(state, &first))
+}
+
+/// ⌃E: the paragraph's end, before its line break.
 fn paragraph_end(state: &EditorState, pos: usize) -> Option<usize> {
-    Some(state.doc().line_at(pos).to)
+    Some(shown_paragraph(state, pos).1.to)
 }
 
 pub fn move_to_paragraph_start(state: &EditorState) -> Option<TransactionSpec> {
@@ -240,13 +257,13 @@ pub fn select_to_paragraph_end(state: &EditorState) -> Option<TransactionSpec> {
 /// paragraph's text starts, so a caret already at a paragraph's start reaches the previous one's.
 fn paragraph_backward(state: &EditorState, pos: usize) -> usize {
     let pos = step(state, pos, false).unwrap_or(pos);
-    content_start(state, &state.doc().line_at(pos))
+    paragraph_start(state, pos).unwrap_or(pos)
 }
 
 /// ⌥↓'s target, `[moveForward:, moveToEndOfParagraph:]`: one step forward, then that paragraph's end.
 fn paragraph_forward(state: &EditorState, pos: usize) -> usize {
     let pos = step(state, pos, true).unwrap_or(pos);
-    state.doc().line_at(pos).to
+    paragraph_end(state, pos).unwrap_or(pos)
 }
 
 /// ⌥⇧↓'s target: where the next paragraph's text starts, or the document's end on the last one. Not the
@@ -254,7 +271,7 @@ fn paragraph_forward(state: &EditorState, pos: usize) -> usize {
 /// `a«b\n»cd` (`research/editor-core/probes/appkit/paragraph.swift`).
 fn next_paragraph_start(state: &EditorState, pos: usize) -> usize {
     let doc = state.doc();
-    let mut n = doc.line_at(pos).number + 1;
+    let mut n = shown_paragraph(state, pos).1.number + 1;
     while n < doc.line_count() {
         let line = doc.line(n);
         if !hidden_line(state, &line) {
@@ -281,7 +298,7 @@ fn extend_to_anchor(state: &EditorState, target: impl Fn(usize) -> usize) -> Opt
 /// `ab\n‸cd` → `‸ab\ncd`.
 pub fn move_paragraph_backward(state: &EditorState) -> Option<TransactionSpec> {
     select(state, |r| {
-        let to = if r.is_empty() { paragraph_backward(state, r.head()) } else { content_start(state, &state.doc().line_at(r.from())) };
+        let to = if r.is_empty() { paragraph_backward(state, r.head()) } else { paragraph_start(state, r.from()).unwrap_or(r.from()) };
         caret(to, false)
     })
 }
@@ -289,7 +306,7 @@ pub fn move_paragraph_backward(state: &EditorState) -> Option<TransactionSpec> {
 /// ⌥↓: a range collapses to its end and a caret steps forward, then to the paragraph's end.
 pub fn move_paragraph_forward(state: &EditorState) -> Option<TransactionSpec> {
     select(state, |r| {
-        let to = if r.is_empty() { paragraph_forward(state, r.head()) } else { state.doc().line_at(r.to()).to };
+        let to = if r.is_empty() { paragraph_forward(state, r.head()) } else { paragraph_end(state, r.to()).unwrap_or(r.to()) };
         caret(to, true)
     })
 }
@@ -517,8 +534,7 @@ pub fn delete_word_forward(state: &EditorState) -> Option<TransactionSpec> {
 /// The pure part of ⌘⌫: to where the paragraph's text starts, or the line break when already there.
 pub fn delete_to_paragraph_start(state: &EditorState) -> Option<TransactionSpec> {
     delete_by(state, |pos| {
-        let line = state.doc().line_at(pos);
-        let start = content_start(state, &line);
+        let start = paragraph_start(state, pos).unwrap_or(pos);
         if pos > start { Some(start) } else { char_before(state, pos) }
     })
 }
@@ -700,14 +716,15 @@ impl KillRing {
         }
         let doc = state.doc();
         let mut removed = String::new();
-        let spec = delete_by(state, |pos| {
-            let line = doc.line_at(pos);
-            Some(if pos < line.to { line.to } else { line.next })
-        })?;
+        // To the paragraph's end, or its line break when already there.
+        let target = |pos: usize| {
+            let (_, last) = shown_paragraph(state, pos);
+            if pos < last.to { last.to } else { last.next }
+        };
+        let spec = delete_by(state, |pos| Some(target(pos)))?;
         for r in state.selection().ranges() {
             let range = if r.is_empty() {
-                let line = doc.line_at(r.head());
-                r.head()..if r.head() < line.to { line.to } else { line.next }
+                r.head()..target(r.head())
             } else {
                 r.from()..r.to()
             };

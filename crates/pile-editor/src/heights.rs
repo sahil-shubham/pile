@@ -19,7 +19,6 @@ use pile_markdown::decoration::{LineKind, line_infos};
 use pile_markdown::syntax::{BlockId, MarkerKind, Reparse, SpanKind, Syntax, TopBlock};
 use sum_tree::{Bias, ContextLessSummary, Dimension, Dimensions, Item, SeekTarget, SumTree};
 
-use crate::conceal;
 
 /// Below this change a measurement doesn't count as moving anything (`e3/layout.md` §3.3: a device pixel; CM6
 /// uses 1e-3 for its flag and > 1 px for scroll correction, `editorview.ts:490`).
@@ -87,13 +86,13 @@ impl HeightOracle {
     pub fn estimate(&self, doc: &Text, start: usize, block: &TopBlock) -> f32 {
         let text = doc.slice_to_string(start..start + block.len());
         let lines = line_infos(doc, start, block, &text, 0);
-        let joins = conceal::soft_breaks(block, &lines);
+        let joins = pile_markdown::decoration::soft_breaks(block, &lines);
         let spans = block.spans();
         let mut next_span = 0;
         let mut height = self.block_spacing;
         let mut chars = 0.0;
         for (n, line) in lines.iter().enumerate() {
-            let collapsed = conceal::parse_hidden(block, line);
+            let collapsed = pile_markdown::decoration::parse_hidden(block, line);
             if !collapsed {
                 let content = line.start + line.prefix.min(line.end - line.start);
                 while spans.get(next_span).is_some_and(|s| s.range.start < line.start) {

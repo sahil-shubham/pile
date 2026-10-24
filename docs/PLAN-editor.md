@@ -1,6 +1,6 @@
 # pile-editor — a Typora-model markdown editor for GPUI, built to last
 
-Status: **Plan (2026-10-10), revised 2026-10-23. E0 built (2026-10-23), E1–E3 built (2026-10-24; E3 not yet tried headful); E4–E8 not yet.**
+Status: **Plan (2026-10-10), revised 2026-10-23. E0 built (2026-10-23), E1–E3 built (2026-10-24); E4–E8 not yet.**
 It replaces the editor half of `PLAN-v0-core-flows.md` §4 once it lands; the rest of pile (edit log, writer,
 windows, Ask) stays as it is.
 
@@ -1000,8 +1000,15 @@ scroll anchoring, painted selection quads); `PROPTEST_CASES=5000` on its propert
 `examples/snapshot.rs` (a sample document and this plan) reviewed; `cargo bench -p pile-editor --bench frame`:
 keystroke → frame p99 0.22 ms at 25 KB and 0.12 ms at 1 MB, first frame 12 ms and 17 ms (today's editor: p99
 1.19 ms and 45 ms at 25 KB); typing inside one 150 KB list 1.28 ms p99, where the whole-list reparse dominates (a 1 MB
-list costs 8 ms, reported, not budgeted). **Not yet run headful:** the screen was locked when this was built, so
-the demo (`cargo run -p pile-editor --example demo -- <file.md>`) has not been driven by hand.
+list costs 8 ms, reported, not budgeted). **Run headful 2026-10-24** (the demo in a real window, driven by
+synthesized macOS events with `PILE_DEMO_DUMP` reading back text and selection, screenshots reviewed): typing,
+Enter/Tab/Backspace in lists, quotes, code and tables, headings by key, format toggles, ⌘K, URL and plain paste,
+auto-pair, undo/redo to the original bytes, click/double/triple/shift/⌘-click, checkbox clicks, drag selection with
+autoscroll past the window, wheel scrolling and caret autoscroll, PgDn, ⌘↑/⌘↓ and paragraph keys in this plan
+(105 KB), grapheme motion over emoji and flags. It found four bugs, fixed with tests: a paragraph whose first line
+is indented neither flowed nor hid its indentation; ⌃A/⌃E/⌃K and ⌥↑/⌥↓ stopped at soft breaks inside a flowing
+paragraph (they now take the paragraph as it shows, `decoration::soft_breaks`, shared with the layout); Tab in code
+inserted a tab instead of the block's indent unit (D17); a backslash hard break showed its `\`.
 
 ### E4 — Input and IME
 

@@ -144,9 +144,11 @@ fn tab_nests_items_under_their_previous_sibling() {
     check(" - one\n\t- two\n\t- three‸", indent, " - one\n\t- two\n\t\t- three‸");
     // The first item has nothing to nest under: the key is used up, nothing changes.
     check("- a‸", indent, "- a‸");
-    // In a paragraph or code: a tab.
+    // In a paragraph: a tab. In code: the block's indent unit (D17), four spaces when it has none.
     check("ab‸c", indent, "ab\t‸c");
-    check("```\nx‸\n```", indent, "```\nx\t‸\n```");
+    check("```\nx‸\n```", indent, "```\nx    ‸\n```");
+    check("```\nif x:\n  y\n‸\n```", indent, "```\nif x:\n  y\n  ‸\n```");
+    check("```\nif x:\n\ty\n‸\n```", indent, "```\nif x:\n\ty\n\t‸\n```");
 }
 
 #[test]

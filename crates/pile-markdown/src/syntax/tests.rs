@@ -687,7 +687,8 @@ fn no_pattern_is_super_linear() {
         // The best of five runs, so a scheduling hiccup (other tests run in parallel) doesn't read as growth.
         let time = |n: usize| {
             let doc = Text::from_str(&pattern.repeat(n));
-            (0..5)
+            // The fastest of nine: the suite runs this beside thousands of property cases on every core.
+            (0..9)
                 .map(|_| {
                     let start = Instant::now();
                     let _ = Syntax::parse(&doc);

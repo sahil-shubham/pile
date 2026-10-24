@@ -449,8 +449,8 @@ fn is_prefix_marker(s: &Span) -> bool {
 }
 
 /// How many bytes at the start of the line at `at` (relative to the block, whose text is `block_text`) are
-/// container syntax: quote markers, a list bullet and its task box, a heading's `#`s, and the indentation that
-/// puts a line inside a list item or quote. None of it shows (D10) and the caret never stops inside it: the
+/// container syntax: quote markers, a list bullet and its task box, a heading's `#`s, the indentation that puts a
+/// line inside a list item or quote, and a paragraph's or heading's own indentation. None of it shows (D10) and the caret never stops inside it: the
 /// line's text starts after it. Inside a code block that started on an earlier line, indentation counts only up
 /// to the column the code block starts at, so code keeps its own indentation.
 pub fn line_prefix(block: &TopBlock, block_text: &str, at: usize) -> usize {
@@ -469,6 +469,9 @@ pub fn line_prefix(block: &TopBlock, block_text: &str, at: usize) -> usize {
 /// the prefix markers by offset into the line.
 fn prefix_from<'a>(line: &str, at: usize, style: LineStyle, code_column: Option<usize>, marker_at: impl Fn(usize) -> Option<&'a Span>) -> usize {
     let contained = style.quote_depth > 0 || style.list_depth > 0;
+    // A paragraph's or heading's own indentation (`   text`, a lazy continuation line) isn't text either:
+    // CommonMark strips it, so it hides and the caret starts after it.
+    let indented_text = matches!(style.kind, LineKind::Paragraph | LineKind::Heading(_));
     let bytes = line.as_bytes();
     let (mut i, mut column) = (0, 0);
     loop {
@@ -481,7 +484,7 @@ fn prefix_from<'a>(line: &str, at: usize, style: LineStyle, code_column: Option<
             continue;
         }
         match bytes.get(i) {
-            Some(b' ' | b'\t') if contained && code_column.is_none_or(|c| column < c) => {
+            Some(b' ' | b'\t') if (contained || indented_text) && code_column.is_none_or(|c| column < c) => {
                 i += 1;
                 column += 1;
             }
@@ -567,4 +570,68 @@ fn infos(block: &TopBlock, text: &str, base: usize, line_start_of: impl Fn(usize
         }
     }
     out
+}
+
+/// Which lines join the next one at a soft line break: `joins[i]` says line `i` and line `i + 1` are one
+/// paragraph that wraps as one (CommonMark renders a soft break as a space; D11 shapes a paragraph as one unit).
+///
+/// Two lines join when both are text of the same paragraph-like leaf (a paragraph, a list item's text, a heading's
+/// lines), neither is blank or parse-hidden, the second doesn't start a list item, and the first doesn't end in a
+/// hard break (two spaces or a backslash). Code, HTML, tables and fences keep one unit per line.
+pub fn soft_breaks(block: &TopBlock, infos: &[LineInfo]) -> Vec<bool> {
+    let nodes = block.nodes();
+    let spans = block.spans();
+    // The innermost node holding a line's text start: nodes are in pre-order, sorted by start, so it's the last
+    // node starting at or before it, if that one reaches past it.
+    let leaf = |line: &LineInfo| {
+        let at = line.start + line.prefix;
+        let i = nodes.partition_point(|n| n.range.start <= at).checked_sub(1)?;
+        (nodes[i].range.end > at).then_some(i)
+    };
+    let paragraph_like = |line: &LineInfo| {
+        matches!(line.style.kind, LineKind::Paragraph | LineKind::Heading(_) | LineKind::Item { .. }) && line.end > line.start + line.prefix
+    };
+    let hard_break = |line: &LineInfo| {
+        let from = spans.partition_point(|s| s.range.start < line.start);
+        spans[from..].iter().take_while(|s| s.range.start <= line.end).any(|s| s.kind == SpanKind::HardBreak)
+    };
+    let mut joins = vec![false; infos.len()];
+    for i in 0..infos.len().saturating_sub(1) {
+        let (a, b) = (&infos[i], &infos[i + 1]);
+        joins[i] = a.term > 0
+            && paragraph_like(a)
+            && paragraph_like(b)
+            && !matches!(b.style.kind, LineKind::Item { first: true, .. })
+            && !parse_hidden(block, a)
+            && !parse_hidden(block, b)
+            && !hard_break(a)
+            && leaf(a).is_some()
+            && leaf(a) == leaf(b);
+    }
+    joins
+}
+
+/// Whether `line` is all hidden syntax that comes from the parse alone: a table's delimiter row or a setext
+/// underline. The motion commands skip these lines too (`commands::hidden_line`); note that an ATX heading with no text (`#`) stays: its marker covers the whole line, but it is a heading being
+/// written, not parse-only syntax.
+pub fn parse_hidden(block: &TopBlock, line: &LineInfo) -> bool {
+    // Only a table's or a setext heading's lines can be (a delimiter row, an underline).
+    if !matches!(line.style.kind, LineKind::Table | LineKind::Heading(_)) {
+        return false;
+    }
+    let content = line.start + line.prefix.min(line.end - line.start);
+    let spans = block.spans();
+    let from = spans.partition_point(|s| s.range.start < line.start);
+    line.start < line.end
+        && spans[from..].iter().take_while(|s| s.range.start <= content).any(|s| {
+            s.range.end >= line.end
+                && match s.kind {
+                    SpanKind::Marker(MarkerKind::TableDelimiter) => true,
+                    SpanKind::Marker(MarkerKind::Heading) => block
+                        .nodes()
+                        .iter()
+                        .any(|n| matches!(n.kind, NodeKind::Heading { setext: true, .. }) && n.range.start < line.start && line.start < n.range.end),
+                    _ => false,
+                }
+        })
 }

@@ -119,9 +119,13 @@ fn word_motion_follows_appkit() {
 
 #[test]
 fn paragraph_and_document_edges() {
-    check("ab‸c\ndef", move_to_paragraph_end, "abc‸\ndef");
-    check("abc\nd‸ef", move_to_paragraph_start, "abc\n‸def");
-    check("abc\nd‸ef", select_to_paragraph_start, "abc\n»d«ef");
+    // A paragraph is what shows as one: lines joined at soft breaks, ended by a hard break or a blank line.
+    check("ab‸c\ndef", move_to_paragraph_end, "abc\ndef‸");
+    check("abc\nd‸ef", move_to_paragraph_start, "‸abc\ndef");
+    check("ab‸c  \ndef", move_to_paragraph_end, "abc  ‸\ndef");
+    check("abc\n\nd‸ef", move_to_paragraph_start, "abc\n\n‸def");
+    check("abc\n\nd‸ef", select_to_paragraph_start, "abc\n\n»d«ef");
+    check("- a‸b\n- cd", move_to_paragraph_end, "- ab‸\n- cd");
     check("a‸b\nc‸d", move_to_document_end, "ab\ncd‸");
     check("# H\nx‸", move_to_document_start, "# ‸H\nx");
     check("ab‸", select_all, "«ab»");
@@ -129,30 +133,35 @@ fn paragraph_and_document_edges() {
 
 #[test]
 fn paragraph_motion_follows_appkit() {
-    // `probes/appkit/paragraph.swift`, on "ab\ncd\nef" and "ab\ncd\nef\ngh".
-    check("ab\ncd\nef‸", move_paragraph_backward, "ab\ncd\n‸ef");
-    check("ab\ncd\n‸ef", move_paragraph_backward, "ab\n‸cd\nef");
-    check("ab\nc‸d\nef", move_paragraph_backward, "ab\n‸cd\nef");
-    check("ab\ncd‸\nef", move_paragraph_backward, "ab\n‸cd\nef");
-    check("ab\nc«d»\nef", move_paragraph_backward, "ab\n‸cd\nef");
-    check("‸ab\ncd", move_paragraph_backward, "‸ab\ncd");
-    check("‸ab\ncd\nef", move_paragraph_forward, "ab‸\ncd\nef");
-    check("ab\n‸cd\nef", move_paragraph_forward, "ab\ncd‸\nef");
-    check("ab\ncd‸\nef", move_paragraph_forward, "ab\ncd\nef‸");
-    check("ab\nc«d»\nef", move_paragraph_forward, "ab\ncd‸\nef");
+    // `probes/appkit/paragraph.swift`, on "ab\ncd\nef" and "ab\ncd\nef\ngh", as list items: in Markdown, lines
+    // without a blank between are one paragraph (a soft break), so each probe paragraph is an item here.
+    check("- ab\n- cd\n- ef‸", move_paragraph_backward, "- ab\n- cd\n- ‸ef");
+    check("- ab\n- cd\n- ‸ef", move_paragraph_backward, "- ab\n- ‸cd\n- ef");
+    check("- ab\n- c‸d\n- ef", move_paragraph_backward, "- ab\n- ‸cd\n- ef");
+    check("- ab\n- cd‸\n- ef", move_paragraph_backward, "- ab\n- ‸cd\n- ef");
+    check("- ab\n- c«d»\n- ef", move_paragraph_backward, "- ab\n- ‸cd\n- ef");
+    check("- ‸ab\n- cd", move_paragraph_backward, "- ‸ab\n- cd");
+    check("- ‸ab\n- cd\n- ef", move_paragraph_forward, "- ab‸\n- cd\n- ef");
+    check("- ab\n- ‸cd\n- ef", move_paragraph_forward, "- ab\n- cd‸\n- ef");
+    check("- ab\n- cd‸\n- ef", move_paragraph_forward, "- ab\n- cd\n- ef‸");
+    check("- ab\n- c«d»\n- ef", move_paragraph_forward, "- ab\n- cd‸\n- ef");
     check("- a\n- ‸b", move_paragraph_backward, "- ‸a\n- b");
     // ⌥⇧↑ goes where ⌥↑ goes; ⌥⇧↓ to the next paragraph's start.
-    check("ab\nc‸d\nef", select_paragraph_backward, "ab\n»c«d\nef");
-    check("ab\n»c«d\nef", select_paragraph_backward, "»ab\nc«d\nef");
-    check("ab\nc‸d\nef", select_paragraph_forward, "ab\nc«d\n»ef");
-    check("ab\nc«d\n»ef", select_paragraph_forward, "ab\nc«d\nef»");
-    check("ab\ncd‸\nef", select_paragraph_forward, "ab\ncd«\n»ef");
-    check("ab\n‸\ncd", select_paragraph_forward, "ab\n«\n»cd");
+    check("- ab\n- c‸d\n- ef", select_paragraph_backward, "- ab\n- »c«d\n- ef");
+    check("- ab\n- »c«d\n- ef", select_paragraph_backward, "- »ab\n- c«d\n- ef");
+    check("- ab\n- c‸d\n- ef", select_paragraph_forward, "- ab\n- c«d\n- »ef");
+    check("- ab\n- c«d\n- »ef", select_paragraph_forward, "- ab\n- c«d\n- ef»");
+    check("- ab\n- cd‸\n- ef", select_paragraph_forward, "- ab\n- cd«\n- »ef");
+    check("- ab\n- ‸\n- cd", select_paragraph_forward, "- ab\n- «\n- »cd");
     // A head that would cross the anchor stops on it.
-    check("ab\nc«d\n»ef\ngh", select_paragraph_backward, "ab\nc‸d\nef\ngh");
-    check("ab\n»cd\ne«f\ngh", select_paragraph_forward, "ab\ncd\n»e«f\ngh");
-    check("ab\ncd\n»e«f\ngh", select_paragraph_forward, "ab\ncd\ne‸f\ngh");
+    check("- ab\n- c«d\n- »ef\n- gh", select_paragraph_backward, "- ab\n- c‸d\n- ef\n- gh");
+    check("- ab\n- »cd\n- e«f\n- gh", select_paragraph_forward, "- ab\n- cd\n- »e«f\n- gh");
+    check("- ab\n- cd\n- »e«f\n- gh", select_paragraph_forward, "- ab\n- cd\n- e‸f\n- gh");
     check("- a‸\n- b", select_paragraph_forward, "- a«\n- »b");
+    // Lines joined at a soft break are one paragraph, as they show; a hard break or a blank line ends one.
+    check("ab\nc‸d\n\nef", move_paragraph_backward, "‸ab\ncd\n\nef");
+    check("‸ab\ncd\n\nef", move_paragraph_forward, "ab\ncd‸\n\nef");
+    check("ab  \nc‸d", move_paragraph_backward, "ab  \n‸cd");
 }
 
 #[test]
@@ -217,7 +226,8 @@ fn word_deletion() {
 #[test]
 fn paragraph_start_deletion() {
     check("abc‸def", delete_to_paragraph_start, "‸def");
-    check("x\n‸def", delete_to_paragraph_start, "x‸def");
+    check("x\n\n‸def", delete_to_paragraph_start, "x\n‸def");
+    check("x\nd‸ef", delete_to_paragraph_start, "‸ef");
     check("- ab‸c", delete_to_paragraph_start, "- ‸c");
 }
 
@@ -287,31 +297,32 @@ fn select_word_takes_the_word_on_the_carets_side() {
 
 #[test]
 fn kill_and_yank_use_their_own_buffer() {
-    // Zed's kill ring tests (`editor_tests.rs:10685-10792`).
+    // Zed's kill ring tests (`editor_tests.rs:10685-10792`), with Markdown paragraphs: ⌃K kills to the end of the
+    // paragraph as it shows (soft-broken lines are one), then its line break.
     let mut ring = KillRing::default();
-    let mut state = state_of("‸one\ntwo");
+    let mut state = state_of("‸one\ntwo\n\nthree");
     for _ in 0..2 {
         state = state.update(ring.kill(&state).unwrap()).state();
     }
-    assert_eq!(marked(&state), "‸two");
-    assert_eq!(ring.text(), "one\n");
+    assert_eq!(marked(&state), "‸\nthree");
+    assert_eq!(ring.text(), "one\ntwo\n");
     state = state.update(ring.yank(&state).unwrap()).state();
-    assert_eq!(marked(&state), "one\n‸two");
+    assert_eq!(marked(&state), "one\ntwo\n‸\nthree");
 
     // A yank breaks accumulation.
-    state = state.update(ring.kill(&state).unwrap()).state();
-    assert_eq!((marked(&state).as_str(), ring.text()), ("one\n‸", "two"));
+    state = state.update(move_to_document_end(&state).unwrap()).state();
     state = state.update(ring.yank(&state).unwrap()).state();
     state = state.update(move_to_document_start(&state).unwrap()).state();
     state = state.update(ring.kill(&state).unwrap()).state();
-    assert_eq!((marked(&state).as_str(), ring.text()), ("‸\ntwo", "one"));
+    assert_eq!((marked(&state).as_str(), ring.text()), ("‸\n\nthreeone\ntwo\n", "one\ntwo"));
 
     let mut ring = KillRing::default();
-    let state = state_of("a‸b\ncd");
+    let state = state_of("a‸b\n\ncd");
     let next = state.update(ring.kill(&state).unwrap()).state();
-    let moved = next.update(move_char_forward(&next).unwrap()).state();
+    let moved = next.update(move_to_document_end(&next).unwrap()).state();
+    let moved = moved.update(move_to_paragraph_start(&moved).unwrap()).state();
     let again = moved.update(ring.kill(&moved).unwrap()).state();
-    assert_eq!(marked(&again), "a\n‸");
+    assert_eq!(marked(&again), "a\n\n‸");
     assert_eq!(ring.text(), "cd", "moving away starts a new kill");
 
     no_op_kill("ab‸");

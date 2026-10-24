@@ -2,7 +2,9 @@
 //!
 //! cargo run -p pile-editor --example demo -- [file.md]
 //!
-//! ⌘Q quits. The file is never written: the demo prints the document's length on each change instead.
+//! ⌘Q quits. The file is never written: the demo prints the document's length on each change instead. With
+//! `PILE_DEMO_DUMP=<path>`, it writes the document, then a line `\u{1}selection anchor head ...` and
+//! `\u{1}scroll <top>`, to that path after every change, selection change and scroll (for driving it from outside).
 
 use std::sync::Arc;
 
@@ -24,10 +26,20 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(900.), px(900.)), cx);
         cx.open_window(WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() }, |window, cx| {
             let editor = cx.new(|cx| MarkdownEditor::new(Text::from(text.as_str()), Arc::new(Config::default()), EditorStyle::default(), window, cx));
-            cx.subscribe(&editor, |editor, event: &EditorEvent, cx| match event {
-                EditorEvent::Changed { version, .. } => println!("version {version}: {} bytes", editor.read(cx).text().len()),
-                EditorEvent::LinkClicked { url, .. } => println!("link: {url}"),
-                _ => {}
+            let dump = std::env::var_os("PILE_DEMO_DUMP");
+            cx.subscribe(&editor, move |editor, event: &EditorEvent, cx| {
+                match event {
+                    EditorEvent::Changed { version, .. } => println!("version {version}: {} bytes", editor.read(cx).text().len()),
+                    EditorEvent::LinkClicked { url, .. } => println!("link: {url}"),
+                    EditorEvent::SecondaryClick { pos, .. } => println!("secondary click at {pos}"),
+                    _ => {}
+                }
+                if let Some(path) = &dump {
+                    let editor = editor.read(cx);
+                    let ranges: Vec<String> = editor.selection().ranges().iter().map(|r| format!("{} {}", r.anchor(), r.head())).collect();
+                    let out = format!("{}\u{1}selection {}\n\u{1}scroll {}\n", editor.text(), ranges.join(" "), editor.scroll_top());
+                    std::fs::write(path, out).expect("write the dump");
+                }
             })
             .detach();
             let focus = editor.read(cx).focus_handle(cx);

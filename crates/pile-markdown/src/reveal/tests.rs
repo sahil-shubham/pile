@@ -148,6 +148,9 @@ fn fences_show_while_the_caret_is_in_the_code() {
 fn escapes_highlights_and_code() {
     check("a \\‸* b", "a \\* b");
     check("a \\* b‸", "a * b");
+    // A backslash hard break's backslash hides like an escape's, and shows next to the caret.
+    check("back\\\nslash‸", "back\nslash");
+    check("back‸\\\nslash", "back\\\nslash");
     check("==h‸i== x", "==hi== x");
     check("==hi== x‸", "hi x");
     check("<mark>h‸i</mark>", "<mark>hi</mark>");
@@ -180,5 +183,7 @@ fn container_indentation_hides_with_its_markers() {
     check("> - a\n>   b‸", "a\nb");
     check("- [ ] ta‸sk\n  more", "☐task\nmore");
     check("1. x\n\n   ```\n   co‸de\n     in\n   ```", "x\n\n```\ncode\n  in\n```");
-    check("  plain‸", "  plain");
+    // A paragraph's own indentation is stripped by CommonMark: it hides too.
+    check("  plain‸", "plain");
+    check(" and more\nThe end‸", "and more\nThe end");
 }

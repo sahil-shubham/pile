@@ -452,7 +452,13 @@ fn leaf(text: &str, top: &mut Top, stack: &mut [Open], event: Event<'_>, range: 
             }
         }
         Event::InlineHtml(_) => span(top, SpanKind::HtmlInline, range),
-        Event::HardBreak => span(top, SpanKind::HardBreak, range),
+        Event::HardBreak => {
+            // A backslash break's `\` is syntax, hidden like an escape's; trailing spaces show nothing anyway.
+            if text.as_bytes().get(range.start) == Some(&b'\\') {
+                marker(top, MarkerKind::Escape, range.start..range.start + 1);
+            }
+            span(top, SpanKind::HardBreak, range)
+        }
         // Footnotes are off (D7: they come with their own feature, as old-style footnotes).
         Event::FootnoteReference(_) => {}
         Event::TaskListMarker(checked) => {

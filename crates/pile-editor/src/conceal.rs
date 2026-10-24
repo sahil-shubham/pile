@@ -9,8 +9,8 @@
 
 use std::ops::Range;
 
-use pile_markdown::decoration::{InlineDeco, InlineDecorations, InlineStyle, InlineWidget, LineInfo, LineKind, LineStyle};
-use pile_markdown::syntax::{MarkerKind, NodeKind, SpanKind, TopBlock};
+use pile_markdown::decoration::{InlineDeco, InlineDecorations, InlineStyle, InlineWidget, LineInfo, LineKind, LineStyle, parse_hidden};
+use pile_markdown::syntax::TopBlock;
 use smallvec::SmallVec;
 
 /// Which side of an ambiguous position to take: the start of a hidden run (`Left`) or its end (`Right`).
@@ -221,45 +221,6 @@ pub fn terminal_line(block_len: usize) -> LineInfo {
     LineInfo { start: block_len, end: block_len, term: 0, style: LineStyle { kind: LineKind::Blank, quote_depth: 0, list_depth: 0 }, prefix: 0 }
 }
 
-/// Which lines join the next one at a soft line break: `joins[i]` says line `i` and line `i + 1` are one
-/// paragraph that wraps as one (CommonMark renders a soft break as a space; D11 shapes a paragraph as one unit).
-///
-/// Two lines join when both are text of the same paragraph-like leaf (a paragraph, a list item's text, a heading's
-/// lines), neither is blank or parse-hidden, the second doesn't start a list item, and the first doesn't end in a
-/// hard break (two spaces or a backslash). Code, HTML, tables and fences keep one unit per line.
-pub fn soft_breaks(block: &TopBlock, infos: &[LineInfo]) -> Vec<bool> {
-    let nodes = block.nodes();
-    let spans = block.spans();
-    // The innermost node holding a line's text start: nodes are in pre-order, sorted by start, so it's the last
-    // node starting at or before it, if that one reaches past it.
-    let leaf = |line: &LineInfo| {
-        let at = line.start + line.prefix;
-        let i = nodes.partition_point(|n| n.range.start <= at).checked_sub(1)?;
-        (nodes[i].range.end > at).then_some(i)
-    };
-    let paragraph_like = |line: &LineInfo| {
-        matches!(line.style.kind, LineKind::Paragraph | LineKind::Heading(_) | LineKind::Item { .. }) && line.end > line.start + line.prefix
-    };
-    let hard_break = |line: &LineInfo| {
-        let from = spans.partition_point(|s| s.range.start < line.start);
-        spans[from..].iter().take_while(|s| s.range.start <= line.end).any(|s| s.kind == SpanKind::HardBreak)
-    };
-    let mut joins = vec![false; infos.len()];
-    for i in 0..infos.len().saturating_sub(1) {
-        let (a, b) = (&infos[i], &infos[i + 1]);
-        joins[i] = a.term > 0
-            && paragraph_like(a)
-            && paragraph_like(b)
-            && !matches!(b.style.kind, LineKind::Item { first: true, .. })
-            && !parse_hidden(block, a)
-            && !parse_hidden(block, b)
-            && !hard_break(a)
-            && leaf(a).is_some()
-            && leaf(a) == leaf(b);
-    }
-    joins
-}
-
 /// The display lines of the lines `infos` (in order; their text is `text`, starting at block offset `base`) from
 /// the inline decorations over them. `joins` (from [`soft_breaks`]) hides the whitespace a soft break swallows:
 /// spaces before it and indentation after it.
@@ -312,32 +273,6 @@ pub fn display_lines(text: &str, base: usize, block: &TopBlock, infos: &[LineInf
         lines.push(DisplayLine { src: info.start..info.end, term: info.term, text: shown, marks, map, style: info.style, collapsed });
     }
     lines
-}
-
-/// Whether `line` is all hidden syntax that comes from the parse alone: a table's delimiter row or a setext
-/// underline. It follows pile-markdown's `hidden_line` (`commands/mod.rs`), which the motion commands skip, except
-/// that an ATX heading with no text (`#`) stays: its marker covers the whole line, but it is a heading being
-/// written, not parse-only syntax.
-pub fn parse_hidden(block: &TopBlock, line: &LineInfo) -> bool {
-    // Only a table's or a setext heading's lines can be (a delimiter row, an underline).
-    if !matches!(line.style.kind, LineKind::Table | LineKind::Heading(_)) {
-        return false;
-    }
-    let content = line.start + line.prefix.min(line.end - line.start);
-    let spans = block.spans();
-    let from = spans.partition_point(|s| s.range.start < line.start);
-    line.start < line.end
-        && spans[from..].iter().take_while(|s| s.range.start <= content).any(|s| {
-            s.range.end >= line.end
-                && match s.kind {
-                    SpanKind::Marker(MarkerKind::TableDelimiter) => true,
-                    SpanKind::Marker(MarkerKind::Heading) => block
-                        .nodes()
-                        .iter()
-                        .any(|n| matches!(n.kind, NodeKind::Heading { setext: true, .. }) && n.range.start < line.start && line.start < n.range.end),
-                    _ => false,
-                }
-        })
 }
 
 /// What the shaper gets in one call: one source line, or the lines of one paragraph joined at soft breaks, each

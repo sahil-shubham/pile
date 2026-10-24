@@ -50,6 +50,7 @@ fn reveals(kind: SpanKind) -> bool {
             | SpanKind::Image
             | SpanKind::Autolink
             | SpanKind::Escape
+            | SpanKind::HardBreak
     )
 }
 

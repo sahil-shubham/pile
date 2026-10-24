@@ -796,7 +796,7 @@ fn renumber_from(state: &EditorState, from: usize, column: usize, first: i64) ->
 // --- Tab and Shift-Tab. ---
 
 /// Tab (⇥): in a table, the next cell (D17); nests a list item under its previous sibling by the list's indent
-/// unit, with everything in it; in a paragraph or code inserts a tab.
+/// unit, with everything in it; in code inserts the block's indent unit (D17); in a paragraph inserts a tab.
 pub fn indent(state: &EditorState) -> Option<TransactionSpec> {
     if state.config().read_only || state.selection().ranges().len() != 1 {
         return None;
@@ -833,6 +833,23 @@ pub fn indent(state: &EditorState) -> Option<TransactionSpec> {
         edits.extend(renumber_after(state, &item_line, &range, &marker, -1));
         let caret = pos + unit.len();
         return edit(edits, caret, "indent");
+    }
+    // In code, the block's own indent unit (D17): a tab if its lines indent with tabs, else the smallest run of
+    // spaces they indent by, else four spaces.
+    if let Some((NodeKind::Code { .. }, code)) = leaf_at(state, pos) {
+        let doc = state.doc();
+        let (first, last) = (doc.line_at(code.start).number, doc.line_at(code.end.saturating_sub(1).max(code.start)).number);
+        let indents: Vec<String> = (first..=last)
+            .map(|n| line_text(doc, &doc.line(n)))
+            .filter(|t| !t.trim().is_empty())
+            .map(|t| t[..t.len() - t.trim_start_matches([' ', '\t']).len()].to_string())
+            .collect();
+        let unit = if indents.iter().any(|i| i.starts_with('\t')) {
+            "\t".to_string()
+        } else {
+            " ".repeat(indents.iter().map(String::len).filter(|&n| n > 0).min().unwrap_or(4).min(8))
+        };
+        return Some(structural(state.replace_selection(&unit), "indent"));
     }
     Some(structural(state.replace_selection("\t"), "indent"))
 }

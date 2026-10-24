@@ -291,7 +291,7 @@ impl BlockPlan {
         if doc_end && lines.last().is_some_and(|l| l.term > 0) {
             lines.push(conceal::terminal_line(block.len()));
         }
-        let joins = conceal::soft_breaks(block, &lines);
+        let joins = pile_markdown::decoration::soft_breaks(block, &lines);
         let spans = block.spans();
         let mut next_span = 0;
         // Spans already passed that may still reach into later units (a style across a hard break).
@@ -312,7 +312,7 @@ impl BlockPlan {
             for l in &lines[first..=i] {
                 (l.style, l.prefix, l.end - l.start, l.term).hash(&mut h);
                 chars += text.get(l.start + l.prefix.min(l.end - l.start)..l.end).map_or(0, |t| t.chars().count());
-                collapsed &= conceal::parse_hidden(block, l);
+                collapsed &= pile_markdown::decoration::parse_hidden(block, l);
             }
             // Every span touching the unit, relative to its start and clamped to it.
             open.retain(|&j| spans[j].range.end >= src.start);
