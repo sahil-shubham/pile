@@ -259,6 +259,9 @@ struct Blink { on: Duration, off: Duration }
   §5.2.4). It is centred in the line box, so line height 1.65 (`style.rs:192`) doesn't give a caret 1.65 em tall
   [INFERENCE: matches AppKit and CM6, which use the text box].
 - Snap x to device pixels (Zed `:11074-11075`).
+- The block, and whether the bar widens in headings, are measured and decided in `e7/caret.md`: a solid cell
+  over the next grapheme with that letter redrawn in the page's colour, one `0` of the line's font wide where
+  nothing follows; the bar keeps one width unless `CaretStyle::width_scales` is set.
 
 **Blink lifecycle.** Port the `BlinkCursor` state machine, as structure not code (its tests are pile's patch):
 

@@ -10,7 +10,9 @@
 //! table, scrolled sideways into view); then, from `tests/fixtures/images.md` with pile's screenshot fixtures,
 //! `images.png` (image rows under their lines, side by side, a file name as the caption of an image with no alt
 //! text, missing and remote placeholders) and `images-revealed.png` (the caret in a reference, its source shown and
-//! the row unmoved).
+//! the row unmoved); then the math shots; then, from `tests/fixtures/caret.md` in pile's page style,
+//! `caret-bar-<context>.png` and `caret-block-<context>.png`: the caret's surroundings in each context
+//! (`docs/research/editor-core/e7/caret.md`).
 //! `--joined` shows soft line breaks as spaces (CommonMark's rendering); by default each line break shows, as in
 //! Typora and Obsidian.
 
@@ -19,8 +21,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{AppContext, AssetSource, Entity, Focusable, HeadlessAppContext, SharedString, Window, px, size};
-use pile_editor::{EditorStyle, ImageSource, MarkdownEditor};
-use pile_markdown::{Config, LineBreaks, SelRange, Selection, Text};
+use pile_editor::{CaretShape, CaretStyle, EditorStyle, ImageSource, MarkdownEditor};
+use pile_markdown::{Assoc, Config, LineBreaks, SelRange, Selection, Text};
 
 #[path = "../benches/support/fixture_images.rs"]
 mod fixture_images;
@@ -145,4 +147,77 @@ fn main() {
     let sub = math.find("<sub>").unwrap_or(0);
     shot("subset-revealed.png", None, Selection::cursor(sub + 5), false);
     shot("math-page.png", Some(include_str!("../tests/fixtures/math.md")), Selection::cursor(0), false);
+
+    // The caret in each context (`docs/research/editor-core/e7/caret.md`) on pile's page: one monospaced family
+    // (Iosevka, else Menlo) at 16 px and 1.65 line height, Typora's heading scale; a bar, then Vim's block. Each
+    // `caret-<shape>-<context>.png` is the caret's surroundings at the renderer's scale.
+    let family = cx.update(|cx| {
+        let ts = cx.text_system();
+        let id = ts.resolve_font(&gpui::font("Iosevka"));
+        if ts.get_font_for_id(id).is_some_and(|f| f.family == "Iosevka") { "Iosevka" } else { "Menlo" }
+    });
+    let body = px(16.);
+    let page = EditorStyle {
+        font_family: family.into(),
+        code_font_family: family.into(),
+        body_size: body,
+        code_size: body,
+        line_height: 1.65,
+        heading_sizes: [body * 2., body * 1.5, body * 1.25, body, body, body],
+        heading_line_height: 1.4,
+        max_width: None,
+        padding: px(24.),
+        ..EditorStyle::default()
+    };
+    let doc = include_str!("../tests/fixtures/caret.md");
+    let at = |s: &str, k: usize| doc.find(s).map_or(0, |i| i + k);
+    let contexts = [
+        ("heading", at("Heading one", 3), Assoc::After),
+        ("heading-end", at("Heading one", 11), Assoc::Before),
+        ("heading-3-end", at("Heading three", 13), Assoc::Before),
+        ("body", at("Body", 2), Assoc::After),
+        ("body-end", at(" here", 5), Assoc::Before),
+        ("code-span", at("`code`", 2), Assoc::After),
+        ("empty-line", at(" here", 7), Assoc::After),
+        ("code-block", at("code line", 2), Assoc::After),
+        ("code-block-end", at("code line", 9), Assoc::Before),
+        ("cell", at("cell", 2), Assoc::After),
+        ("cell-end", at("cell", 4), Assoc::Before),
+        ("beside-sup", at(" and H", 1), Assoc::After),
+        ("raised-line", at("raised", 2), Assoc::After),
+        ("raised-line-end", at("line end", 8), Assoc::Before),
+    ];
+    for shape in [CaretShape::Bar, CaretShape::Block] {
+        let style = EditorStyle { caret: CaretStyle { shape, ..page.caret }, ..page.clone() };
+        cx.update_window(window, |_, window, cx| {
+            editor.update(cx, |ed, cx| {
+                ed.set_style(style, cx);
+                ed.set_document(Text::from(doc), Selection::cursor(0), cx);
+            });
+            render(window, cx);
+        })
+        .expect("restyle");
+        for (name, pos, assoc) in contexts {
+            cx.update_window(window, |_, window, cx| {
+                editor.update(cx, |ed, cx| ed.set_selection(Selection::single(SelRange::cursor(pos).with_assoc(Some(assoc))), false, cx));
+                render(window, cx);
+            })
+            .expect("select");
+            for _ in 0..5 {
+                cx.run_until_parked();
+                cx.update_window(window, |_, window, cx| render(window, cx)).expect("a frame");
+            }
+            let caret = cx.update(|cx| editor.read(cx).bounds_for_offset(pos, assoc)).expect("the caret is laid out");
+            let image = cx.capture_screenshot(window).expect("capture");
+            let scale = image.width() as f32 / 900.;
+            let (w, h) = ((320. * scale) as u32, ((f32::from(caret.size.height) + 48.) * scale) as u32);
+            let x = ((f32::from(caret.origin.x) - 160.).max(0.) * scale) as u32;
+            let y = ((f32::from(caret.origin.y) - 24.).max(0.) * scale) as u32;
+            let crop = image_frames::imageops::crop_imm(&image, x, y, w.min(image.width() - x), h.min(image.height() - y)).to_image();
+            let shape = if shape == CaretShape::Bar { "bar" } else { "block" };
+            let path = out.join(format!("caret-{shape}-{name}.png"));
+            crop.save(&path).expect("save the image");
+            println!("{}: {}x{}", path.display(), crop.width(), crop.height());
+        }
+    }
 }

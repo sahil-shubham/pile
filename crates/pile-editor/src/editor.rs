@@ -29,7 +29,7 @@ use pile_markdown::{
 use crate::element::EditorElement;
 use crate::heights::{HeightOracle, HeightTree, LineMetrics};
 use crate::keymap::{Bound, EditCommand, LayoutCommand};
-use crate::layout::{BlockLayout, ColumnPreview, DisplayTransform, LayoutCache, Measure, Need, Rect};
+use crate::layout::{BlockLayout, CaretBox, ColumnPreview, DisplayTransform, LayoutCache, Measure, Need, Rect};
 use crate::style::EditorStyle;
 use crate::viewport::{Autoscroll, ScrollAnchor, ScrollState, UnitAnchor, Viewport, resolve_autoscroll, viewport};
 
@@ -499,15 +499,24 @@ impl MarkdownEditor {
         Rect { left: 0.0, top: 0.0, right: 0.0, bottom: lh }
     }
 
-    /// The painted caret's document rectangle at `pos`: the text's height, centred in its row
-    /// (`e3/interaction.md` §2.2). `None` when it isn't laid out.
-    pub(crate) fn caret_rect(&self, pos: usize, assoc: Assoc) -> Option<Rect> {
+    /// The painted caret at `pos` in document coordinates ([`crate::layout::UnitLayout::caret`], `e7/caret.md`):
+    /// the text's height centred in its row, and the cell a block covers. An empty document's is a body line's,
+    /// its cell a `0` in the body font. `None` when it isn't laid out.
+    pub(crate) fn caret_box(&self, pos: usize, assoc: Assoc, window: &Window) -> Option<CaretBox> {
         match self.state.syntax().block_at(pos) {
-            Some((i, start, _)) => Some(self.view.laid.get(&i)?.caret_box(pos - start, assoc)?.offset(0.0, self.view.heights.top_of(i))),
+            Some((i, start, _)) => Some(self.view.laid.get(&i)?.caret(pos - start, assoc, window.text_system())?.offset(0.0, self.view.heights.top_of(i))),
             None => {
                 let row = self.empty_row();
-                let pad = ((row.height() - f32::from(self.style.body_size) * 1.2) / 2.0).max(0.0);
-                Some(Rect { top: row.top + pad, bottom: row.bottom - pad, ..row })
+                let ts = window.text_system();
+                let font = ts.resolve_font(&self.style.base_font(LineKind::Paragraph));
+                let size = self.style.body_size;
+                // The font's descent is negative here (below the baseline); a shaped line's is positive.
+                let (ascent, descent) = (f32::from(ts.ascent(font, size)), f32::from(ts.descent(font, size)).abs());
+                let pad = ((row.height() - ascent - descent) / 2.0).max(0.0);
+                let rect = Rect { top: row.top + pad, bottom: row.bottom - pad, ..row };
+                let cell = ts.ch_advance(font, size).map_or(f32::from(size) / 2.0, f32::from);
+                let baseline = row.top + (row.height() - ascent - descent) / 2.0 + ascent;
+                Some(CaretBox { rect, size: size.into(), cell, glyphs: Default::default(), baseline })
             }
         }
     }

@@ -67,6 +67,55 @@ impl Rect {
     }
 }
 
+/// The caret as painted at a position (`e7/caret.md`): the bar's box and the cell a block caret covers.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CaretBox {
+    /// Zero wide at the caret's x, the line's text height (its font's ascent plus descent) centred in the row.
+    pub rect: Rect,
+    /// The line's text size: a bar that scales with the text is as much wider than the style's width as this is
+    /// bigger than the body's.
+    pub size: f32,
+    /// A block caret's width: the next shown grapheme's advance on the caret's row, or, where none follows (a
+    /// line's end, an empty line, a wrap point on its `Before` side), one `0`'s advance in the line's font.
+    pub cell: f32,
+    /// That grapheme's glyphs, x from the caret's, for the block to draw in the page's colour.
+    pub glyphs: SmallVec<[CellGlyph; 1]>,
+    /// The row's baseline, y in `rect`'s space.
+    pub baseline: f32,
+}
+
+impl CaretBox {
+    pub fn offset(self, dx: f32, dy: f32) -> CaretBox {
+        CaretBox { rect: self.rect.offset(dx, dy), baseline: self.baseline + dy, ..self }
+    }
+}
+
+/// One glyph of the grapheme under a block caret, as shaped: by the line, or alone when the line shaped it inside
+/// a ligature.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CellGlyph {
+    pub font: gpui::FontId,
+    pub id: gpui::GlyphId,
+    /// From the caret's x.
+    pub x: f32,
+    /// From the baseline, as the shaper placed it (a combining mark's stacking): GPUI's `paint_line` adds it too.
+    pub y: f32,
+    pub emoji: bool,
+}
+
+impl CellGlyph {
+    /// `g` of a run in `font`, x taken from `x0`.
+    fn of(font: gpui::FontId, g: &gpui::ShapedGlyph, x0: f32) -> CellGlyph {
+        CellGlyph { font, id: g.id, x: f32::from(g.position.x) - x0, y: f32::from(g.position.y), emoji: g.is_emoji }
+    }
+}
+
+/// The font of the cluster holding display index `d`: the run of the last glyph starting at or before it.
+fn cluster_font(line: &gpui::LineLayout, d: usize) -> Option<gpui::FontId> {
+    let glyphs = line.runs.iter().flat_map(|run| run.glyphs.iter().map(move |g| (g.index, run.font_id)));
+    glyphs.filter(|(i, _)| *i <= d).max_by_key(|(i, _)| *i).map(|(_, font)| font)
+}
+
 /// The side a caret position belongs to, as a conceal bias: `Before` sticks to the character before it, so at a
 /// hidden run it takes the run's start (`e3/layout.md` §1.4).
 pub fn bias_for(assoc: Assoc) -> Bias {
@@ -166,6 +215,8 @@ pub struct UnitLayout {
     pub inset: f32,
     /// A space's advance in the unit's font: the stub a selected line break paints (Typora's look).
     pub space_width: f32,
+    /// A `0`'s advance in the unit's font (CSS's `ch`): a block caret's width where no character follows it.
+    pub cell_width: f32,
     /// The caret's height: the font's ascent plus descent, centred in the row (`e3/interaction.md` §2.2).
     pub text_height: f32,
     pub gutter: Option<Gutter>,
@@ -350,6 +401,61 @@ impl UnitLayout {
         let x = self.x_on_row(d, r);
         let top = r as f32 * self.line_height;
         Rect { left: x, top, right: x, bottom: top + self.line_height }
+    }
+
+    /// The caret at unit-relative `pos` as painted (`e7/caret.md`): the row box narrowed to the text's height and
+    /// centred in the row, and the cell a block caret covers. A grid row's is its cell's. `ts` shapes a grapheme
+    /// alone when the line shaped it inside a larger cluster (a ligature).
+    pub fn caret(&self, pos: usize, assoc: Assoc, pan: Pan, ts: &WindowTextSystem) -> CaretBox {
+        if let Some(row) = &self.row {
+            let (c, pos) = row.cell_for(pos, assoc);
+            let cell = &row.cells[c];
+            return cell.unit.caret(pos, assoc, Pan::NONE, ts).offset(self.inset + cell.x - pan.scroll, row.pad_y);
+        }
+        let row = self.row_box(pos, assoc, pan);
+        let pad = ((self.line_height - self.text_height) / 2.0).max(0.0);
+        let rect = Rect { top: row.top + pad, bottom: row.bottom - pad, ..row };
+        let mut caret = CaretBox { rect, size: self.text_height, cell: self.cell_width, glyphs: SmallVec::new(), baseline: rect.bottom };
+        let Some(shaped) = self.shaped.as_ref().filter(|_| !self.rows.is_empty()) else { return caret };
+        let line = &shaped.unwrapped_layout;
+        caret.size = f32::from(line.font_size);
+        // GPUI's own baseline (`text_system/line.rs` `paint_line`), so glyphs drawn on the block sit on the line's.
+        caret.baseline = row.top + (self.line_height - f32::from(line.ascent + line.descent)) / 2.0 + f32::from(line.ascent);
+        let d = self.display.to_display(pos, bias_for(assoc));
+        let r = self.row_of(d, assoc);
+        // The grapheme after the caret, if it's on the caret's row: at a wrap point on its `Before` side the next
+        // one starts the next row, so the caret is at its row's end.
+        let Some(next) = shaped.text.get(d..).and_then(|rest| rest.graphemes(true).next()).map(|g| d + g.len()) else { return caret };
+        if d >= self.row_end(r).0 {
+            return caret;
+        }
+        let starts = |i: usize| line.runs.iter().any(|run| run.glyphs.iter().any(|g| g.index == i));
+        if starts(d) && (next >= shaped.text.len() || starts(next)) {
+            // The grapheme is its own cluster: its advance and its glyphs as the line shaped them.
+            let x = self.x_unwrapped(d);
+            let width = self.x_unwrapped(next) - x;
+            if width > 0.0 {
+                caret.cell = width;
+                for run in &line.runs {
+                    for g in run.glyphs.iter().filter(|g| (d..next).contains(&g.index)) {
+                        caret.glyphs.push(CellGlyph::of(run.font_id, g, x));
+                    }
+                }
+            }
+            return caret;
+        }
+        // Inside a cluster (`ffi`, a coding ligature): its inner boundaries share one x, so the grapheme takes its
+        // own advance, shaped alone in the cluster's font (GPUI's line layout cache keeps it from frame to frame).
+        let Some(font) = cluster_font(line, d).and_then(|id| ts.get_font_for_id(id)) else { return caret };
+        let text = &shaped.text[d..next];
+        let alone = ts.shape_line(SharedString::from(text.to_string()), line.font_size, &[TextRun { len: text.len(), font, ..TextRun::default() }], None);
+        if f32::from(alone.width) > 0.0 {
+            caret.cell = f32::from(alone.width);
+            for run in &alone.runs {
+                caret.glyphs.extend(run.glyphs.iter().map(|g| CellGlyph::of(run.font_id, g, 0.0)));
+            }
+        }
+        caret
     }
 
     /// A grid row's cell under column x `x` and the cell-local point to hit it at (`e6/tables.md` §4.5): left of
@@ -1043,12 +1149,10 @@ impl BlockLayout {
         Some((self.plan.units[k].src.start + pos, self.slots[k].top + top))
     }
 
-    /// The caret as painted: the row box narrowed to the text's height, centred in the row.
-    pub fn caret_box(&self, pos: usize, assoc: Assoc) -> Option<Rect> {
+    /// The caret as painted at `pos` on `assoc`'s side ([`UnitLayout::caret`]), if its unit is laid out.
+    pub fn caret(&self, pos: usize, assoc: Assoc, ts: &WindowTextSystem) -> Option<CaretBox> {
         let (i, unit) = self.unit_for(pos, assoc)?;
-        let row = unit.row_box(self.rel(i, pos), assoc, self.pan(i)).offset(0.0, self.slots[i].top);
-        let pad = ((unit.line_height - unit.text_height) / 2.0).max(0.0);
-        Some(Rect { top: row.top + pad, bottom: row.bottom - pad, ..row })
+        Some(unit.caret(self.rel(i, pos), assoc, self.pan(i), ts).offset(0.0, self.slots[i].top))
     }
 
     /// The unit a hit at block-relative `y` lands in: the shown unit there, or between units (a code card's
@@ -2127,6 +2231,7 @@ fn lay_out_unit(
     let base_font = style.base_font(kind);
     let font_id = m.text_system.resolve_font(&base_font);
     let space_width = m.text_system.advance(font_id, size, ' ').map_or(f32::from(size) / 4.0, |s| s.width.into());
+    let cell_width = m.text_system.ch_advance(font_id, size).map_or(f32::from(size) / 2.0, f32::from);
     // Placeholders are shaped in the line's own font, whatever styles are over them, at the widths measured here.
     let placeholder_run = TextRun { len: 0, font: base_font.clone(), color: style.text, ..TextRun::default() };
     let mut measured: Option<Spaces> = None;
@@ -2287,6 +2392,7 @@ fn lay_out_unit(
         line_height,
         inset,
         space_width,
+        cell_width,
         text_height,
         gutter,
         align: TextAlign::Left,
@@ -2360,6 +2466,12 @@ fn lay_out_row(
     let (pad_x, pad_y) = (f32::from(style.table_cell_padding.0), f32::from(style.table_cell_padding.1));
     let font_id = m.text_system.resolve_font(&style.base_font(LineKind::Paragraph));
     let space_width = m.text_system.advance(font_id, size, ' ').map_or(f32::from(size) / 4.0, |s| s.width.into());
+    // A cell's end takes a `0` of the font its text is shaped in: the header row's in the heading weight.
+    let mut cell_font = style.base_font(LineKind::Paragraph);
+    if header {
+        cell_font.weight = style.heading_weight;
+    }
+    let cell_width = m.text_system.ch_advance(m.text_system.resolve_font(&cell_font), size).map_or(f32::from(size) / 2.0, f32::from);
     let mut laid: SmallVec<[CellLayout; 8]> = SmallVec::new();
     for (c, (content, sub, hash)) in prep.cells.iter().enumerate().take(geometry.columns()) {
         let inner = geometry.inner(c, pad_x);
@@ -2388,6 +2500,7 @@ fn lay_out_row(
                     line_height,
                     inset: 1.0 + pad_x,
                     space_width,
+                    cell_width,
                     text_height,
                     gutter: None,
                     align,
@@ -2420,6 +2533,7 @@ fn lay_out_row(
         line_height,
         inset,
         space_width,
+        cell_width,
         text_height,
         gutter: None,
         align: TextAlign::Left,

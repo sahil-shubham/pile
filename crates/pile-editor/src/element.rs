@@ -8,17 +8,17 @@ use std::rc::Rc;
 use gpui::{
     App, BorderStyle, Bounds, ContentMask, Corners, CursorStyle, DispatchPhase, Element, ElementId, ElementInputHandler,
     Entity, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, KeyContext, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Role, ScrollWheelEvent, SharedString, Style,
-    TextAlign, TextRun, Window, accesskit, fill, point, px, quad, relative, size,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, ScrollWheelEvent, SharedString,
+    Style, TextAlign, TextRun, Window, accesskit, fill, point, px, quad, relative, size,
 };
 use pile_markdown::Assoc;
-use pile_markdown::commands::words::next_grapheme;
 use pile_markdown::decoration::LineKind;
+use smallvec::SmallVec;
 
 use crate::atom::AtomArt;
 use crate::editor::{MarkdownEditor, Placement};
 use crate::keymap::CONTEXT;
-use crate::layout::{BlockLayout, GridFrame, Gutter, Rect, UnitLayout};
+use crate::layout::{BlockLayout, CellGlyph, GridFrame, Gutter, Rect, UnitLayout};
 use crate::style::{CaretShape, EditorStyle};
 
 pub struct EditorElement {
@@ -77,7 +77,7 @@ pub struct Frame {
     /// Marked text's underline: thin under the composition, thick under the clause the input method has selected
     /// (D13).
     underlines: Vec<Bounds<Pixels>>,
-    caret: Option<Bounds<Pixels>>,
+    caret: Option<PaintedCaret>,
     /// Checkbox hit areas and the document position of each box.
     checkboxes: Vec<(Hitbox, usize, bool)>,
     /// Table column borders' hit areas (`e6/tables.md` §4.7).
@@ -90,6 +90,22 @@ pub struct Frame {
     focused: bool,
     /// Private mode (D25): formulas paint only their mosaics.
     private: bool,
+}
+
+/// The caret as paint draws it: its box, and on a block the grapheme under it, each glyph at its window origin (x
+/// on the line's pen, y on the baseline plus the shaper's offset), drawn in the page's colour at the line's size
+/// `size`. In a table it is clipped to the table's viewport.
+struct PaintedCaret {
+    bounds: Bounds<Pixels>,
+    glyphs: SmallVec<[(Point<Pixels>, CellGlyph); 1]>,
+    size: Pixels,
+    clip: Option<Bounds<Pixels>>,
+}
+
+/// Where a block's glyphs are drawn: x from the caret's x `left` (before snapping, so they meet the line's glyphs),
+/// y from the row's baseline plus each glyph's own offset, as GPUI's `paint_line` places them.
+pub(crate) fn block_glyphs(left: Pixels, baseline: Pixels, glyphs: &[CellGlyph]) -> SmallVec<[(Point<Pixels>, CellGlyph); 1]> {
+    glyphs.iter().map(|g| (point(left + px(g.x), baseline + px(g.y)), *g)).collect()
 }
 
 impl Element for EditorElement {
@@ -212,27 +228,26 @@ impl Element for EditorElement {
         if focused && ed.caret_visible && main.is_empty() && caret_style.shape != CaretShape::Hidden {
             let head = main.head();
             let assoc = main.assoc().unwrap_or(Assoc::After);
-            if let Some(bar) = ed.caret_rect(head, assoc) {
-                let width = match caret_style.shape {
-                    CaretShape::Block => {
-                        let doc = state.doc();
-                        let line = doc.line_at(head);
-                        let next = line.from + next_grapheme(&doc.slice_to_string(line.range()), head.min(line.to) - line.from);
-                        ed.rects_for_range(head, next).first().map_or(f32::from(ed.style.body_size) / 2.0, Rect::width)
-                    }
-                    _ => f32::from(caret_style.width),
-                };
-                let b = placement.to_window(bar);
-                // A caret in a table scrolled away from it doesn't show outside the table's viewport.
+            if let Some(c) = ed.caret_box(head, assoc, window) {
+                let b = placement.to_window(c.rect);
+                // A caret in a table shows only in the table's viewport: not at all when its x is outside, clipped to
+                // it otherwise (a block at a cell's end can reach past the viewport's right edge).
                 let (x, y) = (f32::from(b.origin.x), f32::from(b.center().y));
-                let hidden = blocks.iter().any(|placed| {
-                    placed.layout.grids.iter().any(|g| {
-                        let left = placement.column_left + g.left;
-                        placed.y + g.top <= y && y < placed.y + g.bottom && (x < left - 1.0 || x > left + g.geometry.view)
-                    })
+                let clip = blocks.iter().find_map(|placed| {
+                    let grid = placed.layout.grids.iter().find(|g| placed.y + g.top <= y && y < placed.y + g.bottom)?;
+                    Some(placed.viewport(grid, &placement))
                 });
+                let hidden = clip.is_some_and(|v| x < f32::from(v.left()) - 1.0 || x > f32::from(v.right()));
                 if !hidden {
-                    caret = Some(Bounds::new(point(window.pixel_snap(b.origin.x), b.origin.y), size(px(width), b.size.height)));
+                    let (width, glyphs) = match caret_style.shape {
+                        CaretShape::Block => (c.cell, block_glyphs(b.origin.x, b.origin.y + px(c.baseline - c.rect.top), &c.glyphs)),
+                        _ => {
+                            let scale = if caret_style.width_scales { c.size / f32::from(ed.style.body_size) } else { 1.0 };
+                            (f32::from(caret_style.width) * scale, SmallVec::new())
+                        }
+                    };
+                    let bounds = Bounds::new(point(window.pixel_snap(b.origin.x), b.origin.y), size(px(width), b.size.height));
+                    caret = Some(PaintedCaret { bounds, glyphs, size: px(c.size), clip });
                 }
             }
         }
@@ -312,9 +327,19 @@ impl Element for EditorElement {
             for (hitbox, _, checked) in &frame.checkboxes {
                 paint_checkbox(hitbox.bounds, *checked, style, window, cx);
             }
-            if let Some(caret) = frame.caret {
-                let color = if style.caret.shape == CaretShape::Block { style.caret.color.opacity(0.5) } else { style.caret.color };
-                window.paint_quad(fill(caret, color));
+            if let Some(caret) = &frame.caret {
+                window.with_content_mask(caret.clip.map(|bounds| ContentMask { bounds }), |window| {
+                    window.paint_quad(fill(caret.bounds, style.caret.color));
+                    // A block's grapheme in the page's colour on it (Zed, Obsidian, Vim; pile before E5). An emoji
+                    // keeps its own colours.
+                    for (origin, g) in &caret.glyphs {
+                        if g.emoji {
+                            window.paint_emoji(*origin, g.font, g.id, caret.size).ok();
+                        } else {
+                            window.paint_glyph(*origin, g.font, g.id, caret.size, style.background).ok();
+                        }
+                    }
+                });
             }
             crate::touch::paint(&frame.touch, style.caret.color, window);
         });

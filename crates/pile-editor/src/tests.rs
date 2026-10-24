@@ -31,6 +31,8 @@ mod images;
 mod trailing;
 /// Math, line numbers and the inline HTML subset (E6).
 mod math;
+/// The caret's size and place in each context.
+mod caret;
 
 struct NoAssets;
 

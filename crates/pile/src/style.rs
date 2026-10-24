@@ -135,6 +135,10 @@ pub struct Space {
 pub struct Caret {
     pub blink: bool,
     pub thin: Pixels,
+    /// Whether the thin caret widens with a heading's size (`thin` at the text size, twice it in
+    /// a heading twice as big). Off: one width everywhere, as every reference editor measured
+    /// (`docs/research/editor-core/e7/caret.md`).
+    pub scales: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -207,6 +211,7 @@ impl Style {
             caret: Caret {
                 blink: false,
                 thin: px(2.),
+                scales: false,
             },
         }
     }
@@ -352,6 +357,7 @@ impl Style {
             caret: CaretStyle {
                 color: p.accent,
                 width: self.caret.thin,
+                width_scales: self.caret.scales,
                 shape: CaretShape::Bar,
                 blink: self.caret.blink.then(Blink::default),
             },
@@ -567,8 +573,11 @@ mod tests {
         let mut s = style(Appearance::Light, ACTUAL_TEXT_SIZE);
         let caret = s.markdown_editor(ViewMode::Page).caret;
         assert_eq!(caret.width, px(2.));
+        assert!(!caret.width_scales, "one width at every size");
         assert_eq!(caret.shape, CaretShape::Bar);
         assert_eq!(caret.blink, None);
+        s.caret.scales = true;
+        assert!(s.markdown_editor(ViewMode::Page).caret.width_scales);
         s.caret.blink = true;
         assert_eq!(s.markdown_editor(ViewMode::Page).caret.blink, Some(Blink::default()));
     }

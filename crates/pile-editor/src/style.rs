@@ -9,12 +9,17 @@ use pile_markdown::Colour;
 use pile_markdown::decoration::{InlineStyle, LineKind, LineStyle};
 use smallvec::SmallVec;
 
-/// The caret's look (`e3/interaction.md` §2.2).
+/// The caret's look (`e3/interaction.md` §2.2, `e7/caret.md`). Both shapes are the line's text height (its font's
+/// ascent plus descent) centred in the row, so a heading's caret is as tall as its letters.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CaretStyle {
     pub color: Hsla,
     /// The bar's width (pile's is 2 px, `crates/pile/src/style.rs`).
     pub width: Pixels,
+    /// Whether the bar's width grows with the line's text: `width` at the body size, twice it in a heading twice
+    /// as big. Off by default, as in TextEdit, Typora, Obsidian and Zed, whose bars keep one width at every size
+    /// (`e7/caret.md` §1).
+    pub width_scales: bool,
     pub shape: CaretShape,
     /// `None` is a steady caret, which never repaints on its own (pile's default).
     pub blink: Option<Blink>,
@@ -23,7 +28,9 @@ pub struct CaretStyle {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaretShape {
     Bar,
-    /// A cell over the grapheme after the caret (Vim's Normal mode; replaces pile's own `paint_block_caret`).
+    /// A solid cell in the caret's colour over the grapheme after the caret, the grapheme drawn on it in the
+    /// page's colour (Vim's Normal mode). Where nothing follows on the row (a line's end, an empty line) the cell
+    /// is one `0` wide in the line's font.
     Block,
     Hidden,
 }
@@ -137,7 +144,7 @@ impl Default for EditorStyle {
             list_marker: muted,
             rule: faint,
             selection: accent.opacity(0.18),
-            caret: CaretStyle { color: accent, width: px(2.), shape: CaretShape::Bar, blink: None },
+            caret: CaretStyle { color: accent, width: px(2.), width_scales: false, shape: CaretShape::Bar, blink: None },
             padding: px(32.),
             max_width: Some(px(760.)),
             indent: px(28.),

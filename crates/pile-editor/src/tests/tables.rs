@@ -12,7 +12,7 @@ use pile_markdown::{Assoc, SelRange, Selection, ViewMode};
 
 use super::{Harness, caret_x, caret_y, clipboard, ime};
 use crate::layout::{BlockLayout, GridFrame, column_widths, grid_margin, row_chrome};
-use crate::style::EditorStyle;
+use crate::style::{CaretShape, CaretStyle, EditorStyle};
 
 /// The laid-out block holding document position `pos`.
 fn layout_at(h: &mut Harness, pos: usize) -> Rc<BlockLayout> {
@@ -412,6 +412,38 @@ fn thirty_columns_scroll_sideways() {
     h.press("cmd-enter");
     assert_eq!(h.text().lines().count(), 5, "⌘Enter adds a row from the last column");
     assert_eq!(grid_at(&mut h, 0).scroll, 0.0);
+}
+
+#[test]
+fn a_block_caret_reaching_past_a_scrolled_tables_edge_is_clipped_to_its_viewport() {
+    let doc = thirty_columns();
+    let caret = CaretStyle { shape: CaretShape::Block, ..EditorStyle::default().caret };
+    let mut h = Harness::with_style(&doc, 700., 500., EditorStyle { max_width: None, caret, ..EditorStyle::default() });
+    // The end of the first body row's 20th cell, scrolled to 2 px inside the viewport's right edge: the block, a
+    // `0` wide, reaches past it.
+    let end = doc.find("\n| word").unwrap() + 1 + 7 * 19 + 6;
+    h.select(Selection::single(SelRange::cursor(end).with_assoc(Some(Assoc::Before))));
+    let g = grid_at(&mut h, 0);
+    let right = h.read(|ed| ed.view.placement.unwrap().column_left) + g.left + g.geometry.view;
+    let x = caret_x(h.caret(end, Assoc::Before));
+    let over = point(px(right - 50.), px(caret_y(h.caret(end, Assoc::Before))));
+    wheel_at(&mut h, over, -(x - (right - 2.0)), 0.0);
+    let x = caret_x(h.caret(end, Assoc::Before));
+    assert!((x - (right - 2.0)).abs() < 0.5, "the cell's end at {x}, the edge at {right}");
+    let quads: Vec<(f32, f32)> = h.with_window(|editor, window, cx| {
+        let scale = window.scale_factor();
+        let background: gpui::Background = editor.read(cx).style.caret.color.into();
+        window
+            .painted_quads()
+            .into_iter()
+            .filter(|q| q.background == background)
+            .map(|q| ((q.bounds.origin.x + q.bounds.size.width).as_f32() / scale, (q.content_mask.bounds.origin.x + q.content_mask.bounds.size.width).as_f32() / scale))
+            .collect()
+    });
+    assert_eq!(quads.len(), 1, "{quads:?}");
+    let (quad_right, mask_right) = quads[0];
+    assert!(quad_right > right + 1.0, "the block reaches past the edge: {quad_right} vs {right}");
+    assert!(mask_right <= right + 0.01, "and is clipped to the viewport: {mask_right} vs {right}");
 }
 
 #[test]
