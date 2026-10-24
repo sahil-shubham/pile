@@ -22,6 +22,7 @@ gpui-kit = { version = "=0.7.3", default-features = false }
 [patch.crates-io]
 gpui-kit = { path = "vendor/gpui-kit" }
 gpui-base = { path = "vendor/gpui-base" }
+gpui-pre-macos = { path = "vendor/gpui-pre-macos" }
 
 [patch."https://github.com/longbridge/gpui-mobile"]
 gpui-pre-mobile = { path = "vendor/gpui-mobile" }

@@ -149,3 +149,99 @@ final class PileUITests: XCTestCase {
         return try String(contentsOf: page, encoding: .utf8)
     }
 }
+
+// The new editor (pile-editor, PLAN-editor E4 item 4) on its test page (`PILE_EDITOR_DEMO=1`,
+// `crates/pile-ios/src/editor_demo.rs`): typing reaches it through the keyboard's mirrored view
+// (gpui-mobile's `ime_mirror`), Return continues a list, a long press selects a word. The demo
+// writes its document and selection to `Documents/editor-demo.txt` after every change, which is
+// what's checked. Coordinates are an iPhone 17's (402 × 874 points; `scripts/ios.sh test` makes
+// that simulator). The rest of the device test (`docs/research/editor-core/e4/device-test.md`)
+// needs a phone.
+final class EditorDemoUITests: XCTestCase {
+    private var app: XCUIApplication!
+    private var window: XCUIElement!
+    /// This launch's id; the demo writes it at the top of every dump, so a dump an earlier run left can't pass.
+    private var run = UUID().uuidString
+
+    override func setUpWithError() throws {
+        continueAfterFailure = false
+        app = XCUIApplication()
+        app.launchEnvironment["PILE_EDITOR_DEMO"] = "1"
+        app.launchEnvironment["PILE_EDITOR_DEMO_RUN"] = run
+        app.launch()
+        window = app.windows.firstMatch
+        XCTAssertTrue(window.waitForExistence(timeout: 30))
+        sleep(8)
+        // The demo writes its state as it opens.
+        XCTAssertTrue(try demoState().contains("sel 0..0"), "no dump from this launch")
+    }
+
+    func testTypingReachesTheEditorThroughTheMirror() throws {
+        // Right of "Type here: ": the caret goes to the line's end (byte 241).
+        point(250, 438).tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 10), "no keyboard after a tap")
+        app.typeText("hello wor")
+        sleep(1)
+        let state = try demoState()
+        XCTAssertTrue(state.contains("Type here: hello wor\n"), "typing didn't reach the page:\n\(state)")
+        XCTAssertTrue(state.contains("sel 250..250"), "the caret isn't after the typing:\n\(state)")
+        screenshot("typed")
+    }
+
+    func testReturnContinuesAListInTheEditor() throws {
+        // Right of "- two".
+        point(250, 386).tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 10), "no keyboard after a tap")
+        app.typeText("\nthree")
+        sleep(1)
+        let state = try demoState()
+        XCTAssertTrue(state.contains("- two\n- three\n"), "Return didn't continue the list:\n\(state)")
+    }
+
+    func testLongPressSelectsTheWord() throws {
+        // On "select" in "quick select value" (bytes 28..34).
+        point(97, 178).press(forDuration: 1.0)
+        sleep(1)
+        let state = try demoState()
+        XCTAssertTrue(state.contains("sel 28..34"), "the long press didn't select \"select\":\n\(state)")
+        screenshot("long press")
+    }
+
+    func testDraggingTheEndHandleExtendsTheSelection() throws {
+        point(97, 178).press(forDuration: 1.0)
+        sleep(1)
+        XCTAssertTrue(try demoState().contains("sel 28..34"))
+        screenshot("handles")
+        // The end knob hangs below the line at the end of "select"; drag it to the end of "value".
+        point(124, 197).press(forDuration: 0.2, thenDragTo: point(162, 197))
+        sleep(1)
+        let state = try demoState()
+        XCTAssertTrue(state.contains("sel 28..40"), "the end handle didn't extend to \"value\":\n\(state)")
+        screenshot("dragged")
+    }
+
+    private func point(_ x: CGFloat, _ y: CGFloat) -> XCUICoordinate {
+        window.coordinate(withNormalizedOffset: CGVector(dx: 0, dy: 0)).withOffset(CGVector(dx: x, dy: y))
+    }
+
+    private func screenshot(_ name: String) {
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = name
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
+
+    /// This launch's last dump, without its run line. In the simulator the app's container sits beside this test
+    /// runner's; only a dump that starts with this launch's id counts.
+    private func demoState() throws -> String {
+        let containers = URL(fileURLWithPath: NSHomeDirectory()).deletingLastPathComponent()
+        let files = FileManager.default
+        let header = "\u{1}run \(run)\n"
+        let dumps = try files.contentsOfDirectory(at: containers, includingPropertiesForKeys: nil)
+            .map { $0.appendingPathComponent("Documents/editor-demo.txt") }
+            .compactMap { try? String(contentsOf: $0, encoding: .utf8) }
+            .filter { $0.hasPrefix(header) }
+        let dump = try XCTUnwrap(dumps.first, "no editor-demo.txt from this launch (\(run))")
+        return String(dump.dropFirst(header.count))
+    }
+}

@@ -1,13 +1,17 @@
 //! Keystroke → frame CPU cost of the editor (D21), headless with the real text system: opening a document to its
 //! first frame, then a writing session where every keystroke is followed by its frame, on a 25 KB page and a 1 MB
-//! document. Prints JSON lines like `crates/pile/benches/frame.rs`; exits non-zero when over D21's budgets. Layout
-//! and paint only: no GPU present.
+//! document, with an input-method composition in it (`typora-bugs.md` row 118: Typora lagged while composing).
+//! Prints JSON lines like `crates/pile/benches/frame.rs`; exits non-zero when over D21's budgets. Layout and paint
+//! only: no GPU present.
 
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{AnyWindowHandle, AppContext, AssetSource, Entity, Focusable, HeadlessAppContext, Keystroke, SharedString, Window, px, size};
+use gpui::{
+    AnyWindowHandle, AppContext, AssetSource, Entity, EntityInputHandler, Focusable, HeadlessAppContext, Keystroke, SharedString, Window, px,
+    size,
+};
 use pile_editor::{EditorStyle, MarkdownEditor};
 use pile_markdown::{Config, Selection, Text};
 
@@ -37,6 +41,10 @@ fn pct(samples: &mut [Duration], p: f64) -> Duration {
 enum Event {
     Char(char),
     Key(&'static str),
+    /// An input method's composition update, its caret at the end of the marked text.
+    Mark(&'static str),
+    /// An input method's commit.
+    Commit(&'static str),
 }
 
 fn chars(text: &'static str) -> impl Iterator<Item = Event> {
@@ -67,9 +75,15 @@ fn session() -> Vec<Event> {
     events.extend(keys("cmd-up"));
     events.extend(chars("Top of the page note, added later. "));
     events.extend(keys("cmd-down"));
-    events.extend(chars(" Done for now."));
+    events.extend(chars(" Done for now. "));
+    // Kotoeri romaji → kana → kanji (`e4/ime.md` §6.1): every update re-lays out the unit, with the reveal frozen.
+    events.extend(KOTOERI.map(Event::Mark));
+    events.push(Event::Commit("日本"));
     events
 }
+
+/// The marked text of each update of a Kotoeri composition of 日本.
+const KOTOERI: [&str; 7] = ["n", "に", "にほ", "にほn", "にほん", "日本", "二本"];
 
 /// A document of `bytes` bytes made of the kinds of blocks a page has.
 fn document(bytes: usize) -> String {
@@ -96,8 +110,8 @@ fn list_session() -> Vec<Event> {
 }
 
 /// Opens `text` with the caret at `caret`, runs `session` (one frame per event) and hands the document after it
-/// to `check`; returns (first frame, keystroke frames).
-fn run(text: &str, caret: usize, session: &[Event], check: impl Fn(&str)) -> (Duration, Vec<Duration>) {
+/// to `check`; returns (first frame, keystroke frames, composition frames).
+fn run(text: &str, caret: usize, session: &[Event], check: impl Fn(&str)) -> (Duration, Vec<Duration>, Vec<Duration>) {
     let mut cx = HeadlessAppContext::with_platform(
         gpui_platform::current_platform(true).text_system(),
         Arc::new(NoAssets),
@@ -124,12 +138,26 @@ fn run(text: &str, caret: usize, session: &[Event], check: impl Fn(&str)) -> (Du
     let first = start.elapsed();
     cx.run_until_parked();
     cx.update_window(window, |_, window, cx| {
+        // Kana and kanji come from fallback fonts that CoreText picks by the string around them (kanji after kana
+        // read as Japanese, alone as the system's Han default) and loads the first time the process draws them:
+        // 2–18 ms here for `日本` alone, once per launch, a cost of the script and not of composing. The same
+        // composition drawn and cancelled in body text at the end pays it before the timed frames, as the first
+        // frame paid it for the document's own text, and leaves the document and its history as they were.
+        let end = editor.read(cx).text().len();
+        editor.update(cx, |ed, cx| ed.set_selection(Selection::cursor(end), true, cx));
+        render(window, cx);
+        for text in KOTOERI {
+            editor.update(cx, |ed, cx| ed.replace_and_mark_text_in_range(None, text, None, window, cx));
+            render(window, cx);
+        }
+        editor.update(cx, |ed, cx| ed.replace_and_mark_text_in_range(None, "", None, window, cx));
         editor.update(cx, |ed, cx| ed.set_selection(Selection::cursor(caret), true, cx));
         render(window, cx);
     })
     .expect("place the caret");
     let shaped_before = cx.update(|cx| editor.read(cx).shaped_units());
     let mut frames = Vec::new();
+    let mut composing = Vec::new();
     for &event in session {
         let start = Instant::now();
         cx.update_window(window, |_, window, cx| {
@@ -140,12 +168,26 @@ fn run(text: &str, caret: usize, session: &[Event], check: impl Fn(&str)) -> (Du
                     k
                 }
                 Event::Key(k) => Keystroke::parse(k).expect("a key").with_simulated_ime(),
+                Event::Mark(text) => {
+                    let n = text.encode_utf16().count();
+                    editor.update(cx, |ed, cx| ed.replace_and_mark_text_in_range(None, text, Some(n..n), window, cx));
+                    render(window, cx);
+                    return;
+                }
+                Event::Commit(text) => {
+                    editor.update(cx, |ed, cx| ed.replace_text_in_range(None, text, window, cx));
+                    render(window, cx);
+                    return;
+                }
             };
             window.dispatch_keystroke(keystroke, cx);
             render(window, cx);
         })
         .expect("a frame");
-        frames.push(start.elapsed());
+        match event {
+            Event::Mark(_) | Event::Commit(_) => composing.push(start.elapsed()),
+            _ => frames.push(start.elapsed()),
+        }
         cx.advance_clock(Duration::from_millis(60));
         cx.run_until_parked();
     }
@@ -155,7 +197,7 @@ fn run(text: &str, caret: usize, session: &[Event], check: impl Fn(&str)) -> (Du
     let typed = session.iter().filter(|e| matches!(e, Event::Char(_))).count() as u64;
     let shaped = cx.update(|cx| editor.read(cx).shaped_units()) - shaped_before;
     assert!(shaped >= typed, "{shaped} units shaped for {typed} characters");
-    (first, frames)
+    (first, frames, composing)
 }
 
 fn main() {
@@ -169,16 +211,19 @@ fn main() {
     let page_check = |body: &str| {
         // ⌘↑ goes to where the first heading's text starts, after its hidden `## `.
         assert!(body.starts_with("## Top of the page note, added later. A heading"), "{}", &body[..80]);
-        assert!(body.ends_with("Done for now."), "{}", &body[body.len().saturating_sub(200)..]);
+        assert!(body.ends_with("Done for now. 日本"), "{}", &body[body.len().saturating_sub(200)..]);
         assert!(body.contains("- cut the browser extension\n- keep the edit log  today\n"), "{}", &body[body.len().saturating_sub(300)..]);
     };
-    // D21: ≤ 2 ms p99 at 25 KB, ≤ 4 ms p99 at 1 MB, ≤ 50 ms to the first frame of 1 MB.
+    // D21: ≤ 2 ms p99 at 25 KB, ≤ 4 ms p99 at 1 MB, ≤ 50 ms to the first frame of 1 MB. A composition update is a
+    // keystroke and has the keystroke's budget (row 118).
     for (label, bytes, p99_budget, first_budget) in [("25kb", 25 * 1024, 2.0, None), ("1mb", 1024 * 1024, 4.0, Some(50.0))] {
-        let (first, mut frames) = run(&document(bytes), 0, &session(), page_check);
+        let (first, mut frames, mut composing) = run(&document(bytes), 0, &session(), page_check);
         report(&format!("first_render_{label}"), first, first_budget);
         report(&format!("keystroke_frame_p50_{label}"), pct(&mut frames, 0.5), None);
         report(&format!("keystroke_frame_p99_{label}"), pct(&mut frames, 0.99), Some(p99_budget));
         report(&format!("keystroke_frame_worst_{label}"), *frames.last().expect("frames"), None);
+        report(&format!("composition_frame_p50_{label}"), pct(&mut composing, 0.5), None);
+        report(&format!("composition_frame_worst_{label}"), *composing.last().expect("composition frames"), Some(p99_budget));
     }
     // Typing in the middle of one long list, which is one block. A keystroke reparses the whole list (D7, Lezer's
     // rule: a list continues across blank lines), budgeted at 150 KB (`parse_list_150kb_keystroke_p99_us`); the
@@ -186,7 +231,7 @@ fn main() {
     for (label, bytes, p99_budget) in [("150kb_list", 150 * 1024, Some(4.0)), ("1mb_list", 1024 * 1024, None)] {
         let list = long_list(bytes);
         let middle = list[..list.len() / 2].rfind(" words").expect("an item") + " words".len();
-        let (first, mut frames) = run(&list, middle, &list_session(), |body| assert!(body.contains(" edited"), "the session typed nothing"));
+        let (first, mut frames, _) = run(&list, middle, &list_session(), |body| assert!(body.contains(" edited"), "the session typed nothing"));
         report(&format!("first_render_{label}"), first, Some(50.0));
         report(&format!("keystroke_frame_p50_{label}"), pct(&mut frames, 0.5), None);
         report(&format!("keystroke_frame_p99_{label}"), pct(&mut frames, 0.99), p99_budget);

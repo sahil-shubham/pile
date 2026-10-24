@@ -172,7 +172,30 @@ impl UnitLayout {
     /// unit-relative position and side. Past a row's end it is the row's end with `Before`, so a click right of a
     /// wrapped row stays on it (CM6 `cursor.ts:358`); left of it, the row's start with `After`.
     pub fn hit(&self, x: f32, y: f32) -> (usize, Assoc) {
-        let Some(shaped) = &self.shaped else { return (self.display.to_source(0, Bias::Right), Assoc::After) };
+        match self.hit_display(x, y) {
+            Some((d, assoc)) => (self.display.to_source(d, bias_for(assoc)), assoc),
+            None => (self.display.to_source(0, Bias::Right), Assoc::After),
+        }
+    }
+
+    /// The character index an input method asks for at `(x, y)` (`characterIndexForPoint:`): the display index
+    /// there mapped to the source with `Bias::Left`, so a point on hidden markers gives the position before them,
+    /// whichever side was hit (D13; Zed `input.rs:3132-3135` clips `Bias::Left` the same way). `None` past the
+    /// row's text (the whitespace right of a short row is no character, `NSNotFound`), where a click instead
+    /// clamps to the row's end.
+    pub fn hit_index(&self, x: f32, y: f32) -> Option<usize> {
+        self.shaped.as_ref()?;
+        let r = ((y / self.line_height).floor().max(0.0) as usize).min(self.rows.len() - 1);
+        if x - self.inset + self.rows[r].x > self.row_end(r).1 {
+            return None;
+        }
+        let (d, _) = self.hit_display(x, y)?;
+        Some(self.display.to_source(d, Bias::Left))
+    }
+
+    /// [`UnitLayout::hit`] in display indices; `None` for a unit that isn't shaped.
+    fn hit_display(&self, x: f32, y: f32) -> Option<(usize, Assoc)> {
+        let shaped = self.shaped.as_ref()?;
         // GPUI returns `Err(0)` below the last row (`e3/gpui.md` §2 pitfall 2): pick the row here.
         let r = ((y / self.line_height).floor().max(0.0) as usize).min(self.rows.len() - 1);
         let row = self.rows[r];
@@ -183,14 +206,23 @@ impl UnitLayout {
         } else if ux >= end_x {
             (end, Assoc::Before)
         } else {
-            let d = shaped.unwrapped_layout.closest_index_for_x(px(ux)).clamp(row.start, end);
-            let d = snap_to_grapheme(&self.display.text, d, |i| self.x_unwrapped(i), ux);
+            let mut d = shaped.unwrapped_layout.closest_index_for_x(px(ux)).clamp(row.start, end);
+            // GPUI answers the text's end for any x past its last glyph's start, never weighing the glyph's far edge
+            // (`line_layout.rs:78-105`), so a point in the left half of the last glyph needs the boundary before it.
+            let text = &self.display.text;
+            if d == text.len() && d > row.start {
+                let prev = text[..d].char_indices().next_back().map_or(row.start, |(i, _)| i).max(row.start);
+                if ux - self.x_unwrapped(prev) < self.x_unwrapped(d) - ux {
+                    d = prev;
+                }
+            }
+            let d = snap_to_grapheme(text, d, |i| self.x_unwrapped(i), ux);
             // The right half of the glyph before `d` was hit: the position belongs to it (CM6 `cursor.ts:342-358`).
             let assoc = if d == end || (d > row.start && self.x_unwrapped(d) <= ux) { Assoc::Before } else { Assoc::After };
             (d, assoc)
         };
         let assoc = if d == row.start && r > 0 { Assoc::After } else { assoc };
-        (self.display.to_source(d, bias_for(assoc)), assoc)
+        Some((d, assoc))
     }
 
     /// The visual row's start (`forward = false`) or end around unit-relative `pos`.
@@ -467,6 +499,14 @@ impl BlockLayout {
         Some((self.plan.units[i].src.start + rel, assoc))
     }
 
+    /// The block-relative character index an input method asks for at `(x, y)` in unit `i` (see
+    /// [`UnitLayout::hit_index`]), if that unit is laid out and the point is on its text.
+    pub fn hit_index(&self, i: usize, x: f32, y: f32) -> Option<usize> {
+        let unit = self.slots[i].unit.as_ref()?;
+        let y = (y - self.slots[i].top).clamp(0.0, (unit.height() - 0.5).max(0.0));
+        Some(self.plan.units[i].src.start + unit.hit_index(x, y)?)
+    }
+
     /// Whether the units `need` asks for are laid out.
     pub fn satisfies(&self, need: &Need) -> bool {
         match need {
@@ -485,6 +525,16 @@ impl BlockLayout {
     /// Rectangles covering block-relative `from..to` over the laid-out units, block-relative (see
     /// [`UnitLayout::range_rects`]).
     pub fn range_rects(&self, from: usize, to: usize) -> SmallVec<[Rect; 4]> {
+        self.rects(from, to, false)
+    }
+
+    /// [`BlockLayout::range_rects`] narrowed to the text's height in each row, as the caret is: where marked
+    /// text's underline goes (D13).
+    pub fn text_rects(&self, from: usize, to: usize) -> SmallVec<[Rect; 4]> {
+        self.rects(from, to, true)
+    }
+
+    fn rects(&self, from: usize, to: usize, text_height: bool) -> SmallVec<[Rect; 4]> {
         let mut rects = SmallVec::new();
         let first = self.plan.unit_at(from);
         for (i, plan) in self.plan.units.iter().enumerate().skip(first) {
@@ -509,7 +559,8 @@ impl BlockLayout {
             let breaks = to > plan.src.end && plan.term > 0;
             let mut unit_rects = SmallVec::new();
             unit.range_rects(a, b, breaks, &mut unit_rects);
-            rects.extend(unit_rects.into_iter().map(|r| r.offset(0.0, self.slots[i].top)));
+            let pad = if text_height { ((unit.line_height - unit.text_height) / 2.0).max(0.0) } else { 0.0 };
+            rects.extend(unit_rects.into_iter().map(|r| Rect { top: r.top + pad, bottom: r.bottom - pad, ..r }.offset(0.0, self.slots[i].top)));
         }
         rects
     }

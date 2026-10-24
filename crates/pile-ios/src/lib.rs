@@ -11,8 +11,13 @@
 //! Launches are timed as on the Mac (`pile::perf`): to `.pile/perf.jsonl`, and with `PILE_BENCH=1`
 //! one measured launch on a scratch pile (`Documents/bench`, emptied first with
 //! `PILE_BENCH_FRESH=1`) that prints its records to stdout and exits (`scripts/ios.sh bench`).
+//!
+//! `PILE_EDITOR_DEMO=1` opens the new editor (`pile-editor`) on a test document instead, for its
+//! device test (`editor_demo`, `docs/research/editor-core/e4/device-test.md`).
 
 #![cfg(target_os = "ios")]
+
+mod editor_demo;
 
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
@@ -31,6 +36,10 @@ pub extern "C" fn pile_ios_register() {
     let _ = log::set_logger(&NsLog).map(|()| log::set_max_level(log::LevelFilter::Info));
     if std::env::var_os("PILE_BENCH_MERGE").is_some() {
         bench_merge();
+    }
+    if std::env::var_os("PILE_EDITOR_DEMO").is_some() {
+        gpui_mobile::ios::ffi::set_app_callback(Box::new(editor_demo::open));
+        return;
     }
     let bench = pile::perf::bench_mode();
     if bench {

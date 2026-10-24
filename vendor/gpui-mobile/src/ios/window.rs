@@ -19,10 +19,11 @@ use gpui::{
     point, px, size, AnyWindowHandle, AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile,
     Bounds, Capslock, DevicePixels, DispatchEventResult, GpuSpecs, Modifiers, Pixels,
     PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, TextInputStateChange, TileId,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowParams,
-    WindowVisibility,
+    PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, TextInputConfiguration,
+    TextInputStateChange, TileId, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowParams, WindowVisibility,
 };
+use crate::ime_mirror::{Call, Cause, Mirror, Native, SyncPlan};
 use gpui_wgpu::{GpuContext, WgpuContext, WgpuRenderer, WgpuSurfaceConfig};
 use objc2::encode::{Encode, Encoding, RefEncode};
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
@@ -257,8 +258,15 @@ fn register_metal_view_class() -> &'static AnyClass {
 
 /// UITextView supplies UIKit's complete UITextInput implementation, including
 /// marked text, tokenizer and UTF-16 positions required by Chinese/Japanese IMEs.
-/// Its small private document holds only the current composition; committed text
-/// is forwarded to GPUI and then removed from the native scratch buffer.
+///
+/// pile patch: its document is a window of the GPUI document around the
+/// selection (`crate::ime_mirror`), not just the current composition, so
+/// autocorrect, predictive text and dictation see the words they work on.
+/// Every native edit is diffed against the last agreed state and forwarded as
+/// input-handler calls; the app's own changes are written back by
+/// [`IosWindow::sync_mirror`]. Its geometry answers come from the app
+/// (`caretRectForPosition:`, `firstRectForRange:`), and the view sits at the
+/// caret, so the marked-text, autocorrect and dictation UI appear there.
 fn register_text_input_view_class() -> &'static AnyClass {
     TEXT_INPUT_VIEW_CLASS_REGISTERED.call_once(|| {
         let mut decl = ClassBuilder::new(c"GPUITextInputView", class!(UITextView)).unwrap();
@@ -269,6 +277,41 @@ fn register_text_input_view_class() -> &'static AnyClass {
         #[allow(deprecated)]
         unsafe fn begin_edit(this: *mut AnyObject) {
             *(*this).get_mut_ivar::<usize>("gpui_edit_depth") += 1;
+        }
+
+        #[allow(deprecated)]
+        unsafe fn window_of(this: *mut AnyObject) -> Option<&'static IosWindow> {
+            let window_ptr: *mut c_void = *(*this).get_ivar(GPUI_WINDOW_IVAR);
+            (!window_ptr.is_null()).then(|| &*(window_ptr as *const IosWindow))
+        }
+
+        /// A `UITextRange`'s UTF-16 offsets in the view's document.
+        unsafe fn range_offsets(this: *mut AnyObject, range: *mut AnyObject) -> std::ops::Range<usize> {
+            let begin: *mut AnyObject = msg_send![this, beginningOfDocument];
+            let start: *mut AnyObject = msg_send![range, start];
+            let end: *mut AnyObject = msg_send![range, end];
+            let from: isize = msg_send![this, offsetFromPosition: begin, toPosition: start];
+            let to: isize = msg_send![this, offsetFromPosition: begin, toPosition: end];
+            let from = from.max(0) as usize;
+            from..(to.max(0) as usize).max(from)
+        }
+
+        /// The view's text (UTF-16), selection and marked range.
+        unsafe fn native_state(
+            this: *mut AnyObject,
+        ) -> (Vec<u16>, std::ops::Range<usize>, Option<std::ops::Range<usize>>) {
+            let text: *mut AnyObject = msg_send![this, text];
+            let length: usize = if text.is_null() { 0 } else { msg_send![text, length] };
+            let mut units = vec![0_u16; length];
+            if length > 0 {
+                let all = super::text_input::ObjcNSRange { location: 0, length };
+                let _: () = msg_send![text, getCharacters: units.as_mut_ptr(), range: all];
+            }
+            let selected: super::text_input::ObjcNSRange = msg_send![this, selectedRange];
+            let selection = selected.location.min(length)..(selected.location + selected.length).min(length);
+            let marked: *mut AnyObject = msg_send![this, markedTextRange];
+            let marked = (!marked.is_null()).then(|| range_offsets(this, marked));
+            (units, selection, marked)
         }
 
         #[allow(deprecated)]
@@ -293,59 +336,33 @@ fn register_text_input_view_class() -> &'static AnyClass {
             begin_edit(this);
             let _forwarding = ForwardingGuard(this);
 
-            let window_ptr: *mut c_void = *(*this).get_ivar(GPUI_WINDOW_IVAR);
-            if window_ptr.is_null() {
+            let Some(window) = window_of(this) else {
                 return;
-            }
-            let marked: *mut AnyObject = msg_send![this, markedTextRange];
-            let text: *mut AnyObject = msg_send![this, text];
-            let utf8: *const i8 = msg_send![text, UTF8String];
-            let text_string = if utf8.is_null() {
-                String::new()
-            } else {
-                std::ffi::CStr::from_ptr(utf8)
-                    .to_string_lossy()
-                    .into_owned()
             };
-            let was_marked = (*this).get_ivar::<Bool>("gpui_marked_text").as_bool();
-            let is_marked = !marked.is_null();
-            *(*this).get_mut_ivar::<Bool>("gpui_marked_text") = Bool::new(is_marked);
-            let window = &*(window_ptr as *const IosWindow);
-
-            if is_marked {
-                let selected: super::text_input::ObjcNSRange = msg_send![this, selectedRange];
-                if let Some(handler) = window.input_handler.borrow_mut().as_mut() {
-                    handler.replace_and_mark_text_in_range(
-                        None,
-                        &text_string,
-                        Some(selected.location..selected.location + selected.length),
-                    );
+            let (text, selection, marked) = native_state(this);
+            *(*this).get_mut_ivar::<Bool>("gpui_marked_text") = Bool::new(marked.is_some());
+            let cause = window.next_cause.replace(Cause::Edit);
+            // A composition step is only forwarded while the app still holds the composition the
+            // mirror recorded, over the same text. If an edit from elsewhere moved or ended it, or the
+            // app committed it itself, the keyboard's step was made against text the app no longer
+            // has: drop it, end UIKit's composition and show the keyboard the app's text instead.
+            if window.mirror.try_borrow().is_ok_and(|m| m.marked.is_some()) {
+                if let Some(plan @ SyncPlan::Rebase { .. }) = window.mirror_plan() {
+                    log::info!("GPUI iOS: mirror composition out of step with the app; rebased");
+                    window.apply_plan(plan);
+                    return;
                 }
-                // Legacy string callbacks receive only committed text. Sending
-                // each pinyin update would otherwise append duplicate syllables.
-            } else if was_marked || !text_string.is_empty() {
-                // Clear before forwarding: GPUI callbacks can change focus.
-                begin_edit(this);
-                let empty: *mut AnyObject = msg_send![class!(NSString), new];
-                let _: () = msg_send![this, setText: empty];
-                let _: () = msg_send![empty, release];
-                *(*this).get_mut_ivar::<usize>("gpui_edit_depth") -= 1;
-
-                if was_marked {
-                    if let Some(handler) = window.input_handler.borrow_mut().as_mut() {
-                        handler.replace_text_in_range(None, &text_string);
-                        handler.unmark_text();
-                        return;
-                    }
-                }
-                // Keep NSString alive across clearing the native document.
-                let bytes = text_string.as_bytes();
-                let committed: *mut AnyObject = msg_send![class!(NSString), alloc];
-                let committed: *mut AnyObject = msg_send![committed,
-                    initWithBytes: bytes.as_ptr().cast::<c_void>(), length: bytes.len(), encoding: 4_usize];
-                window.handle_text_input(committed);
-                let _: () = msg_send![committed, release];
             }
+            let calls = match window.mirror.try_borrow_mut() {
+                Ok(mut mirror) => mirror.import(Native { text: &text, selection, marked }, cause),
+                Err(_) => return,
+            };
+            for call in calls {
+                window.run_input_call(call);
+            }
+            // The app may have done more than UIKit (an auto-paired bracket, a list
+            // marker Backspace removed): the view learns it on the next turn.
+            window.schedule_mirror_sync();
         }
 
         unsafe extern "C" fn has_text(_this: *mut AnyObject, _sel: Sel) -> Bool {
@@ -402,6 +419,13 @@ fn register_text_input_view_class() -> &'static AnyClass {
             let _: () = msg_send![empty, release];
             *(*this).get_mut_ivar::<Bool>("gpui_marked_text") = Bool::NO;
             *(*this).get_mut_ivar::<usize>("gpui_edit_depth") -= 1;
+            // pile patch: the view is empty, and so is what it mirrors; the next
+            // focused input's sync writes its own text.
+            if let Some(window) = window_of(this) {
+                if let Ok(mut mirror) = window.mirror.try_borrow_mut() {
+                    *mirror = Mirror::default();
+                }
+            }
         }
 
         unsafe extern "C" fn replace_range(
@@ -420,48 +444,97 @@ fn register_text_input_view_class() -> &'static AnyClass {
         // (-[_UIKeyboardStateManager handleAutoDeleteWithExecutionContext:])
         // that asks the first responder `_selectionAtDocumentStart` before every
         // repeat and stops the moment the answer is YES. UITextView answers for
-        // the scratch document, which is empty between compositions, so a held
-        // key deleted exactly one character. Answer for the GPUI document while
-        // the scratch document has nothing UIKit could delete natively.
+        // its own document, which (pile patch) is only the mirrored block: at its
+        // start a held key would stop instead of joining blocks. Answer for the
+        // GPUI document unless a composition is being edited natively.
         #[allow(deprecated)]
         unsafe extern "C" fn selection_at_document_start(this: *mut AnyObject, _sel: Sel) -> Bool {
-            let text: *mut AnyObject = msg_send![this, text];
-            let length: usize = msg_send![text, length];
-            let native = length != 0 || (*this).get_ivar::<Bool>("gpui_marked_text").as_bool();
-            let window_ptr: *mut c_void = *(*this).get_ivar(GPUI_WINDOW_IVAR);
-            let gpui = if native || window_ptr.is_null() {
+            let native = (*this).get_ivar::<Bool>("gpui_marked_text").as_bool();
+            let gpui = if native {
                 None
             } else {
-                (&*(window_ptr as *const IosWindow)).selection_at_document_start()
+                window_of(this).and_then(|window| window.selection_at_document_start())
             };
             if let Some(at_start) = gpui {
                 return Bool::new(at_start);
             }
             // UIKit only asks because UIResponder implements it; should that
-            // ever change, an empty scratch document is the closest answer.
+            // ever change, the native document is the closest answer.
             if class!(UITextView).responds_to(sel!(_selectionAtDocumentStart)) {
                 msg_send![super(this, class!(UITextView)), _selectionAtDocumentStart]
             } else {
-                Bool::new(length == 0)
+                let selected: super::text_input::ObjcNSRange = msg_send![this, selectedRange];
+                Bool::new(selected.location == 0 && selected.length == 0)
             }
         }
 
+        /// pile patch: outside a composition, Backspace is the app's key (its
+        /// rules decide: a list marker, joining blocks), so it goes as a
+        /// `backspace` key down. UIKit still deletes in the view first, so the
+        /// view keeps matching the app when both delete the same character (the
+        /// common case) and the keyboard's word model stays intact.
         #[allow(deprecated)]
         unsafe extern "C" fn delete_backward(this: *mut AnyObject, _sel: Sel) {
-            let text: *mut AnyObject = msg_send![this, text];
-            let length: usize = msg_send![text, length];
             let depth = *(*this).get_ivar::<usize>("gpui_edit_depth");
-            if length == 0 && depth == 0 && !(*this).get_ivar::<Bool>("gpui_marked_text").as_bool()
-            {
-                let window_ptr: *mut c_void = *(*this).get_ivar(GPUI_WINDOW_IVAR);
-                if !window_ptr.is_null() {
-                    (&*(window_ptr as *const IosWindow)).handle_delete_backward();
+            let marked = (*this).get_ivar::<Bool>("gpui_marked_text").as_bool();
+            if depth == 0 && !marked {
+                if let Some(window) = window_of(this) {
+                    window.next_cause.set(Cause::DeleteBackward);
                 }
-                return;
             }
             begin_edit(this);
             let _: () = msg_send![super(this, class!(UITextView)), deleteBackward];
             end_edit(this);
+        }
+
+        /// pile patch: edits and caret moves that reach the view without passing
+        /// an override above (dictation results, the space bar's trackpad) are
+        /// imported when UIKit reports them to the view's delegate (itself).
+        #[allow(deprecated)]
+        unsafe extern "C" fn text_view_did_change(this: *mut AnyObject, _sel: Sel, _view: *mut AnyObject) {
+            if *(*this).get_ivar::<usize>("gpui_edit_depth") == 0 {
+                begin_edit(this);
+                end_edit(this);
+            }
+        }
+
+        unsafe extern "C" fn sync_mirror(this: *mut AnyObject, _sel: Sel) {
+            if let Some(window) = window_of(this) {
+                window.sync_mirror();
+            }
+        }
+
+        /// pile patch: the app's caret, in the view's coordinates, so UIKit's
+        /// marked-text, autocorrect and dictation UI sit at the real caret.
+        unsafe extern "C" fn caret_rect_for_position(
+            this: *mut AnyObject,
+            _sel: Sel,
+            position: *mut AnyObject,
+        ) -> ObjcCGRect {
+            if !position.is_null() {
+                let begin: *mut AnyObject = msg_send![this, beginningOfDocument];
+                let offset: isize = msg_send![this, offsetFromPosition: begin, toPosition: position];
+                let offset = offset.max(0) as usize;
+                if let Some(rect) = window_of(this).and_then(|w| w.ime_rect(offset..offset)) {
+                    return rect;
+                }
+            }
+            msg_send![super(this, class!(UITextView)), caretRectForPosition: position]
+        }
+
+        /// pile patch: the app's rectangle for a range (`bounds_for_range`).
+        unsafe extern "C" fn first_rect_for_range(
+            this: *mut AnyObject,
+            _sel: Sel,
+            range: *mut AnyObject,
+        ) -> ObjcCGRect {
+            if !range.is_null() {
+                let offsets = range_offsets(this, range);
+                if let Some(rect) = window_of(this).and_then(|w| w.ime_rect(offsets)) {
+                    return rect;
+                }
+            }
+            msg_send![super(this, class!(UITextView)), firstRectForRange: range]
         }
 
         unsafe {
@@ -513,6 +586,28 @@ fn register_text_input_view_class() -> &'static AnyClass {
             decl.add_method(
                 sel!(_selectionAtDocumentStart),
                 selection_at_document_start as unsafe extern "C" fn(*mut AnyObject, Sel) -> Bool,
+            );
+            decl.add_method(
+                sel!(textViewDidChange:),
+                text_view_did_change as unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
+            );
+            decl.add_method(
+                sel!(textViewDidChangeSelection:),
+                text_view_did_change as unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
+            );
+            decl.add_method(
+                sel!(gpuiSyncMirror),
+                sync_mirror as unsafe extern "C" fn(*mut AnyObject, Sel),
+            );
+            decl.add_method(
+                sel!(caretRectForPosition:),
+                caret_rect_for_position
+                    as unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject) -> ObjcCGRect,
+            );
+            decl.add_method(
+                sel!(firstRectForRange:),
+                first_rect_for_range
+                    as unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject) -> ObjcCGRect,
             );
         }
         decl.register();
@@ -599,6 +694,19 @@ pub(crate) struct IosWindow {
     /// `request_frame` callback) can acquire a mutable reference without
     /// conflicting with the outer `&self` borrow.
     renderer: Mutex<Option<WgpuRenderer>>,
+    /// pile patch: the document window mirrored in `text_input_view` (`crate::ime_mirror`).
+    mirror: RefCell<Mirror>,
+    /// pile patch: the caret's bounds from the last `update_ime_position`, where `text_input_view` sits.
+    ime_bounds: Cell<Option<Bounds<Pixels>>>,
+    /// pile patch: a `sync_mirror` is queued for the next run-loop turn.
+    mirror_sync_scheduled: Cell<bool>,
+    /// pile patch: what made the edit in progress, when not a plain `Cause::Edit`.
+    next_cause: Cell<Cause>,
+    /// pile patch: the focused input's keyboard preferences, applied as the view's traits.
+    text_input_configuration: RefCell<TextInputConfiguration>,
+    /// pile patch: the `UIKeyboardType` last shown, re-applied with a new configuration. Not read back
+    /// from the view: UIKit forwards `keyboardType`, which objc2's verified `msg_send!` rejects.
+    keyboard_type: Cell<isize>,
 }
 
 // Required for raw_window_handle
@@ -612,6 +720,25 @@ impl Drop for IosWindow {
         // freed memory. Pointer matches the one passed to `register_with_ffi`
         // (the window lives at a stable address in a Box for its whole lifetime).
         super::ffi::deregister_window(self as *const Self);
+        // pile patch: the views outlive this window (UIKit retains them, and a `gpuiSyncMirror`
+        // queued with `performSelector:` retains the text view until the next run-loop turn).
+        // Cancel what's queued and clear their pointers back to this window, so nothing UIKit
+        // calls on them later reads freed memory.
+        unsafe {
+            for view in [self.text_input_view, self.view] {
+                if view.is_null() {
+                    continue;
+                }
+                let _: () = msg_send![class!(NSObject), cancelPreviousPerformRequestsWithTarget: view];
+                #[allow(deprecated)]
+                {
+                    *(*view).get_mut_ivar::<*mut c_void>(GPUI_WINDOW_IVAR) = ptr::null_mut();
+                }
+            }
+            if !self.text_input_view.is_null() {
+                let _: () = msg_send![self.text_input_view, setDelegate: ptr::null_mut::<AnyObject>()];
+            }
+        }
     }
 }
 
@@ -695,6 +822,9 @@ impl IosWindow {
             let _: () = msg_send![text_input_view, setAlpha: 0.01_f64];
             let _: () = msg_send![text_input_view, setUserInteractionEnabled: true];
             let _: () = msg_send![text_input_view, setScrollEnabled: false];
+            // pile patch: the view is its own delegate, to hear of edits and caret
+            // moves UIKit makes without going through its overridden methods.
+            let _: () = msg_send![text_input_view, setDelegate: text_input_view];
             let _: () = msg_send![view, addSubview: text_input_view];
 
             // --- Initialise the wgpu renderer (Metal backend) ---------------
@@ -728,6 +858,12 @@ impl IosWindow {
                 next_touch_id: Cell::new(0),
                 fling_guard: RefCell::new(FlingGuard::new()),
                 renderer: Mutex::new(None),
+                mirror: RefCell::new(Mirror::default()),
+                ime_bounds: Cell::new(None),
+                mirror_sync_scheduled: Cell::new(false),
+                next_cause: Cell::new(Cause::Edit),
+                text_input_configuration: RefCell::new(TextInputConfiguration::default()),
+                keyboard_type: Cell::new(0),
             };
 
             // Create the wgpu renderer using the Metal backend.
@@ -1031,7 +1167,12 @@ impl IosWindow {
                 log::error!("GPUI iOS: text_input_view is NULL!");
                 return;
             }
-            super::text_input::configure_keyboard_traits(self.text_input_view, kb_type);
+            self.keyboard_type.set(kb_type);
+            super::text_input::configure_keyboard_traits(
+                self.text_input_view,
+                kb_type,
+                &self.text_input_configuration.borrow(),
+            );
             log::info!("GPUI iOS: scheduling becomeFirstResponder");
 
             // Defer becomeFirstResponder to the next run-loop iteration.
@@ -1065,70 +1206,281 @@ impl IosWindow {
         if text.is_null() {
             return;
         }
-
-        unsafe {
-            // Convert NSString to Rust String
+        let text_str = unsafe {
             let utf8: *const i8 = msg_send![text, UTF8String];
             if utf8.is_null() {
                 return;
             }
+            std::ffi::CStr::from_ptr(utf8).to_string_lossy().into_owned()
+        };
+        self.handle_text_input_str(&text_str);
+    }
 
-            let text_str = std::ffi::CStr::from_ptr(utf8)
-                .to_string_lossy()
-                .into_owned();
+    /// Committed text typed at the selection: the legacy text callback, the Return key, then the
+    /// input handler, then key events.
+    fn handle_text_input_str(&self, text_str: &str) {
+        log::info!("GPUI iOS: Text input: {:?}", text_str);
 
-            log::info!("GPUI iOS: Text input: {:?}", text_str);
+        // Try the global text input callback (for our TextInput components).
+        // The text is captured in PENDING_TEXT regardless of whether we also
+        // send key events below.
+        let dispatched = crate::dispatch_text_input(text_str);
 
-            // Try the global text input callback (for our TextInput components).
-            // The text is captured in PENDING_TEXT regardless of whether we also
-            // send key events below.
-            let dispatched = crate::dispatch_text_input(&text_str);
-
-            // pile patch: the keyboard's Return arrives here as "\n" (committed, no composition
-            // open). Press Enter for it first, as a key does on macOS, so the app's Enter
-            // bindings run (a list continuing, a picker opening its row); only an Enter nothing
-            // takes inserts the newline.
-            if !dispatched && text_str == "\n" {
-                let event = super::text_input::return_key_down();
-                let taken = match self.input_callback.borrow_mut().as_mut() {
-                    Some(callback) => !callback(event).propagate,
-                    None => false,
-                };
-                if taken {
-                    return;
-                }
-            }
-
-            // Try the input handler (for GPUI's built-in text fields)
-            if !dispatched {
-                if let Some(handler) = self.input_handler.borrow_mut().as_mut() {
-                    handler.replace_text_in_range(None, &text_str);
-                    return;
-                }
-            }
-
-            // Send key events through GPUI's input callback.
-            // Even if dispatch_text_input captured the text, we still send key
-            // events so GPUI triggers a re-render cycle (which runs
-            // drain_pending_text and updates the UI).
-            for c in text_str.chars() {
-                let keystroke = gpui::Keystroke {
-                    modifiers: Modifiers::default(),
-                    key: c.to_string(),
-                    key_char: Some(c.to_string()),
-                };
-
-                let event = PlatformInput::KeyDown(gpui::KeyDownEvent {
-                    keystroke,
-                    is_held: false,
-                    prefer_character_input: true,
-                });
-
-                if let Some(callback) = self.input_callback.borrow_mut().as_mut() {
-                    callback(event);
-                }
+        // pile patch: the keyboard's Return arrives here as "\n" (committed, no composition
+        // open). Press Enter for it first, as a key does on macOS, so the app's Enter
+        // bindings run (a list continuing, a picker opening its row); only an Enter nothing
+        // takes inserts the newline.
+        if !dispatched && text_str == "\n" {
+            let event = super::text_input::return_key_down();
+            let taken = match self.input_callback.borrow_mut().as_mut() {
+                Some(callback) => !callback(event).propagate,
+                None => false,
+            };
+            if taken {
+                return;
             }
         }
+
+        // Try the input handler (for GPUI's built-in text fields)
+        if !dispatched {
+            if let Some(handler) = self.input_handler.borrow_mut().as_mut() {
+                handler.replace_text_in_range(None, text_str);
+                return;
+            }
+        }
+
+        // Send key events through GPUI's input callback.
+        // Even if dispatch_text_input captured the text, we still send key
+        // events so GPUI triggers a re-render cycle (which runs
+        // drain_pending_text and updates the UI).
+        for c in text_str.chars() {
+            let keystroke = gpui::Keystroke {
+                modifiers: Modifiers::default(),
+                key: c.to_string(),
+                key_char: Some(c.to_string()),
+            };
+
+            let event = PlatformInput::KeyDown(gpui::KeyDownEvent {
+                keystroke,
+                is_held: false,
+                prefer_character_input: true,
+            });
+
+            if let Some(callback) = self.input_callback.borrow_mut().as_mut() {
+                callback(event);
+            }
+        }
+    }
+
+    /// pile patch: one input-handler call from the mirror's import (`crate::ime_mirror::Call`).
+    /// Typing and Return go the way committed text always went (the legacy callback, Return as
+    /// the Enter key); everything else names its range.
+    fn run_input_call(&self, call: Call) {
+        log::info!("GPUI iOS: mirror {call:?}");
+        let with_handler = |f: &mut dyn FnMut(&mut PlatformInputHandler)| {
+            if let Ok(mut handler) = self.input_handler.try_borrow_mut() {
+                if let Some(handler) = handler.as_mut() {
+                    f(handler);
+                }
+            }
+        };
+        match call {
+            Call::Type(text) => self.handle_text_input_str(&text),
+            Call::Return => self.handle_text_input_str("\n"),
+            Call::Backspace => self.handle_delete_backward(),
+            Call::Replace { range, text, replaced } => with_handler(&mut |h| {
+                let mut adjusted = None;
+                let there = h.text_for_range(range.clone(), &mut adjusted);
+                if there.as_deref() == Some(replaced.as_str()) && adjusted.as_ref().is_none_or(|a| *a == range) {
+                    h.replace_text_in_range(Some(range.clone()), &text);
+                } else {
+                    log::info!("GPUI iOS: mirror stale at {range:?} ({there:?}, not {replaced:?}); dropped");
+                }
+            }),
+            Call::Commit { range, text } => with_handler(&mut |h| {
+                h.replace_text_in_range(range.clone(), &text);
+                h.unmark_text();
+            }),
+            Call::Cancel => with_handler(&mut |h| h.replace_and_mark_text_in_range(None, "", None)),
+            Call::Mark { range, text, selected } => with_handler(&mut |h| {
+                h.replace_and_mark_text_in_range(range.clone(), &text, Some(selected.clone()))
+            }),
+            Call::Select(range) => with_handler(&mut |h| h.set_selected_text_range(range.clone())),
+        }
+    }
+
+    /// pile patch: queues one [`Self::sync_mirror`] for the next run-loop turn, however many
+    /// edits and frames ask before it runs: every write to the view restarts the keyboard's model
+    /// of the field, so writes are coalesced to one per turn and land after UIKit's own edit.
+    fn schedule_mirror_sync(&self) {
+        if self.text_input_view.is_null() || self.mirror_sync_scheduled.replace(true) {
+            return;
+        }
+        unsafe {
+            let _: () = msg_send![self.text_input_view,
+                performSelector: sel!(gpuiSyncMirror),
+                withObject: ptr::null::<AnyObject>(),
+                afterDelay: 0.0_f64
+            ];
+        }
+    }
+
+    /// pile patch: moves the hidden view to the caret and brings its text and selection in line
+    /// with the app's (`crate::ime_mirror`): the app's editable range around its selection. Writes
+    /// only what differs, and nothing while UIKit is composing.
+    pub(crate) fn sync_mirror(&self) {
+        self.mirror_sync_scheduled.set(false);
+        let view = self.text_input_view;
+        if view.is_null() {
+            return;
+        }
+        unsafe {
+            if let Some(b) = self.ime_bounds.get() {
+                let frame = ObjcCGRect::new(
+                    f64::from(f32::from(b.origin.x)),
+                    f64::from(f32::from(b.origin.y)),
+                    f64::from(f32::from(b.size.width)).max(1.0),
+                    f64::from(f32::from(b.size.height)).max(1.0),
+                );
+                let current: ObjcCGRect = msg_send![view, frame];
+                if (current.x, current.y, current.width, current.height)
+                    != (frame.x, frame.y, frame.width, frame.height)
+                {
+                    let _: () = msg_send![view, setFrame: frame];
+                }
+            }
+            // While UIKit composes, the view is the keyboard's; it is only rewritten when the app no
+            // longer holds the composition the mirror recorded (`SyncPlan::Rebase`).
+            let marked: *mut AnyObject = msg_send![view, markedTextRange];
+            let composing = self.mirror.try_borrow().is_ok_and(|m| m.marked.is_some());
+            if !marked.is_null() && !composing {
+                return;
+            }
+        }
+        let Some(plan) = self.mirror_plan() else {
+            return;
+        };
+        // UIKit may deliver a keystroke it had in flight while the view was being written; that
+        // nested edit doesn't import itself (the write holds the edit depth), so it would sit in the
+        // view, unforwarded, under a baseline that doesn't have it. Import whatever the view now
+        // holds beyond what was written: nothing, almost always.
+        if self.apply_plan(plan) {
+            self.next_cause.set(Cause::Nested);
+            unsafe {
+                let _: () = msg_send![view, textViewDidChange: view];
+            }
+            self.next_cause.set(Cause::Edit);
+        }
+    }
+
+    /// pile patch: what the view needs to show the app's state (`Mirror::plan`); `None` while the
+    /// handler or the mirror is busy (the next frame asks again).
+    fn mirror_plan(&self) -> Option<SyncPlan> {
+        let mut handler = self.input_handler.try_borrow_mut().ok()?;
+        let mirror = self.mirror.try_borrow().ok()?;
+        let selection = handler.as_mut().and_then(|h| h.selected_text_range(false));
+        Some(match (handler.as_mut(), selection) {
+            (Some(h), Some(selection)) => {
+                let editable = h.text_input_editable_range();
+                let app_marked = h.marked_text_range();
+                let window = mirror.preferred_window(&selection.range, editable.as_ref());
+                let mut adjusted = None;
+                let text = h.text_for_range(window.clone(), &mut adjusted)?;
+                let start = adjusted.map_or(window.start, |a| a.start);
+                let units: Vec<u16> = text.encode_utf16().collect();
+                mirror.plan(start, &units, &selection.range, app_marked.as_ref())
+            }
+            // No input, or one that takes no text: the view mirrors nothing, and a composition the
+            // keyboard still has belongs to nobody.
+            _ if mirror.marked.is_some() => SyncPlan::Rebase { start: 0, text: Vec::new(), selection: 0..0 },
+            _ if mirror.text.is_empty() => SyncPlan::Keep,
+            _ => SyncPlan::Rewrite { start: 0, text: Vec::new(), selection: 0..0 },
+        })
+    }
+
+    /// pile patch: carries out a [`SyncPlan`] on the view; whether it wrote anything. The input
+    /// handler must be free: UIKit may ask for geometry while the view is written.
+    fn apply_plan(&self, plan: SyncPlan) -> bool {
+        match plan {
+            SyncPlan::Keep => false,
+            SyncPlan::Select(selection) => {
+                let actual = unsafe { self.write_native(None, selection) };
+                if let Ok(mut mirror) = self.mirror.try_borrow_mut() {
+                    mirror.selection = actual;
+                }
+                true
+            }
+            SyncPlan::Rewrite { start, text, selection } | SyncPlan::Rebase { start, text, selection } => {
+                // A rebase first ends UIKit's composition without telling the app (it already
+                // ended or moved its own); the write below replaces whatever UIKit committed.
+                unsafe { self.end_native_composition() };
+                let actual = unsafe { self.write_native(Some(&text), selection) };
+                if let Ok(mut mirror) = self.mirror.try_borrow_mut() {
+                    mirror.adopt(start, text, actual);
+                }
+                true
+            }
+        }
+    }
+
+    /// Ends UIKit's marked text in the view, as a plain native edit nobody imports.
+    #[allow(deprecated)]
+    unsafe fn end_native_composition(&self) {
+        let view = self.text_input_view;
+        let marked: *mut AnyObject = msg_send![view, markedTextRange];
+        if marked.is_null() {
+            return;
+        }
+        *(*view).get_mut_ivar::<usize>("gpui_edit_depth") += 1;
+        let _: () = msg_send![super(view, class!(UITextView)), unmarkText];
+        *(*view).get_mut_ivar::<Bool>("gpui_marked_text") = Bool::NO;
+        *(*view).get_mut_ivar::<usize>("gpui_edit_depth") -= 1;
+    }
+
+    /// Writes the view's text (when given) and selection without importing them as edits, and
+    /// returns the selection UIKit actually took (it clamps).
+    #[allow(deprecated)]
+    unsafe fn write_native(
+        &self,
+        text: Option<&[u16]>,
+        selection: std::ops::Range<usize>,
+    ) -> std::ops::Range<usize> {
+        let view = self.text_input_view;
+        *(*view).get_mut_ivar::<usize>("gpui_edit_depth") += 1;
+        if let Some(text) = text {
+            let string: *mut AnyObject = msg_send![class!(NSString), alloc];
+            let string: *mut AnyObject =
+                msg_send![string, initWithCharacters: text.as_ptr(), length: text.len()];
+            let _: () = msg_send![view, setText: string];
+            let _: () = msg_send![string, release];
+        }
+        let wanted = super::text_input::ObjcNSRange {
+            location: selection.start,
+            length: selection.len(),
+        };
+        let _: () = msg_send![view, setSelectedRange: wanted];
+        let actual: super::text_input::ObjcNSRange = msg_send![view, selectedRange];
+        *(*view).get_mut_ivar::<usize>("gpui_edit_depth") -= 1;
+        actual.location..actual.location + actual.length
+    }
+
+    /// pile patch: the app's rectangle for `range` (window offsets), in the hidden view's
+    /// coordinates. `None` when the app can't say (no handler, borrowed, not laid out).
+    fn ime_rect(&self, range: std::ops::Range<usize>) -> Option<ObjcCGRect> {
+        let start = self.mirror.try_borrow().ok()?.start;
+        let bounds = self
+            .input_handler
+            .try_borrow_mut()
+            .ok()?
+            .as_mut()?
+            .bounds_for_range(start + range.start..start + range.end)?;
+        let frame: ObjcCGRect = unsafe { msg_send![self.text_input_view, frame] };
+        Some(ObjcCGRect::new(
+            f64::from(f32::from(bounds.origin.x)) - frame.x,
+            f64::from(f32::from(bounds.origin.y)) - frame.y,
+            f64::from(f32::from(bounds.size.width)),
+            f64::from(f32::from(bounds.size.height)),
+        ))
     }
 
     /// Handle the delete-backward action from the software keyboard.
@@ -1359,6 +1711,26 @@ impl PlatformWindow for IosWindow {
     fn text_input_state_changed(&self, change: TextInputStateChange) {
         if matches!(change, TextInputStateChange::FocusLost) {
             self.hide_keyboard();
+        }
+    }
+
+    // pile patch: the focused input's keyboard preferences (autocorrect off in code, say) become
+    // the view's traits; a showing keyboard reloads to take them.
+    fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration) {
+        *self.text_input_configuration.borrow_mut() = configuration;
+        if self.text_input_view.is_null() {
+            return;
+        }
+        unsafe {
+            super::text_input::configure_keyboard_traits(
+                self.text_input_view,
+                self.keyboard_type.get(),
+                &self.text_input_configuration.borrow(),
+            );
+            let first: Bool = msg_send![self.text_input_view, isFirstResponder];
+            if first.as_bool() {
+                let _: () = msg_send![self.text_input_view, reloadInputViews];
+            }
         }
     }
 
@@ -1634,8 +2006,12 @@ impl PlatformWindow for IosWindow {
         guard.as_ref().and_then(|r| r.gpu_specs())
     }
 
-    fn update_ime_position(&self, _bounds: Bounds<Pixels>) {
-        // iOS handles IME positioning automatically
+    // pile patch: the caret's place (the hidden view moves there) and the moment to bring the
+    // view's mirrored text in line with the app's; both on the next run-loop turn, because GPUI
+    // calls this with the input handler taken out of the window.
+    fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+        self.ime_bounds.set(Some(bounds));
+        self.schedule_mirror_sync();
     }
 }
 

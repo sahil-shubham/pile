@@ -15,6 +15,9 @@ pile = { path = "../pile" }
 pile-core.workspace = true
 pile-merge = { path = "../pile-merge" }
 gpui-kit.workspace = true
+# The new editor's device test host (`PILE_EDITOR_DEMO=1`, `src/editor_demo.rs`); pile itself switches at E5.
+pile-editor = { path = "../pile-editor" }
+pile-markdown = { path = "../pile-markdown" }
 # iOS for gpui-pre 0.3.9 (the same snapshot as gpui-kit 0.7.3). Pinned to one commit: it moves
 # fast and isn't published for 0.3.9. Only its platform layer, plus `camera` and `video_player`,
 # which its iOS views refer to unconditionally (it doesn't build without them at this commit).

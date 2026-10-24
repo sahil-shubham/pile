@@ -305,3 +305,9 @@ priority = -1
 [lints.rust.unexpected_cfgs]
 level = "allow"
 priority = 0
+
+# pile: a path dependency's lints aren't capped as a registry one's are, and this crate still calls the
+# deprecated `cocoa` API everywhere (hundreds of warnings on every build that crates.io never shows).
+[lints.rust.deprecated]
+level = "allow"
+priority = 0

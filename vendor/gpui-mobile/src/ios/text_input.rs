@@ -11,24 +11,59 @@ use gpui::{KeyDownEvent, Keystroke, Modifiers, PlatformInput};
 /// UIKit can implement these selectors through Objective-C forwarding rather
 /// than entries in UITextView's method table. objc2's debug msg_send! verifier
 /// rejects those valid messages before the runtime can forward them. Restrict
-/// direct dispatch to these three known setters with their exact ABI:
+/// direct dispatch to these known setters with their exact ABI:
 /// void (id, SEL, NSInteger).
+///
+/// pile patch: autocorrection, spell checking (the predictive bar's suggestions),
+/// capitalization and the Return key follow the focused input's
+/// [`gpui::TextInputConfiguration`] instead of being forced off. Upstream forced
+/// autocorrection off because the view held no document text to correct
+/// (`crate::ime_mirror` gives it some now). `true` maps to UIKit's Default, so
+/// the user's own Settings (Auto-Correction, Predictive) still decide.
+/// Smart quotes, smart dashes and smart insert/delete stay off whatever the
+/// configuration: they rewrite `"`, `--` and spaces as they're typed, and in
+/// Markdown those characters are syntax (`---` is a rule or frontmatter, `"`
+/// opens a link title).
 ///
 /// # Safety
 /// `view` must be a live UITextView, accessed on the UIKit main thread.
 pub(super) unsafe fn configure_keyboard_traits(
     view: *mut objc2::runtime::AnyObject,
     keyboard_type: isize,
+    configuration: &gpui::TextInputConfiguration,
 ) {
+    use gpui::{Autocapitalize, TextInputAction};
     let send: unsafe extern "C-unwind" fn(
         *mut objc2::runtime::AnyObject,
         objc2::runtime::Sel,
         isize,
     ) = unsafe { std::mem::transmute(objc2::ffi::objc_msgSend as unsafe extern "C-unwind" fn()) };
+    // UITextAutocorrectionType / UITextSpellCheckingType: Default 0, No 1.
+    let default_or_no = |on: bool| if on { 0 } else { 1 };
+    let autocapitalization = match configuration.autocapitalize {
+        Autocapitalize::None => 0,
+        Autocapitalize::Words => 1,
+        Autocapitalize::Sentences => 2,
+        Autocapitalize::Characters => 3,
+    };
+    // UIReturnKeyType.
+    let return_key = match configuration.input_action {
+        TextInputAction::Unspecified | TextInputAction::Enter | TextInputAction::Previous => 0,
+        TextInputAction::Go => 1,
+        TextInputAction::Next => 4,
+        TextInputAction::Search => 6,
+        TextInputAction::Send => 7,
+        TextInputAction::Done => 9,
+    };
     unsafe {
         send(view, objc2::sel!(setKeyboardType:), keyboard_type);
-        send(view, objc2::sel!(setAutocorrectionType:), 1);
-        send(view, objc2::sel!(setAutocapitalizationType:), 0);
+        send(view, objc2::sel!(setAutocorrectionType:), default_or_no(configuration.autocorrect));
+        send(view, objc2::sel!(setSpellCheckingType:), default_or_no(configuration.suggestions));
+        send(view, objc2::sel!(setAutocapitalizationType:), autocapitalization);
+        send(view, objc2::sel!(setReturnKeyType:), return_key);
+        send(view, objc2::sel!(setSmartQuotesType:), 1);
+        send(view, objc2::sel!(setSmartDashesType:), 1);
+        send(view, objc2::sel!(setSmartInsertDeleteType:), 1);
     }
 }
 

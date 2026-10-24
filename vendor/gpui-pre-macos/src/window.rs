@@ -691,6 +691,11 @@ struct MacWindowState {
     previous_modifiers_changed_event: Option<PlatformInput>,
     keystroke_for_do_command: Option<Keystroke>,
     do_command_handled: Option<bool>,
+    // pile patch: whether AppKit's input context holds marked text, i.e. a non-empty `setMarkedText:` came since
+    // the last `insertText:`, `unmarkText` or empty `setMarkedText:`. When the app ends its composition on its
+    // own (a click, focus loss, undo) the context has to be told, or a pending dead key lands at the old place
+    // (zed-industries/zed#62058). See `discard_marked_text_if_ended`.
+    appkit_marked: bool,
     external_files_dragged: bool,
     // Whether the next left-mouse click is also the focusing click.
     first_mouse: bool,
@@ -1133,6 +1138,7 @@ impl MacWindow {
                 previous_modifiers_changed_event: None,
                 keystroke_for_do_command: None,
                 do_command_handled: None,
+                appkit_marked: false,
                 external_files_dragged: false,
                 first_mouse: false,
                 app_owns_titlebar_drag,
@@ -2135,9 +2141,18 @@ impl PlatformWindow for MacWindow {
     }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {
-        let executor = self.0.lock().foreground_executor.clone();
+        let (executor, closed) = {
+            let lock = self.0.lock();
+            (lock.foreground_executor.clone(), lock.closed.clone())
+        };
+        // pile patch: the task runs after the frame, with the input handler back in place and the app unborrowed,
+        // so it can ask the app whether it still has marked text (`discard_marked_text_if_ended`).
+        let state = Arc::downgrade(&self.0);
         executor
             .spawn(async move {
+                if let Some(state) = state.upgrade() {
+                    if_window_not_closed(closed, || unsafe { discard_marked_text_if_ended(&state) });
+                }
                 unsafe {
                     let input_context: id =
                         msg_send![class!(NSTextInputContext), currentInputContext];
@@ -3446,6 +3461,8 @@ extern "C" fn insert_text(this: &Object, _: Sel, text: id, replacement_range: NS
 
         let text = text.to_str();
         let replacement_range = replacement_range.to_range();
+        // pile patch: an insert ends AppKit's marked text.
+        get_window_state(this).lock().appkit_marked = false;
         with_input_handler(this, |input_handler| {
             input_handler.replace_text_in_range(replacement_range, text)
         });
@@ -3470,13 +3487,45 @@ extern "C" fn set_marked_text(
         let selected_range = selected_range.to_range();
         let replacement_range = replacement_range.to_range();
         let text = text.to_str();
+        // pile patch: AppKit holds marked text until an insert, an unmark or an empty update.
+        get_window_state(this).lock().appkit_marked = !text.is_empty();
         with_input_handler(this, |input_handler| {
             input_handler.replace_and_mark_text_in_range(replacement_range, text, selected_range)
         });
     }
 }
 extern "C" fn unmark_text(this: &Object, _: Sel) {
+    // pile patch: AppKit's marked text is accepted.
+    unsafe { get_window_state(this) }.lock().appkit_marked = false;
     with_input_handler(this, |input_handler| input_handler.unmark_text());
+}
+
+/// pile patch: tells the view's input context to drop marked text that the app no longer has.
+///
+/// AppKit keeps its own composition state (a pending dead key, a candidate list) until it is sent `insertText:`
+/// or `unmarkText`, or told with `discardMarkedText`. An app that ends a composition itself (on a click, focus
+/// loss or undo) had no way to tell it, so the next key composed against the old state and landed at the old
+/// position (zed-industries/zed#62058). The rule needs no new API: when AppKit marked something and the app's
+/// handler reports no marked text (or no handler is installed), the marked text is discarded.
+unsafe fn discard_marked_text_if_ended(state: &Arc<Mutex<MacWindowState>>) {
+    let (view, marked) = {
+        let lock = state.lock();
+        (lock.native_view, lock.appkit_marked)
+    };
+    if !marked {
+        return;
+    }
+    let this = unsafe { view.as_ref() };
+    let app_marked = with_input_handler(this, |handler| handler.marked_text_range()).flatten();
+    if app_marked.is_none() {
+        state.lock().appkit_marked = false;
+        unsafe {
+            let input_context: id = msg_send![this, inputContext];
+            if !input_context.is_null() {
+                let _: () = msg_send![input_context, discardMarkedText];
+            }
+        }
+    }
 }
 
 extern "C" fn attributed_substring_for_proposed_range(

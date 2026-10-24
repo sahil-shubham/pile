@@ -12,12 +12,14 @@ pub mod keymap;
 pub mod layout;
 pub mod style;
 pub mod viewport;
+pub mod touch;
 #[cfg(all(test, target_os = "macos"))]
 mod tests;
 
 pub use editor::{EditorEvent, HostMark, MarkdownEditor, ViewConfig};
 pub use element::EditorElement;
 pub use style::{Blink, CaretShape, CaretStyle, EditorStyle};
+pub use touch::{SelectionEdge, TouchMenu, TouchMenuItem, TouchSelectionSnapshot};
 pub use viewport::{Autoscroll, ScrollAnchor};
 
 /// Property-test cases: `PROPTEST_CASES` when set, else `default` (as pile-markdown's).

@@ -1,6 +1,6 @@
 # pile-editor — a Typora-model markdown editor for GPUI, built to last
 
-Status: **Plan (2026-10-10), revised 2026-10-23. E0 built (2026-10-23), E1–E3 built (2026-10-24); E4–E8 not yet.**
+Status: **Plan (2026-10-10), revised 2026-10-23. E0 built (2026-10-23), E1–E4 built (2026-10-24; E4's manual input-method matrix and the iPhone device run pending); E5–E8 not yet.**
 It replaces the editor half of `PLAN-v0-core-flows.md` §4 once it lands; the rest of pile (edit log, writer,
 windows, Ask) stays as it is.
 
@@ -461,8 +461,10 @@ CM6 enforces "selection-dependent decorations may not add block widgets or hide 
 - **Not copied:** the IME selection mapping in GPUI's `examples/input.rs`, which is wrong (#64389, open).
 - **Platform gap:** gpui-pre-macos has no way to tell AppKit to discard marked text (no `discardMarkedText`;
   `zed.md` §4.3). Without it, a dead-key backtick left pending survives a click and lands at the old position
-  (#62058, open); backtick is markdown's code marker. pile carries a vendor patch to `gpui-pre-macos` exposing it,
-  called on mouse-down, focus loss and undo, and offers it upstream.
+  (#62058, open); backtick is markdown's code marker. pile carries a vendor patch to `gpui-pre-macos` that sends
+  it when AppKit holds marked text and the app reports none (no new API, `e4/ime.md` §4.2): the editor ends its
+  composition on mouse-down, focus loss, ⌘Z and commands, and its per-frame invalidate does the rest. Offered
+  upstream (`e4/upstream-pr.md`).
 
 ### D14 — Motion, segmentation and deletion
 
@@ -1031,6 +1033,53 @@ handles, autocorrect and dictation pass on a device. Typora's regressions to not
 typora-bugs.md`, rows): the caret's byte and painted position after every marked-text update (119); macOS Text
 Replacement inside code (52); real input methods and dictation (115, 117, 122,
 in the matrix); a composition step in the frame bench (118); `DefaultKeyBinding.dict` (133).
+
+**Built, macOS input (2026-10-24), items 1–3** (`e4/ime.md` §2.2's gaps G1–G17):
+- **The handler** (`editor.rs`, `impl EntityInputHandler`): UTF-16 through the rope's metric; the editable range is
+  the caret's block (G1; macOS and iOS don't read it yet, §1.3); `bounds_for_range` is the union of the range's
+  rows, `None` off screen; `character_index_for_point` maps through the conceal map with `Bias::Left` and is `None`
+  off the text (G10); read-only answers no selection and accepts no input (G15); `text_input_configuration` turns
+  autocorrect and suggestions off in code (row 52; nothing on a Mac reads it); `set_selected_text_range` for
+  UIKit's reverse flow.
+- **Composition** (one `end_composition(Commit | Cancel)`): marked text is underlined in the text colour, the
+  clause the input method is converting gets a thick underline instead of a selection highlight (G2). A click,
+  focus loss, a selection set from elsewhere, and every bound command commit first (G3, G6, G7, G9); ⌘Z cancels
+  the composition only (decided for E4). Marked text with a line break commits; a composition started over a
+  selection across blocks deletes it first, as its own typing step (G5). Secondary carets go when one starts (G14).
+- **Undo** (decided for E4, G13): a commit is typing and joins the typing around it under the history's grouping
+  rule, so Korean's commit per syllable doesn't cost one ⌘Z per syllable; updates are never steps; a cancel leaves
+  nothing to undo. A replacement the system names (autocorrect, dictation, the emoji picker, press-and-hold) maps
+  the caret through it rather than moving it, and is a step of its own (G12).
+- **The platform** (G16): `vendor/gpui-pre-macos`, gpui-pre 0.3.9's macOS crate with the §4.2 patch (AppKit is told
+  `discardMarkedText` when it marked something and the app reports nothing), wired by `[patch.crates-io]`; the PR
+  text and a diff that applies to zed `f16f965` are in `e4/upstream-pr.md`, not yet sent. `DefaultKeyBinding.dict`
+  (133, open question 6) was not taken into it: it needs AppKit's resolved selector, a second, larger change.
+- Found while building, fixed with a test: a point in the left half of a row's last glyph hit after it (GPUI's
+  `closest_index_for_x` returns the text's end past the last glyph's start).
+
+Gate run (headless): `cargo test -p pile-editor` with `src/tests/ime.rs` (§6's sequences for Kotoeri with candidate
+replacement, clauses and reconversion, Pinyin with a partial commit, Korean 2-set, dead keys and the #62058 click,
+the emoji picker, dictation and autocorrect replacements, geometry and contract checks, each asserting bytes,
+selection, undo depth and, after every marked-text update, the caret's byte and painted position; a property test
+over random interleavings of updates, commits, cancels, typing, clicks, ⌘Z and Enter, `PROPTEST_CASES=1000`
+clean); clippy clean; `cargo bench -p pile-editor --bench frame`: a Kotoeri composition's worst frame 0.17 ms at
+25 KB and 0.15 ms at 1 MB (keystroke p99 0.26 ms and 0.31 ms). Not run: the manual matrix on a real Mac (§6.11),
+which is where the discard patch, candidate-window placement and the real input methods' call sequences get
+checked.
+
+**Built, the iPhone (2026-10-24), item 4:** `pile-editor/src/touch.rs` (long press selects the word and sweeps by
+words, handles that each move one end and swap past the other, a host-drawn edit menu; handle geometry copied from
+gpui-base with attribution, since pile-editor can't depend on it, D18) and a `vendor/gpui-mobile` patch that
+mirrors the caret's block into UIKit's hidden text view (`ime_mirror.rs`, after gpui-pre-web's), so autocorrect,
+predictive text and dictation see the page's words and arrive as range replacements guarded by the text the
+keyboard saw; a composition the editor no longer holds is rebased, never replayed at stale offsets. Smart quotes
+and dashes are off; autocorrect is off in code. Checked: touch tests, the mirror's tests (20,000 random edits keep
+the page and the keyboard's text equal), `scripts/ios.sh test` in the simulator (pile's 5 UI tests and 4 on the
+editor demo, `PILE_EDITOR_DEMO=1`). Not checkable without the phone: autocorrect, predictive picks, dictation, the
+input methods and where iOS draws its floating UI; the steps are `e4/device-test.md`. Both slices were reviewed
+and their findings fixed with tests (a multi-line first preedit in a table cell, corrections as their own undo step,
+read-only mid-composition, character queries past a short row; the mirror's stale composition and a queued
+selector outliving its window).
 
 ### E5 — pile switches to the new editor
 

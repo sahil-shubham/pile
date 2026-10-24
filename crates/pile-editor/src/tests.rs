@@ -17,6 +17,9 @@ use gpui::EntityInputHandler;
 use crate::editor::MarkdownEditor;
 use crate::style::EditorStyle;
 
+/// Input-method sequences (E4, `e4/ime.md` §6).
+mod ime;
+
 struct NoAssets;
 
 impl AssetSource for NoAssets {
@@ -29,11 +32,12 @@ impl AssetSource for NoAssets {
     }
 }
 
-/// A window holding one editor over the real text system, driven by events as a person would.
-struct Harness {
+/// A window holding one editor over the real text system, driven by events as a person would. Shared with
+/// `touch/tests.rs`.
+pub(crate) struct Harness {
     cx: HeadlessAppContext,
     window: AnyWindowHandle,
-    editor: Entity<MarkdownEditor>,
+    pub(crate) editor: Entity<MarkdownEditor>,
 }
 
 fn render(window: &mut Window, cx: &mut App) {
@@ -42,7 +46,7 @@ fn render(window: &mut Window, cx: &mut App) {
 }
 
 impl Harness {
-    fn new(text: &str, width: f32, height: f32) -> Harness {
+    pub(crate) fn new(text: &str, width: f32, height: f32) -> Harness {
         Harness::with_style(text, width, height, EditorStyle { max_width: None, ..EditorStyle::default() })
     }
 
@@ -82,22 +86,22 @@ impl Harness {
         h
     }
 
-    fn with_window<R>(&mut self, f: impl FnOnce(&Entity<MarkdownEditor>, &mut Window, &mut App) -> R) -> R {
+    pub(crate) fn with_window<R>(&mut self, f: impl FnOnce(&Entity<MarkdownEditor>, &mut Window, &mut App) -> R) -> R {
         let editor = self.editor.clone();
         self.cx.update_window(self.window, |_, window, cx| f(&editor, window, cx)).unwrap()
     }
 
-    fn frame(&mut self) {
+    pub(crate) fn frame(&mut self) {
         self.with_window(|_, window, cx| render(window, cx));
         self.cx.run_until_parked();
     }
 
-    fn read<R>(&mut self, f: impl FnOnce(&MarkdownEditor) -> R) -> R {
+    pub(crate) fn read<R>(&mut self, f: impl FnOnce(&MarkdownEditor) -> R) -> R {
         let editor = self.editor.clone();
         self.cx.update(|cx| f(editor.read(cx)))
     }
 
-    fn update(&mut self, f: impl FnOnce(&mut MarkdownEditor, &mut gpui::Context<MarkdownEditor>)) {
+    pub(crate) fn update(&mut self, f: impl FnOnce(&mut MarkdownEditor, &mut gpui::Context<MarkdownEditor>)) {
         let editor = self.editor.clone();
         self.cx.update(|cx| editor.update(cx, f));
         self.frame();
@@ -114,7 +118,7 @@ impl Harness {
         self.cx.run_until_parked();
     }
 
-    fn input(&mut self, text: &str) {
+    pub(crate) fn input(&mut self, text: &str) {
         for c in text.chars() {
             self.with_window(|_, window, cx| {
                 let mut key = Keystroke::parse(&c.to_string()).unwrap();
@@ -126,7 +130,7 @@ impl Harness {
         self.cx.run_until_parked();
     }
 
-    fn event(&mut self, event: impl InputEvent) {
+    pub(crate) fn event(&mut self, event: impl InputEvent) {
         let input = event.to_platform_input();
         self.with_window(|_, window, cx| {
             window.dispatch_event(input, cx);
@@ -148,7 +152,7 @@ impl Harness {
         self.event(MouseUpEvent { button: MouseButton::Left, position: p, modifiers: Modifiers::default(), click_count });
     }
 
-    fn click(&mut self, p: Point<Pixels>, count: usize) {
+    pub(crate) fn click(&mut self, p: Point<Pixels>, count: usize) {
         for n in 1..=count {
             self.down(p, n, Modifiers::default());
             self.up(p, n);
@@ -160,11 +164,11 @@ impl Harness {
         self.event(ScrollWheelEvent { position: center, delta: ScrollDelta::Pixels(point(px(0.), px(dy))), ..Default::default() });
     }
 
-    fn text(&mut self) -> String {
+    pub(crate) fn text(&mut self) -> String {
         self.read(|ed| ed.text().to_string())
     }
 
-    fn main(&mut self) -> SelRange {
+    pub(crate) fn main(&mut self) -> SelRange {
         self.read(|ed| ed.selection().main())
     }
 
@@ -172,12 +176,12 @@ impl Harness {
         self.main().head()
     }
 
-    fn select(&mut self, selection: Selection) {
+    pub(crate) fn select(&mut self, selection: Selection) {
         self.update(|ed, cx| ed.set_selection(selection, false, cx));
     }
 
     /// The caret's window box at `pos`.
-    fn caret(&mut self, pos: usize, assoc: Assoc) -> Bounds<Pixels> {
+    pub(crate) fn caret(&mut self, pos: usize, assoc: Assoc) -> Bounds<Pixels> {
         self.read(|ed| ed.bounds_for_offset(pos, assoc)).unwrap_or_else(|| panic!("no geometry at {pos}"))
     }
 
@@ -188,12 +192,12 @@ impl Harness {
     }
 
     /// A point just inside the character after `pos`.
-    fn point_at(&mut self, pos: usize) -> Point<Pixels> {
+    pub(crate) fn point_at(&mut self, pos: usize) -> Point<Pixels> {
         let b = self.caret(pos, Assoc::After);
         point(b.origin.x + px(1.), b.center().y)
     }
 
-    fn quads_with(&mut self, color: gpui::Hsla) -> Vec<Bounds<f32>> {
+    pub(crate) fn quads_with(&mut self, color: gpui::Hsla) -> Vec<Bounds<f32>> {
         self.with_window(|_, window, _| {
             let scale = window.scale_factor();
             let background: Background = color.into();
@@ -750,7 +754,9 @@ fn ime(h: &mut Harness, f: impl FnOnce(&mut MarkdownEditor, &mut Window, &mut gp
 }
 
 #[test]
-fn a_composition_is_one_undo_step_apart_from_the_typing_before() {
+fn a_composition_commit_joins_the_typing_before_it() {
+    // Decided for E4 (`e4/ime.md` G13): a commit is typing and groups as typing does, so Korean's one commit per
+    // syllable doesn't cost one ⌘Z per syllable. The updates before it are never steps of their own.
     let mut h = Harness::new("", 600., 400.);
     h.input("ab");
     ime(&mut h, |ed, w, cx| ed.replace_and_mark_text_in_range(None, "k", None, w, cx));
@@ -759,10 +765,9 @@ fn a_composition_is_one_undo_step_apart_from_the_typing_before() {
     ime(&mut h, |ed, w, cx| ed.replace_text_in_range(None, "書", w, cx));
     assert_eq!(h.text(), "ab書");
     assert_eq!(h.read(|ed| ed.marked_range()), None);
+    assert_eq!(h.read(|ed| ed.state().history().undo_depth()), 1);
     h.press("cmd-z");
-    assert_eq!(h.text(), "ab", "undo takes back the composition only");
-    h.press("cmd-z");
-    assert_eq!(h.text(), "");
+    assert_eq!((h.text().as_str(), h.head()), ("", 0), "one step takes back the typing and the commit");
 }
 
 #[test]

@@ -78,6 +78,9 @@ pub(crate) mod fling_guard;
 pub(crate) mod frame_demand;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) mod frame_pacer;
+// pile patch: the iOS keyboard's view of the document (`ios/window.rs`'s hidden text view).
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) mod ime_mirror;
 pub mod momentum;
 #[cfg(all(feature = "offscreen", any(target_os = "ios", target_os = "android")))]
 pub mod offscreen;

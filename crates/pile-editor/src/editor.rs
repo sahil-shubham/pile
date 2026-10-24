@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
-    Modifiers, Pixels, Point, Render, ScrollDelta, Subscription, Task, UTF16Selection, Window, point, px,
+    Modifiers, Pixels, Point, Render, ScrollDelta, Subscription, Task, TextInputConfiguration, UTF16Selection, Window, point,
+    px,
 };
 use pile_markdown::commands::inline::{self, AutoPair};
 use pile_markdown::commands::layout::{self as motion, Layout, Point as DocPoint, Rect as DocRect};
@@ -19,7 +20,7 @@ use pile_markdown::commands::{self, Command, KillRing, structure};
 use pile_markdown::decoration::LineKind;
 use pile_markdown::rangeset::{RangeSet, RangeValue, side};
 use pile_markdown::reveal::{Freeze, Reveal, RevealInput};
-use pile_markdown::syntax::{MarkerKind, SpanKind, Syntax};
+use pile_markdown::syntax::{MarkerKind, NodeKind, SpanKind, Syntax};
 use pile_markdown::{
     Assoc, ChangeSet, Config, Edit, EditorState, Effect, HistoryPolicy, Input, Isolate, Origin, SelRange, Selection, Text,
     Transaction, TransactionSpec, UserEvent,
@@ -95,15 +96,18 @@ pub(crate) enum Granularity {
 /// A press that is selecting by dragging.
 #[derive(Clone, Debug)]
 pub(crate) struct MouseSelection {
-    start: (usize, Assoc),
-    granularity: Granularity,
+    pub(crate) start: (usize, Assoc),
+    pub(crate) granularity: Granularity,
     /// The selection before a shift-press, which the drag extends.
-    extend: Option<Selection>,
+    pub(crate) extend: Option<Selection>,
 }
 
 /// An input-method composition in progress (D13). The marked text is document text, but outside the undo
 /// history: what it replaced is kept, so cancelling puts the document and selection back with no undo step, and
-/// committing records one step from the original text to the committed one, never joined to the typing before.
+/// committing records one step from the original text to the committed one, which joins the typing around it as
+/// ordinary typing does (Korean commits once per syllable, `e4/ime.md` §6.3, and a sentence mustn't take one ⌘Z
+/// per syllable; Zed groups the same way, `input.rs:3073-3085`). It covers one caret: secondary carets go when a
+/// composition starts (`e4/ime.md` G14), and it never spans a block split or holds a line break (G5).
 #[derive(Clone, Debug)]
 struct Composition {
     /// The marked text in the document.
@@ -112,6 +116,16 @@ struct Composition {
     original: String,
     /// The selection before it.
     selection: Selection,
+}
+
+/// How the editor ends a composition the input method didn't end itself (`e4/ime.md` §2.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    /// The marked text stays as it stands, as NSTextView does on a click [INFERENCE] (G6, G7, G9, and before a
+    /// bound command, G3: "Enter commits first", D13).
+    Commit,
+    /// What the composition replaced comes back, with nothing to undo (⌘Z while composing).
+    Cancel,
 }
 
 /// A scroll the next frame resolves, with fresh layout (D12; Zed `autoscroll.rs:493-496`).
@@ -194,10 +208,12 @@ pub struct MarkdownEditor {
     view_config: ViewConfig,
     pub(crate) reveal: Reveal,
     /// Set from a press until [`FREEZE_TAIL`] after the release.
-    pointer_frozen: bool,
+    pub(crate) pointer_frozen: bool,
     unfreeze: Option<Task<()>>,
     pub(crate) view: View,
     pub(crate) mouse: Option<MouseSelection>,
+    /// The long press's selection, its handles and edit menu (`touch.rs`, E4 item 4).
+    pub(crate) touch: crate::touch::TouchSelection,
     kill_ring: KillRing,
     auto_pair: AutoPair,
     host_marks: RangeSet<HostMark>,
@@ -236,6 +252,9 @@ impl MarkdownEditor {
                 cx.notify();
             }),
             cx.on_blur(&focus, window, |ed, _, cx| {
+                // Focus leaving ends a composition with its text as it stands (`e4/ime.md` G7); AppKit is told to
+                // drop its marked text on the next focused frame (the `gpui-pre-macos` patch, §4).
+                ed.end_composition(End::Commit, cx);
                 ed.blink_task = None;
                 ed.mouse = None;
                 cx.emit(EditorEvent::Blurred);
@@ -268,6 +287,7 @@ impl MarkdownEditor {
                 prev_scroll_top: 0.0,
             },
             mouse: None,
+            touch: Default::default(),
             kill_ring: KillRing::default(),
             auto_pair: AutoPair::default(),
             host_marks: RangeSet::empty(),
@@ -430,10 +450,16 @@ impl MarkdownEditor {
 
     // --- Writes. ---
 
-    /// Applies a command's result; `false` if it was `None`.
+    /// Applies a command's result; `false` if it was `None`. A user transaction other than a composition update
+    /// commits a composition first, so a command never runs inside marked text and a selection set from elsewhere
+    /// ends it (`e4/ime.md` G3, G9). Committing leaves the bytes as they are, so `spec` still applies.
     pub fn dispatch(&mut self, spec: Option<TransactionSpec>, cx: &mut Context<Self>) -> bool {
         match spec {
             Some(spec) => {
+                let composing = spec.origin.user_event == Some(UserEvent::Input(Input::Compose));
+                if !composing && spec.origin.history != HistoryPolicy::Skip {
+                    self.end_composition(End::Commit, cx);
+                }
                 let spec = self.with_barrier(spec);
                 let tr = self.state.update(spec);
                 self.apply(tr, cx);
@@ -443,8 +469,10 @@ impl MarkdownEditor {
         }
     }
 
-    /// Runs a pure command.
+    /// Runs a pure command, on the document with any composition committed (the command reads the selection, which
+    /// inside marked text is the input method's).
     pub fn run(&mut self, command: Command, cx: &mut Context<Self>) -> bool {
+        self.end_composition(End::Commit, cx);
         let spec = command(&self.state);
         self.dispatch(spec, cx)
     }
@@ -500,8 +528,12 @@ impl MarkdownEditor {
         cx.notify();
     }
 
-    /// A new state configuration (read-only, word breaker, history); document, selection and history stay.
+    /// A new state configuration (read-only, word breaker, history); document, selection and history stay. Turning
+    /// read-only commits a composition first: no input method can end it once the document takes no text.
     pub fn set_config(&mut self, config: Arc<Config>, cx: &mut Context<Self>) {
+        if config.read_only {
+            self.end_composition(End::Commit, cx);
+        }
         let relayout = config.line_breaks != self.state.config().line_breaks;
         self.state = self.state.reconfigure(config);
         // How soft breaks show decides every paragraph's units and heights, so the oracle (whose metrics don't
@@ -923,7 +955,7 @@ impl MarkdownEditor {
         Some(self.doc_layout().pos_at(DocPoint { x, y }, None))
     }
 
-    fn range_for(&self, (pos, assoc): (usize, Assoc), granularity: Granularity) -> SelRange {
+    pub(crate) fn range_for(&self, (pos, assoc): (usize, Assoc), granularity: Granularity) -> SelRange {
         match granularity {
             Granularity::Char => SelRange::cursor(pos).with_assoc(Some(assoc)),
             Granularity::Word => commands::word_at(&self.state, pos, assoc),
@@ -931,7 +963,7 @@ impl MarkdownEditor {
         }
     }
 
-    fn select_pointer(&mut self, range: SelRange, cx: &mut Context<Self>) {
+    pub(crate) fn select_pointer(&mut self, range: SelRange, cx: &mut Context<Self>) {
         let old = self.state.selection().main();
         if self.state.selection().ranges().len() == 1 && old.eq_with(&range, true) {
             return;
@@ -941,8 +973,12 @@ impl MarkdownEditor {
         self.dispatch(Some(spec), cx);
     }
 
-    /// A left press at `p` with `click_count`. Returns whether it started a drag.
+    /// A left press at `p` with `click_count`. Returns whether it started a drag. A composition ends first, its text
+    /// as it stands (`e4/ime.md` G6): AppKit has seen the click already (`gpui-pre-macos` `window.rs:2882-2890`) and
+    /// is told to drop its marked text on the next frame, so a pending dead key can't land at the old place (zed
+    /// #62058).
     pub(crate) fn mouse_down(&mut self, p: Point<Pixels>, modifiers: Modifiers, click_count: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.end_composition(End::Commit, cx);
         window.focus(&self.focus, cx);
         let Some(hit) = self.hit(p, window) else { return false };
         if modifiers.platform
@@ -1027,6 +1063,7 @@ impl MarkdownEditor {
 
     /// A click on a task's checkbox: flips it, leaving the caret where it is (`e3/interaction.md` §3.3).
     pub(crate) fn toggle_checkbox(&mut self, pos: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_composition(End::Commit, cx);
         window.focus(&self.focus, cx);
         let spec = structure::toggle_task_at(&self.state, pos);
         self.dispatch(spec, cx);
@@ -1034,6 +1071,7 @@ impl MarkdownEditor {
 
     /// A right press: the caret moves there unless it's inside the selection, and the host shows its menu.
     pub(crate) fn secondary_click(&mut self, p: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_composition(End::Commit, cx);
         window.focus(&self.focus, cx);
         let Some((pos, assoc)) = self.hit(p, window) else { return };
         let inside = self.state.selection().ranges().iter().any(|r| !r.is_empty() && r.from() <= pos && pos <= r.to());
@@ -1045,8 +1083,19 @@ impl MarkdownEditor {
 
     // --- Bound actions. ---
 
-    /// Runs a bound action; `false` lets the keystroke fall through to the host.
+    /// Runs a bound action; `false` lets the keystroke fall through to the host. With text marked, ⌘Z takes back
+    /// the composition only (cancel: the text it replaced comes back and the steps before it stay); any other
+    /// command commits the marked text first and then runs, so Enter commits before it continues a list (D13,
+    /// `e4/ime.md` G3, G8). On a Mac these keys reach the input method first and get here only if it passes them
+    /// on (`doCommandBySelector:`, `gpui-pre-macos` `window.rs:3512-3531`).
     pub(crate) fn run_bound(&mut self, bound: &Bound, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.composition.is_some() {
+            if matches!(bound, Bound::Edit(EditCommand::Undo)) {
+                self.end_composition(End::Cancel, cx);
+                return true;
+            }
+            self.end_composition(End::Commit, cx);
+        }
         match bound {
             Bound::Pure(command) => self.run(*command, cx),
             Bound::Layout(command) => self.run_layout(*command, window, cx),
@@ -1156,6 +1205,7 @@ impl MarkdownEditor {
     /// Pastes `text` (D16): into a table cell as the cell takes it; one URL over a selection as a link (unless
     /// `plain`); otherwise as text, one undo step of its own.
     pub fn paste(&mut self, text: &str, plain: bool, cx: &mut Context<Self>) -> bool {
+        self.end_composition(End::Commit, cx);
         if self.state.config().read_only || text.is_empty() {
             return false;
         }
@@ -1189,14 +1239,81 @@ impl MarkdownEditor {
 
     // --- Composition (D13). ---
 
-    /// Shows `text` as the composition over `range` (the marked text, or the selection when a composition starts),
-    /// with the input method's selection inside it (`selected`, bytes of `text`). Kept out of the undo history.
+    /// Ends a composition the input method didn't end itself: on a press, focus loss, a command, a selection set
+    /// from elsewhere (commit), or ⌘Z (cancel). `e4/ime.md` §2.2's one entry point; a no-op without one.
+    fn end_composition(&mut self, how: End, cx: &mut Context<Self>) {
+        let Some(c) = &self.composition else { return };
+        match how {
+            End::Commit => {
+                let text = self.state.slice(c.marked.start, c.marked.end);
+                self.commit_composition(&text, None, cx);
+            }
+            End::Cancel => {
+                self.revert_composition(cx);
+            }
+        }
+    }
+
+    /// A composition update over `range` (bytes; `None` is the marked text, or the selection when a composition
+    /// starts), with the input method's selection inside `text` (`selected`, bytes of `text`).
+    fn mark_text(&mut self, range: Option<Range<usize>>, text: &str, selected: Option<Range<usize>>, cx: &mut Context<Self>) {
+        // A composition never holds a line break (CM6 refuses multi-line compositions, `docview.ts:610-611`; D13):
+        // text with one goes in as committed, as written, over the marked text or (none yet) the range or the
+        // selection, never through typing's rules (a table cell would escape it).
+        if text.contains(['\n', '\r']) {
+            if self.composition.is_some() {
+                self.commit_composition(text, range, cx);
+                return;
+            }
+            let main = self.state.selection().main();
+            let r = range.unwrap_or(main.from()..main.to());
+            let spec = TransactionSpec::edits([Edit::replace(r.clone(), text)])
+                .with_selection(Selection::cursor(r.start + text.len()))
+                .with_user_event(UserEvent::Input(Input::Type))
+                .scrolled();
+            self.dispatch(Some(spec), cx);
+            return;
+        }
+        // An update somewhere other than the marked text (an input method reconverting other text) ends this
+        // composition and starts one there.
+        if let (Some(c), Some(r)) = (&self.composition, &range)
+            && (r.start < c.marked.start || r.end > c.marked.end)
+        {
+            self.end_composition(End::Commit, cx);
+        }
+        let main = self.state.selection().main();
+        let marked = self.composition.as_ref().map(|c| c.marked.clone());
+        let mut r = range.or(marked).unwrap_or(main.from()..main.to());
+        // Nor does it span a block split: what a new one replaces across blocks is deleted first, as its own typing
+        // step, and the composition starts at the caret (`e4/ime.md` G5).
+        if self.composition.is_none() && self.crosses_blocks(&r) {
+            let spec = TransactionSpec::edits([Edit::delete(r.clone())])
+                .with_selection(Selection::cursor(r.start))
+                .with_user_event(UserEvent::Input(Input::Type))
+                .scrolled();
+            self.dispatch(Some(spec), cx);
+            r = r.start..r.start;
+        }
+        self.compose(r, text, selected, cx);
+    }
+
+    /// Whether `r` runs from one top-level block into another (an end at a block's end belongs to that block).
+    fn crosses_blocks(&self, r: &Range<usize>) -> bool {
+        let syntax = self.state.syntax();
+        let block = |pos: usize| syntax.block_at(pos).map(|(i, _, _)| i);
+        r.end > r.start && block(r.start) != block(r.end - 1)
+    }
+
+    /// Shows `text` as the composition over `range`, with the input method's selection inside it (`selected`, bytes
+    /// of `text`). Kept out of the undo history; reveal stays frozen (`Freeze::Composing`, I7).
     fn compose(&mut self, range: Range<usize>, text: &str, selected: Option<Range<usize>>, cx: &mut Context<Self>) {
         let composition = self.composition.take().unwrap_or_else(|| Composition {
             marked: range.clone(),
             original: self.state.slice(range.start, range.end),
             selection: self.state.selection().clone(),
         });
+        // The input method's selection is relative to the new text, not to the replaced range's end (GPUI's
+        // `examples/input.rs` gets this wrong, zed #64389).
         let selection = match selected {
             Some(s) => Selection::range(range.start + s.start.min(text.len()), range.start + s.end.min(text.len())),
             None => Selection::cursor(range.start + text.len()),
@@ -1228,7 +1345,9 @@ impl MarkdownEditor {
     }
 
     /// Commits `text` over the composition (or over `range`, in the document as it stands with the marked text):
-    /// one undo step from the original text, which never joins the typing before it.
+    /// one typing step from the original text, which joins the typing around it under the history's grouping
+    /// rule as any typing does (decided for E4, `e4/ime.md` G13). It goes in as written: no auto-pair, input rule
+    /// or list continuation (D13, D16; dead keys and auto-pair, zed #13838, #52591).
     fn commit_composition(&mut self, text: &str, range: Option<Range<usize>>, cx: &mut Context<Self>) {
         let Some((c, reverted)) = self.revert_composition(cx) else { return };
         let target = match range {
@@ -1238,9 +1357,53 @@ impl MarkdownEditor {
         let spec = TransactionSpec::edits([Edit::replace(target.clone(), text)])
             .with_selection(Selection::cursor(target.start + text.len()))
             .with_user_event(UserEvent::Input(Input::Type))
-            .with_history(HistoryPolicy::Isolate(Isolate::Before))
             .scrolled();
         self.dispatch(Some(spec), cx);
+    }
+
+    /// Text from the input system (`insertText:replacementRange:`): a commit over a composition; over a range it
+    /// names (autocorrect, dictation, the emoji picker over a selection, an accent from press-and-hold), a plain
+    /// replacement; otherwise typing.
+    ///
+    /// A replacement maps the selection through the change instead of moving it (`e4/ime.md` G12): autocorrecting
+    /// `teh` after `teh␣` keeps the caret after the space, and dictation fixing a word elsewhere leaves the caret
+    /// where it was. Only a selection inside the replaced range ends after the new text. It is an undo step of its
+    /// own, apart from the typing it corrects and the typing after it, so ⌘Z after an unwanted correction brings
+    /// back what was typed and nothing more. No auto-pair or input rule applies to it.
+    fn insert_text(&mut self, range: Option<Range<usize>>, text: &str, cx: &mut Context<Self>) {
+        if self.composition.is_some() {
+            self.commit_composition(text, range, cx);
+            return;
+        }
+        let Some(r) = range else {
+            self.type_text(text, cx);
+            return;
+        };
+        let selection = self.state.selection();
+        let within = selection.ranges().iter().all(|s| s.from() >= r.start && s.to() <= r.end);
+        let selection = if within {
+            Selection::cursor(r.start + text.len())
+        } else {
+            let changes = ChangeSet::of([Edit::replace(r.clone(), text)], self.state.doc().len());
+            selection.map(changes.desc(), Assoc::After)
+        };
+        let spec = TransactionSpec::edits([Edit::replace(r, text)])
+            .with_selection(selection)
+            .with_user_event(UserEvent::Input(Input::Type))
+            .with_history(HistoryPolicy::Isolate(Isolate::Full))
+            .scrolled();
+        self.dispatch(Some(spec), cx);
+    }
+
+    /// Whether `pos` is in code: a code span, a code block, HTML or frontmatter, where the platform's text
+    /// assistance (autocorrect, suggestions, substitutions) is off (`typora-bugs.md` row 52).
+    fn in_code(&self, pos: usize) -> bool {
+        let Some((_, start, block)) = self.state.syntax().block_at(pos) else { return false };
+        let at = pos - start;
+        block.spans().iter().any(|s| s.kind == SpanKind::Code && s.range.start < at && at < s.range.end)
+            || block.nodes().iter().any(|n| {
+                matches!(n.kind, NodeKind::Code { .. } | NodeKind::Html | NodeKind::Frontmatter) && n.range.start <= at && at <= n.range.end
+            })
     }
 
     fn utf16_range(&self, range: Range<usize>) -> Range<usize> {
@@ -1323,6 +1486,22 @@ impl DocLayout<'_> {
         let content = commands::content_start(state, &line);
         (guess.clamp(content, line.to.max(content)), Assoc::After)
     }
+
+    /// The character index under document point `p` for an input method (`characterIndexForPoint:`): through the
+    /// conceal map with `Bias::Left` ([`crate::layout::UnitLayout::hit_index`]); `None` where nothing is laid out
+    /// or the block has no text to stop at, rather than [`Layout::pos_at`]'s estimate or clamped end.
+    fn index_at(&self, p: DocPoint) -> Option<usize> {
+        let ed = self.editor;
+        let heights = &ed.view.heights;
+        if p.y < 0.0 || p.y >= heights.total() {
+            return None;
+        }
+        let (i, top) = heights.block_at_y(p.y);
+        let (start, _) = ed.state.syntax().block(i)?;
+        let layout = ed.view.laid.get(&i)?;
+        let k = layout.unit_at_y(p.y - top, None)?;
+        Some(start + layout.hit_index(k, p.x, p.y - top)?)
+    }
 }
 
 impl Layout for DocLayout<'_> {
@@ -1383,6 +1562,9 @@ impl Layout for DocLayout<'_> {
     }
 }
 
+/// The platform's text input (D13). Every range is in UTF-16 code units of the whole document
+/// (`gpui/platform.rs:2300-2400`), converted through the rope's UTF-16 metric (`Text::utf16_to_byte`), never by
+/// scanning a string.
 impl EntityInputHandler for MarkdownEditor {
     fn text_for_range(&mut self, range: Range<usize>, adjusted: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
         let bytes = self.utf16_range(range);
@@ -1390,7 +1572,12 @@ impl EntityInputHandler for MarkdownEditor {
         Some(self.state.slice(bytes.start, bytes.end))
     }
 
-    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
+    /// `None` for a read-only document unless the platform asks regardless, so input methods stay off there (Zed
+    /// `input.rs:2821-2842`; `e4/ime.md` G15).
+    fn selected_text_range(&mut self, ignore_disabled_input: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
+        if self.state.config().read_only && !ignore_disabled_input {
+            return None;
+        }
         let main = self.state.selection().main();
         Some(UTF16Selection { range: self.to_utf16(main.from()..main.to()), reversed: main.head() < main.anchor() })
     }
@@ -1401,10 +1588,7 @@ impl EntityInputHandler for MarkdownEditor {
 
     /// The input method accepts its marked text as it stands.
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(c) = &self.composition {
-            let text = self.state.slice(c.marked.start, c.marked.end);
-            self.commit_composition(&text, None, cx);
-        }
+        self.end_composition(End::Commit, cx);
     }
 
     fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
@@ -1413,22 +1597,7 @@ impl EntityInputHandler for MarkdownEditor {
             return;
         }
         let range = range.map(|r| self.utf16_range(r));
-        if self.composition.is_some() {
-            self.commit_composition(text, range, cx);
-            return;
-        }
-        match range {
-            Some(r) => {
-                let spec = TransactionSpec::edits([Edit::replace(r.clone(), text)])
-                    .with_selection(Selection::cursor(r.start + text.len()))
-                    .with_user_event(UserEvent::Input(Input::Type))
-                    .scrolled();
-                self.dispatch(Some(spec), cx);
-            }
-            None => {
-                self.type_text(text, cx);
-            }
-        }
+        self.insert_text(range, text, cx);
     }
 
     /// A composition update (D13). An empty one cancels the composition: the document and selection go back to
@@ -1445,27 +1614,84 @@ impl EntityInputHandler for MarkdownEditor {
             return;
         }
         if text.is_empty() {
-            self.revert_composition(cx);
+            self.end_composition(End::Cancel, cx);
             return;
         }
-        let main = self.state.selection().main();
-        let marked = self.composition.as_ref().map(|c| c.marked.clone());
-        let r = range.map(|r| self.utf16_range(r)).or(marked).unwrap_or(main.from()..main.to());
+        let range = range.map(|r| self.utf16_range(r));
         // The input method's selection is in UTF-16 units of `text`.
         let inserted = Text::from_str(text);
         let selected = selected.map(|s| inserted.utf16_to_byte(s.start.min(inserted.len_utf16()))..inserted.utf16_to_byte(s.end.min(inserted.len_utf16())));
-        self.compose(r, text, selected, cx);
+        self.mark_text(range, text, selected, cx);
     }
 
+    /// The union of the range's rows, wrap- and conceal-aware (D13; Zed's caret-sized answer is its open #59636).
+    /// `None` for a range that isn't on screen, which input methods take as "no place to anchor to".
     fn bounds_for_range(&mut self, range: Range<usize>, _: Bounds<Pixels>, window: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
         let r = self.utf16_range(range);
         self.ensure_pos(r.start, window);
         self.ensure_pos(r.end, window);
-        MarkdownEditor::bounds_for_range(self, r)
+        let b = MarkdownEditor::bounds_for_range(self, r)?;
+        let view = self.view.placement?.bounds;
+        (b.bottom() > view.top() && b.top() < view.bottom()).then_some(b)
     }
 
+    /// `None` off the text; on it, the position through the conceal map with `Bias::Left` (D13, `e4/ime.md` G10).
     fn character_index_for_point(&mut self, p: Point<Pixels>, window: &mut Window, _: &mut Context<Self>) -> Option<usize> {
-        let (pos, _) = self.hit(p, window)?;
+        let placement = self.view.placement?;
+        if !placement.bounds.contains(&p) {
+            return None;
+        }
+        let (x, y) = placement.to_doc(p);
+        if y < 0.0 || y >= self.view.heights.total() {
+            return None;
+        }
+        self.ensure_span(y - 1.0, y + 1.0, window);
+        let pos = self.doc_layout().index_at(DocPoint { x, y })?;
         Some(self.state.doc().byte_to_utf16(pos))
+    }
+
+    /// UIKit's reverse flow (`gpui/platform.rs` `set_selected_text_range`): the space-bar trackpad and the text
+    /// interaction move the selection through here. Inside marked text it is the input method moving within its
+    /// composition; anywhere else it is a selection from elsewhere, which commits the composition first (G9).
+    fn set_selected_text_range(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) {
+        let r = self.utf16_range(range);
+        let selection = Selection::range(r.start, r.end);
+        if let Some(c) = &self.composition
+            && c.marked.start <= r.start
+            && r.end <= c.marked.end
+        {
+            let spec = TransactionSpec::select(selection).with_user_event(UserEvent::Input(Input::Compose)).with_history(HistoryPolicy::Skip);
+            self.dispatch(Some(spec), cx);
+            return;
+        }
+        self.set_selection(selection, true, cx);
+    }
+
+    fn text_length_utf16(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        Some(self.state.doc().len_utf16())
+    }
+
+    /// A read-only document takes no input-method text (`e4/ime.md` G15).
+    fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
+        !self.state.config().read_only
+    }
+
+    /// Autocorrect and suggestions in prose, none in code (`typora-bugs.md` row 52: a substitution inside code
+    /// changes what the code says). GPUI forwards this on change (`gpui/window.rs:5407-5424`); macOS's window
+    /// doesn't read it, and AppKit's Text Replacement and substitutions are `NSTextView` features that never run
+    /// for a GPUI view, so on a Mac nothing is substituted anywhere. A software keyboard's mirror reads it.
+    fn text_input_configuration(&mut self, _: &mut Window, _: &mut Context<Self>) -> TextInputConfiguration {
+        let head = self.state.selection().main().head();
+        let assist = !self.state.config().read_only && !self.in_code(head);
+        TextInputConfiguration { autocorrect: assist, suggestions: assist, ..TextInputConfiguration::default() }
+    }
+
+    /// The block holding the caret (D13, `e4/ime.md` G1): input methods see the active block only, as CM6's
+    /// EditContext sees a window of the document (`domobserver.ts:530-534`). macOS and iOS ignore it today
+    /// (§1.3); a mirrored software-keyboard input reads it.
+    fn text_input_editable_range(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        let head = self.state.selection().main().head();
+        let (_, start, block) = self.state.syntax().block_at(head)?;
+        Some(self.to_utf16(start..start + block.len()))
     }
 }

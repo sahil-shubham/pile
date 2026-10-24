@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Builds pile for iOS and runs it: on a simulator, or on an iPhone paired with this Mac.
 #
-#   scripts/ios.sh sim [--release] [--screenshot out.png]
+#   scripts/ios.sh sim [--release] [--screenshot out.png] [--editor]
 #   scripts/ios.sh test                     # XCUITest on the simulator: tap, keyboard, typing reach the page
-#   scripts/ios.sh device [--debug] [--sync] # release by default: a debug GPUI is slow on a phone.
+#   scripts/ios.sh device [--debug] [--sync] [--editor] # release by default: a debug GPUI is slow on a phone.
 #                                           # --sync: the phone joins this Mac's sync (`pile sync link`)
+#                                           # --editor: opens the new editor's device-test page instead of
+#                                           # pile (PILE_EDITOR_DEMO=1; docs/research/editor-core/e4/device-test.md)
 #   scripts/ios.sh bench [N] [--pile DIR]   # N measured launches on the iPhone (default 20, after the
 #                                           # first launch after install and 2 warm-ups), against
 #                                           # bench/budgets-ios.json; the phone must be unlocked and awake.
@@ -28,6 +30,7 @@ screenshot=
 runs=20
 pile_src=
 join_sync=
+editor_demo=
 while (($#)); do
   case $1 in
     --release) profile=release ;;
@@ -35,6 +38,7 @@ while (($#)); do
     --screenshot) screenshot=$2; shift ;;
     --pile) pile_src=$2; shift ;;
     --sync) join_sync=1 ;;
+    --editor) editor_demo=1 ;;
     [0-9]*) runs=$1 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
@@ -93,7 +97,11 @@ if [[ $where == sim || $where == test ]]; then
   build -destination "id=$udid"
   xcrun simctl install "$udid" "$app"
   xcrun simctl terminate "$udid" quest.pile 2>/dev/null || true
-  xcrun simctl launch "$udid" quest.pile
+  if [[ -n $editor_demo ]]; then
+    SIMCTL_CHILD_PILE_EDITOR_DEMO=1 xcrun simctl launch "$udid" quest.pile
+  else
+    xcrun simctl launch "$udid" quest.pile
+  fi
   if [[ -n $screenshot ]]; then
     sleep 4
     xcrun simctl io "$udid" screenshot "$screenshot"
@@ -126,7 +134,12 @@ for x in json.load(sys.stdin)["result"]["devices"]:
       --destination "Library/Application Support/pile/sync-link" >/dev/null
   fi
   if [[ $where == device ]]; then
-    xcrun devicectl device process launch --device "$device" --terminate-existing quest.pile
+    if [[ -n $editor_demo ]]; then
+      xcrun devicectl device process launch --device "$device" --terminate-existing \
+        --environment-variables '{"PILE_EDITOR_DEMO":"1"}' quest.pile
+    else
+      xcrun devicectl device process launch --device "$device" --terminate-existing quest.pile
+    fi
     exit 0
   fi
 

@@ -319,9 +319,16 @@ impl Platform for IosPlatform {
         unsafe {
             let pasteboard: *mut AnyObject = msg_send![class!(UIPasteboard), generalPasteboard];
             if let Some(text) = item.text() {
-                let ns_string: *mut AnyObject =
-                    msg_send![class!(NSString), stringWithUTF8String: text.as_ptr()];
-                let _: () = msg_send![pasteboard, setString: ns_string];
+                // pile patch: a Rust string has no terminating NUL, so `stringWithUTF8String:` (upstream) read past
+                // its end; the copied text could carry garbage. Give NSString the length.
+                let bytes = text.as_bytes();
+                let ns_string: *mut AnyObject = msg_send![class!(NSString), alloc];
+                let ns_string: *mut AnyObject = msg_send![ns_string,
+                    initWithBytes: bytes.as_ptr().cast::<std::ffi::c_void>(), length: bytes.len(), encoding: 4_usize];
+                if !ns_string.is_null() {
+                    let _: () = msg_send![pasteboard, setString: ns_string];
+                    let _: () = msg_send![ns_string, release];
+                }
             }
         }
     }

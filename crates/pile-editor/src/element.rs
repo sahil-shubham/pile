@@ -54,9 +54,14 @@ pub struct Frame {
     blocks: Vec<Placed>,
     marks: Vec<(Bounds<Pixels>, Hsla)>,
     selections: Vec<Bounds<Pixels>>,
+    /// Marked text's underline: thin under the composition, thick under the clause the input method has selected
+    /// (D13).
+    underlines: Vec<Bounds<Pixels>>,
     caret: Option<Bounds<Pixels>>,
     /// Checkbox hit areas and the document position of each box.
     checkboxes: Vec<(Hitbox, usize, bool)>,
+    /// The touch selection's handles and their touch targets (`touch.rs`).
+    touch: crate::touch::TouchFrame,
     hitbox: Hitbox,
     focused: bool,
 }
@@ -113,13 +118,15 @@ impl Element for EditorElement {
             blocks.push(Placed { layout: layout.clone(), y, len: block.len() });
             starts.push(start);
         }
-        let in_blocks = |from: usize, to: usize, out: &mut dyn FnMut(Rect, f32)| {
+        let in_blocks = |from: usize, to: usize, text_height: bool, out: &mut dyn FnMut(Rect, f32)| {
             for (placed, &start) in blocks.iter().zip(&starts) {
                 let end = start + placed.len;
                 if to < start || from > end || (from == end && from != to) {
                     continue;
                 }
-                for r in placed.layout.range_rects(from.max(start) - start, to.min(end) - start) {
+                let (a, b) = (from.max(start) - start, to.min(end) - start);
+                let rects = if text_height { placed.layout.text_rects(a, b) } else { placed.layout.range_rects(a, b) };
+                for r in rects {
                     out(r, placed.y);
                 }
             }
@@ -128,13 +135,34 @@ impl Element for EditorElement {
             Bounds::from_corners(point(px(placement.column_left + r.left), px(y + r.top)), point(px(placement.column_left + r.right), px(y + r.bottom)))
         };
 
+        // Marked text is underlined, as AppKit's text views draw it: AppKit sends no attributes (GPUI's
+        // `validAttributesForMarkedText` is empty, `gpui-pre-macos` `window.rs:3366-3368`), so the clause the input
+        // method is converting is known only as its selection inside the marked text, and is drawn with a thicker
+        // underline instead of a selection highlight [INFERENCE: AppKit's convention] (`e4/ime.md` G2; Zed uses a
+        // 1 px text highlight, `input.rs:3025-3037`).
+        let marked = ed.marked_range();
+        let in_marked = |from: usize, to: usize| marked.as_ref().is_some_and(|m| m.start <= from && to <= m.end);
+        let mut underlines = Vec::new();
+        let mut underline = |from: usize, to: usize, thickness: f32| {
+            in_blocks(from, to, true, &mut |r, y| {
+                let r = Rect { top: r.bottom - thickness, ..r };
+                underlines.push(window_rect(r, y));
+            });
+        };
+        if let Some(m) = &marked {
+            underline(m.start, m.end, 1.0);
+        }
         let mut selections = Vec::new();
         for range in state.selection().ranges().iter().filter(|r| !r.is_empty()) {
-            in_blocks(range.from(), range.to(), &mut |r, y| selections.push(window_rect(r, y)));
+            if in_marked(range.from(), range.to()) {
+                underline(range.from(), range.to(), 2.0);
+            } else {
+                in_blocks(range.from(), range.to(), false, &mut |r, y| selections.push(window_rect(r, y)));
+            }
         }
         let mut marks = Vec::new();
         for entry in ed.host_marks().entries() {
-            in_blocks(entry.from, entry.to, &mut |r, y| marks.push((window_rect(r, y), entry.value.color)));
+            in_blocks(entry.from, entry.to, false, &mut |r, y| marks.push((window_rect(r, y), entry.value.color)));
         }
 
         let caret_style = ed.style.caret;
@@ -166,7 +194,8 @@ impl Element for EditorElement {
                 checkboxes.push((hb, start + src.start, checked));
             }
         }
-        Frame { placement, style: ed.style.clone(), blocks, marks, selections, caret, checkboxes, hitbox, focused }
+        let touch = crate::touch::prepaint(ed, window);
+        Frame { placement, style: ed.style.clone(), blocks, marks, selections, underlines, caret, checkboxes, hitbox, focused, touch }
     }
 
     fn paint(
@@ -194,6 +223,9 @@ impl Element for EditorElement {
             for placed in &frame.blocks {
                 paint_text(placed, &frame.placement, style, window, cx);
             }
+            for b in &frame.underlines {
+                window.paint_quad(fill(*b, style.text));
+            }
             for (hitbox, _, checked) in &frame.checkboxes {
                 paint_checkbox(hitbox.bounds, *checked, style, window, cx);
             }
@@ -201,6 +233,7 @@ impl Element for EditorElement {
                 let color = if style.caret.shape == CaretShape::Block { style.caret.color.opacity(0.5) } else { style.caret.color };
                 window.paint_quad(fill(caret, color));
             }
+            crate::touch::paint(&frame.touch, style.caret.color, window);
         });
 
         window.set_cursor_style(CursorStyle::IBeam, &frame.hitbox);
@@ -212,6 +245,10 @@ impl Element for EditorElement {
         window.set_key_context(context);
         let focus = self.editor.read(cx).focus_handle_ref().clone();
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.editor.clone()), cx);
+        // Every focused frame, a superset of "after every selection or layout change" (D13; Zed
+        // `selection.rs:1543`) at one Objective-C message a frame. It is also what lets the `gpui-pre-macos` patch
+        // tell AppKit to drop marked text the editor ended itself (a click, focus loss, ⌘Z, a command), so a
+        // pending dead key can't land at the old place (zed #62058; `e4/ime.md` §4).
         if frame.focused {
             window.invalidate_character_coordinates();
         }
@@ -257,7 +294,12 @@ impl EditorElement {
                         let pos = *pos;
                         editor.update(cx, |ed, cx| ed.toggle_checkbox(pos, window, cx));
                     } else {
-                        editor.update(cx, |ed, cx| ed.mouse_down(e.position, e.modifiers, e.click_count, window, cx));
+                        // A finger's tap is the touch selection's first (`touch.rs`); a mouse press goes straight on.
+                        editor.update(cx, |ed, cx| {
+                            if !ed.touch_press(e.position, e.click_count, window, cx) {
+                                ed.mouse_down(e.position, e.modifiers, e.click_count, window, cx);
+                            }
+                        });
                     }
                     cx.stop_propagation();
                 }
@@ -268,6 +310,7 @@ impl EditorElement {
                 _ => {}
             }
         });
+        crate::touch::register(&self.editor, &frame.touch, &frame.hitbox, window);
         let editor = self.editor.clone();
         window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || editor.read(cx).mouse.is_none() {
