@@ -16,7 +16,7 @@ use std::collections::HashMap;
 
 use pile_markdown::{LineBreaks, Text};
 use pile_markdown::decoration::{LineKind, line_infos};
-use pile_markdown::syntax::{BlockId, MarkerKind, Reparse, SpanKind, Syntax, TopBlock};
+use pile_markdown::syntax::{BlockId, BlockKind, MarkerKind, Reparse, SpanKind, Syntax, TopBlock};
 use sum_tree::{Bias, ContextLessSummary, Dimension, Dimensions, Item, SeekTarget, SumTree};
 
 
@@ -56,13 +56,35 @@ pub struct HeightOracle {
     /// Whether a paragraph's soft-broken lines show as rows of their own or flow as one (the editor's
     /// `Config::line_breaks`): rows are counted per display unit, as layout makes them.
     pub line_breaks: LineBreaks,
+    /// The page start while the host's own frontmatter, block 0, is folded (D26): its lines before it are
+    /// collapsed, but for the document's last, so a page that is all frontmatter keeps a caret row. The fold is
+    /// D26's declared exception to I4: it follows the caret, but only when the caret crosses the frontmatter's edge.
+    pub fold: Option<usize>,
+    /// Source mode (`Config::shows_source`): every line has a height and every character counts, prefix and
+    /// markers included, one row per source line.
+    pub source: bool,
 }
 
 impl HeightOracle {
     /// One metric for every kind, no indent and no spacing: the oracle of a single-font document.
     pub fn uniform(line_height: f32, char_width: f32, wrap_width: f32) -> HeightOracle {
         let m = LineMetrics { line_height, char_width };
-        HeightOracle { body: m, headings: [m; 6], code: m, wrap_width, indent: 0.0, block_spacing: 0.0, line_breaks: LineBreaks::Shown }
+        HeightOracle {
+            body: m,
+            headings: [m; 6],
+            code: m,
+            wrap_width,
+            indent: 0.0,
+            block_spacing: 0.0,
+            line_breaks: LineBreaks::Shown,
+            fold: None,
+            source: false,
+        }
+    }
+
+    /// The page start when `block`, at `start`, is the folded frontmatter.
+    pub fn folds(&self, start: usize, block: &TopBlock) -> Option<usize> {
+        self.fold.filter(|_| start == 0 && block.kind() == BlockKind::Frontmatter)
     }
 
     pub fn metrics(&self, kind: LineKind) -> LineMetrics {
@@ -84,24 +106,37 @@ impl HeightOracle {
     /// Rows come per display unit, as layout makes them (`e3/layout.md` §1.1): a source line, or a paragraph's
     /// lines joined at soft breaks. A line the parse alone hides whole (a setext underline, a table's delimiter
     /// row) is collapsed and takes no height (§1.5). Visible characters leave out the container prefix and every
-    /// marker but a definition's label: the markers hidden by default, as most of a document shows them. One pass
-    /// over the block's lines and spans: a list of thousands of items is one block.
+    /// marker but a definition's label: the markers hidden by default, as most of a document shows them. In source
+    /// mode nothing collapses and every character counts. One pass over the block's lines and spans: a list of
+    /// thousands of items is one block.
     pub fn estimate(&self, doc: &Text, start: usize, block: &TopBlock) -> f32 {
+        if let Some(page) = self.folds(start, block) {
+            // A row per line of the page in the block (blank lines past the one the frontmatter keeps), and the
+            // caret row at the document's end when the page is all frontmatter.
+            let text = doc.slice_to_string(start..start + block.len());
+            let lines = line_infos(doc, start, block, &text, 0);
+            let shown = lines.iter().filter(|l| l.start >= page).map(|l| self.metrics(l.style.kind).line_height).sum::<f32>();
+            let last_row = block.len() == doc.len() && lines.last().is_some_and(|l| l.term > 0 || l.start < page);
+            return shown + if last_row { self.body.line_height } else { 0.0 };
+        }
         let text = doc.slice_to_string(start..start + block.len());
         let lines = line_infos(doc, start, block, &text, 0);
-        let joins = pile_markdown::decoration::soft_breaks(block, &lines, self.line_breaks);
+        let line_breaks = if self.source { LineBreaks::Shown } else { self.line_breaks };
+        let joins = pile_markdown::decoration::soft_breaks(block, &lines, line_breaks);
         let spans = block.spans();
         let mut next_span = 0;
         let mut height = self.block_spacing;
         let mut chars = 0.0;
+        let count = |a: usize, b: usize| text.get(a..b).map_or(0, |s| s.chars().count());
         for (n, line) in lines.iter().enumerate() {
-            let collapsed = pile_markdown::decoration::parse_hidden(block, line);
-            if !collapsed {
+            let collapsed = !self.source && pile_markdown::decoration::parse_hidden(block, line);
+            if self.source {
+                chars += count(line.start, line.end) as f32;
+            } else if !collapsed {
                 let content = line.start + line.prefix.min(line.end - line.start);
                 while spans.get(next_span).is_some_and(|s| s.range.start < line.start) {
                     next_span += 1;
                 }
-                let count = |a: usize, b: usize| text.get(a..b).map_or(0, |s| s.chars().count());
                 let hidden: usize = spans[next_span..]
                     .iter()
                     .take_while(|s| s.range.start < line.end)
@@ -116,7 +151,9 @@ impl HeightOracle {
             }
             if !collapsed || chars > 0.0 {
                 let metrics = self.metrics(line.style.kind);
-                let inset = self.indent * (f32::from(line.style.quote_depth) + f32::from(line.style.list_depth));
+                // In source the nesting shows as the prefix's own characters, not as an inset.
+                let levels = if self.source { 0.0 } else { f32::from(line.style.quote_depth) + f32::from(line.style.list_depth) };
+                let inset = self.indent * levels;
                 let width = (self.wrap_width - inset).max(metrics.char_width);
                 height += (chars * metrics.char_width / width).ceil().max(1.0) * metrics.line_height;
             }
@@ -289,6 +326,22 @@ impl HeightTree {
             }),
             (),
         );
+        self.tree = tree;
+    }
+
+    /// Re-estimates a frontmatter block 0 after `oracle.fold` changed (D26), so the frame after a fold or an
+    /// opening never shows the other state's height. Its measured pixels go: they were the other state's.
+    pub fn refold(&mut self, syntax: &Syntax, doc: &Text, oracle: &HeightOracle) {
+        let Some((start, block)) = syntax.block(0).filter(|(_, b)| b.kind() == BlockKind::Frontmatter) else { return };
+        let mut cursor = self.tree.cursor::<Index>(());
+        let mut tree = cursor.slice(&Index(0), Bias::Right);
+        if cursor.item().is_none_or(|h| h.id != block.id()) {
+            return;
+        }
+        tree.push(estimated(oracle, doc, start, block), ());
+        cursor.next();
+        tree.append(cursor.suffix(), ());
+        drop(cursor);
         self.tree = tree;
     }
 

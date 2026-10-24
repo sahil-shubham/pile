@@ -1,8 +1,44 @@
 //! D16's rule tables (`research/editor-core/e2/structure.md`): CodeMirror's `lang-markdown` command tests, as
 //! they are or changed to Typora's rule where the spec says so (≠), Zed's list tests, Typora's observed rows.
+//! Every row runs on the page and in source mode, with the same result (`typora-bugs.md` row 14).
 
 use super::*;
-use crate::commands::tests::{check, state_of};
+use crate::commands::tests::{marked, state_in, state_of};
+use crate::decoration::ViewMode;
+
+/// The command's result from the marked `before`, on the page and in source: both must be `after`.
+#[track_caller]
+fn check(before: &str, command: crate::commands::Command, after: &str) {
+    for mode in [ViewMode::Page, ViewMode::Source] {
+        let state = state_in(before, mode);
+        let result = command(&state).map_or_else(|| marked(&state), |spec| marked(&state.update(spec).state()));
+        assert_eq!(result, after, "{before:?} in {mode:?}");
+    }
+}
+
+/// A command in source mode only: a caret inside a prefix exists only there.
+#[track_caller]
+fn check_source(before: &str, command: crate::commands::Command, after: &str) {
+    let state = state_in(before, ViewMode::Source);
+    let result = command(&state).map_or_else(|| marked(&state), |spec| marked(&state.update(spec).state()));
+    assert_eq!(result, after, "{before:?} in source");
+}
+
+#[test]
+fn enter_in_a_prefix_is_a_plain_line_break() {
+    // `e2/structure.md` §0.2, Zed's `test_newline_unordered_list_continuation` case 8.
+    check_source("‸- item", enter, "\n‸- item");
+    check_source("-‸ item", enter, "-\n‸item");
+    check_source("> -‸ a", enter, "> -\n‸a");
+    check_source("a\r\n‸- b", enter, "a\r\n\r\n‸- b");
+}
+
+#[test]
+fn backspace_in_a_prefix_deletes_one_character() {
+    check_source("- ‸item", backspace, "‸item");
+    check_source("-‸ item", backspace, "‸ item");
+    check_source("a\n‸- b", backspace, "a‸- b");
+}
 
 #[test]
 fn cm6_insert_newline_continue_markup() {

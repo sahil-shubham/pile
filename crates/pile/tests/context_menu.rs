@@ -62,8 +62,7 @@ impl App<'_> {
     }
 
     fn selection(&mut self) -> std::ops::Range<usize> {
-        self.cx
-            .update(|cx| self.pad.read(cx).editor().read(cx).selected_range())
+        self.cx.update(|cx| self.pad.read(cx).selection(cx))
     }
 
     /// Selects bytes `from..to` of a one-line page, with the keys.

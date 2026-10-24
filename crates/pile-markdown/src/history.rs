@@ -120,6 +120,10 @@ pub struct History {
     /// Time the open group started.
     group_started: u64,
     prev_user_event: Option<UserEvent>,
+    /// A held group is open ([`Effect::HoldHistory`]): recorded edits join regardless of time and isolation.
+    held: bool,
+    /// The held group has its step: the top event, which the next recorded edit joins.
+    held_step: bool,
 }
 
 impl fmt::Debug for History {
@@ -239,6 +243,11 @@ impl History {
         History { prev_time: None, ..self.clone() }
     }
 
+    /// Opens or closes a held group. Opening closes the group before, so the session is a step of its own.
+    fn hold(&self, open: bool) -> History {
+        History { prev_time: None, held: open, held_step: false, ..self.clone() }
+    }
+
     /// The history after `tr` (CM6's history field `update`).
     pub(crate) fn apply(&self, tr: &Transaction, config: &Config) -> History {
         if let Some(from) = &tr.from_history {
@@ -249,15 +258,24 @@ impl History {
                 None => add_selection(other, tr.start_state().selection()),
             };
             let (done, undone) = if from.side == Side::Done { (from.rest.clone(), other) } else { (other, from.rest.clone()) };
-            return History { done, undone, prev_time: None, group_started: 0, prev_user_event: None };
+            // An undo or redo ends a held group (as gpui-base's `end_undo_group` did for Vim's `u`).
+            return History { done, undone, prev_time: None, group_started: 0, prev_user_event: None, held: false, held_step: false };
         }
 
+        let hold = tr.effects().iter().rev().find_map(|effect| match effect {
+            Effect::HoldHistory(open) => Some(*open),
+            _ => None,
+        });
+        let this = match hold {
+            Some(open) => self.hold(open),
+            None => self.clone(),
+        };
         let origin = tr.origin();
         let isolate = match origin.history {
             HistoryPolicy::Isolate(isolate) => Some(isolate),
             _ => None,
         };
-        let mut state = if matches!(isolate, Some(Isolate::Full | Isolate::Before)) { self.isolate() } else { self.clone() };
+        let mut state = if matches!(isolate, Some(Isolate::Full | Isolate::Before)) { this.isolate() } else { this };
 
         if origin.history == HistoryPolicy::Skip {
             return if tr.changes().is_empty() { state } else { state.add_mapping(tr.changes().desc()) };
@@ -291,6 +309,7 @@ impl History {
         let compose = user_event == Some(UserEvent::Input(Input::Compose));
         let last = self.done.last();
         let join = match (last, &event.changes) {
+            (Some(last), Some(_)) if self.held => self.held_step && last.changes.as_ref().is_some_and(|c| !c.is_empty()),
             (Some(last), Some(changes)) if last.changes.as_ref().is_some_and(|c| !c.is_empty()) && joinable(user_event) => {
                 let last_changes = last.changes.as_ref().expect("checked");
                 compose
@@ -320,7 +339,15 @@ impl History {
         } else {
             (update_branch(&self.done, self.done.len(), config.history.min_depth, event), time)
         };
-        History { done, undone: Vec::new(), prev_time: Some(time), group_started, prev_user_event: user_event }
+        History {
+            done,
+            undone: Vec::new(),
+            prev_time: Some(time),
+            group_started,
+            prev_user_event: user_event,
+            held: self.held,
+            held_step: self.held,
+        }
     }
 
     fn add_selection(&self, selection: &crate::Selection, time: u64, user_event: Option<UserEvent>, config: &Config) -> History {
@@ -342,17 +369,16 @@ impl History {
             done: add_selection(&self.done, selection),
             undone: self.undone.clone(),
             prev_time: Some(time),
-            group_started: self.group_started,
             prev_user_event: user_event,
+            ..self.clone()
         }
     }
 
     fn add_mapping(&self, mapping: &ChangeDesc) -> History {
-        History {
-            done: add_mapping_to_branch(&self.done, mapping.clone()),
-            undone: add_mapping_to_branch(&self.undone, mapping.clone()),
-            ..self.clone()
-        }
+        let done = add_mapping_to_branch(&self.done, mapping.clone());
+        // A held step mapped away entirely is gone: the next edit starts the group's step again.
+        let held_step = self.held_step && done.len() == self.done.len() && done.last().is_some_and(|event| event.changes.is_some());
+        History { done, undone: add_mapping_to_branch(&self.undone, mapping.clone()), held_step, ..self.clone() }
     }
 
     fn pop(&self, side: Side, state: &EditorState, only_selection: bool) -> Option<Transaction> {

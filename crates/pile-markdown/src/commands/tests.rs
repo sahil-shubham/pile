@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::decoration::LineBreaks;
+use crate::decoration::{LineBreaks, ViewMode};
 use crate::state::Config;
 
 /// A state from a marked document; several carets allowed. Line breaks show (the default).
@@ -36,6 +36,13 @@ pub(crate) fn state_with(marked: &str, line_breaks: LineBreaks) -> EditorState {
     }
     let config = Config { multiple_selections: true, line_breaks, ..Config::default() };
     EditorState::with_selection(Text::from_str(&doc), Selection::new(ranges, 0), Arc::new(config))
+}
+
+/// [`state_of`] shown in `mode`.
+pub(crate) fn state_in(marked: &str, mode: ViewMode) -> EditorState {
+    let state = state_of(marked);
+    let config = Config { mode, ..(**state.config()).clone() };
+    state.reconfigure(Arc::new(config))
 }
 
 /// The state's document with its selection marked.
@@ -491,6 +498,8 @@ mod corpus {
         ("heading", |s| inline::set_heading(s, 2)),
         ("link", |s| inline::link(s, None)),
         ("paste_url", |s| inline::paste(s, "https://x.y/z", false)),
+        ("paste_lines", |s| inline::paste(s, "- a\n  - n\n\n- b", false)),
+        ("paste_controls", |s| inline::paste(s, "x\r\ny\0\u{2029}", true)),
         ("pair", |s| inline::type_text(s, "(", inline::AutoPair::default())),
         ("insert_row", table::insert_row_below),
         ("delete_row", table::delete_row),
@@ -501,6 +510,19 @@ mod corpus {
         ("move_row", |s| table::move_row(s, false)),
         ("reset_widths", table::reset_widths),
         ("type_in_cell", |s| table::type_in_cell(s, "a|b\n")),
+    ];
+
+    /// What the paste property pastes: lists, quotes, every line break, controls and invisible text, a URL, a row.
+    const PASTES: &[&str] = &[
+        "- a\n  - n\n- b",
+        "x\r\ny\u{2028}z\rw",
+        "a\0b\u{7f}c\u{85}d\u{1b}[0m",
+        "\u{feff}- [x] t\n\n> q\n",
+        "1. one\n2. two\n",
+        "https://x.y/z",
+        "| a | b |\n|---|---|\n",
+        "\t👨\u{200d}👩\u{200d}👧 می\u{200c}خواهم\u{200b}\u{a0}\u{202e}x\u{feff}",
+        "```\ncode\n```",
     ];
 
     proptest! {
@@ -544,5 +566,89 @@ mod corpus {
                 state = next;
             }
         }
+
+        /// Pasting (rows 56, 102), at any caret or selection in a real document: the bytes before and after the
+        /// selection stay as they were (I1), what goes between brings no character `clean_paste` strips, and the
+        /// result's parse is exact (I9).
+        #[test]
+        fn pasting_changes_only_the_selection(
+            doc in 0usize..10_000,
+            at in 0.0..=1.0f64,
+            len in 0usize..60,
+            paste in 0usize..PASTES.len(),
+            plain: bool,
+        ) {
+            let docs = &*DOCS;
+            let text = &docs[doc % docs.len()];
+            let state = EditorState::new(Text::from_str(text), Arc::new(Config::default()));
+            let d = state.doc();
+            let anchor = d.floor_char_boundary((at * d.len() as f64) as usize);
+            let head = d.floor_char_boundary((anchor + len).min(d.len()));
+            let state = state.update(TransactionSpec::select(Selection::range(anchor, head))).state();
+            let Some(spec) = inline::paste(&state, PASTES[paste], plain) else { return Ok(()) };
+            let next = state.update(spec).state();
+            next.selection().check(next.doc());
+            let (before, after) = (state.doc().to_string(), next.doc().to_string());
+            let (from, to) = (anchor.min(head), anchor.max(head));
+            let kept_after = before.len() - to;
+            prop_assert!(after.len() >= from + kept_after);
+            prop_assert_eq!(&after[..from], &before[..from], "{:?} into {:?}", PASTES[paste], before);
+            prop_assert_eq!(&after[after.len() - kept_after..], &before[to..], "{:?} into {:?}", PASTES[paste], before);
+            let stripped = |s: &str| s.chars().filter(|&c| inline::is_stripped(c) || matches!(c, '\u{2028}' | '\u{2029}')).count();
+            prop_assert!(stripped(&after[from..after.len() - kept_after]) <= stripped(&before[from..to]));
+            let shape = |s: &Syntax| s.blocks().map(|(st, b)| (st, b.len(), b.data().clone())).collect::<Vec<_>>();
+            prop_assert_eq!(shape(next.syntax()), shape(&Syntax::parse(next.doc())));
+        }
     }
+}
+
+#[track_caller]
+fn check_in(mode: ViewMode, before: &str, command: Command, after: &str) {
+    let state = state_in(before, mode);
+    let result = command(&state).map_or_else(|| marked(&state), |spec| marked(&state.update(spec).state()));
+    assert_eq!(result, after, "{before:?} ({mode:?})");
+}
+
+#[test]
+fn in_source_the_caret_stands_before_a_bullet_and_on_every_line() {
+    // The page keeps the caret out of the hidden prefix; source shows it, so the caret goes there.
+    check_in(ViewMode::Page, "a\n- ‸b", move_char_backward, "a‸\n- b");
+    check_in(ViewMode::Source, "a\n- ‸b", move_char_backward, "a\n-‸ b");
+    check_in(ViewMode::Source, "a\n‸- b", move_char_backward, "a‸\n- b");
+    check_in(ViewMode::Source, "a‸\n- b", move_char_forward, "a\n‸- b");
+    check_in(ViewMode::Source, "> q‸", move_to_paragraph_start, "‸> q");
+    check_in(ViewMode::Page, "> q‸", move_to_paragraph_start, "> ‸q");
+    // A setext underline is a line like any other in source.
+    check_in(ViewMode::Page, "H‸\n---\nb", move_char_forward, "H\n---\n‸b");
+    check_in(ViewMode::Source, "H‸\n---\nb", move_char_forward, "H\n‸---\nb");
+    // Triple-click and ⌘L take the line from its start.
+    let state = state_in("- item", ViewMode::Source);
+    assert_eq!(line_at(&state, 3), SelRange::range(0, 6));
+    let state = state_in("- item", ViewMode::Page);
+    assert_eq!(line_at(&state, 3), SelRange::range(2, 6));
+}
+
+#[test]
+fn in_source_paragraph_lines_never_join() {
+    // `LineBreaks::Joined` joins a paragraph's lines on the page only; source shows lines as written.
+    let joined = |mode| {
+        let state = state_with("one\ntw‸o", LineBreaks::Joined);
+        let config = Config { mode, ..(**state.config()).clone() };
+        let state = state.reconfigure(Arc::new(config));
+        move_to_paragraph_start(&state).map(|spec| marked(&state.update(spec).state()))
+    };
+    assert_eq!(joined(ViewMode::Page).as_deref(), Some("‸one\ntwo"));
+    assert_eq!(joined(ViewMode::Source).as_deref(), Some("one\n‸two"));
+}
+
+#[test]
+fn deleting_at_a_lines_text_start_is_the_same_in_both_modes() {
+    // Row 14: the line break goes with the prefix, in source as on the page.
+    for mode in [ViewMode::Page, ViewMode::Source] {
+        check_in(mode, "- a\n  ‸b", delete_char_backward, "- a‸b");
+        check_in(mode, "- a‸\n  b", delete_char_forward, "- a‸b");
+    }
+    // Inside the prefix (source only): one character.
+    check_in(ViewMode::Source, "- a\n ‸ b", delete_char_backward, "- a\n‸ b");
+    check_in(ViewMode::Source, "- a\n‸  b", delete_char_forward, "- a\n‸ b");
 }

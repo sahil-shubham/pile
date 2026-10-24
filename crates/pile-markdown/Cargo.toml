@@ -42,6 +42,8 @@ pulldown-cmark-escape = "0.11"
 small-chunks = ["ropey/__dev__small_chunks"]
 # The entry points `fuzz/` drives (`src/fuzz.rs`).
 fuzz = []
+# `syntax::fault_injection`: a parser fault on demand, for hosts' tests of the fault path (pile-editor's).
+fault-injection = []
 
 [[bench]]
 name = "parse"

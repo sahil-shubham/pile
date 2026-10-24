@@ -13,6 +13,7 @@ use gpui_kit::{
     App, Context, FontStyle, FontWeight, Global, HighlightStyle, Hsla, Pixels, Point, SharedString,
     StrikethroughStyle, Window, WindowAppearance, point, px, rgb,
 };
+use pile_editor::{Blink, CaretShape, CaretStyle, EditorStyle};
 
 use crate::markdown::Role;
 
@@ -317,11 +318,65 @@ impl Style {
     /// them, on a light page. On a dark page the pastel would wash out the light text, so it's a
     /// quieter wash behind it.
     pub fn highlight_tint(&self, colour: crate::highlight::Colour) -> Hsla {
+        self.tint(colour.rgb())
+    }
+
+    /// A highlight's `0xRRGGBB` as painted on this appearance's page (`highlight_tint`).
+    fn tint(&self, rgb: u32) -> Hsla {
         let alpha = match self.appearance {
             Appearance::Light => 0.65,
             Appearance::Dark => 0.30,
         };
-        hex(colour.rgb()).opacity(alpha)
+        hex(rgb).opacity(alpha)
+    }
+
+    /// The page's look for pile-editor's `MarkdownEditor` (docs/PLAN-editor.md D18, E5): the same
+    /// tokens as `editor` and `markdown` give today's editor. One monospaced family and one size for
+    /// everything (headings are bold and accent, not bigger), quiet markers, a steady thin caret.
+    /// The column's width and place stay `Pad::column`'s, so the editor fills its box: no padding,
+    /// no maximum width.
+    pub fn markdown_editor(&self) -> EditorStyle {
+        let p = &self.palette;
+        let family = self.type_.body_family.clone();
+        let size = self.type_.body_size;
+        EditorStyle {
+            font_family: family.clone(),
+            code_font_family: family,
+            body_size: size,
+            code_size: size,
+            line_height: self.type_.line_height,
+            heading_sizes: [size; 6],
+            heading_line_height: self.type_.line_height,
+            heading_weight: FontWeight::BOLD,
+            text: p.ink,
+            heading: p.accent,
+            muted: p.muted,
+            background: p.paper,
+            marker: p.faint,
+            link: p.accent,
+            url: p.faint,
+            image: p.image,
+            quote_text: p.ink.opacity(0.78),
+            quote_bar: p.faint,
+            code_text: p.ink,
+            code_background: p.faint.opacity(0.22),
+            highlights: pile_markdown::Colour::ALL.map(|colour| self.tint(colour.rgb())),
+            done_task: p.muted,
+            list_marker: p.faint,
+            rule: p.faint,
+            selection: p.selection,
+            caret: CaretStyle {
+                color: p.accent,
+                width: self.caret.thin,
+                shape: CaretShape::Bar,
+                blink: self.caret.blink.then(Blink::default),
+            },
+            padding: px(0.),
+            max_width: None,
+            // A nesting level is two characters, the width of a `- ` marker.
+            indent: self.space.cell * 2.,
+            code_padding: self.space.cell,
+        }
     }
 
     fn project(&self, cx: &mut App) {
@@ -447,4 +502,114 @@ fn measure(cx: &App) -> (SharedString, Pixels) {
 /// Follows the window's appearance (light/dark) as the system changes it.
 pub fn follow_window(window: &Window, cx: &mut App) -> bool {
     set(Appearance::from(window.appearance()), cx)
+}
+
+#[cfg(test)]
+mod tests {
+    use pile_markdown::decoration::LineKind;
+
+    use super::*;
+
+    fn style(appearance: Appearance, size: f32) -> Style {
+        let cell = px(size * 0.5);
+        Style::for_appearance(appearance, "Iosevka".into(), cell, px(size))
+    }
+
+    #[test]
+    fn every_token_maps_to_the_markdown_editor_in_both_appearances() {
+        for appearance in [Appearance::Light, Appearance::Dark] {
+            let s = style(appearance, ACTUAL_TEXT_SIZE);
+            let p = s.palette;
+            let e = s.markdown_editor();
+            assert_eq!(e.background, p.paper);
+            assert_eq!(e.text, p.ink);
+            assert_eq!(e.code_text, p.ink);
+            assert_eq!(e.quote_text, p.ink.opacity(0.78));
+            assert_eq!(e.muted, p.muted);
+            assert_eq!(e.done_task, p.muted);
+            for faint in [e.marker, e.url, e.list_marker, e.rule, e.quote_bar] {
+                assert_eq!(faint, p.faint);
+            }
+            assert_eq!(e.code_background, p.faint.opacity(0.22));
+            assert_eq!(e.heading, p.accent);
+            assert_eq!(e.link, p.accent);
+            assert_eq!(e.caret.color, p.accent);
+            assert_eq!(e.selection, p.selection);
+            assert_eq!(e.image, p.image);
+            // Every highlight colour as today's editor paints it, in pile-markdown's order.
+            for (i, colour) in pile_markdown::Colour::ALL.into_iter().enumerate() {
+                let pile = crate::highlight::Colour::nearest(colour.rgb());
+                assert_eq!(pile.rgb(), colour.rgb());
+                assert_eq!(e.highlights[i], s.highlight_tint(pile));
+            }
+            // Type: one family, one size, bold headings.
+            assert_eq!(e.font_family, s.type_.body_family);
+            assert_eq!(e.code_font_family, s.type_.body_family);
+            assert_eq!(e.line_height, s.type_.line_height);
+            assert_eq!(e.heading_line_height, s.type_.line_height);
+            assert_eq!(e.heading_weight, FontWeight::BOLD);
+            // Pile places the column; the editor fills its box.
+            assert_eq!(e.padding, px(0.));
+            assert_eq!(e.max_width, None);
+            assert_eq!(e.indent, s.space.cell * 2.);
+            assert_eq!(e.code_padding, s.space.cell);
+        }
+    }
+
+    #[test]
+    fn light_and_dark_map_to_different_pages() {
+        let light = style(Appearance::Light, ACTUAL_TEXT_SIZE).markdown_editor();
+        let dark = style(Appearance::Dark, ACTUAL_TEXT_SIZE).markdown_editor();
+        assert_ne!(light.background, dark.background);
+        assert_ne!(light.text, dark.text);
+        assert_ne!(light.highlights, dark.highlights);
+        // A dark page's highlights are a quieter wash.
+        assert!(dark.highlights.iter().all(|h| h.a < light.highlights[0].a));
+    }
+
+    #[test]
+    fn the_caret_is_steady_and_thin_unless_the_style_blinks() {
+        let mut s = style(Appearance::Light, ACTUAL_TEXT_SIZE);
+        let caret = s.markdown_editor().caret;
+        assert_eq!(caret.width, px(2.));
+        assert_eq!(caret.shape, CaretShape::Bar);
+        assert_eq!(caret.blink, None);
+        s.caret.blink = true;
+        assert_eq!(s.markdown_editor().caret.blink, Some(Blink::default()));
+    }
+
+    #[test]
+    fn every_text_size_step_maps_and_nothing_changes_size_within_a_page() {
+        // Bigger from the smallest visits every step; Smaller from the biggest comes back.
+        let mut sizes = vec![TEXT_SIZES[0]];
+        while let Some(next) = step_text_size(*sizes.last().unwrap(), true) {
+            sizes.push(next);
+        }
+        assert_eq!(sizes, TEXT_SIZES);
+        let mut down = vec![TEXT_SIZES[TEXT_SIZES.len() - 1]];
+        while let Some(next) = step_text_size(*down.last().unwrap(), false) {
+            down.push(next);
+        }
+        down.reverse();
+        assert_eq!(down, TEXT_SIZES);
+
+        let mut last_height = px(0.);
+        for size in TEXT_SIZES {
+            let e = style(Appearance::Dark, size).markdown_editor();
+            assert_eq!(e.body_size, px(size));
+            assert_eq!(e.code_size, px(size));
+            assert_eq!(e.heading_sizes, [px(size); 6]);
+            for kind in [LineKind::Paragraph, LineKind::Heading(1), LineKind::Code { fenced: true }] {
+                assert_eq!(e.font_size(kind), px(size));
+                assert_eq!(e.line_height(kind), (px(size) * 1.65).round());
+            }
+            let height = e.line_height(LineKind::Paragraph);
+            assert!(height > last_height, "{size} pt lines are taller than the step before");
+            last_height = height;
+            assert_eq!(e.indent, px(size * 0.5) * 2.);
+        }
+        // View → Actual Size.
+        let actual = style(Appearance::Light, ACTUAL_TEXT_SIZE).markdown_editor();
+        assert_eq!(actual.body_size, px(16.));
+    }
 }

@@ -143,8 +143,8 @@ struct Top {
 /// in the document, `earlier` which of them before the window: a definition here of one of those is a duplicate,
 /// which the full document's parser reports nowhere, so it gets no span and no label.
 pub(crate) fn parse(text: &str, outside: &dyn Fn(&UniCase<String>) -> bool, earlier: &dyn Fn(&UniCase<String>) -> bool) -> Parsed {
-    #[cfg(test)]
-    super::tests::maybe_fault(text);
+    #[cfg(any(test, feature = "fault-injection"))]
+    super::fault_injection::maybe_fault(text);
 
     let callback = |link: BrokenLink<'_>| -> Option<(CowStr<'_>, CowStr<'_>)> {
         outside(&UniCase::new(link.reference.to_string())).then(|| (CowStr::from(""), CowStr::from("")))

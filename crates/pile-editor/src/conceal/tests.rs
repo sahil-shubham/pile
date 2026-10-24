@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use pile_markdown::decoration::{InlineDecorations, InlineStyle, InlineWidget, LineKind, LineStyle, line_infos};
-use pile_markdown::LineBreaks;
+use pile_markdown::{LineBreaks, ViewMode};
 use pile_markdown::reveal::{Reveal, RevealInput};
 use pile_markdown::syntax::Syntax;
 use pile_markdown::{ChangeSet, Selection, Text};
@@ -50,9 +50,42 @@ fn blocks(doc: &str, caret: Option<usize>, mode: LineBreaks) -> Vec<(Vec<Display
             let infos = line_infos(&text, start, block, &block_text, 0);
             let inline = InlineDecorations::for_block(&text, start, block, &reveal);
             let joins = pile_markdown::decoration::soft_breaks(block, &infos, mode);
-            (display_lines(&block_text, 0, block, &infos, &inline, &joins), joins)
+            (display_lines(&block_text, 0, block, &infos, &inline, &joins, false), joins)
         })
         .collect()
+}
+
+/// Every block's display lines in source mode, as the layout makes them: prefixes not hidden, nothing collapsed.
+fn source_layout(doc: &str) -> Vec<Vec<DisplayLine>> {
+    let text = Text::from_str(doc);
+    let syntax = Syntax::parse(&text);
+    syntax
+        .blocks()
+        .map(|(start, block)| {
+            let block_text = text.slice_to_string(start..start + block.len());
+            let infos: Vec<LineInfo> =
+                line_infos(&text, start, block, &block_text, 0).into_iter().map(|l| LineInfo { prefix: 0, ..l }).collect();
+            let inline = InlineDecorations::for_lines(&text, start, block, &Reveal::default(), &infos, 0, ViewMode::Source);
+            display_lines(&block_text, 0, block, &infos, &inline, &vec![false; infos.len()], true)
+        })
+        .collect()
+}
+
+#[test]
+fn source_mode_shows_every_marker_and_hides_nothing() {
+    let doc = "# H\n\n- [ ] task [l](u)\n  > q\n\nSetext\n===\n\n| a |\n|---|\n\n```\nx\n```\n";
+    let syntax = Syntax::parse(&Text::from_str(doc));
+    let mut shown = 0;
+    for (lines, (start, _)) in source_layout(doc).iter().zip(syntax.blocks()) {
+        for line in lines {
+            let src = &doc[start + line.src.start..start + line.src.end];
+            assert_eq!(line.text, src, "every byte of the line shows");
+            assert!(!line.collapsed, "no line collapses: {src:?}");
+            assert!(line.map.hidden().is_empty());
+            shown += line.text.len() + line.term;
+        }
+    }
+    assert_eq!(shown, doc.len(), "every line is there, the setext underline and the delimiter row too");
 }
 
 /// Every block's units, soft breaks joined.

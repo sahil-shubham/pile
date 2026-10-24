@@ -100,11 +100,11 @@ impl InlineDecorations {
         &self.0
     }
 
-    /// The inline decorations of `block` (starting at `start` in `doc`) under `reveal`.
+    /// The inline decorations of `block` (starting at `start` in `doc`) under `reveal`, as the page shows them.
     pub fn for_block(doc: &Text, start: usize, block: &TopBlock, reveal: &Reveal) -> Self {
         let text = doc.slice_to_string(start..start + block.len());
         let lines = line_infos(doc, start, block, &text, 0);
-        Self::for_lines(doc, start, block, reveal, &lines, 0)
+        Self::for_lines(doc, start, block, reveal, &lines, 0, ViewMode::Page)
     }
 
     /// The inline decorations of the consecutive whole lines `lines` of `block` (from [`line_infos`]): what
@@ -115,7 +115,11 @@ impl InlineDecorations {
     /// `context` is a block offset no span reaching into the lines starts before: inline spans stay inside their
     /// paragraph-like leaf and none crosses a blank line, so the caller passes the start of the leaf holding the
     /// first line (0 always works). Only spans starting from there are looked at, found by binary search.
-    pub fn for_lines(doc: &Text, start: usize, block: &TopBlock, reveal: &Reveal, given: &[LineInfo], context: usize) -> Self {
+    ///
+    /// In [`ViewMode::Source`] nothing hides and the reveal isn't read: every marker is marked as one, a link's
+    /// destination as a URL, a task's box as a marker (no checkbox), and the container prefix shows as text.
+    pub fn for_lines(doc: &Text, start: usize, block: &TopBlock, reveal: &Reveal, given: &[LineInfo], context: usize, mode: ViewMode) -> Self {
+        let source = mode == ViewMode::Source;
         let (Some(first), Some(last)) = (given.first(), given.last()) else { return InlineDecorations::default() };
         let lines = first.start..(last.end + last.term).min(block.len());
         let base = lines.start;
@@ -133,10 +137,11 @@ impl InlineDecorations {
             }
         };
         // A marker can hold a line break (a reference label over two lines): what's around it hides, the break
-        // stays.
+        // stays. In source, what would hide shows as a marker.
         let hide = |entries: &mut Vec<Entry<InlineDeco>>, range: Range<usize>| {
+            let value = if source { InlineDeco::Mark(InlineStyle::Marker) } else { InlineDeco::Replace(None) };
             for piece in split_lines(&text, local(range)) {
-                entries.push(Entry { from: piece.start + base, to: piece.end + base, value: InlineDeco::Replace(None) });
+                entries.push(Entry { from: piece.start + base, to: piece.end + base, value: value.clone() });
             }
         };
         // Which spans a destination belongs to: a link's or image's is hidden with its markers, a definition's
@@ -148,15 +153,16 @@ impl InlineDecorations {
             let range = span.range.clone();
             match span.kind {
                 SpanKind::Marker(kind) => match kind {
-                    // Block markers never show (D10); fences are the code card's, shown with it.
+                    // Block markers never show (D10); fences are the code card's, shown with it. A shown
+                    // frontmatter's delimiter lines are drawn faint, as pile drew them (D26).
                     MarkerKind::Heading
                     | MarkerKind::Quote
                     | MarkerKind::ListBullet
                     | MarkerKind::TableDelimiter
-                    | MarkerKind::Rule
-                    | MarkerKind::Frontmatter => hide(&mut entries, range),
+                    | MarkerKind::Rule => hide(&mut entries, range),
+                    MarkerKind::Frontmatter => mark(&mut entries, range, InlineStyle::Marker),
                     MarkerKind::Fence => {
-                        if reveal.shows_fences(block.id()) {
+                        if source || reveal.shows_fences(block.id()) {
                             mark(&mut entries, range, InlineStyle::Marker);
                         } else {
                             hide(&mut entries, range);
@@ -172,7 +178,7 @@ impl InlineDecorations {
                     }
                 },
                 SpanKind::Url if in_link(&range) => {
-                    if reveal.shows(&abs(&range)) {
+                    if source || reveal.shows(&abs(&range)) {
                         mark(&mut entries, range, InlineStyle::Url);
                     } else {
                         hide(&mut entries, range);
@@ -180,7 +186,9 @@ impl InlineDecorations {
                 }
                 SpanKind::Url => mark(&mut entries, range, InlineStyle::Url),
                 SpanKind::TaskMarker { checked } => {
-                    if range.start < range.end && lines.start <= range.start && range.end <= lines.end {
+                    if source {
+                        mark(&mut entries, range, InlineStyle::Marker);
+                    } else if range.start < range.end && lines.start <= range.start && range.end <= lines.end {
                         entries.push(Entry { from: range.start, to: range.end, value: InlineDeco::Replace(Some(InlineWidget::Checkbox { checked })) });
                     }
                 }
@@ -198,9 +206,9 @@ impl InlineDecorations {
             }
         }
         // The rest of each line's container prefix (the indentation inside list items and quotes) hides too. The
-        // spans in a prefix start on its line, so one pass over the sorted spans serves every line.
+        // spans in a prefix start on its line, so one pass over the sorted spans serves every line. Source shows it.
         let mut next = 0;
-        for line in given {
+        for line in given.iter().filter(|_| !source) {
             let (at, prefix) = (line.start, line.prefix);
             while spans.get(next).is_some_and(|s| s.range.start < at) {
                 next += 1;
@@ -582,6 +590,18 @@ pub enum LineBreaks {
     /// CommonMark's and GitHub's rendering: a soft break shows as a space, so a hard-wrapped paragraph flows as one
     /// (Obsidian's "Strict line breaks").
     Joined,
+}
+
+/// How the page shows its Markdown (D18): an editor setting (`Config::mode`), not syntax. The commands read it
+/// too, since where the caret may stand depends on what shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ViewMode {
+    /// Typora's page: block markers and the container prefix hidden, inline markers revealed around the caret.
+    #[default]
+    Page,
+    /// Styled source, what pile showed before the editor (E5 item 3): every marker and every line shows as
+    /// written, the caret stands anywhere in a line, and a paragraph's lines never join.
+    Source,
 }
 
 /// Which lines join the next one at a soft line break: `joins[i]` says line `i` and line `i + 1` are one

@@ -2,11 +2,12 @@
 //! URL, as Typora does them (`research/editor-core/e2/structure.md` §5-7) and as D16 specifies pasting.
 //! Wrapping and unwrapping are insertions and deletions of markers only, so the text between keeps its bytes (I1).
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use crate::change::{Assoc, ChangeSet, Edit};
 use crate::colour::Colour;
-use crate::commands::{content_start, line_text, words};
+use crate::commands::{content_start, line_break_at, line_text, structure, words};
 use crate::selection::Selection;
 use crate::state::EditorState;
 use crate::text::Line;
@@ -527,12 +528,77 @@ pub fn link(state: &EditorState, clipboard: Option<&str>) -> Option<TransactionS
     Some(formatted(TransactionSpec::edits(edits).with_selection(Selection::cursor(caret))))
 }
 
-/// Pasting `text` (D16): one URL over a selection becomes `[selection](url)` (two insertions, one undo step);
-/// with nothing selected, `[url](url)`. Plain when `plain` (⇧⌘V), when the selection is itself a URL, spans a
-/// line, has brackets, crosses a span's edge or sits in code, a link, an image, inline HTML, a table or
-/// frontmatter, or when `text` isn't one URL. `None` means "paste as text".
+// --- Pasting and dropping text. ---
+
+/// Whether pasting removes `c`: C0 controls except tab and the line breaks, DEL and C1 (Typora row 102).
+/// Zero-width joiners and non-joiners, word joiners, bidi controls and NBSP are text and stay.
+pub fn is_stripped(c: char) -> bool {
+    matches!(c, '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{7f}'..='\u{9f}')
+}
+
+/// Pasted or dropped `text` as it goes into the document (row 102, `e5/fold-source.md` §3.1): every line break
+/// (CRLF, CR, LF, U+2028, U+2029) becomes `line_break`, the document's own (`line_break_at`), so a CRLF file
+/// stays CRLF; [`is_stripped`] characters go, and so does a byte-order mark at the very start. One scan;
+/// borrowed when nothing changes.
+pub fn clean_paste<'a>(text: &'a str, line_break: &str) -> Cow<'a, str> {
+    let mut out: Option<String> = None;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        // What `c` (with the `\n` of a CRLF) becomes; `None` keeps it as it is.
+        let (len, becomes) = match c {
+            '\r' if chars.next_if(|&(_, next)| next == '\n').is_some() => (2, (line_break != "\r\n").then_some(line_break)),
+            '\r' => (1, (line_break != "\r").then_some(line_break)),
+            '\n' => (1, (line_break != "\n").then_some(line_break)),
+            '\u{2028}' | '\u{2029}' => (c.len_utf8(), Some(line_break)),
+            '\u{feff}' if at == 0 => (c.len_utf8(), Some("")),
+            c if is_stripped(c) => (c.len_utf8(), Some("")),
+            c => (c.len_utf8(), None),
+        };
+        match (becomes, &mut out) {
+            (Some(becomes), out) => out.get_or_insert_with(|| String::with_capacity(text.len()) + &text[..at]).push_str(becomes),
+            (None, Some(out)) => out.push_str(&text[at..at + len]),
+            (None, None) => {}
+        }
+    }
+    out.map_or(Cow::Borrowed(text), Cow::Owned)
+}
+
+/// Pasting `text` (D16, rows 56 and 102), ⌘V or ⇧⌘V (`plain`), as one undo step: cleaned first
+/// ([`clean_paste`]), then into a table cell as the cell takes it; one URL over a selection as a link unless
+/// `plain`; several lines in a list item or quote continuing it, pasted items as the caret's item's siblings
+/// (`structure::paste_lines`); otherwise as it is. `None` when read-only or when nothing is left to paste.
 pub fn paste(state: &EditorState, text: &str, plain: bool) -> Option<TransactionSpec> {
-    if state.config().read_only || plain || state.selection().ranges().len() != 1 || !is_url(text) {
+    put_text(state, text, plain, Input::Paste)
+}
+
+/// Dropping `text` at the selection (the host puts the caret where it was dropped): as pasting it plainly.
+pub fn drop_text(state: &EditorState, text: &str) -> Option<TransactionSpec> {
+    put_text(state, text, true, Input::Drop)
+}
+
+fn put_text(state: &EditorState, text: &str, plain: bool, input: Input) -> Option<TransactionSpec> {
+    if state.config().read_only {
+        return None;
+    }
+    let text = clean_paste(text, line_break_at(state.doc(), state.selection().main().from()));
+    if text.is_empty() {
+        return None;
+    }
+    // In source mode a cell takes the text as written, as typing there does.
+    let spec = (!state.config().shows_source())
+        .then(|| super::table::type_in_cell(state, &text))
+        .flatten()
+        .or_else(|| (!plain).then(|| paste_url(state, &text)).flatten())
+        .or_else(|| structure::paste_lines(state, &text))
+        .unwrap_or_else(|| state.replace_selection(&text));
+    Some(isolated(spec, UserEvent::Input(input)))
+}
+
+/// One URL over a selection becomes `[selection](url)` (two insertions); with nothing selected, `[url](url)`.
+/// Not when the selection is itself a URL, spans a line, has brackets, crosses a span's edge or sits in code,
+/// a link, an image, inline HTML, a table or frontmatter, or when `text` isn't one URL.
+fn paste_url(state: &EditorState, text: &str) -> Option<TransactionSpec> {
+    if state.selection().ranges().len() != 1 || !is_url(text) {
         return None;
     }
     let url = text.trim();
@@ -575,7 +641,7 @@ pub fn paste(state: &EditorState, text: &str, plain: bool) -> Option<Transaction
         let tail = format!("]({dest})");
         TransactionSpec::edits([Edit::insert(from, "["), Edit::insert(to, tail.as_str())]).with_selection(Selection::cursor(to + 1 + tail.len()))
     };
-    Some(isolated(spec, UserEvent::Input(Input::Paste)))
+    Some(spec)
 }
 
 #[cfg(test)]

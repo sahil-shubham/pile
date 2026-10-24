@@ -81,6 +81,15 @@ impl Page {
         self.body = body.into();
     }
 
+    pub(crate) fn body_mut(&mut self) -> &mut String {
+        &mut self.body
+    }
+
+    /// How many bytes of the file come before the body: the frontmatter block's.
+    pub fn front_len(&self) -> usize {
+        self.front.as_ref().map_or(0, String::len)
+    }
+
     pub fn has_front(&self) -> bool {
         self.front.is_some()
     }
@@ -123,7 +132,7 @@ pub fn day_id(date: Date) -> Ulid {
 
 /// Length of a leading frontmatter block: `---\n`, lines, a closing `---` line, and one optional
 /// blank line after it.
-fn front_len(text: &str) -> Option<usize> {
+pub(crate) fn front_len(text: &str) -> Option<usize> {
     let rest = text.strip_prefix("---\n")?;
     let mut offset = 4;
     for line in rest.split_inclusive('\n') {

@@ -1,13 +1,14 @@
 //! `EditorState`: an immutable value, changed only by applying a [`Transaction`] (I2, D4).
 
 use std::fmt;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
 use crate::change::{ChangeSet, Edit};
 use crate::commands::words::{Uax29, WordBreaker};
-use crate::decoration::LineBreaks;
+use crate::decoration::{LineBreaks, ViewMode};
 use crate::history::{History, HistoryConfig};
 use crate::selection::{SelRange, Selection};
 use crate::syntax::{SYNC_PARSE_LIMIT, Syntax};
@@ -76,7 +77,19 @@ pub struct Config {
     /// How a line break inside a paragraph shows, which decides what a paragraph is to ⌃A/⌃E/⌃K, ⌥↑/⌥↓ and a
     /// triple-click, as to the layout.
     pub line_breaks: LineBreaks,
+    /// The page or styled source (D18). The commands read it: in source the caret stands anywhere in a line.
+    pub mode: ViewMode,
+    /// Whether the document is parsed as Markdown. Off, it stays plain paragraphs with nothing hidden or styled,
+    /// shown as source (files over pile's size limit, files that aren't Markdown); no parse ever runs.
+    pub parse: bool,
+    /// Whether a frontmatter is the host's own, given the text between its delimiter lines (each property line
+    /// with its line break). The host's own frontmatter is folded and protected while no selection end is inside
+    /// it (D26); any other frontmatter shows. `None` shows every frontmatter.
+    pub own_frontmatter: Option<OwnFrontmatter>,
 }
+
+/// The host's test for its own frontmatter ([`Config::own_frontmatter`]).
+pub type OwnFrontmatter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 impl Default for Config {
     fn default() -> Self {
@@ -91,6 +104,9 @@ impl Default for Config {
             sync_parse_limit: SYNC_PARSE_LIMIT,
             words: Arc::new(Uax29),
             line_breaks: LineBreaks::default(),
+            mode: ViewMode::default(),
+            parse: true,
+            own_frontmatter: None,
         }
     }
 }
@@ -106,7 +122,34 @@ impl fmt::Debug for Config {
             .field("invert_effects", &self.invert_effects.len())
             .field("sync_parse_limit", &self.sync_parse_limit)
             .field("line_breaks", &self.line_breaks)
+            .field("mode", &self.mode)
+            .field("parse", &self.parse)
+            .field("own_frontmatter", &self.own_frontmatter.is_some())
             .finish()
+    }
+}
+
+impl Config {
+    /// Whether every line shows as written, nothing hidden: source mode, or a document left unparsed.
+    pub fn shows_source(&self) -> bool {
+        self.mode == ViewMode::Source || !self.parse
+    }
+
+    /// How soft breaks show: as [`Config::line_breaks`] says on the page; one row per source line in source.
+    pub fn shown_line_breaks(&self) -> LineBreaks {
+        if self.shows_source() { LineBreaks::Shown } else { self.line_breaks }
+    }
+
+    /// The syntax a document starts with under this configuration: plain paragraphs when it isn't parsed, else a
+    /// parse now or, above the limit, plain paragraphs until a background parse arrives.
+    pub(crate) fn initial_syntax(&self, doc: &Text) -> Syntax {
+        if !self.parse {
+            Syntax::plain(doc)
+        } else if doc.len() > self.sync_parse_limit {
+            Syntax::unparsed(doc)
+        } else {
+            Syntax::parse(doc)
+        }
     }
 }
 
@@ -120,6 +163,47 @@ pub struct RangeChange {
     pub effects: Vec<Effect>,
 }
 
+/// The document's frontmatter, worked out once per document change: where the page starts after it, the line its
+/// fold opens onto, and whether it is the host's own (D26).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Front {
+    page_start: usize,
+    /// The end of the last line before the closing delimiter: the last property line (or the opening line of an
+    /// empty frontmatter).
+    last_property_end: usize,
+    /// The end of the closing delimiter line, before its line break.
+    close_end: usize,
+    own: bool,
+}
+
+impl Front {
+    /// The frontmatter of `doc` as `syntax` has it. `prev` is the value before `changes`: its `own` is kept when
+    /// the change starts below the closing line, the rule [`Syntax`] keeps the frontmatter by.
+    fn of(doc: &Text, syntax: &Syntax, config: &Config, prev: Option<(Front, &ChangeSet)>) -> Option<Front> {
+        let (open, close) = syntax.frontmatter_lines()?;
+        // The page starts after the closing line and at most one empty line, where pile has always cut the body
+        // off (`pile_core::page`): further blank lines are the page's, so Enter at its top pushes the text down.
+        let close_line = doc.line_at(close.start);
+        let after = close_line.next;
+        let page_start = match (close_line.number + 1 < doc.line_count()).then(|| doc.line(close_line.number + 1)) {
+            Some(next) if next.from == next.to && next.next > next.to => next.next,
+            _ => after,
+        };
+        let last_property_end = doc.line(close_line.number - 1).to;
+        let kept = prev.and_then(|(front, changes)| {
+            let from = changes.desc().changed_ranges(false).first().map_or(usize::MAX, |c| c.0);
+            (from > front.close_end + 2 && changes.desc().map_pos(front.close_end, crate::Assoc::Before) == close.end).then_some(front.own)
+        });
+        let own = kept.unwrap_or_else(|| {
+            config.own_frontmatter.as_ref().is_some_and(|own| {
+                let inner = doc.line_at(open.start).next.min(close.start);
+                own(&doc.slice_to_string(inner..close.start))
+            })
+        });
+        Some(Front { page_start, last_property_end, close_end: close.end, own })
+    }
+}
+
 /// The editor's state: document, version, selection, history, syntax and configuration. Clone is O(1).
 #[derive(Clone)]
 pub struct EditorState {
@@ -130,6 +214,7 @@ pub struct EditorState {
     history: Arc<History>,
     syntax: Arc<Syntax>,
     config: Arc<Config>,
+    front: Option<Front>,
 }
 
 impl fmt::Debug for EditorState {
@@ -143,18 +228,24 @@ impl fmt::Debug for EditorState {
 }
 
 impl EditorState {
-    /// A state with the caret at the start.
+    /// A state with the caret at the start: the page's, past the host's own frontmatter, which starts folded (D26).
     pub fn new(doc: Text, config: Arc<Config>) -> EditorState {
-        EditorState::with_selection(doc, Selection::cursor(0), config)
+        let state = EditorState::with_selection(doc, Selection::cursor(0), config);
+        let Some(own) = state.own_frontmatter() else { return state };
+        let folded = EditorState { selection: Selection::cursor(own.end), ..state };
+        let start = crate::commands::doc_start(&folded);
+        EditorState { selection: Selection::cursor(start), ..folded }
     }
 
     /// A state with `selection`. The document is parsed now, or, above the configured limit, shown as plain
-    /// paragraphs until a background parse arrives as [`Effect::SyntaxParsed`].
+    /// paragraphs until a background parse arrives as [`Effect::SyntaxParsed`]; with [`Config::parse`] off it
+    /// stays plain paragraphs.
     pub fn with_selection(doc: Text, selection: Selection, config: Arc<Config>) -> EditorState {
         selection.check(&doc);
         let selection = if config.multiple_selections { selection } else { selection.as_single() };
-        let syntax = if doc.len() > config.sync_parse_limit { Syntax::unparsed(&doc) } else { Syntax::parse(&doc) };
-        EditorState { doc, version: 0, selection, history: Arc::new(History::default()), syntax: Arc::new(syntax), config }
+        let syntax = config.initial_syntax(&doc);
+        let front = Front::of(&doc, &syntax, &config, None);
+        EditorState { doc, version: 0, selection, history: Arc::new(History::default()), syntax: Arc::new(syntax), config, front }
     }
 
     pub fn doc(&self) -> &Text {
@@ -182,6 +273,29 @@ impl EditorState {
         &self.syntax
     }
 
+    /// Where the page starts: past the frontmatter's closing line and at most one empty line after it, or 0 without
+    /// a frontmatter. Backspace never merges across it (D26).
+    pub fn page_start(&self) -> usize {
+        self.front.map_or(0, |front| front.page_start)
+    }
+
+    /// The host's own frontmatter, `0..page_start`, folded or open ([`Config::own_frontmatter`]).
+    pub fn own_frontmatter(&self) -> Option<Range<usize>> {
+        self.front.filter(|front| front.own).map(|front| 0..front.page_start)
+    }
+
+    /// The host's own frontmatter, `0..page_start`, while it is folded: no selection end is inside it (D26). Open
+    /// and folded follow the selection; nothing else is stored.
+    pub fn fold(&self) -> Option<Range<usize>> {
+        let fold = self.own_frontmatter()?;
+        self.selection.ranges().iter().all(|r| r.from() >= fold.end).then_some(fold)
+    }
+
+    /// Where opening a folded frontmatter puts the caret: the end of its last property line. `None` unless folded.
+    pub fn unfold_target(&self) -> Option<usize> {
+        self.fold().and(self.front.map(|front| front.last_property_end))
+    }
+
     /// Resolves `spec` against this state, through its filters.
     pub fn update(&self, spec: TransactionSpec) -> Transaction {
         transaction::resolve(self, vec![spec], true, None)
@@ -205,24 +319,35 @@ impl EditorState {
         let selection = tr.new_selection();
         let selection = if self.config.multiple_selections { selection } else { selection.as_single() };
         let history = Arc::new(self.history.apply(tr, &self.config));
-        let mut syntax = if tr.doc_changed() {
+        let mut syntax = if !tr.doc_changed() {
+            self.syntax.clone()
+        } else if self.config.parse {
             Arc::new(self.syntax.update_with_limit(&self.doc, &doc, tr.changes(), self.config.sync_parse_limit))
         } else {
-            self.syntax.clone()
+            Arc::new(self.syntax.update_plain(&self.doc, &doc, tr.changes()))
         };
         for effect in tr.effects() {
             if let Effect::SyntaxParsed { doc: parsed_from, syntax: parsed } = effect
                 && parsed_from.ptr_eq(&doc)
+                && self.config.parse
             {
                 syntax = Arc::new(syntax.adopt(parsed));
             }
         }
-        EditorState { doc, version, selection, history, syntax, config: self.config.clone() }
+        let front = if Arc::ptr_eq(&syntax, &self.syntax) {
+            self.front
+        } else {
+            Front::of(&doc, &syntax, &self.config, self.front.map(|front| (front, tr.changes())))
+        };
+        EditorState { doc, version, selection, history, syntax, config: self.config.clone(), front }
     }
 
-    /// A state with a different configuration; document, selection and history are kept.
+    /// A state with a different configuration; document, selection and history are kept. Turning
+    /// [`Config::parse`] on or off starts the syntax over as [`EditorState::with_selection`] would.
     pub fn reconfigure(&self, config: Arc<Config>) -> EditorState {
-        EditorState { config, ..self.clone() }
+        let syntax = if config.parse == self.config.parse { self.syntax.clone() } else { Arc::new(config.initial_syntax(&self.doc)) };
+        let front = Front::of(&self.doc, &syntax, &config, None);
+        EditorState { config, front, syntax, ..self.clone() }
     }
 
     /// The text of `from..to`.

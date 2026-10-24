@@ -192,7 +192,7 @@ impl ScrollState {
 }
 
 /// Where a scroll request puts its target (Zed `AutoscrollStrategy`, `scroll/autoscroll.rs:100-110`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Autoscroll {
     /// Scroll only as far as needed to show the target with the margin around it.
     Fit,
@@ -200,6 +200,9 @@ pub enum Autoscroll {
     Center,
     /// Put the target at the top, below the margin.
     Top,
+    /// Put the target's row `dy` below the view's top (negative: partly above it), whatever the margin: a
+    /// relayout that must not move what the user is reading (the source-mode toggle, Typora row 13).
+    Keep { dy: f32 },
 }
 
 /// The scroll top that shows `target_top..target_bottom` per `req`, or `None` if the scroll stays. At least 0;
@@ -230,6 +233,7 @@ pub fn resolve_autoscroll(
         }
         Autoscroll::Center => (target_top + target_bottom) / 2.0 - view_height / 2.0,
         Autoscroll::Top => target_top - margin,
+        Autoscroll::Keep { dy } => target_top - dy,
     }
     .max(0.0);
     (new_top != scroll_top).then_some(new_top)

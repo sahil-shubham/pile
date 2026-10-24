@@ -1119,6 +1119,22 @@ paste into a cell, switch pages, bytes saved (68); control and zero-width charac
 (102); a 1 MB paste within budget (103); the scroll-frame budget measured (112); byte-order-mark and CRLF files
 round-trip through save (121); two windows on one page (127).
 
+**In progress, wave 1 built 2026-10-24** (nothing in pile switches yet; recipes `research/editor-core/e5/
+parity.md` and `fold-source.md`): the D26 fold (`Config::own_frontmatter`, `page_start`, a built-in filter that
+keeps a user's edits and selection out of folded frontmatter, re-applied to host filters' replacements; ↑ from the
+page's first row opens it; it folds again on mouse-up; the page starts after the closing `---` and at most one
+empty line, as `pile_core::page::front_len` cuts today); source mode (`Config::mode`, same bytes from
+Enter/Backspace/Tab in both modes, the top row kept on toggle; no hanging indent yet); held undo groups for Vim's
+Insert, host undo/redo, a `ParserFault` event, an unstyled mode, the display-transform hook for private mode, host
+marks with text colours, an accessibility role and label, `measured_height`; paste cleaned of control characters
+and turned into sibling items in a list (MarkText's rule; ordered items after it are not renumbered, so a paste
+changes no bytes outside its selection); pile-core's op path (`Doc::apply`, `DocLog::record_ops`,
+`Writer::apply`, body offsets) beside today's diff, with failed writes cut back and caught up under their own
+source; pile's `Style` mapped to `EditorStyle`; pile's tests through `Pad` methods. Decided while building (Sahil to
+confirm): inside pile, pile's own shortcuts win the clashes; one page, one window; indent guides not ported; parser
+faults per device under `.pile/faults/`. Reviewed (three reviewers, findings fixed with tests), 20k property cases,
+parse and edits fuzzed 18 min each. Today's editor exposes nothing to VoiceOver, so parity there is nothing.
+
 ### E6 — Blocks: tables, code, images
 
 Tables first, as Sahil asked; then code; they stand on E0–E5.

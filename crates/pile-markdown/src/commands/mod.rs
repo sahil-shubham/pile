@@ -19,7 +19,7 @@ use unicode_script::{Script, UnicodeScript};
 
 use crate::change::{Assoc, Edit};
 use crate::decoration::{self, line_prefix};
-use crate::selection::{SelRange, Selection};
+use crate::selection::{Px, SelRange, Selection};
 use crate::state::{EditorState, RangeChange};
 use crate::syntax::{MarkerKind, SpanKind};
 use crate::text::{Line, Text};
@@ -41,9 +41,56 @@ pub fn content_start(state: &EditorState, line: &Line) -> usize {
     line.from + line_prefix(block, &block_text, line.from - start).min(line.to - line.from)
 }
 
+/// The furthest left the caret stands in `line`: the line's start in source (`Config::shows_source`), where the
+/// prefix shows as text; on the page, where its text starts ([`content_start`]). Motion and selection stop here.
+/// Structure rules still decide "at the text's start" by [`content_start`], so Enter, Backspace and Tab make the
+/// same bytes in both modes (`typora-bugs.md` row 14).
+pub fn caret_floor(state: &EditorState, line: &Line) -> usize {
+    if state.config().shows_source() { line.from } else { content_start(state, line) }
+}
+
+/// `selection` with every end moved to where the page can show a caret: out of a line's hidden prefix to where
+/// its text starts, and off a line that is all hidden syntax (a setext underline, a table's delimiter row) to the
+/// end of the line above. `None` when every end already is one, or when the state shows source, where the caret
+/// stands anywhere. Coming back from source, and an undo on the page bringing back a selection made in source,
+/// run it.
+pub fn page_selection(state: &EditorState, selection: &Selection) -> Option<Selection> {
+    if state.config().shows_source() {
+        return None;
+    }
+    let doc = state.doc();
+    let place = |pos: usize| -> Option<(usize, Assoc)> {
+        let line = doc.line_at(pos);
+        if line.number > 0 && hidden_line(state, &line) {
+            return Some((doc.line(line.number - 1).to, Assoc::Before));
+        }
+        let start = content_start(state, &line);
+        (pos < start).then_some((start, Assoc::After))
+    };
+    let mut moved = false;
+    let ranges: Vec<SelRange> = selection
+        .ranges()
+        .iter()
+        .map(|&r| {
+            let (anchor, head) = (place(r.anchor()), place(r.head()));
+            if anchor.is_none() && head.is_none() {
+                return r;
+            }
+            moved = true;
+            let (a, (h, assoc)) = (anchor.map_or(r.anchor(), |p| p.0), head.unwrap_or((r.head(), r.assoc().unwrap_or(Assoc::After))));
+            if a == h { SelRange::cursor(h).with_assoc(Some(assoc)) } else { SelRange::range(a, h) }
+        })
+        .collect();
+    moved.then(|| Selection::new(ranges, selection.main_index()))
+}
+
 /// Whether `line` is all hidden syntax the caret never stops on: a table's delimiter row, a setext underline. An
-/// ATX heading being typed (`#`, `# `) is all marker too, but it is the line the caret is on: not hidden.
+/// ATX heading being typed (`#`, `# `) is all marker too, but it is the line the caret is on: not hidden. In
+/// source nothing is hidden.
 fn hidden_line(state: &EditorState, line: &Line) -> bool {
+    if state.config().shows_source() {
+        return false;
+    }
     let Some((_, start, block)) = state.syntax().block_at(line.from) else { return false };
     // The underline's whole line, past any quote or list indentation (`line_prefix` counts the run as prefix).
     let underline = || {
@@ -62,6 +109,12 @@ fn hidden_line(state: &EditorState, line: &Line) -> bool {
         })
 }
 
+/// The first line motion and deletion reach going back: the page's first line while the host's frontmatter is
+/// folded (D26), else the document's first.
+pub(crate) fn first_line(state: &EditorState) -> usize {
+    state.fold().map_or(0, |fold| state.doc().line_at(fold.end).number)
+}
+
 /// One step from `pos`: the next or previous grapheme boundary in the line, or across the line break to where
 /// the adjacent line's text starts or ends. `None` at the document's edges.
 pub(crate) fn step(state: &EditorState, pos: usize, forward: bool) -> Option<usize> {
@@ -74,16 +127,16 @@ pub(crate) fn step(state: &EditorState, pos: usize, forward: bool) -> Option<usi
                 return None;
             }
             line = doc.line(next);
-            content_start(state, &line)
+            caret_floor(state, &line)
         } else {
-            let from = content_start(state, &line).max(pos);
+            let from = caret_floor(state, &line).max(pos);
             let text = line_text(doc, &line);
             line.from + next_grapheme(&text, from - line.from)
         }
     } else {
-        let start = content_start(state, &line);
+        let start = caret_floor(state, &line);
         if pos <= start {
-            if line.number == 0 {
+            if line.number <= first_line(state) {
                 return (pos < start).then_some(start);
             }
             line = doc.line(line.number - 1);
@@ -100,12 +153,12 @@ pub(crate) fn step(state: &EditorState, pos: usize, forward: bool) -> Option<usi
     };
     // Lines that are all hidden syntax are passed over.
     while hidden_line(state, &line) {
-        let next = if forward { line.number + 1 } else { line.number.checked_sub(1)? };
+        let next = if forward { line.number + 1 } else { line.number.checked_sub(1).filter(|&n| n >= first_line(state))? };
         if next >= doc.line_count() {
             return None;
         }
         line = doc.line(next);
-        target = if forward { content_start(state, &line) } else { line.to };
+        target = if forward { caret_floor(state, &line) } else { line.to };
     }
     Some(target)
 }
@@ -160,7 +213,7 @@ pub fn select_char_backward(state: &EditorState) -> Option<TransactionSpec> {
 fn word_end_after(state: &EditorState, pos: usize) -> Option<usize> {
     let doc = state.doc();
     let mut line = doc.line_at(pos);
-    let mut at = pos.max(content_start(state, &line));
+    let mut at = pos.max(caret_floor(state, &line));
     loop {
         let text = line_text(doc, &line);
         if let Some(end) = words::next_word_end(state.config().words.as_ref(), &text, at - line.from) {
@@ -170,7 +223,7 @@ fn word_end_after(state: &EditorState, pos: usize) -> Option<usize> {
             return (pos < doc.len()).then_some(doc.len());
         }
         line = doc.line(line.number + 1);
-        at = content_start(state, &line);
+        at = caret_floor(state, &line);
     }
 }
 
@@ -181,12 +234,12 @@ fn word_start_before(state: &EditorState, pos: usize) -> Option<usize> {
     let mut at = pos.min(line.to);
     loop {
         let text = line_text(doc, &line);
-        let start = content_start(state, &line);
-        // Only words in the line's text count: a task's hidden `[x]` is not one.
+        let start = caret_floor(state, &line);
+        // Only words in the line's text count: a task's hidden `[x]` is not one (in source it shows, and is).
         if let Some(s) = words::prev_word_start(state.config().words.as_ref(), &text, at - line.from).filter(|&s| line.from + s >= start) {
             return Some(line.from + s);
         }
-        if line.number == 0 {
+        if line.number <= first_line(state) {
             return (pos > start).then_some(start);
         }
         line = doc.line(line.number - 1);
@@ -217,23 +270,24 @@ pub fn select_word_backward(state: &EditorState) -> Option<TransactionSpec> {
 fn shown_paragraph(state: &EditorState, pos: usize) -> (Line, Line) {
     let doc = state.doc();
     let line = doc.line_at(pos);
-    if state.config().line_breaks == decoration::LineBreaks::Shown {
+    let line_breaks = state.config().shown_line_breaks();
+    if line_breaks == decoration::LineBreaks::Shown {
         return (line, line);
     }
     let Some((_, start, block)) = state.syntax().block_at(pos) else { return (line, line) };
     let text = doc.slice_to_string(start..start + block.len());
     let infos = decoration::line_infos(doc, start, block, &text, 0);
-    let joins = decoration::soft_breaks(block, &infos, state.config().line_breaks);
+    let joins = decoration::soft_breaks(block, &infos, line_breaks);
     let Some(i) = infos.iter().position(|l| start + l.start == line.from) else { return (line, line) };
     let first = (0..i).rev().take_while(|&j| joins[j]).last().unwrap_or(i);
     let last = (i..infos.len()).find(|&j| !joins.get(j).copied().unwrap_or(false)).unwrap_or(i);
     (doc.line_at(start + infos[first].start), doc.line_at(start + infos[last].start))
 }
 
-/// ⌃A: where the paragraph's text starts.
+/// ⌃A: where the paragraph's text starts (its line's start in source).
 fn paragraph_start(state: &EditorState, pos: usize) -> Option<usize> {
     let (first, _) = shown_paragraph(state, pos);
-    Some(content_start(state, &first))
+    Some(caret_floor(state, &first))
 }
 
 /// ⌃E: the paragraph's end, before its line break.
@@ -279,7 +333,7 @@ fn next_paragraph_start(state: &EditorState, pos: usize) -> usize {
     while n < doc.line_count() {
         let line = doc.line(n);
         if !hidden_line(state, &line) {
-            return content_start(state, &line);
+            return caret_floor(state, &line);
         }
         n += 1;
     }
@@ -326,12 +380,32 @@ pub fn select_paragraph_forward(state: &EditorState) -> Option<TransactionSpec> 
     extend_to_anchor(state, |pos| next_paragraph_start(state, pos))
 }
 
-fn doc_start(state: &EditorState) -> usize {
-    content_start(state, &state.doc().line(0))
+/// Where the document starts for ⌘↑, ⌘⇧↑ and vertical motion: the page's first line while the host's
+/// frontmatter is folded (D26).
+pub fn doc_start(state: &EditorState) -> usize {
+    match state.fold() {
+        Some(fold) => caret_floor(state, &state.doc().line_at(fold.end)).max(fold.end),
+        None => caret_floor(state, &state.doc().line(0)),
+    }
 }
 
+/// Opens the host's folded frontmatter (D26): a caret at the end of its last property line, keeping `goal` for
+/// the vertical motion after it, tagged so the fold's protection lets it in.
+pub(crate) fn unfold(state: &EditorState, goal: Option<Px>) -> Option<TransactionSpec> {
+    let target = state.unfold_target()?;
+    let caret = SelRange::cursor(target).with_goal_x(goal);
+    Some(TransactionSpec::select(Selection::single(caret)).with_user_event(UserEvent::Select(Select::Unfold)).scrolled())
+}
+
+/// ⌘↑: the document's start, or the page's while the host's frontmatter is folded; a caret already there opens
+/// the frontmatter ("⌘↑ twice", D26).
 pub fn move_to_document_start(state: &EditorState) -> Option<TransactionSpec> {
-    select(state, |_| caret(doc_start(state), false)).map(|spec| single(state, spec))
+    let start = doc_start(state);
+    let selection = state.selection();
+    if selection.ranges().len() == 1 && selection.main().is_empty() && selection.main().head() == start {
+        return unfold(state, None);
+    }
+    select(state, |_| caret(start, false)).map(|spec| single(state, spec))
 }
 
 pub fn move_to_document_end(state: &EditorState) -> Option<TransactionSpec> {
@@ -346,8 +420,21 @@ pub fn select_to_document_end(state: &EditorState) -> Option<TransactionSpec> {
     extend_by(state, |_| Some(state.doc().len()))
 }
 
+/// ⌘A: everything, or the page while the host's frontmatter is folded (D26).
 pub fn select_all(state: &EditorState) -> Option<TransactionSpec> {
-    select(state, |_| SelRange::range(0, state.doc().len())).map(|spec| single(state, spec))
+    let from = state.fold().map_or(0, |fold| fold.end);
+    select(state, |_| SelRange::range(from, state.doc().len())).map(|spec| single(state, spec))
+}
+
+/// Folds the host's open frontmatter (D26): a caret at the page's start. `None` when there is none or it is
+/// already folded. The host binds it (Esc in pile), since pile-editor's keymap leaves Esc to the host.
+pub fn close_frontmatter(state: &EditorState) -> Option<TransactionSpec> {
+    let own = state.own_frontmatter()?;
+    if state.fold().is_some() {
+        return None;
+    }
+    let start = caret_floor(state, &state.doc().line_at(own.end)).max(own.end);
+    Some(TransactionSpec::select(Selection::cursor(start)).with_user_event(UserEvent::Select(Select::Keyboard)).scrolled())
 }
 
 /// Keeps only the main range of a spec's selection (moving to a document edge merges every caret).
@@ -364,7 +451,7 @@ fn single(state: &EditorState, mut spec: TransactionSpec) -> TransactionSpec {
 pub fn word_at(state: &EditorState, pos: usize, assoc: Assoc) -> SelRange {
     let doc = state.doc();
     let line = doc.line_at(pos);
-    let start = content_start(state, &line);
+    let start = caret_floor(state, &line);
     if line.to == start {
         return SelRange::cursor(start);
     }
@@ -379,7 +466,7 @@ pub fn word_at(state: &EditorState, pos: usize, assoc: Assoc) -> SelRange {
 /// under `Joined`.
 pub fn line_at(state: &EditorState, pos: usize) -> SelRange {
     let (first, last) = shown_paragraph(state, pos);
-    SelRange::range(content_start(state, &first), last.next)
+    SelRange::range(caret_floor(state, &first), last.next)
 }
 
 /// Selects each range's lines whole, with their breaks; a range ending at a line's start leaves that line out.
@@ -391,7 +478,7 @@ pub fn select_line(state: &EditorState) -> Option<TransactionSpec> {
         if !r.is_empty() && r.to() == last.from && last.number > first.number {
             last = doc.line(last.number - 1);
         }
-        SelRange::range(content_start(state, &first), last.next)
+        SelRange::range(caret_floor(state, &first), last.next)
     })
 }
 
@@ -461,14 +548,18 @@ fn delete_by(state: &EditorState, target: impl Fn(usize) -> Option<usize>) -> Op
 }
 
 /// ⌫'s target: the line break before the line's text (with the line's hidden prefix), or the cluster before the
-/// caret, or for Arabic, Hebrew, Indic and Southeast Asian scripts only its last code point (AppKit).
+/// caret, or for Arabic, Hebrew, Indic and Southeast Asian scripts only its last code point (AppKit). In source a
+/// caret inside the prefix takes one character of it; at the text's start the line break goes with the prefix as
+/// on the page, so the bytes are the same in both modes (`typora-bugs.md` row 14).
 fn char_before(state: &EditorState, pos: usize) -> Option<usize> {
     let doc = state.doc();
     let line = doc.line_at(pos);
     let start = content_start(state, &line);
-    if pos <= start {
-        return (line.number > 0).then(|| doc.line(line.number - 1).to);
+    let floor = caret_floor(state, &line);
+    if pos <= floor || pos == start {
+        return (line.number > first_line(state)).then(|| doc.line(line.number - 1).to);
     }
+    let start = if pos > start { start } else { floor };
     let pos = pos.min(line.to);
     let text = line_text(doc, &line);
     let cluster_start = prev_grapheme(&text, pos - line.from);
@@ -492,7 +583,7 @@ fn char_after(state: &EditorState, pos: usize) -> Option<usize> {
         return Some(content_start(state, &doc.line(line.number + 1)));
     }
     let text = line_text(doc, &line);
-    let from = pos.max(content_start(state, &line));
+    let from = pos.max(caret_floor(state, &line));
     Some(line.from + next_grapheme(&text, from - line.from))
 }
 
@@ -532,7 +623,7 @@ pub fn delete_word_forward(state: &EditorState) -> Option<TransactionSpec> {
             return char_after(state, pos);
         }
         let text = line_text(doc, &line);
-        let from = pos.max(content_start(state, &line)) - line.from;
+        let from = pos.max(caret_floor(state, &line)) - line.from;
         Some(line.from + words::delete_word_end(state.config().words.as_ref(), &text, from))
     })
 }
@@ -654,7 +745,7 @@ pub fn transpose(state: &EditorState) -> Option<TransactionSpec> {
     let unit_before = |pos: usize| -> Option<Range<usize>> {
         let line = doc.line_at(pos);
         if pos == line.from {
-            return (line.number > 0).then(|| doc.line(line.number - 1).to..pos);
+            return (line.number > first_line(state)).then(|| doc.line(line.number - 1).to..pos);
         }
         let text = line_text(doc, &line);
         Some(line.from + prev_grapheme(&text, pos - line.from)..pos)
@@ -760,3 +851,5 @@ impl KillRing {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod fold_tests;

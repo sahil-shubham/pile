@@ -107,10 +107,8 @@ impl App<'_> {
         self.cx
             .update_window(self.window, |_, window, cx| {
                 pad.update(cx, |pad, cx| {
-                    pad.editor().update(cx, |e, cx| {
-                        e.set_selected_range(range, cx);
-                        e.focus(window, cx);
-                    })
+                    pad.set_selection(range, cx);
+                    pad.focus_page(window, cx);
                 })
             })
             .unwrap();
@@ -309,9 +307,8 @@ fn the_next_question_sends_the_note_as_it_is_and_works_from_the_note_as_a_page(
     let body = app.body(&page);
     let ripe = body.find("ripe.").unwrap();
     // Select "ripe" and type over it.
-    let editor = app.cx.update(|cx| page.read(cx).editor().clone());
     app.cx
-        .update(|cx| editor.update(cx, |e, cx| e.set_selected_range(ripe..ripe + 4, cx)));
+        .update(|cx| page.update(cx, |page, cx| page.set_selection(ripe..ripe + 4, cx)));
     app.type_text("sweet");
     app.keys("cmd-down");
     app.type_text("and plums?");
@@ -564,15 +561,13 @@ fn a_long_answer_keeps_the_end_in_view(cx: &mut TestAppContext) {
     app.cx
         .update_window(app.window, |_, window, cx| window.render_frame(cx))
         .unwrap();
-    let editor = app.cx.update(|cx| note.read(cx).editor().clone());
     let (caret, len, at, view) = app.cx.update(|cx| {
-        let editor = editor.read(cx);
-        let caret = editor.cursor();
+        let note = note.read(cx);
         (
-            caret,
-            editor.text().len(),
-            editor.range_to_bounds(&(caret..caret)),
-            editor.input_bounds(),
+            note.caret(cx),
+            note.body(cx).len(),
+            note.caret_bounds(cx),
+            note.view_bounds(cx),
         )
     });
     assert_eq!(caret, len, "the caret is at the end, where you write next");
@@ -593,7 +588,7 @@ fn the_card_grows_as_you_write_and_keeps_room_under_the_caret(cx: &mut TestAppCo
     let mut app = launch(cx, &disk.pile);
     app.keys("cmd-l");
     let note = app.note();
-    let editor = app.cx.update(|cx| note.read(cx).editor().clone());
+    let row = |app: &mut App| app.cx.update(|cx| note.read(cx).row_height(cx));
     // (scroll, height, caret top) after each line.
     let mut seen = Vec::new();
     for i in 0..40 {
@@ -608,16 +603,13 @@ fn the_card_grows_as_you_write_and_keeps_room_under_the_caret(cx: &mut TestAppCo
         app.cx
             .update_window(app.window, |_, window, cx| window.render_frame(cx))
             .unwrap();
-        let (scroll, view, caret, line) = app.cx.update(|cx| {
-            let editor = editor.read(cx);
-            let at = editor.cursor();
+        let line = row(&mut app).unwrap();
+        let (scroll, view, caret) = app.cx.update(|cx| {
+            let note = note.read(cx);
             (
-                editor.scroll_offset().y,
-                editor.input_bounds(),
-                editor
-                    .range_to_bounds(&(at..at))
-                    .expect("the caret is laid out"),
-                editor.line_height().unwrap(),
+                note.scroll_top(cx),
+                note.view_bounds(cx),
+                note.caret_bounds(cx).expect("the caret is laid out"),
             )
         });
         let room = view.bottom() - caret.bottom();

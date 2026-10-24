@@ -8,8 +8,8 @@ use std::rc::Rc;
 use gpui::{
     App, BorderStyle, Bounds, ContentMask, Corners, CursorStyle, DispatchPhase, Element, ElementId, ElementInputHandler,
     Entity, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, KeyContext, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollWheelEvent, Style, TextAlign, TextRun,
-    Window, fill, point, px, quad, relative, size,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Role, ScrollWheelEvent, SharedString, Style,
+    TextAlign, TextRun, Window, accesskit, fill, point, px, quad, relative, size,
 };
 use pile_markdown::Assoc;
 use pile_markdown::commands::words::next_grapheme;
@@ -22,11 +22,17 @@ use crate::style::{CaretShape, EditorStyle};
 
 pub struct EditorElement {
     editor: Entity<MarkdownEditor>,
+    /// What assistive technology names the text area (`ViewConfig::label`).
+    label: Option<SharedString>,
 }
 
 impl EditorElement {
     pub fn new(editor: Entity<MarkdownEditor>) -> Self {
-        EditorElement { editor }
+        EditorElement { editor, label: None }
+    }
+
+    pub fn with_label(self, label: Option<SharedString>) -> Self {
+        EditorElement { label, ..self }
     }
 }
 
@@ -70,8 +76,21 @@ impl Element for EditorElement {
     type RequestLayoutState = ();
     type PrepaintState = Frame;
 
+    /// An id, so the element has a node in the accessibility tree (GPUI includes only elements with one).
     fn id(&self) -> Option<ElementId> {
-        None
+        Some(ElementId::from(("markdown-editor", self.editor.entity_id().as_u64())))
+    }
+
+    /// A multi-line text area (D19). This is today's editor's exposure and a little more (gpui-base's input says
+    /// `TextInput`); the text runs and the selection come with E8.
+    fn a11y_role(&self) -> Option<Role> {
+        Some(Role::MultilineTextInput)
+    }
+
+    fn write_a11y_info(&self, node: &mut accesskit::Node) {
+        if let Some(label) = &self.label {
+            node.set_label(label.to_string());
+        }
     }
 
     fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
@@ -162,7 +181,9 @@ impl Element for EditorElement {
         }
         let mut marks = Vec::new();
         for entry in ed.host_marks().entries() {
-            in_blocks(entry.from, entry.to, false, &mut |r, y| marks.push((window_rect(r, y), entry.value.color)));
+            if let Some(color) = entry.value.background {
+                in_blocks(entry.from, entry.to, false, &mut |r, y| marks.push((window_rect(r, y), color)));
+            }
         }
 
         let caret_style = ed.style.caret;

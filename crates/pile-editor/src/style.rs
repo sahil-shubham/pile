@@ -1,11 +1,13 @@
 //! How the editor looks (D18): fonts, sizes per line kind, colours, the caret, and the column's geometry. The host
 //! supplies it; pile maps its own `Style` into it. GPUI types only, so any GPUI app can use the editor.
 
+use std::ops::Range;
 use std::time::Duration;
 
 use gpui::{Font, FontStyle, FontWeight, Hsla, Pixels, SharedString, StrikethroughStyle, TextRun, font, px, rgb};
 use pile_markdown::Colour;
 use pile_markdown::decoration::{InlineStyle, LineKind, LineStyle};
+use smallvec::SmallVec;
 
 /// The caret's look (`e3/interaction.md` §2.2).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -221,6 +223,34 @@ impl EditorStyle {
     }
 }
 
+/// `runs` (covering a unit's display text in order) with the host's text colours over display ranges `colours`
+/// (pile's faded quote marks, `HostMark::text`): each run is cut where a range starts or ends, and the pieces inside
+/// a range take its colour, the last range listed winning where they overlap.
+pub fn with_text_colours(runs: Vec<TextRun>, colours: &[(Range<usize>, Hsla)]) -> Vec<TextRun> {
+    if colours.is_empty() {
+        return runs;
+    }
+    let mut out = Vec::with_capacity(runs.len() + 2 * colours.len());
+    let mut at = 0;
+    for run in runs {
+        let end = at + run.len;
+        let mut cuts: SmallVec<[usize; 4]> = colours.iter().flat_map(|(r, _)| [r.start, r.end]).filter(|&p| p > at && p < end).collect();
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut from = at;
+        for to in cuts.into_iter().chain([end]) {
+            let mut piece = TextRun { len: to - from, ..run.clone() };
+            if let Some((_, colour)) = colours.iter().rev().find(|(r, _)| r.start <= from && to <= r.end) {
+                piece.color = *colour;
+            }
+            out.push(piece);
+            from = to;
+        }
+        at = end;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,5 +292,21 @@ mod tests {
         let style = EditorStyle::default();
         let nested = LineStyle { kind: LineKind::Paragraph, quote_depth: 1, list_depth: 2 };
         assert_eq!(style.inset(nested), style.indent * 3.0);
+    }
+
+    #[test]
+    fn host_text_colours_cut_the_runs_they_cover() {
+        let style = EditorStyle::default();
+        let bold = style.text_run(line(LineKind::Paragraph), &[InlineStyle::Strong], 4);
+        let plain = style.text_run(line(LineKind::Paragraph), &[], 6);
+        let faded = gpui::hsla(0.0, 0.0, 0.5, 0.45);
+        let runs = with_text_colours(vec![bold.clone(), plain.clone()], &[(2..7, faded)]);
+        let pieces: Vec<(usize, Hsla, FontWeight)> = runs.iter().map(|r| (r.len, r.color, r.font.weight)).collect();
+        assert_eq!(
+            pieces,
+            [(2, style.text, FontWeight::BOLD), (2, faded, FontWeight::BOLD), (3, faded, plain.font.weight), (3, style.text, plain.font.weight)],
+            "the colour changes and nothing else does"
+        );
+        assert_eq!(with_text_colours(vec![plain.clone()], &[]), vec![plain]);
     }
 }

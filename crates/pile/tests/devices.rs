@@ -105,17 +105,13 @@ impl App<'_> {
     }
 
     fn caret(&mut self) -> usize {
-        self.cx
-            .update(|cx| self.pad.read(cx).editor().read(cx).selected_range().end)
+        self.cx.update(|cx| self.pad.read(cx).selection(cx).end)
     }
 
     fn place_caret(&mut self, at: usize) {
         let pad = self.pad.clone();
         self.cx.update(|cx| {
-            pad.update(cx, |pad, cx| {
-                pad.editor()
-                    .update(cx, |editor, cx| editor.set_selected_range(at..at, cx))
-            })
+            pad.update(cx, |pad, cx| pad.set_selection(at..at, cx))
         });
         self.cx.run_until_parked();
     }

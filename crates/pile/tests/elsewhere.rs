@@ -6,7 +6,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use gpui_kit::{AnyWindowHandle, AppContext, Entity, EntityInputHandler, TestAppContext};
+use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext};
 use pile::pad::Pad;
 use pile::vim::Mode;
 use pile_core::log::{Record, history};
@@ -74,8 +74,7 @@ impl App<'_> {
     }
 
     fn selection(&mut self) -> std::ops::Range<usize> {
-        self.cx
-            .update(|cx| self.pad.read(cx).editor().read(cx).selected_range())
+        self.cx.update(|cx| self.pad.read(cx).selection(cx))
     }
 
     fn mode(&mut self) -> Option<Mode> {
@@ -326,18 +325,11 @@ fn a_composition_survives_the_agents_text(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let mut app = launch(cx, dir.path());
     app.input("ab");
-    let editor = app.cx.update(|cx| app.pad.read(cx).editor().clone());
     let compose = |app: &mut App, text: &str, commit: bool| {
-        let editor = editor.clone();
+        let pad = app.pad.clone();
         app.cx
             .update_window(app.window, |_, window, cx| {
-                editor.update(cx, |editor, cx| {
-                    if commit {
-                        editor.replace_text_in_range(None, text, window, cx);
-                    } else {
-                        editor.replace_and_mark_text_in_range(None, text, None, window, cx);
-                    }
-                })
+                pad.update(cx, |pad, cx| pad.input_method(text, commit, window, cx))
             })
             .unwrap();
         app.cx.run_until_parked();

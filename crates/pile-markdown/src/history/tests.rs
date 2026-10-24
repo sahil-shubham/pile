@@ -1030,3 +1030,53 @@ proptest! {
         prop_assert_eq!(left.len(), (0..remotes).map(|i| format!("<{i}>").len()).sum::<usize>());
     }
 }
+
+fn hold(state: &EditorState, open: bool) -> EditorState {
+    state.update(TransactionSpec::effects([Effect::HoldHistory(open)])).state()
+}
+
+#[test]
+fn a_held_group_is_one_step_whatever_the_time_isolation_and_outside_edits() {
+    // Vim's Insert session: `o` (an isolated structure edit), typing minutes apart, an agent's text landing in
+    // between, then Esc. `u` takes the whole session back and leaves the agent's text.
+    let mut state = ty(&mk_state("one"), " two");
+    state = hold(&state, true);
+    let o = TransactionSpec::edits([Edit::insert(7, "\n")]).with_history(HistoryPolicy::Isolate(Isolate::Full)).at(NOW);
+    state = state.update(o).state();
+    state = timed_type(&state, "three", NOW + 60_000);
+    state = receive(&state, "[agent]", 0, 0);
+    state = timed_type(&state, "!", NOW + 600_000);
+    state = hold(&state, false);
+    // After Esc, typing is a step of its own.
+    state = ty(&state, " after");
+    assert_eq!(doc(&state), "[agent]one two\nthree! after");
+    state = command(&state, undo);
+    assert_eq!(doc(&state), "[agent]one two\nthree!");
+    state = command(&state, undo);
+    assert_eq!(doc(&state), "[agent]one two", "the session is one step");
+    state = command(&state, undo);
+    assert_eq!(doc(&state), "[agent]one");
+    assert!(undo(&state).is_none());
+}
+
+#[test]
+fn an_undo_ends_a_held_group() {
+    let mut state = hold(&mk_state(""), true);
+    state = timed_type(&state, "a", NOW);
+    state = command(&state, undo);
+    state = timed_type(&state, "b", NOW + 1);
+    state = timed_type(&state, "c", NOW + 60_000);
+    assert_eq!(doc(&command(&state, undo)), "b", "after the undo, edits group by time again");
+}
+
+#[test]
+fn a_held_step_mapped_away_starts_again() {
+    // The agent deletes everything the session typed: the step is gone, and the next edit starts a new one.
+    let mut state = hold(&mk_state("x"), true);
+    state = timed_type(&state, "ab", NOW);
+    state = receive(&state, "", 1, 3);
+    state = timed_type(&state, "c", NOW + 60_000);
+    state = hold(&state, false);
+    assert_eq!(doc(&command(&state, undo)), "x");
+    assert!(undo(&command(&state, undo)).is_none());
+}

@@ -223,8 +223,17 @@ pub fn terminal_line(block_len: usize) -> LineInfo {
 
 /// The display lines of the lines `infos` (in order; their text is `text`, starting at block offset `base`) from
 /// the inline decorations over them. `joins` (from [`soft_breaks`]) hides the whitespace a soft break swallows:
-/// spaces before it and indentation after it.
-pub fn display_lines(text: &str, base: usize, block: &TopBlock, infos: &[LineInfo], inline: &InlineDecorations, joins: &[bool]) -> Vec<DisplayLine> {
+/// spaces before it and indentation after it. `as_source` (source mode): no line collapses, every line shows as
+/// written.
+pub fn display_lines(
+    text: &str,
+    base: usize,
+    block: &TopBlock,
+    infos: &[LineInfo],
+    inline: &InlineDecorations,
+    joins: &[bool],
+    as_source: bool,
+) -> Vec<DisplayLine> {
     let line_of = |from: usize| infos.partition_point(|l| l.start <= from).saturating_sub(1);
     let mut hides: Vec<Vec<Range<usize>>> = vec![Vec::new(); infos.len()];
     let mut widgets: Vec<Vec<(Range<usize>, InlineWidget)>> = vec![Vec::new(); infos.len()];
@@ -267,7 +276,7 @@ pub fn display_lines(text: &str, base: usize, block: &TopBlock, infos: &[LineInf
             .map(|(r, style)| (map.to_display(r.start, Bias::Right)..map.to_display(r.end, Bias::Left), style))
             .filter(|(r, _)| r.start < r.end)
             .collect();
-        let collapsed = parse_hidden(block, info);
+        let collapsed = !as_source && parse_hidden(block, info);
         debug_assert_eq!(shown.len(), map.display_len());
         debug_assert!(!collapsed || shown.is_empty(), "a collapsed line shows {shown:?}");
         lines.push(DisplayLine { src: info.start..info.end, term: info.term, text: shown, marks, map, style: info.style, collapsed });

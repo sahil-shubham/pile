@@ -29,10 +29,10 @@ pub mod transaction;
 
 pub use change::{Assoc, Change, ChangeDesc, ChangeSet, Edit, Touch, Track};
 pub use colour::Colour;
-pub use decoration::LineBreaks;
+pub use decoration::{LineBreaks, ViewMode};
 pub use history::{Grouping, HistoryConfig, JoinFn, redo, redo_selection, undo, undo_selection};
 pub use selection::{Px, SelRange, Selection};
-pub use state::{Clock, Config, EditorState, ManualClock, RangeChange, SystemClock};
+pub use state::{Clock, Config, EditorState, ManualClock, OwnFrontmatter, RangeChange, SystemClock};
 pub use text::{Line, Text};
 pub use transaction::{
     ChangeFilter, ChangeVerdict, Changes, Delete, Effect, HistoryPolicy, HostEffect, Input, InvertEffects, Isolate,

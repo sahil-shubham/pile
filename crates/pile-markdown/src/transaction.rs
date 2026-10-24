@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::change::{Assoc, ChangeDesc, ChangeSet, Edit};
 use crate::history::FromHistory;
-use crate::selection::Selection;
+use crate::selection::{SelRange, Selection};
 use crate::state::EditorState;
 use crate::syntax::Syntax;
 use crate::text::Text;
@@ -53,6 +53,8 @@ pub enum Select {
     /// Stepping back through selections only ([`undo_selection`](crate::history::undo_selection)).
     Undo,
     Redo,
+    /// Opening the host's folded frontmatter: the one selection change allowed to put an end inside it (D26).
+    Unfold,
 }
 
 impl UserEvent {
@@ -151,6 +153,10 @@ pub enum Effect {
     /// stale until the host parses again.
     SyntaxParsed { doc: Text, syntax: Arc<Syntax> },
     Host(Arc<dyn HostEffect>),
+    /// Opens (`true`) or closes a held undo group: while it is open every recorded edit joins one step, whatever
+    /// the time between them or their isolation (Vim's Insert session, from `o` to Esc, is one `u`). An undo or
+    /// redo closes it; edits from elsewhere are mapped over it as over any step.
+    HoldHistory(bool),
 }
 
 impl Effect {
@@ -160,6 +166,7 @@ impl Effect {
             // A parse of an older document never applies to a newer one (D4: mapped or discarded).
             Effect::SyntaxParsed { .. } => changes.is_empty().then(|| self.clone()),
             Effect::Host(effect) => effect.map(changes).map(Effect::Host),
+            Effect::HoldHistory(_) => Some(self.clone()),
         }
     }
 
@@ -167,7 +174,7 @@ impl Effect {
     pub fn host<T: HostEffect>(&self) -> Option<&T> {
         match self {
             Effect::Host(effect) => effect.as_any().downcast_ref(),
-            Effect::SyntaxParsed { .. } => None,
+            Effect::SyntaxParsed { .. } | Effect::HoldHistory(_) => None,
         }
     }
 }
@@ -446,9 +453,18 @@ pub(crate) fn resolve(state: &EditorState, specs: Vec<TransactionSpec>, mut filt
     if filter { filter_transaction(tr) } else { tr }
 }
 
-/// CM6 `filterTransaction` (`transaction.ts:356-390`): change filters, then transaction filters in reverse.
+/// CM6 `filterTransaction` (`transaction.ts:356-390`): the frontmatter fold's protection, then change filters,
+/// then transaction filters in reverse. A transaction filter's replacement is resolved unfiltered, so the fold's
+/// protection runs again over it: no host filter can write into a folded frontmatter for the user.
 fn filter_transaction(mut tr: Transaction) -> Transaction {
     let state = tr.start.clone();
+    let fold = state.fold().map(|fold| fold.end);
+    let remote = tr.origin.remote;
+    if let Some(page) = fold
+        && !remote
+    {
+        tr = protect_fold(tr, page);
+    }
     let config = state.config().clone();
     let mut verdict = ChangeVerdict::Allow;
     for filter in &config.change_filters {
@@ -480,12 +496,71 @@ fn filter_transaction(mut tr: Transaction) -> Transaction {
         let effects = map_effects(&tr.effects, &back);
         tr = Transaction::new(state.clone(), changes, selection, effects, tr.origin, tr.scroll_into_view, tr.from_history.take());
     }
+    let mut replaced = false;
     for filter in config.transaction_filters.iter().rev() {
         if let Some(specs) = filter(&tr) {
             tr = resolve(&state, specs, false, None);
+            replaced = true;
         }
     }
+    // A user's transaction stays protected whatever origin its replacement claims; a remote one only while its
+    // replacement is remote too.
+    if replaced
+        && let Some(page) = fold
+        && !(remote && tr.origin.remote)
+    {
+        tr = protect_fold(tr, page);
+    }
     tr
+}
+
+/// The fold's protection (D26): while the host's frontmatter is folded, a user's transaction changes nothing
+/// before the page start `page` (an insertion at it stays) and leaves no selection end before the page start of
+/// its new document, unless it is the opening ([`Select::Unfold`]). Undo, redo and remote edits don't come here.
+fn protect_fold(mut tr: Transaction, page: usize) -> Transaction {
+    let state = tr.start.clone();
+    if tr.changes.desc().changed_ranges(true).iter().any(|&(from, ..)| from < page) {
+        // Split each change at the page start: what lies before it is cut, insertions with it (an insertion at 0
+        // too, which `ChangeSet::filter` would keep at its range's edge); an insertion at the page start stays.
+        let len = state.doc().len();
+        let (mut kept, mut cut) = (Vec::new(), Vec::new());
+        for c in tr.changes.changes(true) {
+            if c.from_a >= page {
+                kept.push(Edit::replace(c.from_a..c.to_a, c.inserted));
+            } else if c.to_a > page {
+                cut.push(Edit::replace(c.from_a..page, c.inserted));
+                kept.push(Edit::delete(page..c.to_a));
+            } else {
+                cut.push(Edit::replace(c.from_a..c.to_a, c.inserted));
+            }
+        }
+        let changes = ChangeSet::of(kept, len);
+        let back = ChangeSet::of(cut, len).desc().map(changes.desc(), false).inverted();
+        let selection = tr.selection.as_ref().map(|sel| sel.map(&back, Assoc::Before));
+        let effects = map_effects(&tr.effects, &back);
+        tr = Transaction::new(state.clone(), changes, selection, effects, tr.origin, tr.scroll_into_view, tr.from_history.take());
+    }
+    // The opening, and selections stepped back to from history (which reopen the fold, as undo does).
+    if matches!(tr.user_event(), Some(UserEvent::Select(Select::Unfold | Select::Undo | Select::Redo))) {
+        return tr;
+    }
+    let selection = tr.new_selection();
+    // An empty line inserted at the page start right below the closing line becomes the frontmatter's, which
+    // moves the page start: only then is the new state worth working out.
+    let inserted_at_page = tr.changes.desc().changed_ranges(true).iter().find(|&&(from, ..)| from == page).map(|&(_, _, _, to_b)| to_b);
+    let page = match inserted_at_page {
+        Some(end) if selection.ranges().iter().any(|r| r.from() <= end) => tr.state().page_start(),
+        _ => page,
+    };
+    if selection.ranges().iter().all(|r| r.from() >= page) {
+        return tr;
+    }
+    let ranges = selection.ranges().iter().map(|r| {
+        let (anchor, head) = (r.anchor().max(page), r.head().max(page));
+        if anchor == head { SelRange::cursor(head).with_assoc(r.assoc()) } else { SelRange::range(anchor, head) }
+    });
+    let selection = Selection::new(ranges, selection.main_index());
+    Transaction::new(state, tr.changes, Some(selection), tr.effects, tr.origin, tr.scroll_into_view, tr.from_history)
 }
 
 /// The union of two sorted lists of `(from, to)` ranges.

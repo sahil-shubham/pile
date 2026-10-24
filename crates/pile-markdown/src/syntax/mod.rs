@@ -24,6 +24,32 @@ mod scan;
 #[cfg(test)]
 mod tests;
 
+/// A parser fault on demand, for the containment tests here and in hosts (feature `fault-injection`): every
+/// window parse holding the needle panics, on this thread only.
+#[cfg(any(test, feature = "fault-injection"))]
+#[doc(hidden)]
+#[allow(clippy::panic)]
+pub mod fault_injection {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FAULT_ON: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    /// Makes the parse of any window containing `needle` panic, until called with `None`.
+    pub fn fault_on(needle: Option<&'static str>) {
+        FAULT_ON.with(|f| f.set(needle));
+    }
+
+    pub(crate) fn maybe_fault(text: &str) {
+        if let Some(needle) = FAULT_ON.with(Cell::get)
+            && text.contains(needle)
+        {
+            panic!("forced parser fault");
+        }
+    }
+}
+
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
@@ -499,12 +525,18 @@ impl Syntax {
     /// The document as plain paragraphs, for a document too large to parse in the keystroke: stale until a
     /// background parse ([`Syntax::parse`]) replaces it.
     pub fn unparsed(doc: &Text) -> Syntax {
+        Syntax { stale: true, ..Syntax::plain(doc) }
+    }
+
+    /// The document as plain paragraphs split at blank lines, for good: a document that isn't Markdown, or one
+    /// too large to style (`Config::parse` off). [`Syntax::update_plain`] keeps it so.
+    pub fn plain(doc: &Text) -> Syntax {
         let parsed = ingest::plain(&doc.to_string());
-        let mut syntax = Syntax { blocks: SumTree::new(()), frontmatter: None, next_id: 0, stale: true, fault: None, reparse: None };
+        let mut syntax = Syntax { blocks: SumTree::new(()), frontmatter: None, next_id: 0, stale: false, fault: None, reparse: None };
         let mut items = Vec::new();
         if parsed.lead > 0 {
             syntax.next_id += 1;
-            items.push((0, BlockId(syntax.next_id), data(BlockKind::Blank, Vec::new(), Vec::new())));
+            items.push((0, BlockId(syntax.next_id), blank_data(doc, parsed.lead)));
         }
         for (start, block) in parsed.blocks {
             syntax.next_id += 1;
@@ -512,6 +544,63 @@ impl Syntax {
         }
         syntax.blocks = build(items, doc.len());
         syntax
+    }
+
+    /// [`Syntax::plain`] of `new` after `changes` took `old` to it, splitting again only around the change. A
+    /// plain paragraph starts at a non-blank line after a blank one, so a change can move block starts only on its
+    /// own lines and the line after them: the window runs from the block holding the line above the change to the
+    /// first block starting two lines past it.
+    pub fn update_plain(&self, old: &Text, new: &Text, changes: &ChangeSet) -> Syntax {
+        let mut next = self.clone();
+        next.fault = None;
+        next.reparse = None;
+        let ranges = changes.desc().changed_ranges(false);
+        let (Some(&(from_a, _, _, _)), Some(&(_, to_a, _, to_b))) = (ranges.first(), ranges.last()) else {
+            return next;
+        };
+        let count = self.len_blocks();
+        let edit_line = old.line_of(from_a.min(old.len()));
+        let above = old.line(edit_line.saturating_sub(1)).from;
+        let i = self.block_at(above).map_or(0, |(index, _, _)| index);
+        let s = self.block(i).map_or(0, |(start, _)| start);
+        let resume_line = old.line_of(to_a.min(old.len())) + 2;
+        let j = if resume_line < old.line_count() {
+            let at = old.line(resume_line).from;
+            self.block_at(at).map_or(count, |(index, start, _)| if start >= at { index } else { index + 1 })
+        } else {
+            count
+        };
+        let end = self.block(j).map_or(new.len(), |(start, _)| start - to_a + to_b);
+        let parsed = ingest::plain(&new.slice_to_string(s..end));
+
+        // Blank lines at the window's start belong to the block before it, re-emitted as it is; at the document's
+        // start they are a block of their own.
+        let first_replaced = if i > 0 && parsed.lead > 0 { i - 1 } else { i };
+        let mut items: Vec<(usize, Option<BlockId>, BlockData)> = Vec::new();
+        if first_replaced < i {
+            if let Some((pred_start, pred)) = self.block(first_replaced) {
+                items.push((pred_start, Some(pred.id), (*pred.data).clone()));
+            }
+        } else if parsed.lead > 0 {
+            items.push((s, None, blank_data(new, s + parsed.lead)));
+        }
+        items.extend(parsed.blocks.into_iter().map(|(start, data)| (s + start, None, data)));
+        let old_run: Vec<TopBlock> = (i..j).filter_map(|index| self.block(index).map(|(_, b)| b.clone())).collect();
+        let fresh: Vec<BlockData> = items.iter().filter(|(_, id, _)| id.is_none()).map(|(_, _, d)| d.clone()).collect();
+        let mut fresh_ids = assign_ids(&old_run, &fresh, &mut next.next_id).into_iter();
+        let items: Vec<(usize, BlockId, BlockData)> =
+            items.into_iter().map(|(start, id, data)| (start, id.or_else(|| fresh_ids.next()).unwrap_or(BlockId(0)), data)).collect();
+        let new_count = items.len();
+        let middle = build(items, end);
+        let mut cursor = self.blocks.cursor::<Index>(());
+        let mut tree = cursor.slice(&Index(first_replaced), Bias::Right);
+        cursor.seek_forward(&Index(j), Bias::Right);
+        let suffix = cursor.suffix();
+        tree.append(middle, ());
+        tree.append(suffix, ());
+        next.blocks = tree;
+        next.reparse = Some(Reparse { old_blocks: first_replaced..j, new_blocks: first_replaced..first_replaced + new_count, window: s..end, full: false });
+        next
     }
 
     /// Replaces every block with a full parse, keeping ids where blocks match `old`.
@@ -582,6 +671,12 @@ impl Syntax {
         cursor.seek(&Index(index), Bias::Right);
         let block = cursor.item()?;
         Some((cursor.start().1.0, block))
+    }
+
+    /// The frontmatter's opening and closing delimiter lines, line breaks excluded, when block 0 is one.
+    pub fn frontmatter_lines(&self) -> Option<(Range<usize>, Range<usize>)> {
+        let fm = self.frontmatter.as_ref()?;
+        (self.block(0)?.1.kind() == BlockKind::Frontmatter).then(|| (fm.open.clone(), fm.close.clone()))
     }
 
     /// Whether blocks after the last edit may be out of date until a background parse lands.

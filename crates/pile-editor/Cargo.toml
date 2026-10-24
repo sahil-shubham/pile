@@ -19,6 +19,8 @@ foldhash = "0.2"
 
 [dev-dependencies]
 gpui = { package = "gpui-pre", version = "=0.3.9", features = ["test-support"] }
+# A parser fault on demand, for the `ParserFault` event's test.
+pile-markdown = { path = "../pile-markdown", features = ["fault-injection"] }
 # The real text system and the headless Metal renderer, for layout tests, snapshot images and the frame bench.
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.9", features = ["font-kit", "test-support"] }
 proptest = "1"

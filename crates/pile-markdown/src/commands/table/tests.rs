@@ -3,14 +3,19 @@
 use proptest::prelude::*;
 
 use super::*;
-use crate::commands::tests::{marked, state_of};
+use crate::commands::tests::{marked, state_in, state_of};
+use crate::decoration::ViewMode;
 use crate::syntax::{BlockKind, Syntax};
 
+/// Runs in both view modes: the table keys make the same bytes and selection in source as on the page
+/// (`typora-bugs.md` row 14).
 #[track_caller]
 fn run(before: &str, f: impl Fn(&EditorState) -> Option<TransactionSpec>, after: &str) {
-    let state = state_of(before);
-    let result = f(&state).map_or_else(|| marked(&state), |spec| marked(&state.update(spec).state()));
-    assert_eq!(result, after, "{before:?}");
+    for mode in [ViewMode::Page, ViewMode::Source] {
+        let state = state_in(before, mode);
+        let result = f(&state).map_or_else(|| marked(&state), |spec| marked(&state.update(spec).state()));
+        assert_eq!(result, after, "{before:?} in {mode:?}");
+    }
 }
 
 #[test]

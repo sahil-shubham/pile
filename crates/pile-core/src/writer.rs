@@ -26,6 +26,9 @@ use crate::time::now;
 enum Command {
     /// The body as it now reads, the source of the change, and when the change began.
     Update { body: String, src: Src, t0: Zoned },
+    /// The editor's changes to the body, in order (`Doc::apply`), their source, and when they
+    /// began.
+    Apply { ops: Vec<Op>, src: Src, t0: Zoned },
     /// Write the file if the log is ahead of it.
     Save,
     /// Force the log to stable storage.
@@ -157,6 +160,13 @@ impl Writer {
         let _ = self.commands.send(Command::Update { body, src, t0 });
     }
 
+    /// Sends the editor's changes to the body since the last batch (`Doc::apply`): `update`
+    /// without the whole body. A batch that fails is reported as `Event::Failed`, and from then on
+    /// `Event::Saved` counts no batch until `update` with the whole body settles what the page holds.
+    pub fn apply(&self, ops: Vec<Op>, src: Src, t0: Zoned) {
+        let _ = self.commands.send(Command::Apply { ops, src, t0 });
+    }
+
     pub fn save(&self) {
         let _ = self.commands.send(Command::Save);
     }
@@ -233,31 +243,34 @@ fn run(mut doc: Doc, inbox: Receiver<Command>, mut events: impl FnMut(Event)) {
             events(Event::Failed(error.to_string()));
         }
     };
-    let mut updates = 0u64;
+    let mut updates = Updates::default();
     for command in &inbox {
         match command {
             Command::Update { body, src, t0 } => {
-                let at = now();
-                let created = !doc.has_file();
-                updates += 1;
-                report(doc.update(&body, src, &t0, &at), &mut events);
-                // Creating a page writes it at once; say so.
-                if created && doc.has_file() && !doc.is_unsaved() {
-                    events(Event::Saved { updates, at });
-                }
+                updates.changed(&mut doc, &mut events, true, |doc, at| {
+                    doc.update(&body, src, &t0, at)
+                })
+            }
+            Command::Apply { ops, src, t0 } => {
+                updates.changed(&mut doc, &mut events, false, |doc, at| {
+                    doc.apply(ops, src, &t0, at)
+                })
             }
             Command::Save => {
                 let at = now();
                 match doc.save(&at) {
-                    Ok(_) => events(Event::Saved { updates, at }),
+                    Ok(_) => events(Event::Saved {
+                        updates: updates.held,
+                        at,
+                    }),
                     Err(error) => events(Event::Failed(error.to_string())),
                 }
             }
-            Command::Sync => report(doc.sync(), &mut events),
+            Command::Sync => report(doc.sync(&now()), &mut events),
             Command::Barrier(done) => {
                 let _ = done.send(());
             }
-            Command::TakeIn { reply, decision } => match doc.incoming() {
+            Command::TakeIn { reply, decision } => match doc.incoming(&now()) {
                 Ok(Some(incoming)) => {
                     let arrival = Arrival {
                         ops: incoming.body_ops().to_vec(),
@@ -266,7 +279,10 @@ fn run(mut doc: Doc, inbox: Receiver<Command>, mut events: impl FnMut(Event)) {
                     if reply.send(Ok(arrival)).is_ok() && decision.wait() {
                         let at = now();
                         match doc.take(incoming, &at) {
-                            Ok(()) => events(Event::Saved { updates, at }),
+                            Ok(()) => events(Event::Saved {
+                                updates: updates.held,
+                                at,
+                            }),
                             Err(error) => events(Event::Failed(error.to_string())),
                         }
                     }
@@ -281,6 +297,50 @@ fn run(mut doc: Doc, inbox: Receiver<Command>, mut events: impl FnMut(Event)) {
         }
     }
     report(doc.close(&now()), &mut events);
+}
+
+/// The updates (`update`s and `apply` batches) sent to this writer: how many arrived, and how many
+/// of the first of them the page is known to hold, which is what `Event::Saved` reports.
+#[derive(Default)]
+struct Updates {
+    received: u64,
+    held: u64,
+    /// A batch failed: the page may lack it, and the batches after it were made on top of it. Only
+    /// the whole body (`update`) says again what the page holds.
+    stale: bool,
+}
+
+impl Updates {
+    /// Carries out one update (`change`; `whole` for the whole body).
+    fn changed(
+        &mut self,
+        doc: &mut Doc,
+        events: &mut dyn FnMut(Event),
+        whole: bool,
+        change: impl FnOnce(&mut Doc, &Zoned) -> std::io::Result<()>,
+    ) {
+        let at = now();
+        let created = !doc.has_file();
+        self.received += 1;
+        match change(doc, &at) {
+            Ok(()) if whole || !self.stale => {
+                self.held = self.received;
+                self.stale = false;
+            }
+            Ok(()) => {}
+            Err(error) => {
+                self.stale = true;
+                events(Event::Failed(error.to_string()));
+            }
+        }
+        // Creating a page writes it at once; say so.
+        if created && doc.has_file() && !doc.is_unsaved() {
+            events(Event::Saved {
+                updates: self.held,
+                at,
+            });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -371,5 +431,58 @@ mod tests {
             Some(Event::Saved { updates: 2, .. })
         ));
         assert_eq!(body_on_disk(&pile, date), "kept, and more");
+    }
+
+    #[test]
+    fn applied_changes_land_as_updates_do_and_a_batch_that_does_not_fit_is_reported() {
+        let (_dir, pile) = setup();
+        let date = "2026-10-08".parse().unwrap();
+        let (doc, _) = Doc::open_day(&pile, date, &now()).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let writer = Writer::spawn(doc, {
+            let seen = seen.clone();
+            move |event| seen.lock().push(event)
+        });
+        writer.apply(vec![Op::replace(0, 0, "one")], Src::Key, now());
+        writer.apply(
+            vec![Op::replace(3, 3, " two"), Op::replace(0, 3, "One")],
+            Src::Key,
+            now(),
+        );
+        writer.apply(vec![Op::replace(99, 99, "x")], Src::Key, now());
+        writer.save();
+        writer.settle();
+
+        assert_eq!(body_on_disk(&pile, date), "One two");
+        {
+            let seen = seen.lock();
+            assert!(
+                matches!(seen.first(), Some(Event::Saved { updates: 1, .. })),
+                "creation is a save"
+            );
+            assert!(seen.iter().any(|e| matches!(e, Event::Failed(_))));
+            assert!(
+                matches!(seen.last(), Some(Event::Saved { updates: 2, .. })),
+                "the rejected third batch isn't saved: {seen:?}"
+            );
+        }
+
+        // A batch made on top of the rejected one may fit the page, but what the page holds is
+        // known again only from the whole body.
+        writer.apply(vec![Op::replace(7, 7, "!")], Src::Key, now());
+        writer.save();
+        writer.settle();
+        assert!(matches!(
+            seen.lock().last(),
+            Some(Event::Saved { updates: 2, .. })
+        ));
+        writer.update("One two x!".into(), Src::Key, now());
+        writer.save();
+        writer.settle();
+        assert!(matches!(
+            seen.lock().last(),
+            Some(Event::Saved { updates: 5, .. })
+        ));
+        assert_eq!(body_on_disk(&pile, date), "One two x!");
     }
 }

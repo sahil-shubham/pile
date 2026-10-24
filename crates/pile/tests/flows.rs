@@ -768,7 +768,7 @@ fn visual_mode_keeps_the_end_that_moves_in_view(cx: &mut TestAppContext) {
             .update_window(app.window, |_, window, cx| window.render_frame(cx))
             .unwrap();
         app.cx.update(|cx| {
-            let view = pad.read(cx).editor().read(cx).input_bounds();
+            let view = pad.read(cx).view_bounds(cx);
             pad.read(cx)
                 .bounds_at(line_start(n), cx)
                 .is_some_and(|at| at.top() >= view.top() && at.bottom() <= view.bottom())

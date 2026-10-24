@@ -307,6 +307,8 @@ pub struct Pad {
     /// list is older than `NAMES_FRESH`.
     image_names: Option<(images::Names, Instant)>,
     listing_images: bool,
+    /// The paper and ink last handed to the editor (`sync_caret`).
+    page_colours: (gpui_kit::Hsla, gpui_kit::Hsla),
     _subscriptions: Vec<Subscription>,
 }
 
@@ -558,6 +560,10 @@ impl Pad {
             take_in_again: false,
             take_in_polling: false,
             paint_probe: Rc::default(),
+            page_colours: {
+                let palette = Style::get(cx).palette;
+                (palette.paper, palette.ink)
+            },
             embedded,
             thread: None,
             thread_card: None,
@@ -702,9 +708,77 @@ impl Pad {
         self.editor.read(cx).cursor()
     }
 
-    /// The page's editor, for tests that act as the platform does (an input method's marked text).
-    pub fn editor(&self) -> &Entity<EditorState> {
-        &self.editor
+    /// The selection in the body, as byte offsets `start..end` (empty at the caret).
+    pub fn selection(&self, cx: &App) -> Range<usize> {
+        self.editor.read(cx).selected_range()
+    }
+
+    /// Puts the page's selection on bytes `range` of the body, as a click or a drag would.
+    pub fn set_selection(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| editor.set_selected_range(range, cx));
+    }
+
+    /// Puts the keyboard focus in the page.
+    pub fn focus_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| editor.focus(window, cx));
+    }
+
+    /// The page's box on screen, from the latest frame.
+    pub fn view_bounds(&self, cx: &App) -> gpui_kit::Bounds<Pixels> {
+        self.editor.read(cx).input_bounds()
+    }
+
+    /// Where the caret is drawn in the latest frame (`None` before the first layout or when it's
+    /// off screen).
+    pub fn caret_bounds(&self, cx: &App) -> Option<gpui_kit::Bounds<Pixels>> {
+        self.bounds_at(self.caret(cx), cx)
+    }
+
+    /// How far the page is scrolled down from its top.
+    pub fn scroll_top(&self, cx: &App) -> Pixels {
+        -self.editor.read(cx).scroll_offset().y
+    }
+
+    /// The height of a row of the page's body text (`None` before the first layout).
+    pub fn row_height(&self, cx: &App) -> Option<Pixels> {
+        self.editor.read(cx).line_height()
+    }
+
+    /// Whether the page takes no typing: nothing to save it to (a file over 10 MB, one that
+    /// couldn't be opened, no page shown).
+    pub fn read_only(&self) -> bool {
+        self.writer.is_none()
+    }
+
+    /// Whether the page is styled as Markdown (not a file over 10 MB or one that isn't Markdown).
+    pub fn styled(&self, cx: &App) -> bool {
+        self.editor.read(cx).language_name() == MarkdownHighlighter::LANGUAGE
+    }
+
+    /// The paper and ink the page's text is drawn with.
+    pub fn page_colours(&self) -> (gpui_kit::Hsla, gpui_kit::Hsla) {
+        self.page_colours
+    }
+
+    /// Takes `text` as the platform's input method hands it over: still composing (`commit`
+    /// false, shown as marked text) or committed, either replacing the marked text or at the
+    /// selection.
+    pub fn input_method(
+        &mut self,
+        text: &str,
+        commit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui_kit::EntityInputHandler as _;
+        self.editor.update(cx, |editor, cx| {
+            if commit {
+                editor.replace_text_in_range(None, text, window, cx);
+            } else {
+                editor.replace_and_mark_text_in_range(None, text, None, window, cx);
+            }
+        });
     }
 
     /// Blocks until everything sent to the disk so far is done and takes in its results. Tests and
@@ -2312,6 +2386,7 @@ impl Pad {
             // and paints the text colour. The block covers it where it crosses text.
             editor_style.caret = style.palette.paper;
         }
+        self.page_colours = (editor_style.background, editor_style.foreground);
         self.editor.update(cx, |editor, cx| {
             editor.set_editor_style(editor_style);
             editor.set_cursor_width(style.caret.thin, cx);

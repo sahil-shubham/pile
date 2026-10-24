@@ -7,6 +7,7 @@
 pub mod conceal;
 pub mod editor;
 pub mod element;
+mod fold;
 pub mod heights;
 pub mod keymap;
 pub mod layout;
@@ -18,6 +19,7 @@ mod tests;
 
 pub use editor::{EditorEvent, HostMark, MarkdownEditor, ViewConfig};
 pub use element::EditorElement;
+pub use layout::DisplayTransform;
 pub use style::{Blink, CaretShape, CaretStyle, EditorStyle};
 pub use touch::{SelectionEdge, TouchMenu, TouchMenuItem, TouchSelectionSnapshot};
 pub use viewport::{Autoscroll, ScrollAnchor};

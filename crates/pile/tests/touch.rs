@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Entity, Focusable, Modifiers, Pixels, ScrollDelta,
+    AnyWindowHandle, AppContext as _, Bounds, Entity, Modifiers, Pixels, ScrollDelta,
     ScrollWheelEvent, TestAppContext, TouchPhase, VisualTestContext, point, px, size,
 };
 use pile::pad::Pad;
@@ -144,26 +144,19 @@ impl Phone<'_> {
 
     /// The page's editor box on screen.
     fn page(&mut self) -> Bounds<Pixels> {
-        self.cx
-            .update(|cx| self.pad.read(cx).editor().read(cx).input_bounds())
+        self.cx.update(|cx| self.pad.read(cx).view_bounds(cx))
     }
 
     /// How far the page is scrolled down.
     fn scrolled(&mut self) -> f32 {
-        -f32::from(
-            self.cx
-                .update(|cx| self.pad.read(cx).editor().read(cx).scroll_offset().y),
-        )
+        f32::from(self.cx.update(|cx| self.pad.read(cx).scroll_top(cx)))
     }
 
     fn page_focused(&mut self) -> bool {
         let pad = self.pad.clone();
         self.cx
             .update_window(self.window, |_, window, cx| {
-                pad.read(cx)
-                    .editor()
-                    .focus_handle(cx)
-                    .contains_focused(window, cx)
+                pad.read(cx).editor_focused(window, cx)
             })
             .unwrap()
     }

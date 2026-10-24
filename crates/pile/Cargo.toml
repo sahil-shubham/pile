@@ -9,6 +9,9 @@ license.workspace = true
 pile-core.workspace = true
 pile-agent.workspace = true
 pile-sync.workspace = true
+# The page's editor-to-be (docs/PLAN-editor.md, E5): `Style::markdown_editor` maps pile's style into it.
+pile-editor = { path = "../pile-editor" }
+pile-markdown = { path = "../pile-markdown" }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 gpui-kit.workspace = true

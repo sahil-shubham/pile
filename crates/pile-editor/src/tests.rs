@@ -19,6 +19,10 @@ use crate::style::EditorStyle;
 
 /// Input-method sequences (E4, `e4/ime.md` §6).
 mod ime;
+/// The frontmatter fold (D26, E5).
+mod fold;
+/// The host API E5 adds (`e5/parity.md` §2) and source mode (`e5/fold-source.md` §2).
+mod host;
 
 struct NoAssets;
 
@@ -654,7 +658,8 @@ fn changed_events_carry_the_changes_and_external_edits_never_join_undo() {
 fn host_marks_map_through_edits_and_are_painted() {
     let mut h = Harness::new("mark this word", 600., 400.);
     let color = gpui::hsla(0.1, 0.8, 0.5, 0.3);
-    let marks = pile_markdown::rangeset::RangeSet::of(vec![pile_markdown::rangeset::Entry { from: 10, to: 14, value: crate::HostMark { color } }]);
+    let mark = crate::HostMark { background: Some(color), text: None };
+    let marks = pile_markdown::rangeset::RangeSet::of(vec![pile_markdown::rangeset::Entry { from: 10, to: 14, value: mark }]);
     h.update(|ed, cx| ed.set_host_marks(marks, cx));
     h.select(Selection::cursor(0));
     h.input("A ");

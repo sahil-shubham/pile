@@ -2,12 +2,14 @@
 //! The editor lays the document out; these commands ask it through [`Layout`] and stay pure, ports of CodeMirror
 //! 6's `view/src/cursor.ts` (MIT, © Marijn Haverbeke and others). Recipe: `research/editor-core/e3/layout.md` §5.
 
+use std::cell::Cell;
+
 use super::words::next_grapheme;
-use super::{caret, char_after, char_before, content_start, delete_by, doc_start, hidden_line, line_text, select};
+use super::{caret, caret_floor, char_after, char_before, delete_by, doc_start, first_line, hidden_line, line_text, select};
 use crate::change::Assoc;
 use crate::selection::{Px, SelRange};
 use crate::state::EditorState;
-use crate::transaction::TransactionSpec;
+use crate::transaction::{Select, TransactionSpec, UserEvent};
 
 /// A point in document layout coordinates, in pixels: x from the content column's left edge, y from the
 /// document's top.
@@ -50,17 +52,26 @@ pub trait Layout {
 }
 
 /// Where vertical motion takes the caret `start`: a caret with the goal x it keeps, or without one at the
-/// document's edges (`e3/layout.md` §5.2, CM6 `moveVertically`, cursor.ts:112-138).
-fn vertical(state: &EditorState, layout: &dyn Layout, start: SelRange, forward: bool, distance: Option<f32>) -> SelRange {
+/// document's edges (`e3/layout.md` §5.2, CM6 `moveVertically`, cursor.ts:112-138). With `open`, ↑ from anywhere on
+/// the page's first row (and only there) opens the host's folded frontmatter instead (D26); `opened` says so.
+fn vertical(state: &EditorState, layout: &dyn Layout, start: SelRange, forward: bool, distance: Option<f32>, open: bool, opened: &Cell<bool>) -> SelRange {
     let head = start.head();
+    let opening = |goal: Option<Px>| {
+        let target = state.unfold_target().filter(|_| open && !forward && distance.is_none())?;
+        opened.set(true);
+        Some(SelRange::cursor(target).with_goal_x(goal))
+    };
     // Step 1: already at the edge in this direction; the goal goes (cursor.ts:114).
     let edge = if forward { state.doc().len() } else { doc_start(state) };
     if head == edge {
-        return SelRange::cursor(head).with_assoc(start.assoc());
+        return opening(start.goal_x()).unwrap_or(SelRange::cursor(head).with_assoc(start.assoc()));
     }
     // A caret with no side looks the way it moves; a range's head looks into the range (cursor.ts:117).
     let side = start.assoc().unwrap_or(if forward { Assoc::After } else { Assoc::Before });
-    let Some(rect) = layout.coords_at(head, side) else { return hard_line_neighbour(state, head, forward) };
+    let Some(rect) = layout.coords_at(head, side) else {
+        let (moved, past_edge) = hard_line_neighbour(state, head, forward);
+        return if past_edge { opening(start.goal_x()).unwrap_or(moved) } else { moved };
+    };
     let (left, _) = layout.content_bounds();
     // The goal is measured from the content's left edge, not the line's inset, so it survives moving between
     // a nested list item and a paragraph (§5.5).
@@ -80,7 +91,7 @@ fn vertical(state: &EditorState, layout: &dyn Layout, start: SelRange, forward: 
         // the end of doc").
         let past_edge = if forward { y >= layout.doc_height() } else { y < 0.0 };
         if past_edge {
-            return cursor;
+            return opening(Some(Px(goal))).unwrap_or(cursor);
         }
         let moved = layout.coords_at(pos, assoc).is_none_or(|r| if forward { r.mid_y() > start_y } else { r.mid_y() < start_y });
         if moved {
@@ -92,36 +103,36 @@ fn vertical(state: &EditorState, layout: &dyn Layout, start: SelRange, forward: 
 
 /// Vertical motion when the head's block has no layout (D11 lays it out before handlers run, so only before the
 /// first layout): the hard line above or below at the same grapheme column, as CM6 estimates the column without
-/// geometry (cursor.ts:122-126). Hidden lines are passed over; past the first or last line, the document's edge.
-/// There are no pixels, so no goal.
-fn hard_line_neighbour(state: &EditorState, head: usize, forward: bool) -> SelRange {
+/// geometry (cursor.ts:122-126). Hidden lines are passed over; past the first or last line, the document's edge,
+/// and `true`. There are no pixels, so no goal.
+fn hard_line_neighbour(state: &EditorState, head: usize, forward: bool) -> (SelRange, bool) {
     let doc = state.doc();
     let line = doc.line_at(head);
     let text = line_text(doc, &line);
-    let (mut at, end) = (content_start(state, &line) - line.from, head.min(line.to) - line.from);
+    let (mut at, end) = (caret_floor(state, &line) - line.from, head.min(line.to) - line.from);
     let mut column = 0;
     while at < end {
         at = next_grapheme(&text, at);
         column += 1;
     }
     let mut number = line.number;
-    let pos = loop {
-        number = match if forward { Some(number + 1) } else { number.checked_sub(1) } {
+    let (pos, past_edge) = loop {
+        number = match if forward { Some(number + 1) } else { number.checked_sub(1).filter(|&n| n >= first_line(state)) } {
             Some(n) if n < doc.line_count() => n,
-            _ => break if forward { doc.len() } else { doc_start(state) },
+            _ => break (if forward { doc.len() } else { doc_start(state) }, true),
         };
         let target = doc.line(number);
         if hidden_line(state, &target) {
             continue;
         }
         let text = line_text(doc, &target);
-        let mut at = content_start(state, &target) - target.from;
+        let mut at = caret_floor(state, &target) - target.from;
         for _ in 0..column {
             at = next_grapheme(&text, at);
         }
-        break target.from + at;
+        break (target.from + at, false);
     };
-    caret(pos, forward)
+    (caret(pos, forward), past_edge)
 }
 
 /// ↑/↓ (and page motion with `distance = Some(view height)`): each caret moves a row by CM6's y-scan, keeping
@@ -129,7 +140,8 @@ fn hard_line_neighbour(state: &EditorState, head: usize, forward: bool) -> SelRa
 /// moveUp:/moveDown:). At the document's first row (up) / last row (down) the caret goes to the document start/end
 /// and the goal is cleared (CM6 "clears goal column when hitting the end of doc").
 pub fn move_vertically(state: &EditorState, layout: &dyn Layout, forward: bool, distance: Option<f32>) -> Option<TransactionSpec> {
-    select(state, |r| {
+    let opened = Cell::new(false);
+    let spec = select(state, |r| {
         let start = if r.is_empty() {
             r
         } else {
@@ -137,15 +149,17 @@ pub fn move_vertically(state: &EditorState, layout: &dyn Layout, forward: bool, 
             // The goal is the head's x; moving from the anchor end starts afresh.
             caret(end, forward).with_goal_x(r.goal_x().filter(|_| end == r.head()))
         };
-        vertical(state, layout, start, forward, distance)
-    })
+        vertical(state, layout, start, forward, distance, true, &opened)
+    })?;
+    Some(if opened.get() { spec.with_user_event(UserEvent::Select(Select::Unfold)) } else { spec })
 }
 
 /// ⇧↑/⇧↓, page-select: the head moves as above; the anchor stays. The head keeps the side the scan found, so a
-/// head at a wrap point stays on its row ("preserves assoc in wrapped text").
+/// head at a wrap point stays on its row ("preserves assoc in wrapped text"). A selection stops at the page's
+/// start: it never opens the host's folded frontmatter (D26).
 pub fn select_vertically(state: &EditorState, layout: &dyn Layout, forward: bool, distance: Option<f32>) -> Option<TransactionSpec> {
     select(state, |r| {
-        let moved = vertical(state, layout, r, forward, distance);
+        let moved = vertical(state, layout, r, forward, distance, false, &Cell::new(false));
         SelRange::range(r.anchor(), moved.head()).with_assoc(moved.assoc()).with_goal_x(moved.goal_x())
     })
 }
@@ -162,13 +176,13 @@ fn row_boundary(state: &EditorState, layout: &dyn Layout, pos: usize, assoc: Opt
         }
         None => {
             let line = state.doc().line_at(pos);
-            if forward { line.to } else { content_start(state, &line) }
+            if forward { line.to } else { caret_floor(state, &line) }
         }
     }
 }
 
 /// ⌘←/⌘→: the visual row's start/end (`After` at a row start, `Before` at a row end, CM6 cursor.ts:65-77); goal
-/// cleared. Unlaid-out fallback: the hard line's content_start / end.
+/// cleared. Unlaid-out fallback: the hard line's caret floor / end.
 pub fn move_to_line_boundary(state: &EditorState, layout: &dyn Layout, forward: bool) -> Option<TransactionSpec> {
     select(state, |r| caret(row_boundary(state, layout, r.head(), r.assoc(), forward), forward))
 }

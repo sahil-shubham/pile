@@ -72,6 +72,39 @@ impl From<Op> for OpWire {
     }
 }
 
+impl Op {
+    /// Replaces `from..to` with `text`; what it removes is filled in when it's recorded.
+    pub fn replace(from: usize, to: usize, text: impl Into<String>) -> Op {
+        Op {
+            from,
+            to,
+            text: text.into(),
+            removed: None,
+        }
+    }
+
+    /// Changes nothing.
+    pub fn is_empty(&self) -> bool {
+        self.from == self.to && self.text.is_empty()
+    }
+
+    /// The same op `by` bytes later: an op on a page's body as one on its whole file.
+    pub(crate) fn shifted(self, by: usize) -> Op {
+        Op {
+            from: self.from + by,
+            to: self.to + by,
+            ..self
+        }
+    }
+}
+
+/// `(from, to, text)`, as `pile_markdown::ChangeSet::iter_sequential` gives an editor's change.
+impl From<(usize, usize, String)> for Op {
+    fn from((from, to, text): (usize, usize, String)) -> Op {
+        Op::replace(from, to, text)
+    }
+}
+
 /// An edit in log terms: a writer and its edit's sequence number (`s` of an `edit` record).
 pub type LogId = (String, u64);
 
@@ -258,6 +291,66 @@ pub fn apply(text: &mut String, ops: &[Op]) -> bool {
         text.replace_range(op.from..op.to, &op.text);
     }
     true
+}
+
+/// `ops`, each against the text the ones before it made, as the ops records carry: a replacement
+/// becomes a delete carrying what it removed, then an insert; ops that change nothing go. They're
+/// applied to `text` in place. All or nothing: `None`, leaving `text` as it was, when an op is out of
+/// range, off a character boundary, or removes something other than its `removed`.
+pub(crate) fn steps(text: &mut String, ops: impl IntoIterator<Item = Op>) -> Option<Vec<Op>> {
+    let ops = ops.into_iter();
+    let mut steps = Vec::with_capacity(ops.size_hint().0);
+    for op in ops {
+        let fits = op.from <= op.to
+            && op.to <= text.len()
+            && text.is_char_boundary(op.from)
+            && text.is_char_boundary(op.to)
+            && op
+                .removed
+                .as_deref()
+                .is_none_or(|removed| text[op.from..op.to] == *removed);
+        if !fits {
+            undo(text, &steps);
+            return None;
+        }
+        if op.from < op.to {
+            let delete = Op {
+                from: op.from,
+                to: op.to,
+                text: String::new(),
+                removed: Some(
+                    op.removed
+                        .unwrap_or_else(|| text[op.from..op.to].to_owned()),
+                ),
+            };
+            text.replace_range(op.from..op.to, "");
+            steps.push(delete);
+        }
+        if !op.text.is_empty() {
+            text.insert_str(op.from, &op.text);
+            steps.push(Op {
+                from: op.from,
+                to: op.from,
+                text: op.text,
+                removed: None,
+            });
+        }
+    }
+    Some(steps)
+}
+
+/// Takes `steps` (as `steps` made them) back out of `text`, last first.
+fn undo(text: &mut String, steps: &[Op]) {
+    for step in steps.iter().rev() {
+        undo_step(text, step);
+    }
+}
+
+fn undo_step(text: &mut String, step: &Op) {
+    match &step.removed {
+        Some(removed) => text.insert_str(step.from, removed),
+        None => text.replace_range(step.from..step.from + step.text.len(), ""),
+    }
 }
 
 // ---- line encoding --------------------------------------------------------------------------
@@ -602,10 +695,58 @@ pub enum Recovery {
     Both { unsaved_seq: u64 },
 }
 
+/// A segment open for appending, whose lines go in whole or not at all: a write that fails part way
+/// would otherwise leave a torn line that the next record joins, and reading stops at it.
+struct Segment<F = File> {
+    file: F,
+    /// Where the file must be cut back to before the next line: a failed write left part of a line
+    /// after it, and cutting that off failed too.
+    torn: Option<u64>,
+}
+
+/// What a segment appends to: its file, or in tests one that fails part way.
+trait Sink: Write {
+    fn len(&self) -> io::Result<u64>;
+    fn set_len(&self, len: u64) -> io::Result<()>;
+}
+
+impl Sink for File {
+    fn len(&self) -> io::Result<u64> {
+        Ok(self.metadata()?.len())
+    }
+
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        File::set_len(self, len)
+    }
+}
+
+impl<F: Sink> Segment<F> {
+    fn new(file: F) -> Segment<F> {
+        Segment { file, torn: None }
+    }
+
+    /// Appends `line` whole, or fails leaving the file as it was before it (cut back at once, or
+    /// before the next line when cutting fails).
+    fn append(&mut self, line: &[u8]) -> io::Result<()> {
+        if let Some(len) = self.torn {
+            self.file.set_len(len)?;
+            self.torn = None;
+        }
+        let len = self.file.len()?;
+        if let Err(error) = self.file.write_all(line) {
+            if self.file.set_len(len).is_err() {
+                self.torn = Some(len);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
 pub struct DocLog {
     dir: PathBuf,
     objects: PathBuf,
-    file: Option<File>,
+    file: Option<Segment>,
     segment: Option<Date>,
     state: State,
 }
@@ -752,7 +893,7 @@ impl DocLog {
                         format!("{} appeared while it was set aside", path.display()),
                     ));
                 }
-                log.file = Some(OpenOptions::new().append(true).open(&path)?);
+                log.file = Some(Segment::new(OpenOptions::new().append(true).open(&path)?));
                 log.segment = segment_date(&path);
                 log.snap(SnapWhy::Damaged, now)?;
             } else {
@@ -760,7 +901,7 @@ impl DocLog {
                 if scan.damage == Damage::TornTail {
                     file.set_len(scan.good_len as u64)?;
                 }
-                log.file = Some(file);
+                log.file = Some(Segment::new(file));
                 log.segment = segment_date(&path);
             }
             return Ok(Some(log));
@@ -803,10 +944,7 @@ impl DocLog {
 
     fn write(&mut self, record: &Record) -> io::Result<()> {
         let line = encode(record);
-        self.file
-            .as_mut()
-            .expect("segment is open")
-            .write_all(&line)
+        self.file.as_mut().expect("segment is open").append(&line)
     }
 
     /// Opens today's segment if the current one is from another day (or none is open), starting it
@@ -825,12 +963,12 @@ impl DocLog {
         if path.exists() {
             set_aside(&path)?;
         }
-        self.file = Some(
+        self.file = Some(Segment::new(
             OpenOptions::new()
                 .create_new(true)
                 .append(true)
                 .open(&path)?,
-        );
+        ));
         self.segment = Some(today);
         self.write_snap_at(now, why, v)
     }
@@ -907,6 +1045,64 @@ impl DocLog {
             self.state.bytes_since_snap += inserted;
         }
         debug_assert_eq!(self.state.text, next);
+        if self.state.edits_since_snap >= SNAP_EVERY_EDITS
+            || self.state.bytes_since_snap >= SNAP_EVERY_BYTES
+        {
+            self.write_snap(now, SnapWhy::Every)?;
+        }
+        Ok(true)
+    }
+
+    /// Records `ops`, each against the text the ones before it made (an editor's change as
+    /// `pile_markdown::ChangeSet::iter_sequential` gives it): the path beside `record` that needs no
+    /// diff and no copy of the whole text. A replacement is recorded as `record` records one, a
+    /// delete then an insert. Fails with `ErrorKind::InvalidData`, recording nothing, when an op
+    /// doesn't fit the current state (`steps`); a failed write leaves the state at the last record
+    /// written. Returns false if nothing changed.
+    pub fn record_ops(
+        &mut self,
+        ops: Vec<Op>,
+        src: Src,
+        t0: &Zoned,
+        now: &Zoned,
+    ) -> io::Result<bool> {
+        if ops.iter().all(Op::is_empty) {
+            return Ok(false);
+        }
+        // Checked whole before anything is written: applied to see that each fits, then taken back
+        // out so the segment's first snap (`roll`) and each record see the state before them.
+        let Some(steps) = steps(&mut self.state.text, ops) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "an edit doesn't fit the text it was made to",
+            ));
+        };
+        undo(&mut self.state.text, &steps);
+        self.roll(now, SnapWhy::Segment)?;
+        let (t, t0) = (stamp(now), stamp(t0));
+        for step in steps {
+            let inserted = step.text.len();
+            self.state
+                .text
+                .replace_range(step.from..step.to, &step.text);
+            let record = Record::Edit {
+                s: self.state.seq + 1,
+                t: t.clone(),
+                t0: t0.clone(),
+                src,
+                h: state_hash(&self.state.text),
+                ops: vec![step],
+            };
+            if let Err(error) = self.write(&record) {
+                if let Record::Edit { ops, .. } = &record {
+                    undo_step(&mut self.state.text, &ops[0]);
+                }
+                return Err(error);
+            }
+            self.state.seq += 1;
+            self.state.edits_since_snap += 1;
+            self.state.bytes_since_snap += inserted;
+        }
         if self.state.edits_since_snap >= SNAP_EVERY_EDITS
             || self.state.bytes_since_snap >= SNAP_EVERY_BYTES
         {
@@ -994,7 +1190,7 @@ impl DocLog {
     /// Forces everything written so far to stable storage (`F_FULLFSYNC`).
     pub fn sync(&self) -> io::Result<()> {
         match &self.file {
-            Some(file) => save::full_sync(file),
+            Some(segment) => save::full_sync(&segment.file),
             None => Ok(()),
         }
     }
@@ -1544,5 +1740,172 @@ mod tests {
             state_at(&f.private, W, "doc", Target::Record(records.len())).unwrap(),
             None
         );
+    }
+
+    /// The edit records of a history, without when they were made.
+    fn edits_of(f: &Fixture, doc: &str) -> Vec<(u64, Src, Vec<Op>, String)> {
+        history(&f.private, W, doc)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r {
+                Record::Edit { s, src, ops, h, .. } => Some((s, src, ops, h)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn recording_a_diffs_op_records_what_recording_the_text_records() {
+        let f = fixture();
+        let t = day1(9, 1);
+        let (mut by_text, _) = DocLog::open(&f.private, W, "text", &f.page, &t).unwrap();
+        let (mut by_ops, _) = DocLog::open(&f.private, W, "ops", &f.page, &t).unwrap();
+        let mut rng = Rng(9);
+        let mut text = String::new();
+        for _ in 0..500 {
+            let next = mutate(&mut rng, &text);
+            // As an editor sends it: what it removed isn't said.
+            let ops: Vec<Op> = diff(&text, &next)
+                .map(|op| Op::replace(op.from, op.to, op.text))
+                .into_iter()
+                .collect();
+            let a = by_text.record(&next, Src::Key, &t, &t).unwrap();
+            let b = by_ops.record_ops(ops, Src::Key, &t, &t).unwrap();
+            assert_eq!(a, b);
+            assert_eq!(by_ops.text(), next);
+            text = next;
+        }
+        assert_eq!(edits_of(&f, "ops"), edits_of(&f, "text"));
+    }
+
+    #[test]
+    fn several_ops_record_one_state_each_in_order() {
+        let f = fixture();
+        let t = day1(9, 1);
+        let (mut log, _) = DocLog::open(&f.private, W, "doc", &f.page, &t).unwrap();
+        log.record("hello world", Src::Key, &t, &t).unwrap();
+        let start = log.seq();
+        let ops = vec![
+            Op::replace(0, 5, "HÉLLO"),
+            Op::replace(12, 12, "!"),
+            Op::replace(7, 8, ""),
+        ];
+        assert!(log.record_ops(ops, Src::Paste, &t, &t).unwrap());
+        assert_eq!(log.text(), "HÉLLO orld!");
+        // The replacement is a delete, then an insert.
+        let expected = [" world", "HÉLLO world", "HÉLLO world!", "HÉLLO orld!"];
+        assert_eq!(log.seq(), start + expected.len() as u64);
+        for (n, text) in expected.iter().enumerate() {
+            let (_, got) = state_at(&f.private, W, "doc", Target::Seq(start + 1 + n as u64))
+                .unwrap()
+                .unwrap();
+            assert_eq!(&got, text);
+        }
+        let edits = edits_of(&f, "doc");
+        let (_, src, ops, _) = &edits[start as usize];
+        assert_eq!(*src, Src::Paste);
+        assert_eq!(
+            ops[0].removed.as_deref(),
+            Some("hello"),
+            "a delete carries what it removed"
+        );
+    }
+
+    #[test]
+    fn ops_that_do_not_fit_record_nothing() {
+        let f = fixture();
+        let t = day1(9, 1);
+        let (mut log, _) = DocLog::open(&f.private, W, "doc", &f.page, &t).unwrap();
+        log.record("日本", Src::Key, &t, &t).unwrap();
+        let (seq, before) = (log.seq(), edits_of(&f, "doc"));
+        for bad in [
+            // The first fits; after it, the second falls inside 日.
+            vec![Op::replace(0, 0, "a"), Op::replace(2, 2, "x")],
+            vec![Op::replace(0, 7, "")],
+            vec![Op::replace(3, 2, "")],
+            vec![Op {
+                from: 0,
+                to: 3,
+                text: "x".into(),
+                removed: Some("本".into()),
+            }],
+        ] {
+            let error = log.record_ops(bad, Src::Key, &t, &t).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!((log.seq(), log.text()), (seq, "日本"));
+        }
+        assert!(
+            !log.record_ops(vec![Op::replace(1, 1, "")], Src::Key, &t, &t)
+                .unwrap()
+        );
+        assert_eq!(edits_of(&f, "doc"), before);
+    }
+
+    /// A sink that takes `room` more bytes and then fails, and can refuse to be cut.
+    struct Flaky {
+        bytes: std::cell::RefCell<Vec<u8>>,
+        room: usize,
+        cuts: bool,
+    }
+
+    impl Write for Flaky {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.room == 0 {
+                return Err(io::Error::other("disk full"));
+            }
+            let n = buf.len().min(self.room);
+            self.room -= n;
+            self.bytes.borrow_mut().extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Sink for Flaky {
+        fn len(&self) -> io::Result<u64> {
+            Ok(self.bytes.borrow().len() as u64)
+        }
+
+        fn set_len(&self, len: u64) -> io::Result<()> {
+            if !self.cuts {
+                return Err(io::Error::other("can't cut"));
+            }
+            self.bytes.borrow_mut().truncate(len as usize);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_record_that_fails_part_way_is_cut_back_off_before_the_next() {
+        let line = |s: u64| {
+            encode(&Record::Open {
+                s,
+                t: "2026-10-08T03:30:00Z".into(),
+                h: state_hash(""),
+            })
+        };
+        let mut segment = Segment::new(Flaky {
+            bytes: Default::default(),
+            room: usize::MAX,
+            cuts: true,
+        });
+        segment.append(&line(1)).unwrap();
+        // Part of the second goes in, then the disk fails: it's cut back off at once.
+        segment.file.room = 10;
+        segment.append(&line(2)).unwrap_err();
+        assert_eq!(*segment.file.bytes.borrow(), line(1));
+        // When cutting fails too, the torn part goes before the next line.
+        segment.file.room = 10;
+        segment.file.cuts = false;
+        segment.append(&line(3)).unwrap_err();
+        assert_eq!(segment.file.bytes.borrow().len(), line(1).len() + 10);
+        segment.file.room = usize::MAX;
+        segment.file.cuts = true;
+        segment.append(&line(4)).unwrap();
+        let records = scan(&segment.file.bytes.borrow()).records;
+        assert_eq!(records.iter().map(Record::seq).collect::<Vec<_>>(), [1, 4]);
     }
 }

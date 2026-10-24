@@ -119,6 +119,60 @@ fn a_style_over_two_lines_is_a_mark_per_line() {
     assert_eq!(marks, [(0, 3), (4, 7)]);
 }
 
+/// Every block's inline decorations in source mode.
+fn source_decorations(doc: &str) -> Vec<(String, InlineDecorations)> {
+    let text = Text::from_str(doc);
+    let syntax = Syntax::parse(&text);
+    syntax
+        .blocks()
+        .map(|(start, block)| {
+            let block_text = text.slice_to_string(start..start + block.len());
+            let infos = line_infos(&text, start, block, &block_text, 0);
+            (block_text, InlineDecorations::for_lines(&text, start, block, &Reveal::default(), &infos, 0, ViewMode::Source))
+        })
+        .collect()
+}
+
+#[test]
+fn source_mode_hides_nothing_and_marks_every_marker() {
+    let doc = "# Title\n\n- [x] done **b** [l](https://u)\n  > quote\n\nSetext\n---\n\n| a | b |\n|---|---|\n| c | d |\n\n```rs\nx\n```\n\n***\n";
+    let text = Text::from_str(doc);
+    let syntax = Syntax::parse(&text);
+    for ((block_text, decos), (_, block)) in source_decorations(doc).into_iter().zip(syntax.blocks()) {
+        let entries = decos.set().entries();
+        assert!(entries.iter().all(|e| matches!(e.value, InlineDeco::Mark(_))), "nothing hides or becomes a widget in {block_text:?}");
+        let marked = |range: &Range<usize>, style: InlineStyle| {
+            split_lines(&block_text, range.clone()).iter().all(|piece| {
+                entries.iter().any(|e| e.value == InlineDeco::Mark(style) && e.from <= piece.start && piece.end <= e.to)
+            })
+        };
+        for span in block.spans() {
+            match span.kind {
+                SpanKind::Marker(_) | SpanKind::TaskMarker { .. } => {
+                    assert!(marked(&span.range, InlineStyle::Marker), "{:?} at {:?} in {block_text:?}", span.kind, span.range);
+                }
+                SpanKind::Url => assert!(marked(&span.range, InlineStyle::Url), "the URL shows in {block_text:?}"),
+                _ => {}
+            }
+        }
+    }
+}
+
+#[test]
+fn source_mode_is_the_same_whatever_the_reveal() {
+    // The page reveals around the caret; source shows everything always, so a reveal changes nothing.
+    let doc = "a **b** [c](u) `d`\n";
+    let text = Text::from_str(doc);
+    let syntax = Syntax::parse(&text);
+    let (start, block) = syntax.blocks().next().unwrap();
+    let infos = line_infos(&text, start, block, doc, 0);
+    let none = InlineDecorations::for_lines(&text, start, block, &Reveal::default(), &infos, 0, ViewMode::Source);
+    let caret = Selection::cursor(4);
+    let reveal = Reveal::compute(&syntax, &caret, crate::reveal::RevealInput { freeze: None }, &Reveal::default(), ChangeSet::empty(text.len()).desc());
+    let revealed = InlineDecorations::for_lines(&text, start, block, &reveal, &infos, 0, ViewMode::Source);
+    assert_eq!(none, revealed);
+}
+
 fn token() -> impl Strategy<Value = &'static str> {
     proptest::sample::select(
         &[
@@ -197,7 +251,7 @@ proptest! {
             let blank = |l: &LineInfo| block_text[l.start..l.end].trim().is_empty();
             let run = (0..=a).rev().take_while(|&i| i == a || !blank(&infos[i])).last().unwrap_or(a);
             let whole = InlineDecorations::for_block(&text, start, block, &reveal);
-            let part = InlineDecorations::for_lines(&text, start, block, &reveal, &infos[a..=b], infos[run].start);
+            let part = InlineDecorations::for_lines(&text, start, block, &reveal, &infos[a..=b], infos[run].start, ViewMode::Page);
             let inside = |e: &&Entry<InlineDeco>| e.from >= lines.start && e.to <= lines.end && !(e.from == e.to && (e.from == lines.end && lines.start < lines.end));
             let mut expected: Vec<&Entry<InlineDeco>> = whole.set().entries().iter().filter(inside).collect();
             let mut got: Vec<&Entry<InlineDeco>> = part.set().entries().iter().filter(inside).collect();

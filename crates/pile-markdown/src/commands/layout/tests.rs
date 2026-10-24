@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use super::*;
+use crate::commands::content_start;
 use crate::commands::tests::{marked, state_of};
 use crate::state::Config;
 

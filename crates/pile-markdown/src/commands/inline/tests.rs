@@ -1,7 +1,11 @@
-//! Auto-pair, formatting, highlight, headings, links and URL paste (`e2/structure.md` §5-7, D16).
+//! Auto-pair, formatting, highlight, headings, links and pasting (`e2/structure.md` §5-7, D16; `e5/fold-source.md` §3).
+
+use std::sync::Arc;
 
 use super::*;
 use crate::commands::tests::{marked, state_of};
+use crate::state::Config;
+use crate::text::Text;
 
 #[track_caller]
 fn run(before: &str, f: impl Fn(&EditorState) -> Option<TransactionSpec>, after: &str) {
@@ -139,14 +143,146 @@ fn pasting_a_url() {
     run("see «docs» now", url, "see [docs](https://x.y/a)‸ now");
     run("see ‸ now", url, "see [https://x.y/a](https://x.y/a)‸ now");
     run("«a(b»", |s| paste(s, "https://x.y/(c", false), "[a(b](<https://x.y/(c>)‸");
-    // Plain instead.
-    none("see «docs» now", |s| paste(s, "https://x.y/a", true));
-    none("see «docs» now", |s| paste(s, "not a url", false));
-    none("see «https://old.z» now", url);
-    none("«a\nb»", url);
-    none("`co‸de`", url);
-    none("[li‸nk](u)", url);
-    none("```\nco‸de\n```", url);
-    none("| a‸ |\n|---|", url);
-    none("**a «b** c»", url);
+    // As text instead: plain (⇧⌘V), not one URL, or where a link can't be written.
+    run("see «docs» now", |s| paste(s, "https://x.y/a", true), "see https://x.y/a‸ now");
+    run("see «docs» now", |s| paste(s, "not a url", false), "see not a url‸ now");
+    run("see «https://old.z» now", url, "see https://x.y/a‸ now");
+    run("«a\nb»", url, "https://x.y/a‸");
+    run("`co‸de`", url, "`cohttps://x.y/a‸de`");
+    run("[li‸nk](u)", url, "[lihttps://x.y/a‸nk](u)");
+    run("```\nco‸de\n```", url, "```\ncohttps://x.y/a‸de\n```");
+    run("| a‸ |\n|---|", url, "| ahttps://x.y/a‸ |\n|---|");
+    run("**a «b** c»", url, "**a https://x.y/a‸");
+}
+
+// --- Pasting text: cleaning (row 102) and lines into a list item or quote (row 56). ---
+
+#[test]
+fn cleaning_strips_controls_and_keeps_invisible_text() {
+    let lf = |text: &str| clean_paste(text, "\n").into_owned();
+    assert_eq!(lf("a\0b\x07c\x7fd\u{85}e"), "abcde");
+    assert_eq!(lf("\u{1}\u{8}\u{b}\u{c}\u{e}\u{1f}\u{80}\u{9f}"), "");
+    assert_eq!(lf("a\tb"), "a\tb");
+    // Joiners, zero-width and bidi controls, NBSP and the soft hyphen are text.
+    for kept in [
+        "👨\u{200d}👩\u{200d}👧\u{200d}👦",
+        "می\u{200c}خواهم",
+        "a\u{200b}b",
+        "a\u{2060}b",
+        "\u{202e}abc\u{202c} \u{2066}x\u{2069}\u{200e}\u{200f}",
+        "a\u{a0}b\u{ad}c",
+    ] {
+        assert!(matches!(clean_paste(kept, "\n"), Cow::Borrowed(_)), "{kept:?}");
+    }
+    // A byte-order mark goes only from the paste's start.
+    assert_eq!(lf("\u{feff}a\u{feff}b"), "a\u{feff}b");
+}
+
+#[test]
+fn cleaning_writes_the_documents_own_line_breaks() {
+    assert_eq!(clean_paste("a\r\nb\rc\nd", "\n"), "a\nb\nc\nd");
+    assert_eq!(clean_paste("a\r\nb\rc\nd", "\r\n"), "a\r\nb\r\nc\r\nd");
+    assert_eq!(clean_paste("a\r\nb\rc\nd", "\r"), "a\rb\rc\rd");
+    assert_eq!(clean_paste("a\u{2028}b\u{2029}c", "\n"), "a\nb\nc");
+    assert_eq!(clean_paste("a\r\n\rb", "\n"), "a\n\nb");
+    assert_eq!(clean_paste("a\r", "\n"), "a\n");
+    assert!(matches!(clean_paste("a\r\nb", "\r\n"), Cow::Borrowed(_)));
+    assert!(matches!(clean_paste("a\nb", "\n"), Cow::Borrowed(_)));
+}
+
+#[test]
+fn every_paste_and_drop_is_cleaned() {
+    let pasted = |text: &'static str, plain: bool| move |s: &EditorState| paste(s, text, plain);
+    run("one\r\ntwo‸", pasted("a\nb", false), "one\r\ntwoa\r\nb‸");
+    run("one\ntwo‸", pasted("a\r\nb", false), "one\ntwoa\nb‸");
+    run("x‸", pasted("a\0b", true), "xab‸");
+    run("x‸", |s| drop_text(s, "a\u{7}b\u{2029}c"), "xab\nc‸");
+    // Into a cell: cleaned, then its line breaks fold to a space.
+    run("| a‸ |\n|---|", pasted("x\u{7}\r\ny", false), "| ax y‸ |\n|---|");
+    // Nothing left, or read-only: nothing to do.
+    none("x‸", pasted("\0\u{7f}", false));
+    let read_only = EditorState::new(Text::from_str("x"), Arc::new(Config { read_only: true, ..Config::default() }));
+    assert!(paste(&read_only, "a", false).is_none());
+    // One undo step, tagged as what it was.
+    let state = state_of("x‸");
+    let spec = drop_text(&state, "a\nb").unwrap();
+    assert_eq!(spec.origin.user_event, Some(UserEvent::Input(Input::Drop)));
+    let spec = paste(&state, "a\nb", false).unwrap();
+    assert_eq!(spec.origin.user_event, Some(UserEvent::Input(Input::Paste)));
+    assert_eq!(spec.origin.history, HistoryPolicy::Isolate(Isolate::Full));
+}
+
+#[test]
+fn pasted_lines_continue_the_list_item() {
+    let pasted = |text: &'static str| move |s: &EditorState| paste(s, text, false);
+    // Items: the first pasted marker goes, the rest are siblings, the line's rest after the paste.
+    run("- ‸", pasted("- a\n- b"), "- a\n- b‸");
+    run("- x‸", pasted("a\nb"), "- xa\n  b‸");
+    run("- a‸cd", pasted("- x\n- y"), "- ax\n- y‸cd");
+    run("- a‸cd", pasted("x\n"), "- ax\n  ‸cd");
+    // Numbers count on from the item's; the items after keep theirs (the paste changes nothing else).
+    run("1. ‸\n2. c", pasted("1. a\n2. b"), "1. a\n2. b‸\n2. c");
+    run("9. ‸", pasted("- a\n- b"), "9. a\n10. b‸");
+    // Tasks keep their own boxes.
+    run("- [ ] ‸", pasted("- [ ] a\n- [x] b"), "- [ ] a\n- [x] b‸");
+    run("- ‸", pasted("- [x] a\n- b"), "- [x] a\n- b‸");
+    // Nesting: continuation at the nested content column; pasted nesting kept, rebased on the sibling.
+    run("- p\n  - x‸", pasted("a\nb"), "- p\n  - xa\n    b‸");
+    run("- ‸", pasted("- a\n  - n\n- b"), "- a\n  - n\n- b‸");
+    run("1. ‸", pasted("- a\n  - n\n- b"), "1. a\n   - n\n2. b‸");
+    // A different pasted marker still makes a sibling, with the list's own.
+    run("- x‸", pasted("* y\n* z"), "- xy\n- z‸");
+    // Quotes, and blank lines with no trailing spaces.
+    run("> - ‸", pasted("a\n\nb"), "> - a\n>\n>   b‸");
+    run("> ‸", pasted("- a\n  - n\n- b"), "> - a\n>   - n\n> - b‸");
+    run("> q‸", pasted("a\nb"), "> qa\n> b‸");
+    // A selection in the item is replaced, then the rule applies.
+    run("- «xy»z", pasted("a\nb"), "- a\n  b‸z");
+    // CRLF documents stay CRLF.
+    run("- ‸\r\n", pasted("- a\n- b"), "- a\r\n- b‸\r\n");
+}
+
+#[test]
+fn pasted_lines_go_in_as_they_are_elsewhere() {
+    let pasted = |text: &'static str| move |s: &EditorState| paste(s, text, false);
+    run("a‸", pasted("- x\n- y"), "a- x\n- y‸");
+    run("- x‸", pasted("a"), "- xa‸");
+    run("```\nco‸de\n```", pasted("a\n- b"), "```\ncoa\n- b‸de\n```");
+    // In code inside an item, lines stay in the item and are otherwise the code's.
+    run("- ```\n  co‸de\n  ```", pasted("a\n- b"), "- ```\n  coa\n  - b‸de\n  ```");
+}
+
+#[test]
+fn pasting_lines_plainly_gives_the_same_bytes_and_one_undo_takes_it_back() {
+    for before in ["- ‸", "- a‸cd", "> - ‸", "1. ‸\n2. c", "- «xy»z"] {
+        let state = state_of(before);
+        let rich = state.update(paste(&state, "- a\n  - n\n\nb", false).unwrap()).state();
+        let plain = state.update(paste(&state, "- a\n  - n\n\nb", true).unwrap()).state();
+        assert_eq!(rich.doc().to_string(), plain.doc().to_string(), "{before:?}");
+        let undone = crate::history::undo(&rich).expect("undoable").state();
+        assert_eq!(marked(&undone), before);
+    }
+}
+
+#[test]
+fn a_long_pasted_list_becomes_siblings_in_one_pass() {
+    // Linear in the paste: one parse and one pass over its spans, not a parse of the block per line.
+    let list: String = (0..20_000).map(|n| format!("- item {n}\n  - nested {n}\n")).collect();
+    let state = state_of("- ‸");
+    let next = state.update(paste(&state, &list, false).unwrap()).state();
+    let doc = next.doc().to_string();
+    assert!(doc.starts_with("- item 0\n  - nested 0\n- item 1\n"));
+    assert!(doc.ends_with("- item 19999\n  - nested 19999\n"));
+    assert_eq!(doc.matches("\n- item").count(), 19_999);
+}
+
+#[test]
+fn in_source_mode_a_cell_takes_a_paste_as_written() {
+    let source = Config { mode: crate::decoration::ViewMode::Source, ..Config::default() };
+    let state = EditorState::with_selection(Text::from_str("| a |\n|---|"), Selection::cursor(3), Arc::new(source));
+    for spec in [paste(&state, "x|y\r\nz", false), drop_text(&state, "x|y\r\nz")] {
+        assert_eq!(state.update(spec.unwrap()).state().doc().to_string(), "| ax|y\nz |\n|---|");
+    }
+    // Shown as a table, the cell escapes the pipe and folds the line break.
+    run("| a‸ |\n|---|", |s| paste(s, "x|y\r\nz", false), "| ax\\|y z‸ |\n|---|");
 }

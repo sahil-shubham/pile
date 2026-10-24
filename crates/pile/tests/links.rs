@@ -168,10 +168,8 @@ impl App<'_> {
     /// Puts the caret at byte `offset` of the page.
     fn caret_to(&mut self, offset: usize) {
         let pad = self.pad.clone();
-        self.cx.update(|cx| {
-            let editor = pad.read(cx).editor().clone();
-            editor.update(cx, |e, cx| e.set_selected_range(offset..offset, cx));
-        });
+        self.cx
+            .update(|cx| pad.update(cx, |pad, cx| pad.set_selection(offset..offset, cx)));
         self.settle();
     }
 }

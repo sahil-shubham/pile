@@ -25,6 +25,8 @@ ulid = "3.0.0"
 
 [dev-dependencies]
 tempfile = "3.27.0"
+# The editor's changes as `Doc::apply` takes them (`ChangeSet::iter_sequential`), in tests only.
+pile-markdown = { path = "../pile-markdown" }
 
 [[bench]]
 name = "log"

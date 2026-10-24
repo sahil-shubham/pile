@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use gpui::{
     App, Bounds, ClipboardItem, Context, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
-    Modifiers, Pixels, Point, Render, ScrollDelta, Subscription, Task, TextInputConfiguration, UTF16Selection, Window, point,
-    px,
+    Modifiers, Pixels, Point, Render, ScrollDelta, SharedString, Subscription, Task, TextInputConfiguration, UTF16Selection,
+    Window, point, px,
 };
 use pile_markdown::commands::inline::{self, AutoPair};
 use pile_markdown::commands::layout::{self as motion, Layout, Point as DocPoint, Rect as DocRect};
@@ -20,16 +20,16 @@ use pile_markdown::commands::{self, Command, KillRing, structure};
 use pile_markdown::decoration::LineKind;
 use pile_markdown::rangeset::{RangeSet, RangeValue, side};
 use pile_markdown::reveal::{Freeze, Reveal, RevealInput};
-use pile_markdown::syntax::{MarkerKind, NodeKind, SpanKind, Syntax};
+use pile_markdown::syntax::{MarkerKind, NodeKind, ParserFault, SpanKind, Syntax};
 use pile_markdown::{
     Assoc, ChangeSet, Config, Edit, EditorState, Effect, HistoryPolicy, Input, Isolate, Origin, SelRange, Selection, Text,
-    Transaction, TransactionSpec, UserEvent,
+    Transaction, TransactionSpec, UserEvent, ViewMode,
 };
 
 use crate::element::EditorElement;
 use crate::heights::{HeightOracle, HeightTree, LineMetrics};
 use crate::keymap::{Bound, EditCommand, LayoutCommand};
-use crate::layout::{BlockLayout, LayoutCache, Measure, Need, Rect};
+use crate::layout::{BlockLayout, DisplayTransform, LayoutCache, Measure, Need, Rect};
 use crate::style::EditorStyle;
 use crate::viewport::{Autoscroll, ScrollAnchor, ScrollState, UnitAnchor, Viewport, resolve_autoscroll, viewport};
 
@@ -48,12 +48,19 @@ pub enum EditorEvent {
     SecondaryClick { position: Point<Pixels>, pos: usize },
     /// ⌘-click on a link; ⌘⇧-click asks for a new window. The caret doesn't move and nothing reveals.
     LinkClicked { url: String, new_window: bool },
+    /// A window of the document failed to parse and shows as plain paragraphs until an edit there parses (D23
+    /// layer 4). Sent when a syntax with a fault replaces one without; pile writes it to `.pile/faults/`.
+    ParserFault(ParserFault),
 }
 
-/// A mark the host draws behind text (thread anchors), mapped through every change.
-#[derive(Clone, Debug, PartialEq)]
+/// A mark the host draws over text (thread anchors behind it, pile's own quoted text in a colour), mapped through
+/// every change.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct HostMark {
-    pub color: Hsla,
+    /// Painted behind the text.
+    pub background: Option<Hsla>,
+    /// The text's colour inside the mark (pile's faded `Meta` text in a thread).
+    pub text: Option<Hsla>,
 }
 
 impl RangeValue for HostMark {
@@ -77,11 +84,13 @@ pub struct ViewConfig {
     pub overscroll: Pixels,
     /// Space kept between the caret and the view's edges when scrolling to it (Typora's 140 px, D12).
     pub scroll_margin: Pixels,
+    /// What assistive technology names the text area (D19), as `NSAccessibility`'s label.
+    pub label: Option<SharedString>,
 }
 
 impl Default for ViewConfig {
     fn default() -> Self {
-        ViewConfig { overscroll: px(200.), scroll_margin: px(140.) }
+        ViewConfig { overscroll: px(200.), scroll_margin: px(140.), label: None }
     }
 }
 
@@ -203,9 +212,13 @@ pub struct MarkdownEditor {
     state: EditorState,
     focus: FocusHandle,
     pub(crate) style: EditorStyle,
-    /// Bumped with every style change; part of every layout's cache key.
+    /// Bumped with every style or display transform change; part of every layout's cache key.
     epoch: u64,
     view_config: ViewConfig,
+    /// What is shaped instead of the text (private mode, D25), and a count of its changes, which key layouts as
+    /// the style epoch does.
+    display: Option<DisplayTransform>,
+    display_epoch: u64,
     pub(crate) reveal: Reveal,
     /// Set from a press until [`FREEZE_TAIL`] after the release.
     pub(crate) pointer_frozen: bool,
@@ -217,6 +230,8 @@ pub struct MarkdownEditor {
     kill_ring: KillRing,
     auto_pair: AutoPair,
     host_marks: RangeSet<HostMark>,
+    /// The host marks' text colours, document positions in order: what layout colours text by.
+    host_text: Vec<(Range<usize>, Hsla)>,
     composition: Option<Composition>,
     /// The next user transaction starts a new undo step.
     barrier: bool,
@@ -237,7 +252,7 @@ impl Focusable for MarkdownEditor {
 
 impl Render for MarkdownEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        EditorElement::new(cx.entity())
+        EditorElement::new(cx.entity()).with_label(self.view_config.label.clone())
     }
 }
 
@@ -261,7 +276,7 @@ impl MarkdownEditor {
                 cx.notify();
             }),
         ];
-        let oracle = oracle_for(&style, window, 700.0, state.config().line_breaks);
+        let oracle = oracle_for(&style, window, 700.0, state.config());
         let heights = HeightTree::new(state.syntax(), state.doc(), &oracle);
         let anchor = ScrollAnchor::from_scroll_top(state.syntax(), &heights, 0.0);
         let reveal = Reveal::compute(state.syntax(), state.selection(), RevealInput { freeze: None }, &Reveal::default(), ChangeSet::empty(state.doc().len()).desc());
@@ -271,6 +286,8 @@ impl MarkdownEditor {
             style,
             epoch: 0,
             view_config: ViewConfig::default(),
+            display: None,
+            display_epoch: 0,
             reveal,
             pointer_frozen: false,
             unfreeze: None,
@@ -291,6 +308,7 @@ impl MarkdownEditor {
             kill_ring: KillRing::default(),
             auto_pair: AutoPair::default(),
             host_marks: RangeSet::empty(),
+            host_text: Vec::new(),
             composition: None,
             barrier: false,
             caret_visible: true,
@@ -299,6 +317,7 @@ impl MarkdownEditor {
             bindings: Rc::new(crate::keymap::action_table()),
             _subscriptions: subscriptions,
         };
+        editor.sync_fold();
         editor.parse_in_background(cx);
         editor
     }
@@ -363,6 +382,30 @@ impl MarkdownEditor {
     /// The document's laid-out height (measured where laid out, estimated elsewhere).
     pub fn content_height(&self) -> f32 {
         self.view.heights.total()
+    }
+
+    /// The document's height with the blocks on screen laid out for the current text now, not at the next frame's
+    /// prepaint: what a host sizing the editor in its own render reads (pile's thread cards grow with their text on
+    /// the frame it changes). Lays out at the last frame's width; before the first frame, the estimate.
+    pub fn measured_height(&mut self, window: &Window) -> f32 {
+        if let Some(p) = self.view.placement {
+            let visible = p.visible();
+            self.ensure_span(visible.start - crate::viewport::MARGIN, visible.end + crate::viewport::MARGIN, window);
+            let main = self.state.selection().main();
+            for pos in [main.anchor(), main.head()] {
+                self.ensure_pos(pos, window);
+            }
+        }
+        self.view.heights.total()
+    }
+
+    /// What the unit holding `pos` shows, as shaped: its text with markers hidden, or what the display transform
+    /// made of it (private mode). `None` when that unit isn't laid out.
+    pub fn shown_text(&self, pos: usize) -> Option<String> {
+        let (i, start, _) = self.state.syntax().block_at(pos)?;
+        let layout = self.view.laid.get(&i)?;
+        let k = layout.plan.unit_at(pos - start);
+        Some(layout.slots[k].unit.as_ref()?.shown_text()?.to_string())
     }
 
     /// Units shaped since the editor was made: what a change cost in layout.
@@ -497,8 +540,13 @@ impl MarkdownEditor {
         self.composition = None;
         self.mouse = None;
         self.host_marks = RangeSet::empty();
+        self.host_text.clear();
         self.reveal = self.compute_reveal(&Reveal::default(), ChangeSet::empty(self.state.doc().len()).desc());
+        self.sync_fold();
         self.parse_in_background(cx);
+        if let Some(fault) = self.state.syntax().fault() {
+            cx.emit(EditorEvent::ParserFault(fault.clone()));
+        }
         cx.emit(EditorEvent::SelectionChanged);
         cx.notify();
     }
@@ -528,22 +576,83 @@ impl MarkdownEditor {
         cx.notify();
     }
 
-    /// A new state configuration (read-only, word breaker, history); document, selection and history stay. Turning
-    /// read-only commits a composition first: no input method can end it once the document takes no text.
+    /// A new state configuration (read-only, word breaker, history, view mode, parsing); document, selection and
+    /// history stay. Turning read-only commits a composition first: no input method can end it once the document
+    /// takes no text. Turning parsing on or off starts the syntax over, and the view with it.
     pub fn set_config(&mut self, config: Arc<Config>, cx: &mut Context<Self>) {
         if config.read_only {
             self.end_composition(End::Commit, cx);
         }
-        let relayout = config.line_breaks != self.state.config().line_breaks;
+        let old = self.state.clone();
         self.state = self.state.reconfigure(config);
-        // How soft breaks show decides every paragraph's units and heights, so the oracle (whose metrics don't
-        // depend on it) takes the new mode now: a command or geometry query before the next frame lays out in it.
-        if relayout {
-            self.view.oracle.line_breaks = self.state.config().line_breaks;
+        let new = self.state.config().clone();
+        if !Arc::ptr_eq(old.syntax(), self.state.syntax()) {
+            // New blocks (new ids): new heights, scrolled to where the view was.
+            let scroll_top = self.scroll_top() - self.view.placement.map_or(0.0, |p| p.pad);
+            self.view.oracle.line_breaks = new.line_breaks;
+            self.view.oracle.source = new.shows_source();
+            self.view.heights = HeightTree::new(self.state.syntax(), self.state.doc(), &self.view.oracle);
+            let anchor = ScrollAnchor::from_scroll_top(self.state.syntax(), &self.view.heights, scroll_top.max(0.0));
+            self.view.scroll = ScrollState::Anchored { anchor, unit: None };
+            self.view.viewport = None;
+            self.view.laid.clear();
+            self.reveal = self.compute_reveal(&Reveal::default(), ChangeSet::empty(self.state.doc().len()).desc());
+            self.parse_in_background(cx);
+            if let Some(fault) = self.state.syntax().fault() {
+                cx.emit(EditorEvent::ParserFault(fault.clone()));
+            }
+        } else if new.line_breaks != old.config().line_breaks || new.shows_source() != old.config().shows_source() {
+            // How soft breaks show and whether the page is source decide every block's units and heights, so the
+            // oracle (whose metrics don't depend on them) takes the new mode now: a command or geometry query
+            // before the next frame lays out in it.
+            self.view.oracle.line_breaks = new.line_breaks;
+            self.view.oracle.source = new.shows_source();
             self.view.heights.reestimate(self.state.syntax(), self.state.doc(), &self.view.oracle);
             self.view.laid.clear();
         }
+        self.sync_fold();
         cx.notify();
+    }
+
+    /// Switches between the page and source (D18), with `style` for the new mode, keeping what the user sees:
+    /// the line at the top of the view stays at the same height (Typora rows 12 and 13), and the selection stays
+    /// where it is, but for ends the page can't show (inside a hidden prefix, on a setext underline or a table's
+    /// delimiter row), which go to the nearest place it can. The caret isn't scrolled to.
+    pub fn set_view_mode(&mut self, mode: ViewMode, style: EditorStyle, cx: &mut Context<Self>) {
+        if mode == self.state.config().mode {
+            self.set_style(style, cx);
+            return;
+        }
+        self.end_composition(End::Commit, cx);
+        let keep = self.top_row();
+        let config = Config { mode, ..(**self.state.config()).clone() };
+        self.set_config(Arc::new(config), cx);
+        self.set_style(style, cx);
+        // A goal column is in pixels of the old layout (D5).
+        let selection = self.state.selection();
+        let cleared = Selection::new(selection.ranges().iter().map(|r| r.with_goal_x(None)), selection.main_index());
+        let selection = commands::page_selection(&self.state, &cleared).unwrap_or(cleared);
+        let tr = self.state.update(TransactionSpec::select(selection).with_history(HistoryPolicy::Skip));
+        self.apply(tr, cx);
+        self.view.autoscroll = None;
+        if let Some((pos, dy)) = keep
+            && self.view.scroll != ScrollState::Bottom
+        {
+            self.view.autoscroll = Some(AutoscrollRequest { pos, assoc: Assoc::After, strategy: Autoscroll::Keep { dy } });
+        }
+        cx.notify();
+    }
+
+    /// The first caret stop of the row at the top of the view (the row whose bottom is past the anchor probe) and
+    /// how far that row's top is below the view's top (negative when it is partly above). `None` before the first
+    /// frame or when that row isn't laid out.
+    pub(crate) fn top_row(&self) -> Option<(usize, f32)> {
+        let p = self.view.placement?;
+        let y = p.scroll_top - p.pad + ANCHOR_PROBE;
+        let (i, top) = self.view.heights.block_at_y(y.max(0.0));
+        let (start, _) = self.state.syntax().block(i)?;
+        let (pos, row_top) = self.view.laid.get(&i)?.row_at(y - top)?;
+        Some((start + pos, top + row_top + p.pad - p.scroll_top))
     }
 
     /// The next user edit starts a new undo step (Vim's Insert session, `e3/interaction.md` §6.1).
@@ -551,8 +660,70 @@ impl MarkdownEditor {
         self.barrier = true;
     }
 
+    /// Opens a held undo group: every edit until [`MarkdownEditor::end_history_group`] is one undo step, whatever
+    /// the time between them or their isolation (Vim's Insert session, `o` included, is one `u`). An undo or redo
+    /// ends it; edits from elsewhere are mapped over it and never join it.
+    pub fn begin_history_group(&mut self, cx: &mut Context<Self>) {
+        self.hold_history(true, cx);
+    }
+
+    pub fn end_history_group(&mut self, cx: &mut Context<Self>) {
+        self.hold_history(false, cx);
+    }
+
+    fn hold_history(&mut self, open: bool, cx: &mut Context<Self>) {
+        let tr = self.state.update(TransactionSpec::effects([Effect::HoldHistory(open)]));
+        self.apply(tr, cx);
+    }
+
+    /// Undoes the last step (⌘Z, Vim's `u`, the host's Edit menu); with text marked, takes back the composition
+    /// only. Returns whether anything changed.
+    pub fn undo(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.composition.is_some() {
+            self.end_composition(End::Cancel, cx);
+            return true;
+        }
+        let Some(tr) = pile_markdown::undo(&self.state) else { return false };
+        self.apply(tr, cx);
+        self.keep_selection_on_page(cx);
+        true
+    }
+
+    /// Redoes the last undone step. Returns whether anything changed.
+    pub fn redo(&mut self, cx: &mut Context<Self>) -> bool {
+        self.end_composition(End::Commit, cx);
+        let Some(tr) = pile_markdown::redo(&self.state) else { return false };
+        self.apply(tr, cx);
+        self.keep_selection_on_page(cx);
+        true
+    }
+
+    /// An undo on the page can bring back a selection made in source, inside a prefix: it moves where the page can
+    /// show it, with no history step (undo skips the filters that would).
+    fn keep_selection_on_page(&mut self, cx: &mut Context<Self>) {
+        if let Some(selection) = commands::page_selection(&self.state, self.state.selection()) {
+            let tr = self.state.update(TransactionSpec::select(selection).with_history(HistoryPolicy::Skip));
+            self.apply(tr, cx);
+        }
+    }
+
+    /// Shapes what `transform` makes of each unit's shown text instead of the text (private mode, D25). It must
+    /// keep the byte length at every char boundary, so offsets, the caret, selections and clicks stay the real
+    /// text's; styling comes from the real text. `None` shows the text.
+    pub fn set_display_transform(&mut self, transform: Option<DisplayTransform>, cx: &mut Context<Self>) {
+        self.display = transform;
+        self.display_epoch += 1;
+        self.view.laid.clear();
+        cx.notify();
+    }
+
     pub fn set_host_marks(&mut self, marks: RangeSet<HostMark>, cx: &mut Context<Self>) {
         self.host_marks = marks;
+        let host_text = host_text(&self.host_marks);
+        if host_text != self.host_text {
+            self.host_text = host_text;
+            self.view.laid.clear();
+        }
         cx.notify();
     }
 
@@ -597,6 +768,9 @@ impl MarkdownEditor {
         if tr.doc_changed() {
             self.view.scroll = self.view.scroll.map(&changes);
             self.host_marks = self.host_marks.map(&changes);
+            if !self.host_text.is_empty() {
+                self.host_text = host_text(&self.host_marks);
+            }
             let composing = tr.user_event() == Some(UserEvent::Input(Input::Compose));
             // An edit inside the marked text from elsewhere makes "what the composition replaced" meaningless: the
             // composition ends there, its text staying as it stands.
@@ -635,6 +809,7 @@ impl MarkdownEditor {
             }
         }
         self.reveal = self.compute_reveal(&self.reveal, &changes);
+        self.sync_fold();
         self.view.laid.clear();
         if tr.scroll_into_view() {
             let main = self.state.selection().main();
@@ -644,6 +819,13 @@ impl MarkdownEditor {
         if tr.doc_changed() {
             cx.emit(EditorEvent::Changed { changes: tr.changes().clone(), origin: tr.origin(), version: self.state.version() });
             self.parse_in_background(cx);
+        }
+        // A fault is reported when it appears, not again for every edit while the window that has it still fails.
+        if let Some(fault) = self.state.syntax().fault()
+            && !Arc::ptr_eq(old.syntax(), self.state.syntax())
+            && old.syntax().fault().is_none()
+        {
+            cx.emit(EditorEvent::ParserFault(fault.clone()));
         }
         if !old.selection().eq_with(self.state.selection(), true) {
             cx.emit(EditorEvent::SelectionChanged);
@@ -722,7 +904,15 @@ impl MarkdownEditor {
         let syntax = self.state.syntax();
         let (start, block) = syntax.block(index)?;
         let doc_end = index + 1 == syntax.len_blocks();
-        let m = Measure { style: &self.style, text_system: window.text_system(), width, epoch: self.epoch, oracle: &self.view.oracle };
+        let m = Measure {
+            style: &self.style,
+            text_system: window.text_system(),
+            width,
+            epoch: self.epoch | (self.display_epoch << 32),
+            oracle: &self.view.oracle,
+            display: self.display.as_ref(),
+            host_text: &self.host_text,
+        };
         let layout = self.view.cache.layout(self.state.doc(), start, block, doc_end, &self.reveal, &m, need);
         let heights = &mut self.view.heights;
         if !heights.is_measured(index) || (heights.height(index) - layout.height).abs() > 0.01 {
@@ -794,18 +984,21 @@ impl MarkdownEditor {
         ScrollState::Anchored { anchor, unit }
     }
 
-    /// Re-measures the oracle when the style, the line-break mode or the width changed enough to matter
-    /// (`e3/layout.md` §3.4).
+    /// Re-measures the oracle when the style, the line-break mode, source mode or the width changed enough to
+    /// matter (`e3/layout.md` §3.4).
     fn refresh_oracle(&mut self, window: &Window, width: f32) {
         let (epoch, old_width) = self.view.oracle_for;
-        let line_breaks = self.state.config().line_breaks;
-        if epoch == self.epoch && (old_width - width).abs() <= self.view.oracle.body.char_width && self.view.oracle.line_breaks == line_breaks {
+        let config = self.state.config().clone();
+        let modes = (config.line_breaks, config.shows_source());
+        let same_modes = (self.view.oracle.line_breaks, self.view.oracle.source) == modes;
+        if epoch == self.epoch && (old_width - width).abs() <= self.view.oracle.body.char_width && same_modes {
             return;
         }
-        if self.view.oracle.line_breaks != line_breaks {
+        if !same_modes {
             self.view.laid.clear();
         }
-        self.view.oracle = oracle_for(&self.style, window, width, line_breaks);
+        let fold = self.view.oracle.fold;
+        self.view.oracle = HeightOracle { fold, ..oracle_for(&self.style, window, width, &config) };
         self.view.oracle_for = (self.epoch, width);
         self.view.heights.reestimate(self.state.syntax(), self.state.doc(), &self.view.oracle);
     }
@@ -1054,6 +1247,7 @@ impl MarkdownEditor {
                 ed.pointer_frozen = false;
                 ed.unfreeze = None;
                 ed.reveal = ed.compute_reveal(&ed.reveal, ChangeSet::empty(ed.state.doc().len()).desc());
+                ed.sync_fold();
                 ed.view.laid.clear();
                 cx.notify();
             })
@@ -1172,20 +1366,8 @@ impl MarkdownEditor {
                 let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else { return false };
                 self.paste(&text, command == EditCommand::PasteAsPlainText, cx)
             }
-            EditCommand::Undo => match pile_markdown::undo(state) {
-                Some(tr) => {
-                    self.apply(tr, cx);
-                    true
-                }
-                None => false,
-            },
-            EditCommand::Redo => match pile_markdown::redo(state) {
-                Some(tr) => {
-                    self.apply(tr, cx);
-                    true
-                }
-                None => false,
-            },
+            EditCommand::Undo => self.undo(cx),
+            EditCommand::Redo => self.redo(cx),
             EditCommand::DeleteToEndOfParagraph => {
                 let spec = self.kill_ring.kill(&self.state);
                 self.dispatch(spec, cx)
@@ -1202,21 +1384,13 @@ impl MarkdownEditor {
         }
     }
 
-    /// Pastes `text` (D16): into a table cell as the cell takes it; one URL over a selection as a link (unless
-    /// `plain`); otherwise as text, one undo step of its own.
+    /// Pastes `text` (D16, `inline::paste`): cleaned of control characters, into a table cell as the cell takes it,
+    /// one URL over a selection as a link (unless `plain`), lines into a list item as siblings, else as text; one
+    /// undo step of its own.
     pub fn paste(&mut self, text: &str, plain: bool, cx: &mut Context<Self>) -> bool {
         self.end_composition(End::Commit, cx);
-        if self.state.config().read_only || text.is_empty() {
-            return false;
-        }
-        let state = &self.state;
-        // A paste is its own undo step, whichever way the text goes in.
-        let pasted = |spec: TransactionSpec| spec.with_user_event(UserEvent::Input(Input::Paste)).with_history(HistoryPolicy::Isolate(Isolate::Full)).scrolled();
-        let spec = commands::table::type_in_cell(state, text)
-            .map(pasted)
-            .or_else(|| inline::paste(state, text, plain))
-            .unwrap_or_else(|| pasted(state.replace_selection(text)));
-        self.dispatch(Some(spec), cx)
+        let spec = inline::paste(&self.state, text, plain);
+        self.dispatch(spec, cx)
     }
 
     /// The selected text, ranges joined by line breaks.
@@ -1226,13 +1400,15 @@ impl MarkdownEditor {
         ranges.join("\n")
     }
 
-    /// Types `text` at the selection: auto-pair first, then cell typing in tables, then a plain insertion (D16).
+    /// Types `text` at the selection: auto-pair first, then cell typing in tables, then a plain insertion (D16). In
+    /// source a table row is text like any other: a typed `|` is a `|`, not an escaped one.
     pub fn type_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         if self.state.config().read_only {
             return false;
         }
+        let source = self.state.config().shows_source();
         let spec = inline::type_text(&self.state, text, self.auto_pair)
-            .or_else(|| commands::table::type_in_cell(&self.state, text))
+            .or_else(|| (!source).then(|| commands::table::type_in_cell(&self.state, text)).flatten())
             .unwrap_or_else(|| self.state.replace_selection(text).with_user_event(UserEvent::Input(Input::Type)).scrolled());
         self.dispatch(Some(spec), cx)
     }
@@ -1284,6 +1460,10 @@ impl MarkdownEditor {
         let main = self.state.selection().main();
         let marked = self.composition.as_ref().map(|c| c.marked.clone());
         let mut r = range.or(marked).unwrap_or(main.from()..main.to());
+        // A folded frontmatter takes no text (D26): the platform's range is clamped to the page, as the fold's filter would.
+        if let Some(fold) = self.state.fold() {
+            r = r.start.max(fold.end)..r.end.max(fold.end);
+        }
         // Nor does it span a block split: what a new one replaces across blocks is deleted first, as its own typing
         // step, and the composition starts at the caret (`e4/ime.md` G5).
         if self.composition.is_none() && self.crosses_blocks(&r) {
@@ -1329,6 +1509,7 @@ impl MarkdownEditor {
             c.marked = c.marked.start.min(range.start)..(c.marked.end.max(range.start + text.len()));
         }
         self.reveal = self.compute_reveal(&self.reveal, ChangeSet::empty(self.state.doc().len()).desc());
+        self.sync_fold();
     }
 
     /// Puts back what the composition replaced, and the selection before it, without an undo step. Returns the
@@ -1445,7 +1626,7 @@ fn link_at(state: &EditorState, pos: usize) -> Option<String> {
 }
 
 /// The oracle's metrics from the style and the real fonts (`e3/layout.md` §3.4).
-fn oracle_for(style: &EditorStyle, window: &Window, width: f32, line_breaks: pile_markdown::LineBreaks) -> HeightOracle {
+fn oracle_for(style: &EditorStyle, window: &Window, width: f32, config: &Config) -> HeightOracle {
     let ts = window.text_system();
     let metrics = |kind: LineKind| {
         let size = style.font_size(kind);
@@ -1460,8 +1641,15 @@ fn oracle_for(style: &EditorStyle, window: &Window, width: f32, line_breaks: pil
         wrap_width: width,
         indent: style.indent.into(),
         block_spacing: 0.0,
-        line_breaks,
+        line_breaks: config.line_breaks,
+        fold: None,
+        source: config.shows_source(),
     }
+}
+
+/// The text colours of `marks`, in document order: what layout colours text by.
+fn host_text(marks: &RangeSet<HostMark>) -> Vec<(Range<usize>, Hsla)> {
+    marks.entries().iter().filter_map(|e| Some((e.from..e.to, e.value.text?))).collect()
 }
 
 /// The laid-out document, for layout commands (D14): document coordinates are x from the column's left, y from
@@ -1471,9 +1659,9 @@ pub(crate) struct DocLayout<'a> {
 }
 
 impl DocLayout<'_> {
+    /// Where a press above the document lands: the page's start while the host's frontmatter is folded (D26).
     fn first_stop(&self) -> usize {
-        let state = &self.editor.state;
-        commands::content_start(state, &state.doc().line(0))
+        commands::doc_start(&self.editor.state)
     }
 
     /// An estimate for a y nothing is laid out at: the same share of the block's text, snapped out of a line's

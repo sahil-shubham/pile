@@ -4,26 +4,12 @@
 //! a hazard alphabet, range goldens per span kind, pile's own highlighter tests as goldens, and the crash
 //! containment layer (D23).
 
-use std::cell::Cell;
 use std::time::Instant;
 
 use proptest::prelude::*;
 
 use super::*;
 use crate::change::{ChangeSet, Edit};
-
-thread_local! {
-    /// A needle that makes the parse of any window containing it panic, for the containment tests.
-    static FAULT_ON: Cell<Option<&'static str>> = const { Cell::new(None) };
-}
-
-pub(super) fn maybe_fault(text: &str) {
-    if let Some(needle) = FAULT_ON.with(Cell::get)
-        && text.contains(needle)
-    {
-        panic!("forced parser fault");
-    }
-}
 
 fn parse(s: &str) -> Syntax {
     Syntax::parse(&Text::from_str(s))
@@ -683,7 +669,7 @@ fn block_ids_survive_edits_elsewhere_and_in_the_block() {
 
 #[test]
 fn a_panicking_parse_shows_its_window_as_plain_paragraphs_and_editing_goes_on() {
-    FAULT_ON.with(|f| f.set(Some("\u{1}BOOM")));
+    fault_injection::fault_on(Some("\u{1}BOOM"));
     // The fault is on the paragraph's second line: an edit to the heading reads only the paragraph's first.
     let doc = Text::from_str("# fine\n\n**bold**\n\u{1}BOOM\n\nmore *text*\n");
     let syntax = Syntax::parse(&doc);
@@ -696,7 +682,7 @@ fn a_panicking_parse_shows_its_window_as_plain_paragraphs_and_editing_goes_on() 
     let after = syntax.update(&doc, &new, &changes);
     assert!(after.fault().is_none());
     assert_eq!(after.blocks().next().unwrap().1.kind(), BlockKind::Heading { level: 1, setext: false });
-    FAULT_ON.with(|f| f.set(None));
+    fault_injection::fault_on(None);
 }
 
 #[test]
@@ -911,6 +897,26 @@ mod state {
             state = tr.state();
             matches_full(&state);
         }
+    }
+
+    #[test]
+    fn with_parsing_off_the_document_stays_plain_paragraphs() {
+        // Files that aren't Markdown and files over the size limit (`Config::parse`): nothing styled, ever.
+        let plain = |state: &EditorState| {
+            assert!(!state.syntax().is_stale(), "no background parse is wanted");
+            assert_eq!(shape(state.syntax()), shape(&Syntax::plain(state.doc())), "doc {:?}", state.doc().to_string());
+            assert!(state.syntax().blocks().all(|(_, b)| b.spans().is_empty() && matches!(b.kind(), BlockKind::Paragraph | BlockKind::Blank)));
+        };
+        let config = Config { parse: false, ..Config::default() };
+        let mut state = EditorState::new(Text::from_str("---\nid: x\n---\n# not a heading\n\n- nor a list\n"), Arc::new(config.clone()));
+        plain(&state);
+        for (at, insert) in [(0, "**"), (20, "\n\n```\n"), (3, "\n\n")] {
+            state = state.update(TransactionSpec::edits([Edit::insert(at, insert)])).state();
+            plain(&state);
+        }
+        // Turned on, the same document parses.
+        let parsed = state.reconfigure(Arc::new(Config { parse: true, ..config }));
+        matches_full(&parsed);
     }
 
     #[test]
@@ -1143,4 +1149,32 @@ fn a_form_feed_line_continues_a_paragraph() {
     // it, so a paragraph whose last text is above one isn't final when the line below the form feed changes.
     edits("x\r\n\u{c}\n- [a)\n- b\n", &[(6, 10, "b c")]);
     edits("a\n\u{c}\n# h\n", &[(4, 6, "b")]);
+}
+
+fn plain_piece() -> impl Strategy<Value = &'static str> {
+    proptest::sample::select(&["a", "b c", " ", "\t", "\n", "\r\n", "\r", "\n\n", "  \n", "é", "\u{feff}"][..])
+}
+
+proptest! {
+    #![proptest_config(crate::proptest_config(300))]
+
+    /// Plain paragraphs (`Config::parse` off) after any edit are what splitting the whole new text gives.
+    #[test]
+    fn plain_paragraphs_follow_every_edit(
+        doc in proptest::collection::vec(plain_piece(), 0..40).prop_map(|v| v.concat()),
+        steps in proptest::collection::vec((0usize..200, 0usize..8, proptest::collection::vec(plain_piece(), 0..4)), 1..8),
+    ) {
+        let mut text = Text::from_str(&doc);
+        let mut syntax = Syntax::plain(&text);
+        for (at, del, insert) in steps {
+            let from = text.floor_char_boundary(at.min(text.len()));
+            let to = text.floor_char_boundary((from + del).min(text.len())).max(from);
+            let changes = ChangeSet::of([Edit::replace(from..to, insert.concat().as_str())], text.len());
+            let new = changes.apply(&text);
+            syntax = syntax.update_plain(&text, &new, &changes);
+            prop_assert_eq!(shape(&syntax), shape(&Syntax::plain(&new)), "{:?}", new.to_string());
+            assert_tiles(&syntax, &new);
+            text = new;
+        }
+    }
 }

@@ -25,11 +25,11 @@ use std::hash::{BuildHasher, Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 
-use gpui::{SharedString, ShapedLine, TextRun, WindowTextSystem, WrappedLine, px};
+use gpui::{Hsla, SharedString, ShapedLine, TextRun, WindowTextSystem, WrappedLine, px};
 use pile_markdown::decoration::{InlineDecorations, InlineWidget, LineInfo, LineKind, LineStyle, line_infos};
 use pile_markdown::reveal::Reveal;
 use pile_markdown::syntax::{BlockId, MarkerKind, SpanKind, TopBlock};
-use pile_markdown::{Assoc, LineBreaks, Text};
+use pile_markdown::{Assoc, LineBreaks, Text, ViewMode};
 use smallvec::SmallVec;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -86,16 +86,38 @@ pub enum Gutter {
 }
 
 /// What a unit's layout is cached by: its content (text, line styles and prefixes, the spans starting in it, all
-/// relative to its start), the revealed spans in it, whether its fences show, the width and the style epoch. Two
-/// units equal in all of these lay out the same wherever they are.
+/// relative to its start), the revealed spans in it, whether its fences show, whether it is collapsed, whether it
+/// shows as source, the host's text colours over it, the width and the style epoch. Two units equal in all of these
+/// lay out the same wherever they are.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct UnitKey {
     content: u64,
     reveal: SmallVec<[(usize, usize); 1]>,
     fences: bool,
+    /// A folded frontmatter's line has the content of the same line open (D26).
+    collapsed: bool,
+    source: bool,
+    /// Host marks' text colours over the unit, unit-relative.
+    host: SmallVec<[HostText; 1]>,
     width_bits: u32,
     epoch: u64,
 }
+
+/// A host mark's text colour over `from..to`, the colour as bits so a key can hash it.
+type HostText = (usize, usize, [u32; 4]);
+
+fn colour_bits(c: Hsla) -> [u32; 4] {
+    [c.h.to_bits(), c.s.to_bits(), c.l.to_bits(), c.a.to_bits()]
+}
+
+fn colour_of(bits: [u32; 4]) -> Hsla {
+    let [h, s, l, a] = bits.map(f32::from_bits);
+    Hsla { h, s, l, a }
+}
+
+/// What a page shows instead of its text, the same length in bytes at every char boundary, applied where a unit is
+/// shaped (private mode, D25). Styling comes from the real text's parse, and every byte offset stays the real one.
+pub type DisplayTransform = Rc<dyn Fn(&str) -> String>;
 
 /// One unit, shaped. Positions are relative to the unit's start, y to its top.
 #[derive(Debug)]
@@ -118,6 +140,19 @@ pub struct UnitLayout {
 impl UnitLayout {
     pub fn rows(&self) -> usize {
         self.rows.len()
+    }
+
+    /// The text as shaped: the display text, or what the display transform made of it.
+    pub fn shown_text(&self) -> Option<&str> {
+        self.shaped.as_ref().map(|s| s.text.as_ref())
+    }
+
+    /// The row at unit-relative `y` (clamped into the unit): its first caret stop, unit-relative, and its top.
+    /// `None` for a unit with no rows.
+    pub fn row_at(&self, y: f32) -> Option<(usize, f32)> {
+        let last = self.rows.len().checked_sub(1)?;
+        let r = ((y / self.line_height).floor().max(0.0) as usize).min(last);
+        Some((self.display.to_source(self.rows[r].start, Bias::Right), r as f32 * self.line_height))
     }
 
     pub fn height(&self) -> f32 {
@@ -312,20 +347,27 @@ pub struct BlockPlan {
     doc_end: bool,
     /// How soft breaks show: they decide the units, so a mode change replans every block.
     line_breaks: LineBreaks,
+    /// The page start when the block is the host's folded frontmatter (D26).
+    fold: Option<usize>,
+    /// Source mode: lines as written, no prefix hidden, no line collapsed, none joined, no nesting inset.
+    source: bool,
     lines: Vec<LineInfo>,
     joins: Vec<bool>,
     pub units: Vec<UnitPlan>,
 }
 
 impl BlockPlan {
-    fn new(doc: &Text, start: usize, block: &TopBlock, doc_end: bool, line_breaks: LineBreaks) -> BlockPlan {
+    fn new(doc: &Text, start: usize, block: &TopBlock, doc_end: bool, line_breaks: LineBreaks, fold: Option<usize>, source: bool) -> BlockPlan {
         let text = doc.slice_to_string(start..start + block.len());
-        let mut lines = line_infos(doc, start, block, &text, 0);
+        let mut infos = line_infos(doc, start, block, &text, 0);
         // The document's final line break opens a line of its own (the caret at the end of `"a\n"` is below `a`).
-        if doc_end && lines.last().is_some_and(|l| l.term > 0) {
-            lines.push(conceal::terminal_line(block.len()));
+        if doc_end && infos.last().is_some_and(|l| l.term > 0) {
+            infos.push(conceal::terminal_line(block.len()));
         }
-        let joins = pile_markdown::decoration::soft_breaks(block, &lines, line_breaks);
+        // Source shows the prefix as text and the nesting by it, not by an inset; a rule is its characters. The
+        // page's lines are kept there for the span context.
+        let (lines, page_lines) = if source { (infos.iter().map(|&l| as_source(l)).collect(), Some(infos)) } else { (infos, None) };
+        let joins = pile_markdown::decoration::soft_breaks(block, &lines, if source { LineBreaks::Shown } else { line_breaks });
         let spans = block.spans();
         let mut next_span = 0;
         // Spans already passed that may still reach into later units (a style across a hard break).
@@ -342,7 +384,7 @@ impl BlockPlan {
             let mut h = foldhash::fast::FixedState::with_seed(0).build_hasher();
             text.get(src.start..end).unwrap_or("").hash(&mut h);
             let mut chars = 0;
-            let mut collapsed = true;
+            let mut collapsed = !source;
             for l in &lines[first..=i] {
                 (l.style, l.prefix, l.end - l.start, l.term).hash(&mut h);
                 chars += text.get(l.start + l.prefix.min(l.end - l.start)..l.end).map_or(0, |t| t.chars().count());
@@ -357,27 +399,40 @@ impl BlockPlan {
             for s in open.iter().map(|&j| &spans[j]).filter(|s| s.range.end >= src.start) {
                 (s.kind, s.range.start.max(src.start) - src.start, s.range.start < src.start, s.range.end.min(end) - src.start).hash(&mut h);
             }
-            let context = span_context(block, &lines, first, &text);
-            units.push(UnitPlan { src, term: b.term, lines: first..i + 1, style: a.style, collapsed, content: h.finish(), chars, context });
+            // The span context from the line as the page has it: its text start finds the leaf holding it.
+            let context = span_context(block, page_lines.as_deref().unwrap_or(&lines), first, &text);
+            // A folded frontmatter collapses its lines before the page start, but for the document's last line: the
+            // caret row of a page that is all frontmatter (D26).
+            let folded = fold.is_some_and(|page| src.start < page && !(doc_end && b.term == 0 && b.end == text.len()));
+            units.push(UnitPlan { src, term: b.term, lines: first..i + 1, style: a.style, collapsed: collapsed || folded, content: h.finish(), chars, context });
             first = i + 1;
         }
-        BlockPlan { block: block.clone(), doc_end, line_breaks, lines, joins, units }
+        BlockPlan { block: block.clone(), doc_end, line_breaks, fold, source, lines, joins, units }
     }
 
     /// Whether this plan is `block`'s, in a document whose last block it is (`doc_end`) or not, with soft breaks
-    /// shown as `line_breaks` says.
-    fn is_for(&self, block: &TopBlock, doc_end: bool, line_breaks: LineBreaks) -> bool {
+    /// shown as `line_breaks` says, folded or not, as source or not.
+    fn is_for(&self, block: &TopBlock, doc_end: bool, line_breaks: LineBreaks, fold: Option<usize>, source: bool) -> bool {
         std::ptr::eq(self.block.data(), block.data())
             && self.block.text_hash() == block.text_hash()
             && self.block.len() == block.len()
             && self.doc_end == doc_end
             && self.line_breaks == line_breaks
+            && self.fold == fold
+            && self.source == source
     }
 
     /// The unit holding block-relative `pos`, a position in a terminator counting as its unit's.
     pub fn unit_at(&self, pos: usize) -> usize {
         self.units.partition_point(|u| u.src.start <= pos).saturating_sub(1)
     }
+}
+
+/// A line as source mode shows it: its prefix is text, nesting is that text rather than an inset, and a thematic
+/// break is its characters (no rule is drawn, and the caret stands on it).
+fn as_source(line: LineInfo) -> LineInfo {
+    let kind = if line.style.kind == LineKind::Rule { LineKind::Paragraph } else { line.style.kind };
+    LineInfo { prefix: 0, style: LineStyle { kind, quote_depth: 0, list_depth: 0 }, ..line }
 }
 
 /// Where spans reaching into the unit whose first line is `lines[first]` can start (see
@@ -454,6 +509,16 @@ impl BlockLayout {
     pub fn row_box(&self, pos: usize, assoc: Assoc) -> Option<Rect> {
         let (i, unit) = self.unit_for(pos)?;
         Some(unit.row_box(self.rel(i, pos), assoc).offset(0.0, self.slots[i].top))
+    }
+
+    /// The row at block-relative `y`, or the first below it with caret stops (collapsed units and rules passed
+    /// over): its first caret stop and its top, block-relative. `None` when that unit isn't laid out or no unit
+    /// from there on has stops.
+    pub fn row_at(&self, y: f32) -> Option<(usize, f32)> {
+        let k = self.unit_at_y(y, Some(true))?;
+        let unit = self.slots[k].unit.as_ref()?;
+        let (pos, top) = unit.row_at(y - self.slots[k].top)?;
+        Some((self.plan.units[k].src.start + pos, self.slots[k].top + top))
     }
 
     /// The caret as painted: the row box narrowed to the text's height, centred in the row.
@@ -591,9 +656,15 @@ pub struct Measure<'a> {
     pub text_system: &'a WindowTextSystem,
     /// The text column's width; lines wrap at it less their inset.
     pub width: f32,
+    /// Bumped by every change of style or display transform.
     pub epoch: u64,
-    /// For the heights of units not laid out yet, and how soft breaks show (`oracle.line_breaks`).
+    /// For the heights of units not laid out yet, how soft breaks show (`oracle.line_breaks`), the fold, and
+    /// whether the page shows as source (`oracle.source`).
     pub oracle: &'a HeightOracle,
+    /// What is shaped instead of the text (private mode, D25).
+    pub display: Option<&'a DisplayTransform>,
+    /// Host marks' text colours, document positions, sorted by start.
+    pub host_text: &'a [(Range<usize>, Hsla)],
 }
 
 /// Which of a block's units to lay out now.
@@ -605,11 +676,19 @@ pub enum Need {
     Pos(usize),
 }
 
+/// What a block's units are laid out under besides their content: the revealed spans, whether its fences show,
+/// and the host's text colours over it, all block-relative.
+#[derive(Clone, PartialEq)]
+struct Under {
+    reveal: SmallVec<[(usize, usize); 2]>,
+    fences: bool,
+    host: SmallVec<[HostText; 2]>,
+}
+
 /// A block's cached layout and what it was made under.
 struct Entry {
     layout: Rc<BlockLayout>,
-    reveal: SmallVec<[(usize, usize); 2]>,
-    fences: bool,
+    under: Under,
     width_bits: u32,
     epoch: u64,
     used: u64,
@@ -638,26 +717,31 @@ impl LayoutCache {
     #[allow(clippy::too_many_arguments)]
     pub fn layout(&mut self, doc: &Text, start: usize, block: &TopBlock, doc_end: bool, reveal: &Reveal, m: &Measure, need: Need) -> Rc<BlockLayout> {
         let end = start + block.len();
-        let reveal_in: SmallVec<[(usize, usize); 2]> =
-            reveal.spans().iter().filter(|r| r.start >= start && r.end <= end).map(|r| (r.start - start, r.end - start)).collect();
-        let fences = reveal.shows_fences(block.id());
+        let under = Under {
+            reveal: reveal.spans().iter().filter(|r| r.start >= start && r.end <= end).map(|r| (r.start - start, r.end - start)).collect(),
+            fences: reveal.shows_fences(block.id()),
+            host: m
+                .host_text
+                .iter()
+                .filter(|(r, _)| r.start < end && r.end > start)
+                .map(|(r, c)| (r.start.max(start) - start, r.end.min(end) - start, colour_bits(*c)))
+                .collect(),
+        };
+        let fold = m.oracle.folds(start, block);
+        let source = m.oracle.source;
         let width_bits = m.width.to_bits();
         let frame = self.frame;
         let fresh = self.blocks.get(&block.id()).is_some_and(|e| {
-            e.layout.plan.is_for(block, doc_end, m.oracle.line_breaks)
-                && e.reveal == reveal_in
-                && e.fences == fences
-                && e.width_bits == width_bits
-                && e.epoch == m.epoch
+            e.layout.plan.is_for(block, doc_end, m.oracle.line_breaks, fold, source) && e.under == under && e.width_bits == width_bits && e.epoch == m.epoch
         });
         if !fresh {
             let old = self.blocks.remove(&block.id());
             let plan = match &old {
-                Some(e) if e.layout.plan.is_for(block, doc_end, m.oracle.line_breaks) => e.layout.plan.clone(),
-                _ => Rc::new(BlockPlan::new(doc, start, block, doc_end, m.oracle.line_breaks)),
+                Some(e) if e.layout.plan.is_for(block, doc_end, m.oracle.line_breaks, fold, source) => e.layout.plan.clone(),
+                _ => Rc::new(BlockPlan::new(doc, start, block, doc_end, m.oracle.line_breaks, fold, source)),
             };
-            let layout = self.relayout(plan, old.as_ref().map(|e| &*e.layout), &reveal_in, fences, m);
-            self.blocks.insert(block.id(), Entry { layout: Rc::new(layout), reveal: reveal_in.clone(), fences, width_bits, epoch: m.epoch, used: frame });
+            let layout = self.relayout(plan, old.as_ref().map(|e| &*e.layout), &under, m);
+            self.blocks.insert(block.id(), Entry { layout: Rc::new(layout), under: under.clone(), width_bits, epoch: m.epoch, used: frame });
         }
         for _ in 0..NEED_PASSES {
             let entry = self.blocks.get_mut(&block.id()).expect("inserted above");
@@ -676,7 +760,7 @@ impl LayoutCache {
             }
             let mut next = (*layout).clone();
             for i in missing {
-                let key = unit_key(&next.plan, i, &reveal_in, fences, m);
+                let key = unit_key(&next.plan, i, &under, m);
                 let unit = match self.units.get_mut(&key) {
                     Some((unit, used)) => {
                         *used = frame;
@@ -702,11 +786,14 @@ impl LayoutCache {
     /// block) the heights of the units that didn't change and the laid-out units still valid: matched from both
     /// ends, so an edit in the middle of a long list keeps every other item's height (CM6's height-map splice,
     /// `e3/layout.md` §3.3).
-    fn relayout(&mut self, plan: Rc<BlockPlan>, old: Option<&BlockLayout>, reveal: &[(usize, usize)], fences: bool, m: &Measure) -> BlockLayout {
+    fn relayout(&mut self, plan: Rc<BlockPlan>, old: Option<&BlockLayout>, under: &Under, m: &Measure) -> BlockLayout {
         let n = plan.units.len();
         let mut slots: Vec<Option<Slot>> = vec![None; n];
         if let Some(old) = old {
-            let same = |i: usize, j: usize| plan.units[i].content == old.plan.units[j].content;
+            let same = |i: usize, j: usize| {
+                let (a, b) = (&plan.units[i], &old.plan.units[j]);
+                a.content == b.content && a.collapsed == b.collapsed
+            };
             let (on, mut head) = (old.slots.len(), 0);
             while head < n && head < on && same(head, head) {
                 slots[head] = Some(old.slots[head].clone());
@@ -725,10 +812,10 @@ impl LayoutCache {
                 // A kept unit keeps its height; it stays laid out only if nothing it depends on moved. Others
                 // take a shaped unit of the same content if there is one, else an estimate.
                 if let Some(kept) = kept {
-                    let unit = kept.unit.filter(|u| u.key == unit_key(&plan, i, reveal, fences, m));
+                    let unit = kept.unit.filter(|u| u.key == unit_key(&plan, i, under, m));
                     return Slot { top: 0.0, height: unit.as_ref().map_or(kept.height, |u| u.height()), unit };
                 }
-                let unit = self.units.get(&unit_key(&plan, i, reveal, fences, m)).map(|(u, _)| u.clone());
+                let unit = self.units.get(&unit_key(&plan, i, under, m)).map(|(u, _)| u.clone());
                 let height = unit.as_ref().map_or_else(|| estimate(&plan.units[i], m), |u| u.height());
                 Slot { top: 0.0, height, unit }
             })
@@ -758,19 +845,28 @@ impl LayoutCache {
 }
 
 /// The key unit `i` of `plan` lays out by.
-fn unit_key(plan: &BlockPlan, i: usize, reveal: &[(usize, usize)], fences: bool, m: &Measure) -> UnitKey {
+fn unit_key(plan: &BlockPlan, i: usize, under: &Under, m: &Measure) -> UnitKey {
     let u = &plan.units[i];
     let end = u.src.end + u.term;
     UnitKey {
         content: u.content,
         // Every revealed span touching the unit, clamped to it: a span can run across units (a hard break inside
         // `**…**`), and its markers show in each.
-        reveal: reveal
+        reveal: under
+            .reveal
             .iter()
             .filter(|r| r.0 <= end && r.1 >= u.src.start)
             .map(|r| (r.0.max(u.src.start) - u.src.start, r.1.min(end) - u.src.start))
             .collect(),
-        fences: fences && matches!(u.style.kind, LineKind::Code { fenced: true }),
+        fences: under.fences && matches!(u.style.kind, LineKind::Code { fenced: true }),
+        collapsed: u.collapsed,
+        source: plan.source,
+        host: under
+            .host
+            .iter()
+            .filter(|h| h.0 < u.src.end && h.1 > u.src.start)
+            .map(|&(a, b, c)| (a.max(u.src.start) - u.src.start, b.min(u.src.end) - u.src.start, c))
+            .collect(),
         width_bits: m.width.to_bits(),
         epoch: m.epoch,
     }
@@ -822,10 +918,12 @@ fn lay_out_unit(key: UnitKey, doc: &Text, start: usize, block: &TopBlock, plan: 
     let u = &plan.units[i];
     let lines = &plan.lines[u.lines.clone()];
     let range = u.src.start..(u.src.end + u.term).min(block.len());
-    let inline = InlineDecorations::for_lines(doc, start, block, reveal, lines, u.context);
+    let mode = if plan.source { ViewMode::Source } else { ViewMode::Page };
+    let inline = InlineDecorations::for_lines(doc, start, block, reveal, lines, u.context, mode);
     let text = doc.slice_to_string(start + range.start..start + range.end);
-    let display = DisplayUnit::new(conceal::display_lines(&text, range.start, block, lines, &inline, &plan.joins[u.lines.clone()]));
-    let gutter = (!u.collapsed).then(|| gutter(&display, block, &text, range.start, m)).flatten();
+    let display = DisplayUnit::new(conceal::display_lines(&text, range.start, block, lines, &inline, &plan.joins[u.lines.clone()], plan.source));
+    // Source draws no gutter: the bullet, the number and the task's box are text.
+    let gutter = (!u.collapsed && !plan.source).then(|| gutter(&display, block, &text, range.start, m)).flatten();
     let display = display.rebase(u.src.start);
     let gutter = gutter.map(|g| match g {
         Gutter::Checkbox { checked, src } => Gutter::Checkbox { checked, src: src.start - u.src.start..src.end - u.src.start },
@@ -841,7 +939,7 @@ fn lay_out_unit(key: UnitKey, doc: &Text, start: usize, block: &TopBlock, plan: 
     let wrap = (m.width - inset - right_pad).max(f32::from(size));
     let font_id = m.text_system.resolve_font(&style.base_font(kind));
     let space_width = m.text_system.advance(font_id, size, ' ').map_or(f32::from(size) / 4.0, |s| s.width.into());
-    let (shaped, rows) = if display.collapsed() {
+    let (shaped, rows) = if u.collapsed || display.collapsed() {
         (None, SmallVec::new())
     } else {
         let runs: Vec<TextRun> = conceal::flatten(&display.marks, display.text.len())
@@ -849,9 +947,17 @@ fn lay_out_unit(key: UnitKey, doc: &Text, start: usize, block: &TopBlock, plan: 
             .filter(|(r, _)| !r.is_empty())
             .map(|(r, styles)| style.text_run(u.style, &styles, r.len()))
             .collect();
+        let host: SmallVec<[(Range<usize>, Hsla); 1]> = key
+            .host
+            .iter()
+            .map(|&(a, b, c)| (display.to_display(a, Bias::Right)..display.to_display(b, Bias::Left), colour_of(c)))
+            .filter(|(r, _)| r.start < r.end)
+            .collect();
+        let runs = crate::style::with_text_colours(runs, &host);
+        let shown = shown_text(&display.text, m.display);
         let shaped = m
             .text_system
-            .shape_text(SharedString::from(display.text.clone()), size, &runs, Some(px(wrap)), None)
+            .shape_text(SharedString::from(shown), size, &runs, Some(px(wrap)), None)
             .ok()
             .and_then(|mut lines| (!lines.is_empty()).then(|| Rc::new(lines.swap_remove(0))))
             .unwrap_or_default();
@@ -865,6 +971,17 @@ fn lay_out_unit(key: UnitKey, doc: &Text, start: usize, block: &TopBlock, plan: 
         .unwrap_or(f32::from(size) * 1.2)
         .min(line_height);
     UnitLayout { key, display, shaped, rows, line_height, inset, space_width, text_height, gutter }
+}
+
+/// The text a unit shapes: its display text, or what `transform` makes of it. A transform must keep the length and
+/// every char boundary, so every offset into what is shown is the real one; one that doesn't is a host bug, caught in
+/// debug builds, and the real text shows instead.
+fn shown_text(text: &str, transform: Option<&DisplayTransform>) -> String {
+    let Some(transform) = transform else { return text.to_string() };
+    let shown = transform(text);
+    let same_shape = shown.len() == text.len() && text.char_indices().all(|(i, _)| shown.is_char_boundary(i));
+    debug_assert!(same_shape, "a display transform changed the text's shape: {text:?} -> {shown:?}");
+    if same_shape { shown } else { text.to_string() }
 }
 
 /// The rows of a shaped unit from its wrap boundaries.

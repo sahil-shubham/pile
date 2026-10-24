@@ -207,7 +207,10 @@ fn merges(mac: &Device) -> usize {
 #[test]
 fn a_merge_is_taken_only_onto_the_text_it_was_worked_out_from() {
     let (mac, mut doc, _phone) = open_with_the_phones_writing();
-    let incoming = doc.incoming().unwrap().expect("the phone's line is new");
+    let incoming = doc
+        .incoming(&now())
+        .unwrap()
+        .expect("the phone's line is new");
     assert_eq!(
         mac.file(),
         "shared start\nmac\n",
@@ -226,7 +229,7 @@ fn a_merge_is_taken_only_onto_the_text_it_was_worked_out_from() {
     assert_eq!(merges(&mac), 0);
 
     // Worked out again, onto the typing, it's taken.
-    let incoming = doc.incoming().unwrap().unwrap();
+    let incoming = doc.incoming(&now()).unwrap().unwrap();
     let mut applied = doc.body().to_owned();
     assert!(log::apply(&mut applied, incoming.body_ops()));
     doc.take(incoming, &now()).unwrap();
@@ -380,7 +383,10 @@ fn writing_from_a_device_whose_history_breaks_is_left_out_and_the_rest_merges() 
     assert!(kept.len() < bytes.len());
     fs::write(&segment, kept).unwrap();
 
-    let incoming = doc.incoming().unwrap().expect("the tablet's writing and the phone's first");
+    let incoming = doc
+        .incoming(&now())
+        .unwrap()
+        .expect("the tablet's writing and the phone's first");
     assert_eq!(incoming.problems().len(), 1, "{:?}", incoming.problems());
     assert!(incoming.problems()[0].starts_with(PHONE));
     doc.take(incoming, &now()).unwrap();

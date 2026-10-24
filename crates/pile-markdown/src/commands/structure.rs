@@ -172,6 +172,10 @@ pub fn enter(state: &EditorState) -> Option<TransactionSpec> {
     if let Some(spec) = super::table::enter_in_table(state) {
         return Some(spec);
     }
+    // A document that isn't Markdown (`Config::parse` off): AppKit's plain newline, no rule applies.
+    if !state.config().parse {
+        return crate::commands::insert_newline_ignoring_field_editor(state);
+    }
     let range = state.selection().main();
     if !range.is_empty() {
         // Typora deletes the selection first; then the rules apply at the caret (`source.md` §5.2).
@@ -193,6 +197,15 @@ pub fn enter(state: &EditorState) -> Option<TransactionSpec> {
     let leaf = leaf_at(state, pos);
     let text = line_text(doc, &line);
     let content = &text[start - line.from..];
+
+    // A caret inside the container prefix, which only source mode allows: a plain line break, the spaces after
+    // the caret going with it (`e2/structure.md` §0.2; Zed's `test_newline_unordered_list_continuation` case 8:
+    // `‸- item` gives a blank line above, `-‸ item` gives `-\nitem`).
+    if pos < start {
+        let gap = &text[pos - line.from..start - line.from];
+        let spaces = gap.len() - gap.trim_start_matches([' ', '\t']).len();
+        return edit(vec![Edit::replace(pos..pos + spaces, lb)], pos + lb.len(), "enter");
+    }
 
     // A fence typed on a line of its own, still open: the closing fence, and the caret between (E-f1).
     if pos == line.to
@@ -644,6 +657,9 @@ fn renumber_after(state: &EditorState, item_line: &Line, range: &Range<usize>, m
     edits
 }
 
+mod paste;
+pub(crate) use paste::paste_lines;
+
 #[cfg(test)]
 mod tests;
 
@@ -779,13 +795,18 @@ pub fn backspace(state: &EditorState) -> Option<TransactionSpec> {
 }
 
 /// Merges the line at `pos` into the text above it, across blank lines (B10); a rule above is selected first
-/// (B12). Nothing at the document's start (B11).
+/// (B12). Nothing at the document's start (B11). At the page's start below a frontmatter, folded or shown, only the
+/// page's blank lines above go: merging into its closing line would turn it into a paragraph and a rule (D26).
 fn merge_above(state: &EditorState, line: &Line, pos: usize) -> Option<TransactionSpec> {
     let doc = state.doc();
+    let page_start = state.page_start();
     let mut n = line.number;
     while n > 0 {
         n -= 1;
         let above = doc.line(n);
+        if line.from >= page_start && above.from < page_start {
+            return if pos > page_start { edit(vec![Edit::delete(page_start..pos)], page_start, "backspace") } else { None };
+        }
         if crate::syntax::is_blank_line(&line_text(doc, &above)) {
             continue;
         }
