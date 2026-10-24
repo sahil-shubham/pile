@@ -154,3 +154,56 @@ proptest! {
         }
     }
 }
+
+proptest! {
+    #![proptest_config(crate::proptest_config(500))]
+
+    /// The one-sweep line table equals asking line by line, and decorating any run of whole lines equals the
+    /// block's decorations over those lines: what lets an editor decorate the part of a long list it shows.
+    #[test]
+    fn line_infos_and_partial_decorations_agree_with_the_whole_block(
+        parts in proptest::collection::vec(prop_oneof![token(), proptest::sample::select(&["  - ", "    ", "1. ", "\t", "    code", "> > "][..])], 0..40),
+        at in 0.0..=1.0f64,
+        cut in (0usize..8, 0usize..8),
+    ) {
+        let doc: String = parts.concat();
+        let text = Text::from_str(&doc);
+        let syntax = Syntax::parse(&text);
+        let caret = text.floor_char_boundary((at * text.len() as f64) as usize);
+        let none = ChangeSet::empty(text.len());
+        let reveal = Reveal::compute(&syntax, &Selection::cursor(caret), crate::reveal::RevealInput { freeze: None }, &Reveal::default(), none.desc());
+        for (start, block) in syntax.blocks() {
+            let block_text = text.slice_to_string(start..start + block.len());
+            let infos = line_infos(&text, start, block, &block_text, 0);
+            let styles: Vec<LineStyle> = BlockDecorations::for_block(&text, start, block)
+                .set()
+                .entries()
+                .iter()
+                .filter_map(|e| match e.value { BlockDeco::Line(s) => Some(s), BlockDeco::Widget(_) => None })
+                .collect();
+            prop_assert_eq!(infos.iter().map(|l| l.style).collect::<Vec<_>>(), styles);
+            for line in &infos {
+                prop_assert_eq!(line.style, line_style(block, line.start, &block_text[line.start..line.end]));
+                prop_assert_eq!(line.prefix, line_prefix(block, &block_text, line.start));
+            }
+            let (a, b) = (cut.0.min(infos.len() - 1), cut.1.min(infos.len() - 1));
+            let (a, b) = (a.min(b), a.max(b));
+            // A sweep that starts at a later line agrees with the whole one.
+            let from = infos[a].start;
+            prop_assert_eq!(&line_infos(&text, start, block, &block_text[from..], from)[..], &infos[a..]);
+            let lines = infos[a].start..infos[b].end;
+            // The context `for_lines` documents: no span reaching in starts before the lines' run of non-blank
+            // lines.
+            let blank = |l: &LineInfo| block_text[l.start..l.end].trim().is_empty();
+            let run = (0..=a).rev().take_while(|&i| i == a || !blank(&infos[i])).last().unwrap_or(a);
+            let whole = InlineDecorations::for_block(&text, start, block, &reveal);
+            let part = InlineDecorations::for_lines(&text, start, block, &reveal, &infos[a..=b], infos[run].start);
+            let inside = |e: &&Entry<InlineDeco>| e.from >= lines.start && e.to <= lines.end && !(e.from == e.to && (e.from == lines.end && lines.start < lines.end));
+            let mut expected: Vec<&Entry<InlineDeco>> = whole.set().entries().iter().filter(inside).collect();
+            let mut got: Vec<&Entry<InlineDeco>> = part.set().entries().iter().filter(inside).collect();
+            expected.sort_by_key(|e| (e.from, e.to, format!("{:?}", e.value)));
+            got.sort_by_key(|e| (e.from, e.to, format!("{:?}", e.value)));
+            prop_assert_eq!(got, expected);
+        }
+    }
+}

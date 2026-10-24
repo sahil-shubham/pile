@@ -1,6 +1,6 @@
 # pile-editor — a Typora-model markdown editor for GPUI, built to last
 
-Status: **Plan (2026-10-10), revised 2026-10-23. E0 built (2026-10-23), E1 and E2 built (2026-10-24); E3–E8 not yet.**
+Status: **Plan (2026-10-10), revised 2026-10-23. E0 built (2026-10-23), E1–E3 built (2026-10-24; E3 not yet tried headful); E4–E8 not yet.**
 It replaces the editor half of `PLAN-v0-core-flows.md` §4 once it lands; the rest of pile (edit log, writer,
 windows, Ask) stays as it is.
 
@@ -969,6 +969,39 @@ table-header conversions are in `structure`, and ⌃K's kill buffer is `commands
 
 Gate: headless flows for typing, motion and selection across headings, lists and quotes; snapshot images reviewed;
 keystroke → frame CPU budget at 25 KB and 1 MB.
+
+**Built 2026-10-24** (`crates/pile-editor`: `conceal`, `layout`, `heights`, `viewport`, `element`, `editor`,
+`keymap`, `style`; `pile-markdown::commands::layout` with the `Layout` trait). The recipe, read from gpui-pre 0.3.9,
+CM6 and Zed, is `research/editor-core/e3/` (`gpui.md`, `layout.md`, `interaction.md`). Where it departs from the
+decisions above:
+- **The layout unit is a display paragraph, not a block:** the source lines of one paragraph (plain, list item,
+  quote, setext heading) joined at soft breaks, each break shown as a space; hard breaks, code, HTML and tables keep
+  one unit per line. Each unit is one `shape_text` call at its kind's size, so a long list reshapes only the units
+  near the screen and the caret, and a heading block's trailing blank lines get body height.
+- **Inline atoms:** the only one, the task checkbox, replaces the list marker and is painted in the indent, so no
+  `LineFragment::Element` is needed yet (GPUI's wrapper measures one font, `e3/gpui.md`).
+- **Fence lines hidden outside a code block keep their rows,** so no height depends on the caret (D9).
+- **Drag autoscroll** steps on each drag event: GPUI on macOS already repeats the last drag every 16 ms.
+- Decided while building (Sahil to confirm): Typora's selection look (hugging the text, a space-wide stub at a
+  selected line break); a steady caret, with the measured macOS blink (650 ms on, 350 ms off) as an option; the
+  first click on an inactive window only activates it; pile-editor's keymap is AppKit's `StandardKeyBinding.dict`
+  plus Typora's keys, and its clashes with pile's own (⌘0/⌘=/⌘-, ⌘[/⌘], ⌘L, ⌘↩, ⌥↑/⌥↓) are settled at E5; D18's
+  events gain `Blurred`, `Scrolled`, `SecondaryClick`, and `set_host_marks` for thread anchors.
+- Building it found two pile-markdown bugs, fixed with tests: a loose list's task markers were dropped (pulldown
+  reports them before their paragraph's start), and motion skipped an ATX heading being typed (`# `) as if it were
+  a setext underline.
+- Not built: Typora's block commands without written rules (Clear Format, Select Styled Scope/Block, Insert
+  Table/Fence/Rule and the list conversions), frontmatter folding (D26, at E5), providers (highlighter, images,
+  link opener: ⌘-click emits `LinkClicked`).
+
+Gate run: `cargo test -p pile-editor` (headless flows with the real Apple text system: typing, structure keys,
+motion across headings, lists and quotes, vertical motion with `goal_x`, mouse selection with drag autoscroll,
+scroll anchoring, painted selection quads); `PROPTEST_CASES=5000` on its properties; snapshot PNGs from
+`examples/snapshot.rs` (a sample document and this plan) reviewed; `cargo bench -p pile-editor --bench frame`:
+keystroke → frame p99 0.22 ms at 25 KB and 0.12 ms at 1 MB, first frame 12 ms and 17 ms (today's editor: p99
+1.19 ms and 45 ms at 25 KB); typing inside one 150 KB list 1.28 ms p99, where the whole-list reparse dominates (a 1 MB
+list costs 8 ms, reported, not budgeted). **Not yet run headful:** the screen was locked when this was built, so
+the demo (`cargo run -p pile-editor --example demo -- <file.md>`) has not been driven by hand.
 
 ### E4 — Input and IME
 

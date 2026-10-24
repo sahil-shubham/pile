@@ -5647,6 +5647,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "pile-editor"
+version = "0.0.1"
+dependencies = [
+ "foldhash 0.2.0",
+ "gpui-pre",
+ "gpui-pre-apple",
+ "gpui-pre-platform",
+ "gpui-pre-sum-tree",
+ "pile-markdown",
+ "proptest",
+ "serde_json",
+ "smallvec",
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "pile-ios"
 version = "0.0.1"
 dependencies = [

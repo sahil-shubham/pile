@@ -14,7 +14,7 @@ use crate::colour::Colour;
 use crate::change::Track;
 use crate::rangeset::{Builder, Entry, RangeSet, RangeValue, side};
 use crate::reveal::Reveal;
-use crate::syntax::{BlockKind, MarkerKind, NodeKind, SpanKind, TopBlock};
+use crate::syntax::{BlockKind, MarkerKind, Node, NodeKind, Span, SpanKind, TopBlock};
 use crate::text::Text;
 
 /// A style over text.
@@ -81,9 +81,16 @@ impl InlineDecorations {
     /// Builds from entries in any order. Panics if one holds a line break: a mark over several lines must be
     /// split per line (as [`InlineDecorations::for_block`] does), and nothing may hide a line break (D9).
     pub fn new(block_text: &str, entries: Vec<Entry<InlineDeco>>) -> Self {
+        Self::checked(block_text, 0, entries)
+    }
+
+    /// [`InlineDecorations::new`] for entries over `text`, the block's text from `base` on.
+    fn checked(text: &str, base: usize, entries: Vec<Entry<InlineDeco>>) -> Self {
         for entry in &entries {
-            let text = block_text.get(entry.from..entry.to).unwrap_or_else(|| panic!("decoration {}..{} outside its block", entry.from, entry.to));
-            assert!(!text.contains(['\n', '\r']), "inline decoration {:?} at {}..{} crosses a line break", entry.value, entry.from, entry.to);
+            let piece = text
+                .get(entry.from.wrapping_sub(base)..entry.to.wrapping_sub(base))
+                .unwrap_or_else(|| panic!("decoration {}..{} outside its block", entry.from, entry.to));
+            assert!(!piece.contains(['\n', '\r']), "inline decoration {:?} at {}..{} crosses a line break", entry.value, entry.from, entry.to);
             assert!(!matches!(entry.value, InlineDeco::Mark(_)) || entry.from < entry.to, "an empty mark at {}", entry.from);
         }
         InlineDecorations(RangeSet::of(entries))
@@ -96,19 +103,40 @@ impl InlineDecorations {
     /// The inline decorations of `block` (starting at `start` in `doc`) under `reveal`.
     pub fn for_block(doc: &Text, start: usize, block: &TopBlock, reveal: &Reveal) -> Self {
         let text = doc.slice_to_string(start..start + block.len());
+        let lines = line_infos(doc, start, block, &text, 0);
+        Self::for_lines(doc, start, block, reveal, &lines, 0)
+    }
+
+    /// The inline decorations of the consecutive whole lines `lines` of `block` (from [`line_infos`]): what
+    /// [`InlineDecorations::for_block`] has there, made from those lines' text and the spans touching them only,
+    /// so an editor can decorate the lines it shows of a long block (a list of thousands of items is one block)
+    /// without the rest. Positions stay block-relative.
+    ///
+    /// `context` is a block offset no span reaching into the lines starts before: inline spans stay inside their
+    /// paragraph-like leaf and none crosses a blank line, so the caller passes the start of the leaf holding the
+    /// first line (0 always works). Only spans starting from there are looked at, found by binary search.
+    pub fn for_lines(doc: &Text, start: usize, block: &TopBlock, reveal: &Reveal, given: &[LineInfo], context: usize) -> Self {
+        let (Some(first), Some(last)) = (given.first(), given.last()) else { return InlineDecorations::default() };
+        let lines = first.start..(last.end + last.term).min(block.len());
+        let base = lines.start;
+        let text = doc.slice_to_string(start + lines.start..start + lines.end);
         let abs = |r: &Range<usize>| start + r.start..start + r.end;
-        let spans = block.spans();
+        // The spans touching the lines, in order (sorted by start, as the block keeps them).
+        let all = block.spans();
+        let window = &all[all.partition_point(|s| s.range.start < context.min(lines.start))..all.partition_point(|s| s.range.start <= lines.end)];
+        let spans: Vec<&Span> = window.iter().filter(|s| s.range.end >= lines.start).collect();
+        let local = |r: Range<usize>| r.start.clamp(lines.start, lines.end) - base..r.end.clamp(lines.start, lines.end) - base;
         let mut entries = Vec::new();
         let mark = |entries: &mut Vec<Entry<InlineDeco>>, range: Range<usize>, style: InlineStyle| {
-            for piece in split_lines(&text, range) {
-                entries.push(Entry { from: piece.start, to: piece.end, value: InlineDeco::Mark(style) });
+            for piece in split_lines(&text, local(range)) {
+                entries.push(Entry { from: piece.start + base, to: piece.end + base, value: InlineDeco::Mark(style) });
             }
         };
         // A marker can hold a line break (a reference label over two lines): what's around it hides, the break
         // stays.
         let hide = |entries: &mut Vec<Entry<InlineDeco>>, range: Range<usize>| {
-            for piece in split_lines(&text, range) {
-                entries.push(Entry { from: piece.start, to: piece.end, value: InlineDeco::Replace(None) });
+            for piece in split_lines(&text, local(range)) {
+                entries.push(Entry { from: piece.start + base, to: piece.end + base, value: InlineDeco::Replace(None) });
             }
         };
         // Which spans a destination belongs to: a link's or image's is hidden with its markers, a definition's
@@ -116,7 +144,7 @@ impl InlineDecorations {
         let in_link = |range: &Range<usize>| {
             spans.iter().any(|s| matches!(s.kind, SpanKind::Link | SpanKind::Image) && s.range.start <= range.start && range.end <= s.range.end)
         };
-        for span in spans {
+        for span in &spans {
             let range = span.range.clone();
             match span.kind {
                 SpanKind::Marker(kind) => match kind {
@@ -152,7 +180,7 @@ impl InlineDecorations {
                 }
                 SpanKind::Url => mark(&mut entries, range, InlineStyle::Url),
                 SpanKind::TaskMarker { checked } => {
-                    if range.start < range.end {
+                    if range.start < range.end && lines.start <= range.start && range.end <= lines.end {
                         entries.push(Entry { from: range.start, to: range.end, value: InlineDeco::Replace(Some(InlineWidget::Checkbox { checked })) });
                     }
                 }
@@ -169,12 +197,19 @@ impl InlineDecorations {
                 SpanKind::Escape | SpanKind::HardBreak => {}
             }
         }
-        // The rest of each line's container prefix (the indentation inside list items and quotes) hides too.
-        let mut at = 0;
-        for line in text.split_inclusive('\n').flat_map(split_cr) {
-            let prefix = line_prefix(block, &text, at);
+        // The rest of each line's container prefix (the indentation inside list items and quotes) hides too. The
+        // spans in a prefix start on its line, so one pass over the sorted spans serves every line.
+        let mut next = 0;
+        for line in given {
+            let (at, prefix) = (line.start, line.prefix);
+            while spans.get(next).is_some_and(|s| s.range.start < at) {
+                next += 1;
+            }
             let mut gap_start = at;
-            for span in spans.iter().filter(|s| s.range.start >= at && s.range.end <= at + prefix && s.range.start < s.range.end) {
+            for span in spans[next..].iter().take_while(|s| s.range.start <= at + prefix) {
+                if span.range.end > at + prefix || span.range.start >= span.range.end {
+                    continue;
+                }
                 if span.range.start > gap_start {
                     hide(&mut entries, gap_start..span.range.start);
                 }
@@ -183,9 +218,8 @@ impl InlineDecorations {
             if at + prefix > gap_start {
                 hide(&mut entries, gap_start..at + prefix);
             }
-            at += line.len();
         }
-        InlineDecorations::new(&text, entries)
+        InlineDecorations::checked(&text, base, entries)
     }
 }
 
@@ -304,19 +338,17 @@ impl BlockDecorations {
             let end = block.data().nodes.first().map_or(0, |n| n.range.end);
             builder.add(0, end, BlockDeco::Widget(widget));
         }
-        let mut line_start = 0;
-        for line in text.split_inclusive(['\n']).flat_map(split_cr) {
-            builder.add(line_start, line_start, BlockDeco::Line(line_style(block, line_start, line)));
-            line_start += line.len();
-        }
-        if text.is_empty() {
-            builder.add(0, 0, BlockDeco::Line(line_style(block, 0, "")));
+        let doc_line_start = |pos: usize| doc.line_at(start + pos).from - start;
+        for line in infos(block, &text, 0, doc_line_start) {
+            builder.add(line.start, line.start, BlockDeco::Line(line.style));
         }
         BlockDecorations(builder.finish())
     }
 }
 
-/// A `\n`-terminated piece split further at lone `\r`s (lines end at LF, CR or CRLF).
+/// A `\n`-terminated piece split further at lone `\r`s (lines end at LF, CR or CRLF): the tests' independent count
+/// of a block's lines, which `infos` finds in one scan.
+#[cfg(test)]
 fn split_cr(piece: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut rest = piece;
@@ -356,16 +388,21 @@ fn widget(text: &str, block: &TopBlock) -> Option<BlockWidget> {
     }
 }
 
+/// Whether node `n` holds some of the line from `at` to `content_end`: it overlaps the line, or it's an empty node
+/// at the line's start.
+fn holds(n: &Node, at: usize, content_end: usize) -> bool {
+    n.range.start <= content_end.max(at) && n.range.end > at || (n.range.start == at && n.range.end == at)
+}
+
 /// The style of the line starting at `at` (relative to the block) with text `line`.
 pub(crate) fn line_style(block: &TopBlock, at: usize, line: &str) -> LineStyle {
     let content_end = at + line.trim_end_matches(['\n', '\r']).len();
-    let blank = line.trim().is_empty();
-    // Nodes holding some of the line, outermost first (pre-order).
-    let holding: Vec<_> = block
-        .nodes()
-        .iter()
-        .filter(|n| n.range.start <= content_end.max(at) && n.range.end > at || (n.range.start == at && n.range.end == at))
-        .collect();
+    let holding: Vec<&Node> = block.nodes().iter().filter(|n| holds(n, at, content_end)).collect();
+    style_from(block, at, content_end, line.trim().is_empty(), &holding)
+}
+
+/// A line's style from the nodes holding some of it, outermost first (pre-order).
+fn style_from(block: &TopBlock, at: usize, content_end: usize, blank: bool, holding: &[&Node]) -> LineStyle {
     let quote_depth = holding.iter().filter(|n| n.kind == NodeKind::Quote).count() as u8;
     let list_depth = holding.iter().filter(|n| matches!(n.kind, NodeKind::List { .. })).count() as u8;
     let innermost_list = holding.iter().rev().find_map(|n| match n.kind {
@@ -405,6 +442,12 @@ pub(crate) fn line_style(block: &TopBlock, at: usize, line: &str) -> LineStyle {
 #[cfg(test)]
 mod tests;
 
+/// A span that is container syntax at a line's start: what [`line_prefix`] steps over.
+fn is_prefix_marker(s: &Span) -> bool {
+    s.range.end > s.range.start
+        && matches!(s.kind, SpanKind::Marker(MarkerKind::Quote | MarkerKind::ListBullet | MarkerKind::Heading) | SpanKind::TaskMarker { .. })
+}
+
 /// How many bytes at the start of the line at `at` (relative to the block, whose text is `block_text`) are
 /// container syntax: quote markers, a list bullet and its task box, a heading's `#`s, and the indentation that
 /// puts a line inside a list item or quote. None of it shows (D10) and the caret never stops inside it: the
@@ -414,26 +457,18 @@ pub fn line_prefix(block: &TopBlock, block_text: &str, at: usize) -> usize {
     let rest = block_text.get(at..).unwrap_or("");
     let line = &rest[..rest.find(['\n', '\r']).unwrap_or(rest.len())];
     let style = line_style(block, at, line);
+    let code_column = block.nodes().iter().find(|n| matches!(n.kind, NodeKind::Code { .. }) && n.range.start < at && at < n.range.end).map(|n| {
+        let before = block_text.get(..n.range.start).unwrap_or("");
+        n.range.start - before.rfind(['\n', '\r']).map_or(0, |i| i + 1)
+    });
+    let marker_at = |i: usize| block.spans().iter().find(|s| s.range.start == at + i && is_prefix_marker(s));
+    prefix_from(line, at, style, code_column, marker_at)
+}
+
+/// The prefix of `line` (starting at `at`), given its style, the column a code block holding it started at, and
+/// the prefix markers by offset into the line.
+fn prefix_from<'a>(line: &str, at: usize, style: LineStyle, code_column: Option<usize>, marker_at: impl Fn(usize) -> Option<&'a Span>) -> usize {
     let contained = style.quote_depth > 0 || style.list_depth > 0;
-    // Code content: the container's indentation ends at the code block's own column.
-    let code_column = block
-        .nodes()
-        .iter()
-        .find(|n| matches!(n.kind, NodeKind::Code { .. }) && n.range.start < at && at < n.range.end)
-        .map(|n| {
-            let before = block_text.get(..n.range.start).unwrap_or("");
-            n.range.start - before.rfind(['\n', '\r']).map_or(0, |i| i + 1)
-        });
-    let marker_at = |i: usize| {
-        block.spans().iter().find(|s| {
-            s.range.start == at + i
-                && s.range.end > s.range.start
-                && matches!(
-                    s.kind,
-                    SpanKind::Marker(MarkerKind::Quote | MarkerKind::ListBullet | MarkerKind::Heading) | SpanKind::TaskMarker { .. }
-                )
-        })
-    };
     let bytes = line.as_bytes();
     let (mut i, mut column) = (0, 0);
     loop {
@@ -454,4 +489,82 @@ pub fn line_prefix(block: &TopBlock, block_text: &str, at: usize) -> usize {
         }
     }
     i.min(line.len())
+}
+
+/// One line of a block: where it is, its terminator, style and container prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineInfo {
+    /// Block-relative start.
+    pub start: usize,
+    /// Block-relative end, before the terminator.
+    pub end: usize,
+    /// The terminator's length: 0 (the block's last line, without one), 1 (LF or a lone CR) or 2 (CRLF).
+    pub term: usize,
+    pub style: LineStyle,
+    /// What [`line_prefix`] gives.
+    pub prefix: usize,
+}
+
+/// The lines of `text` (the text of `block`, starting at `start` in `doc`, from block offset `base`, a line's
+/// start) with their styles and prefixes, as `BlockDecorations` and [`line_prefix`] give them one by one, in one
+/// sweep over the block's nodes and spans: a list of thousands of items is one block, and asking line by line costs
+/// the square of its length. One empty line for an empty text. The caller passes the text it already has, so a
+/// long block is copied once.
+pub fn line_infos(doc: &Text, start: usize, block: &TopBlock, text: &str, base: usize) -> Vec<LineInfo> {
+    // A code block's column needs its first line's start, which may lie before `text`.
+    infos(block, text, base, |pos| doc.line_at(start + pos).from - start)
+}
+
+fn infos(block: &TopBlock, text: &str, base: usize, line_start_of: impl Fn(usize) -> usize) -> Vec<LineInfo> {
+    let nodes = block.nodes();
+    let spans = block.spans();
+    let mut next_node = 0;
+    let mut active: Vec<usize> = Vec::new();
+    let mut next_span = spans.partition_point(|s| s.range.start < base);
+    let mut out = Vec::new();
+    let mut holding: Vec<&Node> = Vec::new();
+    let bytes = text.as_bytes();
+    let mut from = 0;
+    loop {
+        // The next line: up to LF, CR or CRLF (as `split_cr` cuts them), or the text's end.
+        let end = memchr::memchr2(b'\n', b'\r', &bytes[from..]).map_or(bytes.len(), |i| from + i);
+        let term = match bytes.get(end) {
+            Some(b'\r') if bytes.get(end + 1) == Some(&b'\n') => 2,
+            Some(_) => 1,
+            None => 0,
+        };
+        let line = &text[from..end];
+        let at = base + from;
+        let content_end = at + line.len();
+        let reach = content_end.max(at);
+        while nodes.get(next_node).is_some_and(|n| n.range.start <= reach) {
+            active.push(next_node);
+            next_node += 1;
+        }
+        // Nodes that can't hold this line or a later one go: they ended, or they're empty and before it.
+        active.retain(|&i| {
+            let r = &nodes[i].range;
+            r.end > at || (r.start == r.end && r.start >= at)
+        });
+        holding.clear();
+        holding.extend(active.iter().map(|&i| &nodes[i]).filter(|n| holds(n, at, content_end)));
+        let style = style_from(block, at, content_end, line.trim().is_empty(), &holding);
+        let code_column = holding
+            .iter()
+            .find(|n| matches!(n.kind, NodeKind::Code { .. }) && n.range.start < at && at < n.range.end)
+            .map(|n| n.range.start - line_start_of(n.range.start));
+        while spans.get(next_span).is_some_and(|s| s.range.start < at) {
+            next_span += 1;
+        }
+        let window = &spans[next_span..];
+        let window = &window[..window.partition_point(|s| s.range.start <= content_end)];
+        let marker_at = |i: usize| window.iter().find(|s| s.range.start == at + i && is_prefix_marker(s));
+        let prefix = prefix_from(line, at, style, code_column, marker_at);
+        out.push(LineInfo { start: at, end: content_end, term, style, prefix });
+        from = end + term;
+        if from >= bytes.len() {
+            break;
+        }
+    }
+    out
 }

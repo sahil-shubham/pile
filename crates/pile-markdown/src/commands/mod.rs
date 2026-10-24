@@ -7,6 +7,7 @@
 //! Rules and their sources: `research/editor-core/e2/commands.md`.
 
 pub mod inline;
+pub mod layout;
 pub mod structure;
 pub mod table;
 pub mod words;
@@ -40,14 +41,24 @@ pub fn content_start(state: &EditorState, line: &Line) -> usize {
     line.from + line_prefix(block, &block_text, line.from - start).min(line.to - line.from)
 }
 
-/// Whether `line` is all hidden syntax the caret never stops on: a table's delimiter row, a setext underline.
+/// Whether `line` is all hidden syntax the caret never stops on: a table's delimiter row, a setext underline. An
+/// ATX heading being typed (`#`, `# `) is all marker too, but it is the line the caret is on: not hidden.
 fn hidden_line(state: &EditorState, line: &Line) -> bool {
     let Some((_, start, block)) = state.syntax().block_at(line.from) else { return false };
+    // The underline's whole line, past any quote or list indentation (`line_prefix` counts the run as prefix).
+    let underline = || {
+        let text = state.doc().slice_to_string(line.from..line.to);
+        let text = text.trim_start_matches(['>', ' ', '\t']).trim_end();
+        !text.is_empty() && (text.bytes().all(|b| b == b'=') || text.bytes().all(|b| b == b'-'))
+    };
     line.to > line.from
         && block.spans().iter().any(|s| {
-            matches!(s.kind, SpanKind::Marker(MarkerKind::TableDelimiter | MarkerKind::Heading))
-                && start + s.range.start <= content_start(state, line)
-                && start + s.range.end >= line.to
+            let kind_hides = match s.kind {
+                SpanKind::Marker(MarkerKind::TableDelimiter) => true,
+                SpanKind::Marker(MarkerKind::Heading) => underline(),
+                _ => false,
+            };
+            kind_hides && start + s.range.start <= content_start(state, line) && start + s.range.end >= line.to
         })
 }
 
@@ -225,6 +236,75 @@ pub fn select_to_paragraph_end(state: &EditorState) -> Option<TransactionSpec> {
     extend_by(state, |pos| paragraph_end(state, pos))
 }
 
+/// ⌥↑'s target, AppKit's `[moveBackward:, moveToBeginningOfParagraph:]`: one step back, then where that
+/// paragraph's text starts, so a caret already at a paragraph's start reaches the previous one's.
+fn paragraph_backward(state: &EditorState, pos: usize) -> usize {
+    let pos = step(state, pos, false).unwrap_or(pos);
+    content_start(state, &state.doc().line_at(pos))
+}
+
+/// ⌥↓'s target, `[moveForward:, moveToEndOfParagraph:]`: one step forward, then that paragraph's end.
+fn paragraph_forward(state: &EditorState, pos: usize) -> usize {
+    let pos = step(state, pos, true).unwrap_or(pos);
+    state.doc().line_at(pos).to
+}
+
+/// ⌥⇧↓'s target: where the next paragraph's text starts, or the document's end on the last one. Not the
+/// composition ⌥↓ uses: `moveParagraphForwardAndModifySelection:` on a real `NSTextView` takes `a‸b\ncd` to
+/// `a«b\n»cd` (`research/editor-core/probes/appkit/paragraph.swift`).
+fn next_paragraph_start(state: &EditorState, pos: usize) -> usize {
+    let doc = state.doc();
+    let mut n = doc.line_at(pos).number + 1;
+    while n < doc.line_count() {
+        let line = doc.line(n);
+        if !hidden_line(state, &line) {
+            return content_start(state, &line);
+        }
+        n += 1;
+    }
+    doc.len()
+}
+
+/// Moves each range's head to `target(head)`, but stops at the anchor when the move would cross it: AppKit's
+/// paragraph selection collapses before it turns (`»c«d` then ⌥⇧↓ gives `c‸d`, probed).
+fn extend_to_anchor(state: &EditorState, target: impl Fn(usize) -> usize) -> Option<TransactionSpec> {
+    select(state, |r| {
+        let (anchor, head) = (r.anchor(), r.head());
+        let to = target(head);
+        let crosses = (head < anchor && to > anchor) || (head > anchor && to < anchor);
+        SelRange::range(anchor, if crosses { anchor } else { to })
+    })
+}
+
+/// ⌥↑: a range collapses to its start and a caret steps back, then to where the paragraph's text starts.
+/// Behaviour from `NSTextView` (macOS 27, `research/editor-core/probes/appkit/paragraph.swift`): `ab\ncd‸` →
+/// `ab\n‸cd` → `‸ab\ncd`.
+pub fn move_paragraph_backward(state: &EditorState) -> Option<TransactionSpec> {
+    select(state, |r| {
+        let to = if r.is_empty() { paragraph_backward(state, r.head()) } else { content_start(state, &state.doc().line_at(r.from())) };
+        caret(to, false)
+    })
+}
+
+/// ⌥↓: a range collapses to its end and a caret steps forward, then to the paragraph's end.
+pub fn move_paragraph_forward(state: &EditorState) -> Option<TransactionSpec> {
+    select(state, |r| {
+        let to = if r.is_empty() { paragraph_forward(state, r.head()) } else { state.doc().line_at(r.to()).to };
+        caret(to, true)
+    })
+}
+
+/// ⌥⇧↑ (`moveParagraphBackwardAndModifySelection:`): the head goes where ⌥↑ would take a caret.
+pub fn select_paragraph_backward(state: &EditorState) -> Option<TransactionSpec> {
+    extend_to_anchor(state, |pos| paragraph_backward(state, pos))
+}
+
+/// ⌥⇧↓ (`moveParagraphForwardAndModifySelection:`): the head goes to the next paragraph's start, taking the
+/// line break with it.
+pub fn select_paragraph_forward(state: &EditorState) -> Option<TransactionSpec> {
+    extend_to_anchor(state, |pos| next_paragraph_start(state, pos))
+}
+
 fn doc_start(state: &EditorState) -> usize {
     content_start(state, &state.doc().line(0))
 }
@@ -290,6 +370,12 @@ pub fn select_line(state: &EditorState) -> Option<TransactionSpec> {
         }
         SelRange::range(content_start(state, &first), last.next)
     })
+}
+
+/// Typora's ⌘D (Select Word): each caret becomes the [`word_at`] it is on, looking at the character on its own
+/// side (before it unless it belongs after); a non-empty range stays.
+pub fn select_word(state: &EditorState) -> Option<TransactionSpec> {
+    select(state, |r| if r.is_empty() { word_at(state, r.head(), r.assoc().unwrap_or(Assoc::Before)) } else { r })
 }
 
 // --- Deletion. ---
@@ -475,7 +561,7 @@ pub fn delete_backward_by_decomposing(state: &EditorState) -> Option<Transaction
     changed.then(|| spec.with_user_event(UserEvent::Delete(Delete::Backward)).scrolled())
 }
 
-// --- ⌃O, ⌃T. ---
+// --- ⌃O, ⌥↩, ⌥⇥, ⌃' ⌃", ⌃T. ---
 
 /// The line break to insert at `pos`: the current line's own, else the document's first, else `\n` (never mixing
 /// endings into a CRLF file, I1).
@@ -500,6 +586,40 @@ pub fn split_line(state: &EditorState) -> Option<TransactionSpec> {
         RangeChange { edits: vec![Edit::replace(r.from()..r.to(), brk)], range: SelRange::cursor(r.from()), effects: Vec::new() }
     });
     Some(spec.with_user_event(UserEvent::Input(Input::Type)).scrolled())
+}
+
+/// ⌥↩ (`insertNewlineIgnoringFieldEditor:`): a bare line break at each range, the caret after it. Unlike ↩
+/// ([`structure::enter`]) it continues no list or quote and splits no span: AppKit's plain newline.
+pub fn insert_newline_ignoring_field_editor(state: &EditorState) -> Option<TransactionSpec> {
+    if state.config().read_only {
+        return None;
+    }
+    let spec = state.change_by_range(|r| {
+        let brk = line_break_at(state.doc(), r.from());
+        RangeChange { edits: vec![Edit::replace(r.from()..r.to(), brk)], range: SelRange::cursor(r.from() + brk.len()), effects: Vec::new() }
+    });
+    Some(spec.with_user_event(UserEvent::Input(Input::Type)).scrolled())
+}
+
+/// Replaces each range with `text` as typed, bypassing auto-pair and every structure rule.
+fn insert_literal(state: &EditorState, text: &str) -> Option<TransactionSpec> {
+    (!state.config().read_only).then(|| state.replace_selection(text).with_user_event(UserEvent::Input(Input::Type)).scrolled())
+}
+
+/// ⌥⇥ (`insertTabIgnoringFieldEditor:`): a tab character, where ⇥ ([`structure::indent`]) would nest a list
+/// item or move to the next table cell.
+pub fn insert_tab_ignoring_field_editor(state: &EditorState) -> Option<TransactionSpec> {
+    insert_literal(state, "\t")
+}
+
+/// ⌃' (`insertSingleQuoteIgnoringSubstitution:`): a plain `'`, never auto-paired ([`inline::type_text`]).
+pub fn insert_single_quote_ignoring_substitution(state: &EditorState) -> Option<TransactionSpec> {
+    insert_literal(state, "'")
+}
+
+/// ⌃" (`insertDoubleQuoteIgnoringSubstitution:`): a plain `"`, never auto-paired.
+pub fn insert_double_quote_ignoring_substitution(state: &EditorState) -> Option<TransactionSpec> {
+    insert_literal(state, "\"")
 }
 
 /// ⌃T: swaps the clusters on either side of each caret and moves past both; at a line's end, the two before it.

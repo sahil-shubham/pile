@@ -219,6 +219,10 @@ fn list_and_task_markers_are_quiet_and_done_tasks_are_marked() {
     let text = "- one\n- [ ] open\n- [x] closed\n1. first\n";
     assert_eq!(with(text, Role::Marker), "- |- [ ]|- [x]|1. ");
     assert_eq!(with(text, Role::Done), "closed");
+    // Loose items too: pulldown reports their marker before their paragraph's start.
+    let loose = "- [x] done\n\n- [ ] open\n\n  more\n";
+    assert_eq!(with(loose, Role::Marker), "- [x]|- [ ]");
+    assert_eq!(with(loose, Role::Done), "done");
 }
 
 #[test]
@@ -700,7 +704,9 @@ fn no_pattern_is_super_linear() {
         }
         let small = time(n);
         let large = time(2 * n);
-        assert!(large / small < 3.0, "{pattern:?}: {small:.4}s for {n}, {large:.4}s for {}", 2 * n);
+        // When the size cap stops the run short of 10 ms, scheduling noise can triple a sub-millisecond time;
+        // a quadratic pattern at this size costs far more than a few milliseconds extra.
+        assert!(large / small < 3.0 || large - small < 0.005, "{pattern:?}: {small:.4}s for {n}, {large:.4}s for {}", 2 * n);
     }
 }
 

@@ -198,7 +198,14 @@ pub(crate) fn parse(text: &str, outside: &dyn Fn(&UniCase<String>) -> bool, earl
             }
             continue;
         }
-        let parent_ok = stack.last().is_none_or(|p| p.range.start <= range.start && range.end <= p.range.end);
+        // A loose item's task marker comes inside its paragraph but before the paragraph's start (pulldown moves
+        // the paragraph past it): it is checked against the item.
+        let parent = if matches!(event, Event::TaskListMarker(_)) {
+            stack.iter().rev().find(|o| matches!(o.what, OpenKind::Item))
+        } else {
+            stack.last()
+        };
+        let parent_ok = parent.is_none_or(|p| p.range.start <= range.start && range.end <= p.range.end);
         let ok = valid(&range) && parent_ok && skipped == 0;
         if let Some(parent) = stack.last_mut()
             && ok

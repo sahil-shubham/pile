@@ -1,0 +1,266 @@
+//! How the editor looks (D18): fonts, sizes per line kind, colours, the caret, and the column's geometry. The host
+//! supplies it; pile maps its own `Style` into it. GPUI types only, so any GPUI app can use the editor.
+
+use std::time::Duration;
+
+use gpui::{Font, FontStyle, FontWeight, Hsla, Pixels, SharedString, StrikethroughStyle, TextRun, font, px, rgb};
+use pile_markdown::Colour;
+use pile_markdown::decoration::{InlineStyle, LineKind, LineStyle};
+
+/// The caret's look (`e3/interaction.md` §2.2).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CaretStyle {
+    pub color: Hsla,
+    /// The bar's width (pile's is 2 px, `crates/pile/src/style.rs`).
+    pub width: Pixels,
+    pub shape: CaretShape,
+    /// `None` is a steady caret, which never repaints on its own (pile's default).
+    pub blink: Option<Blink>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaretShape {
+    Bar,
+    /// A cell over the grapheme after the caret (Vim's Normal mode; replaces pile's own `paint_block_caret`).
+    Block,
+    Hidden,
+}
+
+/// A blinking caret's cycle. The default is the system caret's, measured from `NSTextInsertionIndicator`'s
+/// animation on macOS 27: about 650 ms on and 350 ms off, counting half of each fade (`e3/interaction.md` §2.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Blink {
+    pub on: Duration,
+    pub off: Duration,
+}
+
+impl Default for Blink {
+    fn default() -> Self {
+        Blink { on: Duration::from_millis(650), off: Duration::from_millis(350) }
+    }
+}
+
+/// Everything the editor draws with. Sizes are in logical pixels.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EditorStyle {
+    pub font_family: SharedString,
+    /// Code spans, code blocks, tables (shown as styled source in E3, so their columns line up) and frontmatter.
+    pub code_font_family: SharedString,
+    pub body_size: Pixels,
+    pub code_size: Pixels,
+    /// Line height as a multiple of the font size, for body and code lines (pile's is 1.65).
+    pub line_height: f32,
+    pub heading_sizes: [Pixels; 6],
+    pub heading_line_height: f32,
+    pub heading_weight: FontWeight,
+
+    pub text: Hsla,
+    pub heading: Hsla,
+    pub muted: Hsla,
+    pub background: Hsla,
+    /// Syntax that shows: revealed markers, a definition's label.
+    pub marker: Hsla,
+    pub link: Hsla,
+    pub url: Hsla,
+    pub image: Hsla,
+    pub quote_text: Hsla,
+    pub quote_bar: Hsla,
+    pub code_text: Hsla,
+    /// Behind code spans and the code block's card.
+    pub code_background: Hsla,
+    /// Behind a highlight, one per [`Colour`] in [`Colour::ALL`]'s order.
+    pub highlights: [Hsla; 9],
+    pub done_task: Hsla,
+    /// Bullets, list numbers and the checkbox's outline.
+    pub list_marker: Hsla,
+    pub rule: Hsla,
+
+    /// Painted behind selected text. Selections hug the text, with a space-wide stub for a selected line break
+    /// (Typora's look, `e3/interaction.md` §1.4 option b).
+    pub selection: Hsla,
+    pub caret: CaretStyle,
+
+    /// Space left and right of the text column, and above the first line.
+    pub padding: Pixels,
+    /// The text column's widest; centred in wider views.
+    pub max_width: Option<Pixels>,
+    /// The inset per level of quote or list nesting.
+    pub indent: Pixels,
+    /// Inside a code block's card, around its text.
+    pub code_padding: Pixels,
+}
+
+impl Default for EditorStyle {
+    /// pile's light palette (`crates/pile/src/style.rs`) with Typora's heading scale (2, 1.5, 1.25, 1, 1, 1 em).
+    fn default() -> Self {
+        let hex = |value: u32| -> Hsla { rgb(value).into() };
+        let body = px(16.);
+        let ink = hex(0x1F1D1A);
+        let accent = hex(0x2F6AA3);
+        let faint = hex(0xB4AFA6);
+        let muted = hex(0x77736B);
+        EditorStyle {
+            font_family: "Helvetica Neue".into(),
+            code_font_family: "Menlo".into(),
+            body_size: body,
+            code_size: px(14.),
+            line_height: 1.65,
+            heading_sizes: [body * 2.0, body * 1.5, body * 1.25, body, body, body],
+            heading_line_height: 1.4,
+            heading_weight: FontWeight::BOLD,
+            text: ink,
+            heading: ink,
+            muted,
+            background: hex(0xFBFAF7),
+            marker: faint,
+            link: accent,
+            url: faint,
+            image: hex(0x7A5BB0),
+            quote_text: ink.opacity(0.78),
+            quote_bar: faint.opacity(0.6),
+            code_text: ink,
+            code_background: faint.opacity(0.16),
+            highlights: Colour::ALL.map(|c| hex(c.rgb()).opacity(0.65)),
+            done_task: muted,
+            list_marker: muted,
+            rule: faint,
+            selection: accent.opacity(0.18),
+            caret: CaretStyle { color: accent, width: px(2.), shape: CaretShape::Bar, blink: None },
+            padding: px(32.),
+            max_width: Some(px(760.)),
+            indent: px(28.),
+            code_padding: px(12.),
+        }
+    }
+}
+
+impl EditorStyle {
+    pub fn font_size(&self, kind: LineKind) -> Pixels {
+        match kind {
+            LineKind::Heading(level) => self.heading_sizes[usize::from(level.clamp(1, 6)) - 1],
+            LineKind::Code { .. } | LineKind::Table | LineKind::Frontmatter => self.code_size,
+            _ => self.body_size,
+        }
+    }
+
+    /// One line height per kind, whatever the reveal shows (I4).
+    pub fn line_height(&self, kind: LineKind) -> Pixels {
+        let factor = if matches!(kind, LineKind::Heading(_)) { self.heading_line_height } else { self.line_height };
+        (self.font_size(kind) * factor).round()
+    }
+
+    /// The smallest line height any kind has: half of it is vertical motion's scan step (`e3/layout.md` §5.2).
+    pub fn min_line_height(&self) -> Pixels {
+        let kinds = [LineKind::Paragraph, LineKind::Code { fenced: true }];
+        let headings = (1..=6).map(LineKind::Heading);
+        kinds.into_iter().chain(headings).map(|k| self.line_height(k)).fold(px(f32::MAX), Pixels::min)
+    }
+
+    fn is_code(kind: LineKind) -> bool {
+        matches!(kind, LineKind::Code { .. } | LineKind::Table | LineKind::Frontmatter)
+    }
+
+    /// The font of a line's plain text.
+    pub fn base_font(&self, kind: LineKind) -> Font {
+        let mut f = font(if Self::is_code(kind) { self.code_font_family.clone() } else { self.font_family.clone() });
+        if matches!(kind, LineKind::Heading(_)) {
+            f.weight = self.heading_weight;
+        }
+        f
+    }
+
+    /// The left inset of a line's text from the column: one [`indent`](Self::indent) per quote and list level, and
+    /// a code card's padding.
+    pub fn inset(&self, line: LineStyle) -> Pixels {
+        let levels = f32::from(line.quote_depth) + f32::from(line.list_depth);
+        let code = if matches!(line.kind, LineKind::Code { .. }) { self.code_padding } else { px(0.) };
+        self.indent * levels + code
+    }
+
+    /// The run for `len` bytes of a line styled `line` under the inline `styles` (outermost first).
+    pub fn text_run(&self, line: LineStyle, styles: &[InlineStyle], len: usize) -> TextRun {
+        let mut run = TextRun { len, font: self.base_font(line.kind), color: self.text, ..TextRun::default() };
+        match line.kind {
+            LineKind::Heading(_) => run.color = self.heading,
+            LineKind::Code { .. } | LineKind::Table => run.color = self.code_text,
+            LineKind::Frontmatter | LineKind::Definitions => run.color = self.muted,
+            LineKind::Item { task: Some(true), .. } => {
+                run.color = self.done_task;
+                run.strikethrough = Some(StrikethroughStyle { thickness: px(1.), color: Some(self.done_task) });
+            }
+            _ if line.quote_depth > 0 => run.color = self.quote_text,
+            _ => {}
+        }
+        for style in styles {
+            match style {
+                InlineStyle::Strong => run.font.weight = FontWeight::BOLD,
+                InlineStyle::Emphasis => run.font.style = FontStyle::Italic,
+                InlineStyle::Strike => {
+                    run.color = self.muted;
+                    run.strikethrough = Some(StrikethroughStyle { thickness: px(1.), color: Some(self.muted) });
+                }
+                InlineStyle::Highlight(colour) => {
+                    let i = Colour::ALL.iter().position(|c| c == colour).unwrap_or(0);
+                    run.background_color = Some(self.highlights[i]);
+                }
+                InlineStyle::Code => {
+                    run.font.family = self.code_font_family.clone();
+                    run.color = self.code_text;
+                    if !Self::is_code(line.kind) {
+                        run.background_color = Some(self.code_background);
+                    }
+                }
+                InlineStyle::Link => run.color = self.link,
+                InlineStyle::Image => run.color = self.image,
+                InlineStyle::Url => run.color = self.url,
+                InlineStyle::Marker => run.color = self.marker,
+                InlineStyle::Definition | InlineStyle::Html => run.color = self.muted,
+            }
+        }
+        run
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(kind: LineKind) -> LineStyle {
+        LineStyle { kind, quote_depth: 0, list_depth: 0 }
+    }
+
+    #[test]
+    fn the_innermost_inline_style_wins_and_styles_combine() {
+        let style = EditorStyle::default();
+        let run = style.text_run(line(LineKind::Paragraph), &[InlineStyle::Link, InlineStyle::Strong, InlineStyle::Marker], 3);
+        assert_eq!(run.color, style.marker);
+        assert_eq!(run.font.weight, FontWeight::BOLD);
+        assert_eq!(run.len, 3);
+    }
+
+    #[test]
+    fn code_spans_get_a_background_but_not_inside_code_lines() {
+        let style = EditorStyle::default();
+        let inline = style.text_run(line(LineKind::Paragraph), &[InlineStyle::Code], 1);
+        assert_eq!(inline.font.family, style.code_font_family);
+        assert_eq!(inline.background_color, Some(style.code_background));
+        let block = style.text_run(line(LineKind::Code { fenced: true }), &[InlineStyle::Code], 1);
+        assert_eq!(block.background_color, None);
+    }
+
+    #[test]
+    fn line_height_depends_on_the_kind_only() {
+        let style = EditorStyle::default();
+        assert!(style.line_height(LineKind::Heading(1)) > style.line_height(LineKind::Paragraph));
+        assert_eq!(style.line_height(LineKind::Blank), style.line_height(LineKind::Paragraph));
+        let min = style.min_line_height();
+        assert!(min <= style.line_height(LineKind::Code { fenced: true }) && min <= style.line_height(LineKind::Heading(6)));
+    }
+
+    #[test]
+    fn nesting_insets_the_text() {
+        let style = EditorStyle::default();
+        let nested = LineStyle { kind: LineKind::Paragraph, quote_depth: 1, list_depth: 2 };
+        assert_eq!(style.inset(nested), style.indent * 3.0);
+    }
+}

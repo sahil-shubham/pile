@@ -1,0 +1,36 @@
+[package]
+name = "pile-editor"
+description = "A Typora-model Markdown editor element for GPUI, over pile-markdown"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT OR Apache-2.0"
+
+# GPUI only, not gpui-kit (D18): any GPUI app can use it.
+[dependencies]
+pile-markdown = { path = "../pile-markdown" }
+gpui = { package = "gpui-pre", version = "=0.3.9" }
+smallvec = "1"
+sum_tree = { package = "gpui-pre-sum-tree", version = "=0.3.9" }
+# Grapheme snapping of hit tests (the same crate and version pile-markdown segments with, D14).
+unicode-segmentation = "1.13"
+# Content keys for laid-out units (the hasher pile-markdown keys blocks with: a long list hashes every keystroke).
+foldhash = "0.2"
+
+[dev-dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.9", features = ["test-support"] }
+# The real text system and the headless Metal renderer, for layout tests, snapshot images and the frame bench.
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.9", features = ["font-kit", "test-support"] }
+proptest = "1"
+# Reads the checked-in `StandardKeyBinding.json` in the keymap's table test.
+serde_json = "1"
+
+# The real text system off the main thread, for the headless flow tests (the Mac platform must be made on the
+# main thread, which test threads aren't).
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui_apple = { package = "gpui-pre-apple", version = "=0.3.9", features = ["font-kit"] }
+
+# Keystroke → frame on 25 KB and 1 MB documents, headless with the real text system (D21). JSON lines.
+[[bench]]
+name = "frame"
+harness = false

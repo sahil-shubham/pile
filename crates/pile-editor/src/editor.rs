@@ -1,0 +1,1457 @@
+//! `MarkdownEditor`: the entity a host embeds (D18). It owns the `EditorState`, the reveal, the view (layout
+//! cache, heights, viewport, scroll position) and the input state (drag, kill ring, composition), applies every
+//! transaction in one place, and emits events. [`EditorElement`](crate::element::EditorElement) lays it out and
+//! paints it each frame.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui::{
+    App, Bounds, ClipboardItem, Context, EntityInputHandler, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement,
+    Modifiers, Pixels, Point, Render, ScrollDelta, Subscription, Task, UTF16Selection, Window, point, px,
+};
+use pile_markdown::commands::inline::{self, AutoPair};
+use pile_markdown::commands::layout::{self as motion, Layout, Point as DocPoint, Rect as DocRect};
+use pile_markdown::commands::{self, Command, KillRing, structure};
+use pile_markdown::decoration::LineKind;
+use pile_markdown::rangeset::{RangeSet, RangeValue, side};
+use pile_markdown::reveal::{Freeze, Reveal, RevealInput};
+use pile_markdown::syntax::{MarkerKind, SpanKind, Syntax};
+use pile_markdown::{
+    Assoc, ChangeSet, Config, Edit, EditorState, Effect, HistoryPolicy, Input, Isolate, Origin, SelRange, Selection, Text,
+    Transaction, TransactionSpec, UserEvent,
+};
+
+use crate::element::EditorElement;
+use crate::heights::{HeightOracle, HeightTree, LineMetrics};
+use crate::keymap::{Bound, EditCommand, LayoutCommand};
+use crate::layout::{BlockLayout, LayoutCache, Measure, Need, Rect};
+use crate::style::EditorStyle;
+use crate::viewport::{Autoscroll, ScrollAnchor, ScrollState, UnitAnchor, Viewport, resolve_autoscroll, viewport};
+
+/// What the editor tells its host.
+#[derive(Clone, Debug)]
+pub enum EditorEvent {
+    /// The document changed (pile's edit log subscribes to this).
+    Changed { changes: ChangeSet, origin: Origin, version: u64 },
+    SelectionChanged,
+    /// The user scrolled, or the editor scrolled to show the caret.
+    Scrolled,
+    Focused,
+    /// pile flushes and saves on this (`e3/interaction.md` §6.1).
+    Blurred,
+    /// A right click: where, and the document position under it (the host shows its context menu).
+    SecondaryClick { position: Point<Pixels>, pos: usize },
+    /// ⌘-click on a link; ⌘⇧-click asks for a new window. The caret doesn't move and nothing reveals.
+    LinkClicked { url: String, new_window: bool },
+}
+
+/// A mark the host draws behind text (thread anchors), mapped through every change.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostMark {
+    pub color: Hsla,
+}
+
+impl RangeValue for HostMark {
+    fn start_side(&self) -> i32 {
+        side::NON_INCLUSIVE_START
+    }
+
+    fn end_side(&self) -> i32 {
+        side::NON_INCLUSIVE_END
+    }
+
+    fn is_point(&self) -> bool {
+        false
+    }
+}
+
+/// The view's own settings, apart from the document state's [`Config`] (`e3/interaction.md` §6.3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewConfig {
+    /// How far the document scrolls past its last line.
+    pub overscroll: Pixels,
+    /// Space kept between the caret and the view's edges when scrolling to it (Typora's 140 px, D12).
+    pub scroll_margin: Pixels,
+}
+
+impl Default for ViewConfig {
+    fn default() -> Self {
+        ViewConfig { overscroll: px(200.), scroll_margin: px(140.) }
+    }
+}
+
+/// How a click selects, by click count; a drag extends by the same unit (CM6 `input.ts:553-604`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Granularity {
+    Char,
+    Word,
+    Line,
+}
+
+/// A press that is selecting by dragging.
+#[derive(Clone, Debug)]
+pub(crate) struct MouseSelection {
+    start: (usize, Assoc),
+    granularity: Granularity,
+    /// The selection before a shift-press, which the drag extends.
+    extend: Option<Selection>,
+}
+
+/// An input-method composition in progress (D13). The marked text is document text, but outside the undo
+/// history: what it replaced is kept, so cancelling puts the document and selection back with no undo step, and
+/// committing records one step from the original text to the committed one, never joined to the typing before.
+#[derive(Clone, Debug)]
+struct Composition {
+    /// The marked text in the document.
+    marked: Range<usize>,
+    /// The text the composition replaced.
+    original: String,
+    /// The selection before it.
+    selection: Selection,
+}
+
+/// A scroll the next frame resolves, with fresh layout (D12; Zed `autoscroll.rs:493-496`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct AutoscrollRequest {
+    pub pos: usize,
+    pub assoc: Assoc,
+    pub strategy: Autoscroll,
+}
+
+/// The last frame's placement of the view: where the column is and how far it's scrolled.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Placement {
+    pub bounds: Bounds<Pixels>,
+    /// The column's left edge, in window coordinates.
+    pub column_left: f32,
+    pub column_width: f32,
+    /// The top padding above the document's first block.
+    pub pad: f32,
+    /// The view's scroll offset: content y (`pad` + document y) at the view's top.
+    pub scroll_top: f32,
+}
+
+impl Placement {
+    /// The window y of document y 0.
+    pub fn origin_y(self) -> f32 {
+        f32::from(self.bounds.origin.y) + self.pad - self.scroll_top
+    }
+
+    pub fn to_doc(self, p: Point<Pixels>) -> (f32, f32) {
+        (f32::from(p.x) - self.column_left, f32::from(p.y) - self.origin_y())
+    }
+
+    pub fn to_window(self, r: Rect) -> Bounds<Pixels> {
+        let (x, y) = (self.column_left, self.origin_y());
+        Bounds::from_corners(point(px(x + r.left), px(y + r.top)), point(px(x + r.right), px(y + r.bottom)))
+    }
+
+    /// The document y range on screen.
+    pub fn visible(self) -> Range<f32> {
+        let top = self.scroll_top - self.pad;
+        top..top + f32::from(self.bounds.size.height)
+    }
+}
+
+/// Layout passes per frame before giving up on convergence (CM6 stops after 6, `editorview.ts:446-450`; Zed
+/// re-prepaints with a depth limit, `element.rs:9257-9279`).
+const MAX_PASSES: usize = 4;
+/// The tail of the pointer freeze after release (atomic-editor's `FREEZE_TAIL_MS`, `e3/interaction.md` §4.1).
+pub(crate) const FREEZE_TAIL: Duration = Duration::from_millis(100);
+/// Drag autoscroll starts this far inside the view's edge, so it works in full screen where the pointer can't go
+/// past it (gpui-base's inner zone, `e3/interaction.md` §4.2).
+const DRAG_ZONE: f32 = 16.0;
+/// Where under the scroll top the anchor is taken, as `ScrollAnchor` does (CM6 `scrollAnchorAt`).
+const ANCHOR_PROBE: f32 = 8.0;
+
+/// The view: layout, heights, viewport and scroll.
+pub(crate) struct View {
+    pub cache: LayoutCache,
+    pub heights: HeightTree,
+    pub oracle: HeightOracle,
+    /// What the oracle was measured for: style epoch and wrap width.
+    oracle_for: (u64, f32),
+    pub scroll: ScrollState,
+    pub viewport: Option<Viewport>,
+    /// Blocks laid out for the current state, by index; cleared by every change. What [`Layout`] queries read.
+    pub laid: HashMap<usize, Rc<BlockLayout>>,
+    pub autoscroll: Option<AutoscrollRequest>,
+    pub placement: Option<Placement>,
+    /// The scroll top of the frame before, for the viewport's bias.
+    prev_scroll_top: f32,
+}
+
+pub struct MarkdownEditor {
+    state: EditorState,
+    focus: FocusHandle,
+    pub(crate) style: EditorStyle,
+    /// Bumped with every style change; part of every layout's cache key.
+    epoch: u64,
+    view_config: ViewConfig,
+    pub(crate) reveal: Reveal,
+    /// Set from a press until [`FREEZE_TAIL`] after the release.
+    pointer_frozen: bool,
+    unfreeze: Option<Task<()>>,
+    pub(crate) view: View,
+    pub(crate) mouse: Option<MouseSelection>,
+    kill_ring: KillRing,
+    auto_pair: AutoPair,
+    host_marks: RangeSet<HostMark>,
+    composition: Option<Composition>,
+    /// The next user transaction starts a new undo step.
+    barrier: bool,
+    pub(crate) caret_visible: bool,
+    blink_task: Option<Task<()>>,
+    parse_task: Option<Task<()>>,
+    pub(crate) bindings: Rc<Vec<(std::any::TypeId, Bound)>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<EditorEvent> for MarkdownEditor {}
+
+impl Focusable for MarkdownEditor {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for MarkdownEditor {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        EditorElement::new(cx.entity())
+    }
+}
+
+impl MarkdownEditor {
+    pub fn new(text: Text, config: Arc<Config>, style: EditorStyle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let state = EditorState::new(text, config);
+        let focus = cx.focus_handle();
+        let subscriptions = vec![
+            cx.on_focus(&focus, window, |ed, _, cx| {
+                ed.restart_blink(cx);
+                cx.emit(EditorEvent::Focused);
+                cx.notify();
+            }),
+            cx.on_blur(&focus, window, |ed, _, cx| {
+                ed.blink_task = None;
+                ed.mouse = None;
+                cx.emit(EditorEvent::Blurred);
+                cx.notify();
+            }),
+        ];
+        let oracle = oracle_for(&style, window, 700.0);
+        let heights = HeightTree::new(state.syntax(), state.doc(), &oracle);
+        let anchor = ScrollAnchor::from_scroll_top(state.syntax(), &heights, 0.0);
+        let reveal = Reveal::compute(state.syntax(), state.selection(), RevealInput { freeze: None }, &Reveal::default(), ChangeSet::empty(state.doc().len()).desc());
+        let mut editor = MarkdownEditor {
+            state,
+            focus,
+            style,
+            epoch: 0,
+            view_config: ViewConfig::default(),
+            reveal,
+            pointer_frozen: false,
+            unfreeze: None,
+            view: View {
+                cache: LayoutCache::default(),
+                heights,
+                oracle,
+                oracle_for: (0, 700.0),
+                scroll: ScrollState::Anchored { anchor, unit: None },
+                viewport: None,
+                laid: HashMap::new(),
+                autoscroll: None,
+                placement: None,
+                prev_scroll_top: 0.0,
+            },
+            mouse: None,
+            kill_ring: KillRing::default(),
+            auto_pair: AutoPair::default(),
+            host_marks: RangeSet::empty(),
+            composition: None,
+            barrier: false,
+            caret_visible: true,
+            blink_task: None,
+            parse_task: None,
+            bindings: Rc::new(crate::keymap::action_table()),
+            _subscriptions: subscriptions,
+        };
+        editor.parse_in_background(cx);
+        editor
+    }
+
+    // --- Reads. ---
+
+    pub fn state(&self) -> &EditorState {
+        &self.state
+    }
+
+    pub fn text(&self) -> &Text {
+        self.state.doc()
+    }
+
+    pub fn selection(&self) -> &Selection {
+        self.state.selection()
+    }
+
+    pub fn version(&self) -> u64 {
+        self.state.version()
+    }
+
+    pub(crate) fn focus_handle_ref(&self) -> &FocusHandle {
+        &self.focus
+    }
+
+    pub fn style(&self) -> &EditorStyle {
+        &self.style
+    }
+
+    pub fn view_config(&self) -> &ViewConfig {
+        &self.view_config
+    }
+
+    pub fn host_marks(&self) -> &RangeSet<HostMark> {
+        &self.host_marks
+    }
+
+    /// The text an input method is composing, if any.
+    pub fn marked_range(&self) -> Option<Range<usize>> {
+        self.composition.as_ref().map(|c| c.marked.clone())
+    }
+
+    /// The element's bounds in the last frame.
+    pub fn bounds(&self) -> Option<Bounds<Pixels>> {
+        self.view.placement.map(|p| p.bounds)
+    }
+
+    pub fn scroll_state(&self) -> ScrollState {
+        self.view.scroll
+    }
+
+    /// The scroll offset of the last frame: 0 at the top.
+    pub fn scroll_top(&self) -> f32 {
+        self.view.placement.map_or(0.0, |p| p.scroll_top)
+    }
+
+    pub fn at_top(&self) -> bool {
+        self.scroll_top() <= 0.0
+    }
+
+    /// The document's laid-out height (measured where laid out, estimated elsewhere).
+    pub fn content_height(&self) -> f32 {
+        self.view.heights.total()
+    }
+
+    /// Units shaped since the editor was made: what a change cost in layout.
+    pub fn shaped_units(&self) -> u64 {
+        self.view.cache.shaped_units()
+    }
+
+    /// The document range of the blocks on screen in the last frame.
+    pub fn visible_range(&self) -> Range<usize> {
+        let Some(p) = self.view.placement else { return 0..0 };
+        let vis = p.visible();
+        let syntax = self.state.syntax();
+        let (first, _) = self.view.heights.block_at_y(vis.start);
+        let (last, _) = self.view.heights.block_at_y(vis.end);
+        let start = syntax.block(first).map_or(0, |(s, _)| s);
+        let end = syntax.block(last).map_or(self.state.doc().len(), |(s, b)| s + b.len());
+        start..end
+    }
+
+    /// How many body rows fit on screen (Vim's page size).
+    pub fn visible_rows(&self) -> usize {
+        let h = self.view.placement.map_or(0.0, |p| f32::from(p.bounds.size.height));
+        (h / f32::from(self.style.line_height(LineKind::Paragraph))).floor() as usize
+    }
+
+    /// The window rectangle of `range` (the union of its rows, wrap- and conceal-aware), or `None` when it isn't
+    /// laid out (above or below the view, D13).
+    pub fn bounds_for_range(&self, range: Range<usize>) -> Option<Bounds<Pixels>> {
+        let p = self.view.placement?;
+        let union = self.rects_for_range(range.start, range.end).into_iter().reduce(|a, b| Rect {
+            left: a.left.min(b.left),
+            top: a.top.min(b.top),
+            right: a.right.max(b.right),
+            bottom: a.bottom.max(b.bottom),
+        })?;
+        Some(p.to_window(union))
+    }
+
+    /// The caret's window rectangle at `pos`, if it is laid out.
+    pub fn bounds_for_offset(&self, pos: usize, assoc: Assoc) -> Option<Bounds<Pixels>> {
+        let p = self.view.placement?;
+        let rect = self.doc_layout().coords_at(pos, assoc)?;
+        Some(p.to_window(Rect { left: rect.left, top: rect.top, right: rect.right + 1.0, bottom: rect.bottom }))
+    }
+
+    /// The row of an empty document, which has no blocks: one body line at the top.
+    pub(crate) fn empty_row(&self) -> Rect {
+        let lh = f32::from(self.style.line_height(LineKind::Paragraph));
+        Rect { left: 0.0, top: 0.0, right: 0.0, bottom: lh }
+    }
+
+    /// The painted caret's document rectangle at `pos`: the text's height, centred in its row
+    /// (`e3/interaction.md` §2.2). `None` when it isn't laid out.
+    pub(crate) fn caret_rect(&self, pos: usize, assoc: Assoc) -> Option<Rect> {
+        match self.state.syntax().block_at(pos) {
+            Some((i, start, _)) => Some(self.view.laid.get(&i)?.caret_box(pos - start, assoc)?.offset(0.0, self.view.heights.top_of(i))),
+            None => {
+                let row = self.empty_row();
+                let pad = ((row.height() - f32::from(self.style.body_size) * 1.2) / 2.0).max(0.0);
+                Some(Rect { top: row.top + pad, bottom: row.bottom - pad, ..row })
+            }
+        }
+    }
+
+    /// Document rectangles of `from..to` over what is laid out (a caret-wide one for an empty range).
+    pub(crate) fn rects_for_range(&self, from: usize, to: usize) -> Vec<Rect> {
+        let syntax = self.state.syntax();
+        let (Some((first, _, _)), Some((last, _, _))) = (syntax.block_at(from), syntax.block_at(to)) else { return Vec::new() };
+        let mut rects = Vec::new();
+        for i in first..=last {
+            let (Some(layout), Some((start, block))) = (self.view.laid.get(&i), syntax.block(i)) else { continue };
+            let top = self.view.heights.top_of(i);
+            let a = from.max(start) - start;
+            let b = to.min(start + block.len()) - start;
+            if from == to {
+                if let Some(r) = layout.row_box(a, Assoc::Before) {
+                    rects.push(Rect { right: r.left + 1.0, ..r }.offset(0.0, top));
+                }
+                continue;
+            }
+            rects.extend(layout.range_rects(a, b).into_iter().map(|r| r.offset(0.0, top)));
+        }
+        rects
+    }
+
+    // --- Writes. ---
+
+    /// Applies a command's result; `false` if it was `None`.
+    pub fn dispatch(&mut self, spec: Option<TransactionSpec>, cx: &mut Context<Self>) -> bool {
+        match spec {
+            Some(spec) => {
+                let spec = self.with_barrier(spec);
+                let tr = self.state.update(spec);
+                self.apply(tr, cx);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Runs a pure command.
+    pub fn run(&mut self, command: Command, cx: &mut Context<Self>) -> bool {
+        let spec = command(&self.state);
+        self.dispatch(spec, cx)
+    }
+
+    /// An edit from elsewhere (a reload, an agent, sync): never moves the caret except to map it, never joins the
+    /// user's undo.
+    pub fn apply_external(&mut self, changes: ChangeSet, origin: Origin, cx: &mut Context<Self>) {
+        let spec = TransactionSpec { changes: pile_markdown::Changes::Set(changes), origin, ..TransactionSpec::default() };
+        let tr = self.state.update(spec);
+        self.apply(tr, cx);
+    }
+
+    /// A new document: a new state, history, reveal and scroll.
+    pub fn set_document(&mut self, text: Text, selection: Selection, cx: &mut Context<Self>) {
+        self.state = EditorState::with_selection(text, selection, self.state.config().clone());
+        self.view.heights = HeightTree::new(self.state.syntax(), self.state.doc(), &self.view.oracle);
+        let anchor = ScrollAnchor::from_scroll_top(self.state.syntax(), &self.view.heights, 0.0);
+        self.view.scroll = ScrollState::Anchored { anchor, unit: None };
+        self.view.viewport = None;
+        self.view.laid.clear();
+        self.view.cache.clear();
+        self.composition = None;
+        self.mouse = None;
+        self.host_marks = RangeSet::empty();
+        self.reveal = self.compute_reveal(&Reveal::default(), ChangeSet::empty(self.state.doc().len()).desc());
+        self.parse_in_background(cx);
+        cx.emit(EditorEvent::SelectionChanged);
+        cx.notify();
+    }
+
+    pub fn set_selection(&mut self, selection: Selection, scroll: bool, cx: &mut Context<Self>) {
+        let mut spec = TransactionSpec::select(selection).with_user_event(UserEvent::Select(pile_markdown::Select::Keyboard));
+        spec.scroll_into_view = scroll;
+        self.dispatch(Some(spec), cx);
+    }
+
+    pub fn scroll_into_view(&mut self, pos: usize, strategy: Autoscroll, cx: &mut Context<Self>) {
+        self.view.autoscroll = Some(AutoscrollRequest { pos, assoc: Assoc::After, strategy });
+        cx.notify();
+    }
+
+    pub fn set_style(&mut self, style: EditorStyle, cx: &mut Context<Self>) {
+        if style != self.style {
+            self.style = style;
+            self.epoch += 1;
+            self.view.laid.clear();
+            cx.notify();
+        }
+    }
+
+    pub fn set_view_config(&mut self, config: ViewConfig, cx: &mut Context<Self>) {
+        self.view_config = config;
+        cx.notify();
+    }
+
+    /// A new state configuration (read-only, word breaker, history); document, selection and history stay.
+    pub fn set_config(&mut self, config: Arc<Config>, cx: &mut Context<Self>) {
+        self.state = self.state.reconfigure(config);
+        cx.notify();
+    }
+
+    /// The next user edit starts a new undo step (Vim's Insert session, `e3/interaction.md` §6.1).
+    pub fn history_barrier(&mut self) {
+        self.barrier = true;
+    }
+
+    pub fn set_host_marks(&mut self, marks: RangeSet<HostMark>, cx: &mut Context<Self>) {
+        self.host_marks = marks;
+        cx.notify();
+    }
+
+    pub fn set_auto_pair(&mut self, auto_pair: AutoPair) {
+        self.auto_pair = auto_pair;
+    }
+
+    fn with_barrier(&mut self, spec: TransactionSpec) -> TransactionSpec {
+        let empty = matches!(&spec.changes, pile_markdown::Changes::Edits(e) if e.is_empty());
+        if self.barrier && spec.origin.history == HistoryPolicy::Record && !empty {
+            self.barrier = false;
+            return spec.with_history(HistoryPolicy::Isolate(Isolate::Before));
+        }
+        spec
+    }
+
+    fn compute_reveal(&self, previous: &Reveal, changes: &pile_markdown::ChangeDesc) -> Reveal {
+        let freeze = if self.composition.is_some() {
+            Some(Freeze::Composing)
+        } else if self.pointer_frozen {
+            Some(Freeze::Pointer)
+        } else {
+            None
+        };
+        Reveal::compute(self.state.syntax(), self.state.selection(), RevealInput { freeze }, previous, changes)
+    }
+
+    /// The one place a transaction lands: state, heights (once per installed `Syntax`, `e3/layout.md` §3.3),
+    /// scroll position, viewport, marks, reveal, events.
+    pub(crate) fn apply(&mut self, tr: Transaction, cx: &mut Context<Self>) {
+        let new = self.state.apply(&tr);
+        let old = std::mem::replace(&mut self.state, new);
+        let changes = tr.changes().desc().clone();
+        if !Arc::ptr_eq(old.syntax(), self.state.syntax()) {
+            let (syntax, doc) = (self.state.syntax(), self.state.doc());
+            match syntax.last_reparse() {
+                Some(reparse) => self.view.heights.apply_reparse(syntax, doc, reparse, &self.view.oracle),
+                None => self.view.heights.rebuild(syntax, doc, &self.view.oracle),
+            }
+            self.view.viewport = self.view.viewport.as_ref().map(|vp| vp.map(old.syntax(), &changes, syntax));
+        }
+        if tr.doc_changed() {
+            self.view.scroll = self.view.scroll.map(&changes);
+            self.host_marks = self.host_marks.map(&changes);
+            let composing = tr.user_event() == Some(UserEvent::Input(Input::Compose));
+            // An edit inside the marked text from elsewhere makes "what the composition replaced" meaningless: the
+            // composition ends there, its text staying as it stands.
+            if !composing && self.composition.as_ref().is_some_and(|c| edits_inside(&changes, &c.marked)) {
+                self.composition = None;
+            }
+            if let Some(c) = self.composition.as_mut() {
+                let old = c.marked.clone();
+                let start = changes.map_pos(old.start, Assoc::After);
+                c.marked = start..changes.map_pos(old.end, Assoc::Before).max(start);
+                if !composing {
+                    // Another edit (an external one, an agent's) moves what a cancel would put back. The saved
+                    // selection is in the document as it was before the composition: positions before the
+                    // replaced text map as they are, positions after it through where they stand now, and
+                    // positions inside it keep their offset from its start.
+                    let orig = c.original.len();
+                    let map = |p: usize| {
+                        if p <= old.start {
+                            changes.map_pos(p, Assoc::Before)
+                        } else if p >= old.start + orig {
+                            changes.map_pos(p - orig + old.len(), Assoc::After) - c.marked.len() + orig
+                        } else {
+                            start + (p - old.start)
+                        }
+                    };
+                    let ranges: Vec<SelRange> = c.selection.ranges().iter().map(|r| SelRange::range(map(r.anchor()), map(r.head()))).collect();
+                    c.selection = Selection::new(ranges, c.selection.main_index());
+                }
+            }
+            if let Some(a) = self.view.autoscroll.as_mut() {
+                a.pos = changes.map_pos(a.pos, Assoc::Before);
+            }
+            // Typing ends a drag (CM6 `input.ts:395-397`).
+            if tr.user_event().is_some_and(|e| e.is_input() || e.is_delete()) {
+                self.mouse = None;
+            }
+        }
+        self.reveal = self.compute_reveal(&self.reveal, &changes);
+        self.view.laid.clear();
+        if tr.scroll_into_view() {
+            let main = self.state.selection().main();
+            let assoc = main.assoc().unwrap_or(Assoc::After);
+            self.view.autoscroll = Some(AutoscrollRequest { pos: main.head(), assoc, strategy: Autoscroll::Fit });
+        }
+        if tr.doc_changed() {
+            cx.emit(EditorEvent::Changed { changes: tr.changes().clone(), origin: tr.origin(), version: self.state.version() });
+            self.parse_in_background(cx);
+        }
+        if !old.selection().eq_with(self.state.selection(), true) {
+            cx.emit(EditorEvent::SelectionChanged);
+        }
+        self.restart_blink(cx);
+        cx.notify();
+    }
+
+    /// Above the synchronous parse limit the state shows plain paragraphs until a full parse arrives (D7): run it
+    /// on the background executor and adopt it with [`Effect::SyntaxParsed`], which drops it if the text moved on.
+    fn parse_in_background(&mut self, cx: &mut Context<Self>) {
+        if !self.state.syntax().is_stale() {
+            self.parse_task = None;
+            return;
+        }
+        let doc = self.state.doc().clone();
+        let background = cx.background_executor().clone();
+        self.parse_task = Some(cx.spawn(async move |this, cx| {
+            let parsed_doc = doc.clone();
+            let syntax = background.spawn(async move { Syntax::parse(&parsed_doc) }).await;
+            this.update(cx, |ed, cx| {
+                let spec = TransactionSpec::effects([Effect::SyntaxParsed { doc, syntax: Arc::new(syntax) }]).with_history(HistoryPolicy::Skip);
+                ed.parse_task = None;
+                ed.dispatch(Some(spec), cx);
+            })
+            .ok();
+        }));
+    }
+
+    // --- Caret blink (`e3/interaction.md` §2.2). ---
+
+    /// Shows the caret and restarts the blink cycle; a steady caret never schedules anything.
+    fn restart_blink(&mut self, cx: &mut Context<Self>) {
+        self.caret_visible = true;
+        self.blink_task = None;
+        let Some(blink) = self.style.caret.blink else { return };
+        self.blink_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(blink.on).await;
+                if this.update(cx, |ed, cx| {
+                    ed.caret_visible = false;
+                    cx.notify();
+                })
+                .is_err()
+                {
+                    return;
+                }
+                cx.background_executor().timer(blink.off).await;
+                if this.update(cx, |ed, cx| {
+                    ed.caret_visible = true;
+                    cx.notify();
+                })
+                .is_err()
+                {
+                    return;
+                }
+            }
+        }));
+    }
+
+    pub fn is_blinking(&self) -> bool {
+        self.blink_task.is_some()
+    }
+
+    // --- Layout. ---
+
+    /// Lays out what `need` asks for of block `index` now, unless it's already laid out for the current state, and
+    /// records the block's height. `None` before the first frame (no column width yet).
+    pub(crate) fn ensure(&mut self, index: usize, need: Need, window: &Window) -> Option<Rc<BlockLayout>> {
+        if let Some(layout) = self.view.laid.get(&index)
+            && layout.satisfies(&need)
+        {
+            return Some(layout.clone());
+        }
+        let width = self.view.placement?.column_width;
+        let syntax = self.state.syntax();
+        let (start, block) = syntax.block(index)?;
+        let doc_end = index + 1 == syntax.len_blocks();
+        let m = Measure { style: &self.style, text_system: window.text_system(), width, epoch: self.epoch, oracle: &self.view.oracle };
+        let layout = self.view.cache.layout(self.state.doc(), start, block, doc_end, &self.reveal, &m, need);
+        let heights = &mut self.view.heights;
+        if !heights.is_measured(index) || (heights.height(index) - layout.height).abs() > 0.01 {
+            heights.set_measured(index, layout.height);
+        }
+        self.view.laid.insert(index, layout.clone());
+        Some(layout)
+    }
+
+    /// Lays out the unit holding document position `pos`.
+    pub(crate) fn ensure_pos(&mut self, pos: usize, window: &Window) -> Option<Rc<BlockLayout>> {
+        let (i, start, _) = self.state.syntax().block_at(pos)?;
+        self.ensure(i, Need::Pos(pos - start), window)
+    }
+
+    /// Lays out every unit overlapping document y `y0..y1` (before a layout command reads them, D11).
+    pub(crate) fn ensure_span(&mut self, y0: f32, y1: f32, window: &Window) {
+        let (mut i, _) = self.view.heights.block_at_y(y0.max(0.0));
+        while i < self.view.heights.len() && self.view.heights.top_of(i) <= y1 {
+            let top = self.view.heights.top_of(i);
+            if self.ensure(i, Need::Rows(y0 - top..y1 - top), window).is_none() {
+                return;
+            }
+            i += 1;
+        }
+    }
+
+    fn max_scroll(&self, view_height: f32, pad: f32) -> f32 {
+        (pad + self.view.heights.total() + f32::from(self.view_config.overscroll) - view_height).max(0.0)
+    }
+
+    /// The scroll top the scroll position gives now, clamped to `0..=max`. An anchor inside a laid-out block is
+    /// refined to its unit, so measuring the units above it doesn't move the view.
+    fn resolve_scroll(&self, max: f32) -> f32 {
+        let (anchor, unit) = match self.view.scroll {
+            ScrollState::Bottom => return max,
+            ScrollState::Anchored { anchor, unit } => (anchor, unit),
+        };
+        let syntax = self.state.syntax();
+        if let Some(u) = unit
+            && let Some((i, start, block)) = syntax.block_at(anchor.block_start)
+            && block.id() == anchor.block
+            && start == anchor.block_start
+            && let Some(layout) = self.view.laid.get(&i)
+            && u.pos >= start
+        {
+            let k = layout.plan.unit_at(u.pos - start);
+            if layout.plan.units[k].src.start == u.pos - start {
+                return (self.view.heights.top_of(i) + layout.slots[k].top + u.offset).clamp(0.0, max);
+            }
+        }
+        anchor.resolve(syntax, &self.view.heights).min(max)
+    }
+
+    /// The scroll position for scroll top `scroll_top`: the block (and unit) just under it, or the bottom when
+    /// `bottom` allows it and the view is there.
+    fn anchor_at(&self, scroll_top: f32, max: f32, bottom: bool) -> ScrollState {
+        if bottom && max > 0.0 && scroll_top >= max - 0.5 {
+            return ScrollState::Bottom;
+        }
+        let syntax = self.state.syntax();
+        let anchor = ScrollAnchor::from_scroll_top(syntax, &self.view.heights, scroll_top);
+        let unit = syntax.block_at(anchor.block_start).and_then(|(i, start, _)| {
+            let layout = self.view.laid.get(&i)?;
+            let top = self.view.heights.top_of(i);
+            let k = layout.units_in(scroll_top + ANCHOR_PROBE - top, scroll_top + ANCHOR_PROBE - top + 0.5).start.min(layout.slots.len() - 1);
+            Some(UnitAnchor { pos: start + layout.plan.units[k].src.start, offset: scroll_top - (top + layout.slots[k].top) })
+        });
+        ScrollState::Anchored { anchor, unit }
+    }
+
+    /// Re-measures the oracle when the style or the width changed enough to matter (`e3/layout.md` §3.4).
+    fn refresh_oracle(&mut self, window: &Window, width: f32) {
+        let (epoch, old_width) = self.view.oracle_for;
+        if epoch == self.epoch && (old_width - width).abs() <= self.view.oracle.body.char_width {
+            return;
+        }
+        self.view.oracle = oracle_for(&self.style, window, width);
+        self.view.oracle_for = (self.epoch, width);
+        self.view.heights.reestimate(self.state.syntax(), self.state.doc(), &self.view.oracle);
+    }
+
+    /// Prepaint's work: place the column, resolve the scroll position and any autoscroll, choose the viewport and
+    /// lay out its units, until heights stop moving (the bounded loop, `e3/layout.md` §4.4). Returns the placement
+    /// and the laid-out blocks to paint, in order.
+    pub(crate) fn prepare_frame(&mut self, bounds: Bounds<Pixels>, window: &Window, cx: &mut Context<Self>) -> (Placement, Vec<usize>) {
+        let style = &self.style;
+        let width = f32::from(bounds.size.width);
+        let pad = f32::from(style.padding);
+        let column_width = style.max_width.map_or(width - 2.0 * pad, |m| f32::from(m).min(width - 2.0 * pad)).max(f32::from(style.body_size));
+        let column_left = f32::from(bounds.origin.x) + (width - column_width) / 2.0;
+        let view_height = f32::from(bounds.size.height);
+        let resized = self.view.placement.is_none_or(|p| p.column_width != column_width);
+        if resized {
+            self.view.laid.clear();
+        }
+        self.refresh_oracle(window, column_width);
+        let mut placement = Placement { bounds, column_left, column_width, pad, scroll_top: 0.0 };
+        self.view.placement = Some(placement);
+        let mut scrolled = false;
+        let mut laid_out = Vec::new();
+        for pass in 0..MAX_PASSES {
+            let max = self.max_scroll(view_height, pad);
+            let mut scroll_top = self.resolve_scroll(max);
+            if let Some(req) = self.view.autoscroll
+                && let Some((i, start, _)) = self.state.syntax().block_at(req.pos)
+                && let Some(layout) = self.ensure(i, Need::Pos(req.pos - start), window)
+                && let Some(rect) = layout.row_box(req.pos - start, req.assoc)
+            {
+                let rect = rect.offset(0.0, self.view.heights.top_of(i) + pad);
+                let margin = f32::from(self.view_config.scroll_margin);
+                if let Some(new_top) = resolve_autoscroll(req.strategy, rect.top, rect.bottom, scroll_top, view_height, margin) {
+                    scroll_top = new_top.min(self.max_scroll(view_height, pad));
+                    self.view.scroll = self.anchor_at(scroll_top, max, false);
+                    scrolled = true;
+                }
+            }
+            placement.scroll_top = scroll_top;
+            self.view.placement = Some(placement);
+            let bias = scroll_top - self.view.prev_scroll_top;
+            let visible = placement.visible();
+            let main = self.state.selection().main();
+            let syntax = self.state.syntax().clone();
+            let ends: Vec<usize> = [main.anchor(), main.head()].iter().filter_map(|&p| syntax.block_at(p).map(|(i, _, _)| i)).collect();
+            let (vp, extra) = viewport(&self.view.heights, visible.start, view_height, self.view.viewport.as_ref(), bias, &ends);
+            let mut moved = false;
+            laid_out.clear();
+            for i in vp.blocks.clone() {
+                let before = self.view.heights.height(i);
+                let top = self.view.heights.top_of(i);
+                // The units within the over-render margin of the screen: a block can be far taller than the
+                // viewport (a long list is one block), and only these are shaped and painted.
+                let rows = visible.start - crate::viewport::MARGIN - top..visible.end + crate::viewport::MARGIN - top;
+                if self.ensure(i, Need::Rows(rows), window).is_some() {
+                    laid_out.push(i);
+                }
+                moved |= (self.view.heights.height(i) - before).abs() > 0.5;
+            }
+            // The selection's ends are laid out wherever they are, so the caret and input methods have geometry.
+            for pos in [main.anchor(), main.head()] {
+                if let Some((i, _, _)) = syntax.block_at(pos) {
+                    let before = self.view.heights.height(i);
+                    if self.ensure_pos(pos, window).is_some() && extra.contains(&i) {
+                        laid_out.push(i);
+                    }
+                    moved |= (self.view.heights.height(i) - before).abs() > 0.5;
+                }
+            }
+            self.view.viewport = Some(vp);
+            let resolved = self.resolve_scroll(self.max_scroll(view_height, pad));
+            let converged = !moved && (resolved - scroll_top).abs() < 0.5;
+            if converged {
+                self.view.autoscroll = None;
+                break;
+            }
+            if pass + 1 == MAX_PASSES {
+                debug_assert!(false, "viewport failed to stabilize");
+                self.view.autoscroll = None;
+            }
+        }
+        // Re-anchor where the view is: to the unit under it now that its block is laid out, and where the document
+        // shrank under the scroll. The bottom stays the bottom.
+        if self.view.scroll != ScrollState::Bottom {
+            let max = self.max_scroll(view_height, pad);
+            self.view.scroll = self.anchor_at(placement.scroll_top.min(max), max, false);
+        }
+        self.view.prev_scroll_top = placement.scroll_top;
+        self.view.cache.finish_frame();
+        if scrolled {
+            cx.emit(EditorEvent::Scrolled);
+        }
+        laid_out.sort_unstable();
+        laid_out.dedup();
+        (placement, laid_out)
+    }
+
+    /// A read-only view of the laid-out document for layout commands.
+    pub(crate) fn doc_layout(&self) -> DocLayout<'_> {
+        DocLayout { editor: self }
+    }
+
+    // --- Scrolling. ---
+
+    /// Scrolls by `dy` pixels; returns whether the offset changed. Any user scroll re-anchors where it lands (CM6
+    /// `editorview.ts:428`); reaching the end pins the view to the bottom.
+    pub(crate) fn scroll_by(&mut self, dy: f32, cx: &mut Context<Self>) -> bool {
+        let Some(p) = self.view.placement else { return false };
+        let max = self.max_scroll(f32::from(p.bounds.size.height), p.pad);
+        let current = self.resolve_scroll(max);
+        let target = (current + dy).clamp(0.0, max);
+        if (target - current).abs() < 0.01 {
+            // A scroll toward the end at the end still pins the view to the bottom.
+            if dy > 0.0 && max > 0.0 && target >= max - 0.5 && self.view.scroll != ScrollState::Bottom {
+                self.view.scroll = ScrollState::Bottom;
+            }
+            return false;
+        }
+        self.view.scroll = self.anchor_at(target, max, true);
+        self.view.autoscroll = None;
+        if let Some(p) = self.view.placement.as_mut() {
+            p.scroll_top = target;
+        }
+        cx.emit(EditorEvent::Scrolled);
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn scroll_wheel(&mut self, delta: ScrollDelta, cx: &mut Context<Self>) -> bool {
+        let line = self.style.line_height(LineKind::Paragraph);
+        // Positive y moves the content down, i.e. scrolls up (Zed `mouse.rs:553-557`).
+        let dy = -f32::from(delta.pixel_delta(line).y);
+        self.scroll_by(dy, cx)
+    }
+
+    // --- Mouse (`e3/interaction.md` §4). ---
+
+    /// The caret stop under window point `p`, laying out the unit there if needed.
+    pub(crate) fn hit(&mut self, p: Point<Pixels>, window: &Window) -> Option<(usize, Assoc)> {
+        let placement = self.view.placement?;
+        let (x, y) = placement.to_doc(p);
+        let total = self.view.heights.total();
+        if y >= 0.0 && y < total {
+            self.ensure_span(y - 1.0, y + 1.0, window);
+        }
+        Some(self.doc_layout().pos_at(DocPoint { x, y }, None))
+    }
+
+    fn range_for(&self, (pos, assoc): (usize, Assoc), granularity: Granularity) -> SelRange {
+        match granularity {
+            Granularity::Char => SelRange::cursor(pos).with_assoc(Some(assoc)),
+            Granularity::Word => commands::word_at(&self.state, pos, assoc),
+            Granularity::Line => commands::line_at(&self.state, pos),
+        }
+    }
+
+    fn select_pointer(&mut self, range: SelRange, cx: &mut Context<Self>) {
+        let old = self.state.selection().main();
+        if self.state.selection().ranges().len() == 1 && old.eq_with(&range, true) {
+            return;
+        }
+        // Mouse selections never scroll the caret into view (CM6 and Zed, `e3/interaction.md` §4.1).
+        let spec = TransactionSpec::select(Selection::single(range)).with_user_event(UserEvent::Select(pile_markdown::Select::Pointer));
+        self.dispatch(Some(spec), cx);
+    }
+
+    /// A left press at `p` with `click_count`. Returns whether it started a drag.
+    pub(crate) fn mouse_down(&mut self, p: Point<Pixels>, modifiers: Modifiers, click_count: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        window.focus(&self.focus, cx);
+        let Some(hit) = self.hit(p, window) else { return false };
+        if modifiers.platform
+            && let Some(url) = link_at(&self.state, hit.0)
+        {
+            cx.emit(EditorEvent::LinkClicked { url, new_window: modifiers.shift });
+            return false;
+        }
+        // Freeze before selecting, so the reveal maps the old one instead of following the caret (D10).
+        self.unfreeze = None;
+        self.pointer_frozen = true;
+        let granularity = match click_count {
+            0 | 1 => Granularity::Char,
+            2 => Granularity::Word,
+            _ => Granularity::Line,
+        };
+        let extend = modifiers.shift.then(|| self.state.selection().clone());
+        let range = self.range_for(hit, granularity);
+        let range = match &extend {
+            Some(sel) => sel.main().extend(range.from(), range.to()),
+            None => range,
+        };
+        self.mouse = Some(MouseSelection { start: hit, granularity, extend });
+        self.select_pointer(range, cx);
+        true
+    }
+
+    /// The pointer moved to `p` during a drag: autoscroll by CM6's curve when past the zone at the view's edges,
+    /// then extend by the press's granularity.
+    ///
+    /// Deviation from `e3/interaction.md` §4.2 (a 16 ms timer): the scroll is applied per move event, as Zed does,
+    /// because on macOS GPUI already replays the last drag event every 16 ms while the button is held
+    /// (`e3/gpui.md` §5); a timer on top would double the speed. The step is CM6's `(8 + 0.7·d)` px per 50 ms
+    /// scaled to a 16 ms tick.
+    pub(crate) fn mouse_drag(&mut self, p: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.mouse.clone() else { return };
+        if let Some(placement) = self.view.placement {
+            let top = f32::from(placement.bounds.origin.y);
+            let bottom = top + f32::from(placement.bounds.size.height);
+            let y = f32::from(p.y);
+            let d_up = top + DRAG_ZONE - y;
+            let d_down = y - (bottom - DRAG_ZONE);
+            let step = |d: f32| (8.0 + 0.7 * d) * 0.32;
+            if d_down > 0.0 {
+                self.scroll_by(step(d_down), cx);
+            } else if d_up > 0.0 {
+                self.scroll_by(-step(d_up), cx);
+            }
+        }
+        let Some(cur) = self.hit(p, window) else { return };
+        let range = self.range_for(cur, drag.granularity);
+        let range = match &drag.extend {
+            Some(sel) => sel.main().extend(range.from(), range.to()),
+            None if cur.0 != drag.start.0 => {
+                let start = self.range_for(drag.start, drag.granularity);
+                let (from, to) = (start.from().min(range.from()), start.to().max(range.to()));
+                if from < range.from() { SelRange::range(from, to) } else { SelRange::range(to, from) }
+            }
+            None => range,
+        };
+        self.select_pointer(range, cx);
+    }
+
+    /// The press ended: the drag stops, and the reveal unfreezes [`FREEZE_TAIL`] later.
+    pub(crate) fn mouse_up(&mut self, cx: &mut Context<Self>) {
+        self.mouse = None;
+        if !self.pointer_frozen {
+            return;
+        }
+        self.unfreeze = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FREEZE_TAIL).await;
+            this.update(cx, |ed, cx| {
+                ed.pointer_frozen = false;
+                ed.unfreeze = None;
+                ed.reveal = ed.compute_reveal(&ed.reveal, ChangeSet::empty(ed.state.doc().len()).desc());
+                ed.view.laid.clear();
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// A click on a task's checkbox: flips it, leaving the caret where it is (`e3/interaction.md` §3.3).
+    pub(crate) fn toggle_checkbox(&mut self, pos: usize, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        let spec = structure::toggle_task_at(&self.state, pos);
+        self.dispatch(spec, cx);
+    }
+
+    /// A right press: the caret moves there unless it's inside the selection, and the host shows its menu.
+    pub(crate) fn secondary_click(&mut self, p: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        let Some((pos, assoc)) = self.hit(p, window) else { return };
+        let inside = self.state.selection().ranges().iter().any(|r| !r.is_empty() && r.from() <= pos && pos <= r.to());
+        if !inside {
+            self.select_pointer(SelRange::cursor(pos).with_assoc(Some(assoc)), cx);
+        }
+        cx.emit(EditorEvent::SecondaryClick { position: p, pos });
+    }
+
+    // --- Bound actions. ---
+
+    /// Runs a bound action; `false` lets the keystroke fall through to the host.
+    pub(crate) fn run_bound(&mut self, bound: &Bound, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match bound {
+            Bound::Pure(command) => self.run(*command, cx),
+            Bound::Layout(command) => self.run_layout(*command, window, cx),
+            Bound::Edit(command) => self.run_edit(*command, cx),
+        }
+    }
+
+    fn view_height(&self) -> f32 {
+        self.view.placement.map_or(0.0, |p| f32::from(p.bounds.size.height))
+    }
+
+    fn run_layout(&mut self, command: LayoutCommand, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let page = (self.view_height() - f32::from(self.style.line_height(LineKind::Paragraph))).max(0.0);
+        // Lay out what the command reads first (D11): the rows around each end, a page further for page motion.
+        let reach = match command {
+            LayoutCommand::MovePage { .. } => page,
+            _ => 0.0,
+        } + 2.0 * f32::from(self.style.line_height(LineKind::Heading(1)));
+        let ends: Vec<usize> = self.state.selection().ranges().iter().flat_map(|r| [r.head(), r.anchor()]).collect();
+        for pos in ends {
+            if let Some(layout) = self.ensure_pos(pos, window)
+                && let Some((i, start, _)) = self.state.syntax().block_at(pos)
+                && let Some(r) = layout.row_box(pos - start, Assoc::After)
+            {
+                let top = self.view.heights.top_of(i);
+                self.ensure_span(top + r.top - reach, top + r.bottom + reach, window);
+            }
+        }
+        let spec = {
+            let layout = self.doc_layout();
+            let state = &self.state;
+            match command {
+                LayoutCommand::MoveVertically { up, select: false } => motion::move_vertically(state, &layout, !up, None),
+                LayoutCommand::MoveVertically { up, select: true } => motion::select_vertically(state, &layout, !up, None),
+                LayoutCommand::MoveToLineEnd { left, select: false } => motion::move_to_line_boundary(state, &layout, !left),
+                LayoutCommand::MoveToLineEnd { left, select: true } => motion::select_to_line_boundary(state, &layout, !left),
+                LayoutCommand::DeleteToBeginningOfLine => motion::delete_to_line_boundary(state, &layout, false),
+                LayoutCommand::MovePage { up, select: false } => motion::move_vertically(state, &layout, !up, Some(page)),
+                LayoutCommand::MovePage { up, select: true } => motion::select_vertically(state, &layout, !up, Some(page)),
+                LayoutCommand::ScrollPage { up } => return self.scroll_by(if up { -page } else { page }, cx),
+                LayoutCommand::ScrollToDocumentEdge { start } => return self.scroll_by(if start { f32::MIN } else { f32::MAX / 4.0 }, cx),
+                LayoutCommand::CenterSelection => {
+                    let main = self.state.selection().main();
+                    self.view.autoscroll =
+                        Some(AutoscrollRequest { pos: main.head(), assoc: main.assoc().unwrap_or(Assoc::After), strategy: Autoscroll::Center });
+                    cx.notify();
+                    return true;
+                }
+            }
+        };
+        self.dispatch(spec, cx)
+    }
+
+    fn run_edit(&mut self, command: EditCommand, cx: &mut Context<Self>) -> bool {
+        let state = &self.state;
+        match command {
+            EditCommand::DeleteBackward => {
+                let spec = inline::backspace_pair(state, self.auto_pair).or_else(|| structure::backspace(state));
+                self.dispatch(spec, cx)
+            }
+            EditCommand::Copy | EditCommand::Cut => {
+                let text = self.selected_text();
+                if text.is_empty() {
+                    return false;
+                }
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                if command == EditCommand::Cut && !self.state.config().read_only {
+                    let spec = self.state.replace_selection("").with_user_event(UserEvent::Delete(pile_markdown::Delete::Cut)).scrolled();
+                    self.dispatch(Some(spec), cx);
+                }
+                true
+            }
+            EditCommand::Paste | EditCommand::PasteAsPlainText => {
+                let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else { return false };
+                self.paste(&text, command == EditCommand::PasteAsPlainText, cx)
+            }
+            EditCommand::Undo => match pile_markdown::undo(state) {
+                Some(tr) => {
+                    self.apply(tr, cx);
+                    true
+                }
+                None => false,
+            },
+            EditCommand::Redo => match pile_markdown::redo(state) {
+                Some(tr) => {
+                    self.apply(tr, cx);
+                    true
+                }
+                None => false,
+            },
+            EditCommand::DeleteToEndOfParagraph => {
+                let spec = self.kill_ring.kill(&self.state);
+                self.dispatch(spec, cx)
+            }
+            EditCommand::Yank => {
+                let spec = self.kill_ring.yank(&self.state);
+                self.dispatch(spec, cx)
+            }
+            EditCommand::Hyperlink => {
+                let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+                let spec = inline::link(&self.state, clipboard.as_deref());
+                self.dispatch(spec, cx)
+            }
+        }
+    }
+
+    /// Pastes `text` (D16): into a table cell as the cell takes it; one URL over a selection as a link (unless
+    /// `plain`); otherwise as text, one undo step of its own.
+    pub fn paste(&mut self, text: &str, plain: bool, cx: &mut Context<Self>) -> bool {
+        if self.state.config().read_only || text.is_empty() {
+            return false;
+        }
+        let state = &self.state;
+        // A paste is its own undo step, whichever way the text goes in.
+        let pasted = |spec: TransactionSpec| spec.with_user_event(UserEvent::Input(Input::Paste)).with_history(HistoryPolicy::Isolate(Isolate::Full)).scrolled();
+        let spec = commands::table::type_in_cell(state, text)
+            .map(pasted)
+            .or_else(|| inline::paste(state, text, plain))
+            .unwrap_or_else(|| pasted(state.replace_selection(text)));
+        self.dispatch(Some(spec), cx)
+    }
+
+    /// The selected text, ranges joined by line breaks.
+    pub fn selected_text(&self) -> String {
+        let ranges: Vec<String> =
+            self.state.selection().ranges().iter().filter(|r| !r.is_empty()).map(|r| self.state.slice(r.from(), r.to())).collect();
+        ranges.join("\n")
+    }
+
+    /// Types `text` at the selection: auto-pair first, then cell typing in tables, then a plain insertion (D16).
+    pub fn type_text(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        if self.state.config().read_only {
+            return false;
+        }
+        let spec = inline::type_text(&self.state, text, self.auto_pair)
+            .or_else(|| commands::table::type_in_cell(&self.state, text))
+            .unwrap_or_else(|| self.state.replace_selection(text).with_user_event(UserEvent::Input(Input::Type)).scrolled());
+        self.dispatch(Some(spec), cx)
+    }
+
+    // --- Composition (D13). ---
+
+    /// Shows `text` as the composition over `range` (the marked text, or the selection when a composition starts),
+    /// with the input method's selection inside it (`selected`, bytes of `text`). Kept out of the undo history.
+    fn compose(&mut self, range: Range<usize>, text: &str, selected: Option<Range<usize>>, cx: &mut Context<Self>) {
+        let composition = self.composition.take().unwrap_or_else(|| Composition {
+            marked: range.clone(),
+            original: self.state.slice(range.start, range.end),
+            selection: self.state.selection().clone(),
+        });
+        let selection = match selected {
+            Some(s) => Selection::range(range.start + s.start.min(text.len()), range.start + s.end.min(text.len())),
+            None => Selection::cursor(range.start + text.len()),
+        };
+        let spec = TransactionSpec::edits([Edit::replace(range.clone(), text)])
+            .with_selection(selection)
+            .with_user_event(UserEvent::Input(Input::Compose))
+            .with_history(HistoryPolicy::Skip);
+        self.composition = Some(composition);
+        self.dispatch(Some(spec), cx);
+        if let Some(c) = self.composition.as_mut() {
+            // The marked text is what the input method has placed so far, around this update.
+            c.marked = c.marked.start.min(range.start)..(c.marked.end.max(range.start + text.len()));
+        }
+        self.reveal = self.compute_reveal(&self.reveal, ChangeSet::empty(self.state.doc().len()).desc());
+    }
+
+    /// Puts back what the composition replaced, and the selection before it, without an undo step. Returns the
+    /// composition that was ended and the change that undid it.
+    fn revert_composition(&mut self, cx: &mut Context<Self>) -> Option<(Composition, ChangeSet)> {
+        let c = self.composition.take()?;
+        let changes = ChangeSet::of([Edit::replace(c.marked.clone(), c.original.as_str())], self.state.doc().len());
+        let spec = TransactionSpec { changes: pile_markdown::Changes::Set(changes.clone()), ..TransactionSpec::default() }
+            .with_selection(c.selection.clone())
+            .with_user_event(UserEvent::Input(Input::Compose))
+            .with_history(HistoryPolicy::Skip);
+        self.dispatch(Some(spec), cx);
+        Some((c, changes))
+    }
+
+    /// Commits `text` over the composition (or over `range`, in the document as it stands with the marked text):
+    /// one undo step from the original text, which never joins the typing before it.
+    fn commit_composition(&mut self, text: &str, range: Option<Range<usize>>, cx: &mut Context<Self>) {
+        let Some((c, reverted)) = self.revert_composition(cx) else { return };
+        let target = match range {
+            Some(r) => reverted.desc().map_pos(r.start, Assoc::Before)..reverted.desc().map_pos(r.end, Assoc::After),
+            None => c.marked.start..c.marked.start + c.original.len(),
+        };
+        let spec = TransactionSpec::edits([Edit::replace(target.clone(), text)])
+            .with_selection(Selection::cursor(target.start + text.len()))
+            .with_user_event(UserEvent::Input(Input::Type))
+            .with_history(HistoryPolicy::Isolate(Isolate::Before))
+            .scrolled();
+        self.dispatch(Some(spec), cx);
+    }
+
+    fn utf16_range(&self, range: Range<usize>) -> Range<usize> {
+        let doc = self.state.doc();
+        doc.utf16_to_byte(range.start.min(doc.len_utf16()))..doc.utf16_to_byte(range.end.min(doc.len_utf16()))
+    }
+
+    fn to_utf16(&self, range: Range<usize>) -> Range<usize> {
+        let doc = self.state.doc();
+        doc.byte_to_utf16(range.start)..doc.byte_to_utf16(range.end)
+    }
+}
+
+/// Whether `changes` replace or insert anything strictly inside `range` (an insertion at its edges doesn't).
+fn edits_inside(changes: &pile_markdown::ChangeDesc, range: &Range<usize>) -> bool {
+    changes.changed_ranges(true).iter().any(|&(from, to, _, _)| {
+        if from == to { from > range.start && from < range.end } else { from < range.end && to > range.start }
+    })
+}
+
+/// The URL of the link at `pos`: a link's destination, or an autolink's or wikilink's text without its markers.
+fn link_at(state: &EditorState, pos: usize) -> Option<String> {
+    let (_, start, block) = state.syntax().block_at(pos)?;
+    let at = pos - start;
+    let link = block.spans().iter().find(|s| matches!(s.kind, SpanKind::Link | SpanKind::Autolink) && s.range.start <= at && at < s.range.end)?;
+    let inner = |kind: fn(&SpanKind) -> bool| block.spans().iter().filter(move |s| kind(&s.kind) && link.range.start <= s.range.start && s.range.end <= link.range.end);
+    if let Some(url) = inner(|k| *k == SpanKind::Url).next() {
+        return Some(state.slice(start + url.range.start, start + url.range.end));
+    }
+    let mut text = String::new();
+    let mut at = link.range.start;
+    for marker in inner(|k| matches!(k, SpanKind::Marker(MarkerKind::Angle | MarkerKind::LinkOpen | MarkerKind::WikiTail | MarkerKind::LinkMid))) {
+        text.push_str(&state.slice(start + at, start + marker.range.start.max(at)));
+        at = at.max(marker.range.end);
+    }
+    text.push_str(&state.slice(start + at, start + link.range.end));
+    // A wikilink with a label (`[[target|label]]`): the target.
+    Some(text.split('|').next().unwrap_or("").to_string())
+}
+
+/// The oracle's metrics from the style and the real fonts (`e3/layout.md` §3.4).
+fn oracle_for(style: &EditorStyle, window: &Window, width: f32) -> HeightOracle {
+    let ts = window.text_system();
+    let metrics = |kind: LineKind| {
+        let size = style.font_size(kind);
+        let id = ts.resolve_font(&style.base_font(kind));
+        let char_width = ts.advance(id, size, 'n').map_or(f32::from(size) * 0.5, |s| s.width.into());
+        LineMetrics { line_height: style.line_height(kind).into(), char_width }
+    };
+    HeightOracle {
+        body: metrics(LineKind::Paragraph),
+        headings: [1, 2, 3, 4, 5, 6].map(|l| metrics(LineKind::Heading(l))),
+        code: metrics(LineKind::Code { fenced: true }),
+        wrap_width: width,
+        indent: style.indent.into(),
+        block_spacing: 0.0,
+    }
+}
+
+/// The laid-out document, for layout commands (D14): document coordinates are x from the column's left, y from
+/// the first block's top.
+pub(crate) struct DocLayout<'a> {
+    editor: &'a MarkdownEditor,
+}
+
+impl DocLayout<'_> {
+    fn first_stop(&self) -> usize {
+        let state = &self.editor.state;
+        commands::content_start(state, &state.doc().line(0))
+    }
+
+    /// An estimate for a y nothing is laid out at: the same share of the block's text, snapped out of a line's
+    /// prefix (CM6 `posAtCoordsImprecise`).
+    fn estimate(&self, start: usize, len: usize, frac: f32) -> (usize, Assoc) {
+        let state = &self.editor.state;
+        let doc = state.doc();
+        let guess = doc.floor_char_boundary(start + (frac.clamp(0.0, 1.0) * len as f32) as usize);
+        let line = doc.line_at(guess.min(doc.len()));
+        let content = commands::content_start(state, &line);
+        (guess.clamp(content, line.to.max(content)), Assoc::After)
+    }
+}
+
+impl Layout for DocLayout<'_> {
+    fn coords_at(&self, pos: usize, assoc: Assoc) -> Option<DocRect> {
+        let ed = self.editor;
+        let r = match ed.state.syntax().block_at(pos) {
+            Some((i, start, _)) => ed.view.laid.get(&i)?.row_box(pos - start, assoc)?.offset(0.0, ed.view.heights.top_of(i)),
+            None => ed.empty_row(),
+        };
+        Some(DocRect { left: r.left, top: r.top, right: r.right, bottom: r.bottom })
+    }
+
+    /// With `scan`, units without stops (a rule, a collapsed line) are passed in the scan's direction, across
+    /// blocks if need be (CM6 `cursor.ts:192-205`).
+    fn pos_at(&self, p: DocPoint, scan: Option<bool>) -> (usize, Assoc) {
+        let ed = self.editor;
+        let state = &ed.state;
+        let heights = &ed.view.heights;
+        let mut y = p.y;
+        loop {
+            if y < 0.0 {
+                return (self.first_stop(), Assoc::After);
+            }
+            if y >= heights.total() {
+                return (state.doc().len(), Assoc::Before);
+            }
+            let (i, top) = heights.block_at_y(y);
+            let Some((start, block)) = state.syntax().block(i) else { return (state.doc().len(), Assoc::Before) };
+            let Some(layout) = ed.view.laid.get(&i) else {
+                return self.estimate(start, block.len(), (y - top) / heights.height(i).max(1.0));
+            };
+            match layout.unit_at_y(y - top, scan) {
+                Some(k) => {
+                    if let Some((rel, assoc)) = layout.hit_unit(k, p.x, y - top) {
+                        return (start + rel, assoc);
+                    }
+                    let unit = &layout.plan.units[k];
+                    let slot = &layout.slots[k];
+                    let frac = (y - top - slot.top) / slot.height.max(1.0);
+                    return self.estimate(start + unit.src.start, unit.src.end - unit.src.start, frac);
+                }
+                // Nothing to stop at in this block in the scan's direction: go on past it.
+                None => y = if scan == Some(true) { top + heights.height(i) + 0.01 } else { top - 0.01 },
+            }
+        }
+    }
+
+    fn scan_step(&self) -> f32 {
+        f32::from(self.editor.style.min_line_height()) / 2.0
+    }
+
+    fn content_bounds(&self) -> (f32, f32) {
+        (0.0, self.editor.view.placement.map_or(0.0, |p| p.column_width))
+    }
+
+    fn doc_height(&self) -> f32 {
+        self.editor.view.heights.total()
+    }
+}
+
+impl EntityInputHandler for MarkdownEditor {
+    fn text_for_range(&mut self, range: Range<usize>, adjusted: &mut Option<Range<usize>>, _: &mut Window, _: &mut Context<Self>) -> Option<String> {
+        let bytes = self.utf16_range(range);
+        *adjusted = Some(self.to_utf16(bytes.clone()));
+        Some(self.state.slice(bytes.start, bytes.end))
+    }
+
+    fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut Context<Self>) -> Option<UTF16Selection> {
+        let main = self.state.selection().main();
+        Some(UTF16Selection { range: self.to_utf16(main.from()..main.to()), reversed: main.head() < main.anchor() })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.composition.as_ref().map(|c| self.to_utf16(c.marked.clone()))
+    }
+
+    /// The input method accepts its marked text as it stands.
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(c) = &self.composition {
+            let text = self.state.slice(c.marked.start, c.marked.end);
+            self.commit_composition(&text, None, cx);
+        }
+    }
+
+    fn replace_text_in_range(&mut self, range: Option<Range<usize>>, text: &str, _: &mut Window, cx: &mut Context<Self>) {
+        // A read-only document takes no text, from the keyboard or from an input method naming a range.
+        if self.state.config().read_only {
+            return;
+        }
+        let range = range.map(|r| self.utf16_range(r));
+        if self.composition.is_some() {
+            self.commit_composition(text, range, cx);
+            return;
+        }
+        match range {
+            Some(r) => {
+                let spec = TransactionSpec::edits([Edit::replace(r.clone(), text)])
+                    .with_selection(Selection::cursor(r.start + text.len()))
+                    .with_user_event(UserEvent::Input(Input::Type))
+                    .scrolled();
+                self.dispatch(Some(spec), cx);
+            }
+            None => {
+                self.type_text(text, cx);
+            }
+        }
+    }
+
+    /// A composition update (D13). An empty one cancels the composition: the document and selection go back to
+    /// how they were before it.
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        selected: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.config().read_only {
+            return;
+        }
+        if text.is_empty() {
+            self.revert_composition(cx);
+            return;
+        }
+        let main = self.state.selection().main();
+        let marked = self.composition.as_ref().map(|c| c.marked.clone());
+        let r = range.map(|r| self.utf16_range(r)).or(marked).unwrap_or(main.from()..main.to());
+        // The input method's selection is in UTF-16 units of `text`.
+        let inserted = Text::from_str(text);
+        let selected = selected.map(|s| inserted.utf16_to_byte(s.start.min(inserted.len_utf16()))..inserted.utf16_to_byte(s.end.min(inserted.len_utf16())));
+        self.compose(r, text, selected, cx);
+    }
+
+    fn bounds_for_range(&mut self, range: Range<usize>, _: Bounds<Pixels>, window: &mut Window, _: &mut Context<Self>) -> Option<Bounds<Pixels>> {
+        let r = self.utf16_range(range);
+        self.ensure_pos(r.start, window);
+        self.ensure_pos(r.end, window);
+        MarkdownEditor::bounds_for_range(self, r)
+    }
+
+    fn character_index_for_point(&mut self, p: Point<Pixels>, window: &mut Window, _: &mut Context<Self>) -> Option<usize> {
+        let (pos, _) = self.hit(p, window)?;
+        Some(self.state.doc().byte_to_utf16(pos))
+    }
+}

@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 7686a9514f4d31aedd4fe82a9d3b344120c23b0f1179866ea7e7777acce4e08c # shrinks to doc = "para text\npara text\n# Head", steps = [Step { at: 0.0, len: 0.0, insert: ["a|b"], measure: None }, Step { at: 0.897178606177543, len: 0.07214733076392063, insert: [], measure: None }, Step { at: 0.0, len: 0.1238054579993529, insert: [], measure: Some((0.0, 6.848298)) }, Step { at: 0.7042751083807856, len: 0.0, insert: ["\n\n"], measure: None }]

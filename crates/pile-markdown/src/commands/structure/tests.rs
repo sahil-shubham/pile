@@ -2,7 +2,7 @@
 //! they are or changed to Typora's rule where the spec says so (≠), Zed's list tests, Typora's observed rows.
 
 use super::*;
-use crate::commands::tests::check;
+use crate::commands::tests::{check, state_of};
 
 #[test]
 fn cm6_insert_newline_continue_markup() {
@@ -161,4 +161,24 @@ fn shift_tab_moves_items_out() {
     // A paragraph: one tab or up to two spaces off the line.
     check("\tab‸", outdent, "ab‸");
     check("   ab‸", outdent, " ab‸");
+}
+
+#[test]
+fn toggle_task_flips_the_carets_item() {
+    check("- [ ] a‸", toggle_task, "- [x] a‸");
+    check("- [x] a‸", toggle_task, "- [ ] a‸");
+    check("- [X] a‸", toggle_task, "- [ ] a‸");
+    check("> 1. [ ] a‸", toggle_task, "> 1. [x] a‸");
+    // The innermost item; a caret on an item's later line is still in it.
+    check("- [ ] a\n  - [ ] b‸", toggle_task, "- [ ] a\n  - [x] b‸");
+    check("- [ ] a‸\n  - [ ] b", toggle_task, "- [x] a‸\n  - [ ] b");
+    check("- [ ] a\n  more‸", toggle_task, "- [x] a\n  more‸");
+    // Each item once, however many carets it holds.
+    check("- [ ] a‸\n- [x] b‸", toggle_task, "- [x] a‸\n- [ ] b‸");
+    check("- [ ] a‸b‸", toggle_task, "- [x] a‸b‸");
+    assert!(toggle_task(&state_of("- a‸")).is_none(), "not a task");
+    assert!(toggle_task(&state_of("a‸")).is_none());
+    // A click on a box: that item's, the selection untouched.
+    check("- [ ] a\n- [ ] b‸", |s| toggle_task_at(s, 2), "- [x] a\n- [ ] b‸");
+    assert!(toggle_task_at(&state_of("a‸"), 0).is_none());
 }

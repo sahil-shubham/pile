@@ -320,6 +320,54 @@ pub fn soft_break(state: &EditorState) -> Option<TransactionSpec> {
     edit(vec![Edit::insert(pos, insert.as_str())], pos + left.len() + lb.len() + cont.len() + shift, "soft break")
 }
 
+// --- Task boxes. ---
+
+/// The task box (`[ ]`, `[x]`) of the innermost list item holding `pos`, in document positions.
+fn task_box(state: &EditorState, pos: usize) -> Option<Range<usize>> {
+    let line = item_first_line(state, pos)?;
+    let task = pieces(state, &line).into_iter().rev().find_map(|p| match p {
+        Piece::Bullet { task, .. } => Some(task),
+        _ => None,
+    })??;
+    Some(task.start..task.start + 3)
+}
+
+/// The one-byte edit that checks an empty box and empties a checked one (`[X]` too); Typora writes `x`.
+fn flip(doc: &Text, task: &Range<usize>) -> Edit {
+    let mid = task.start + 1;
+    Edit::replace(mid..mid + 1, if doc.byte(mid) == b' ' { "x" } else { " " })
+}
+
+/// A click on a checkbox (`e3/interaction.md` §3.3): flips the box of the item holding `pos`, as its own undo
+/// step, leaving the selection and the scroll position alone.
+pub fn toggle_task_at(state: &EditorState, pos: usize) -> Option<TransactionSpec> {
+    if state.config().read_only {
+        return None;
+    }
+    let task = task_box(state, pos)?;
+    Some(
+        TransactionSpec::edits([flip(state.doc(), &task)])
+            .with_user_event(UserEvent::Structure("toggle task"))
+            .with_history(HistoryPolicy::Isolate(Isolate::Full)),
+    )
+}
+
+/// Typora's ⌃X (Toggle Task Status, `research/typora/style.md` §8): flips the box of each caret's item, once per
+/// item. `None` when no caret is in a task item.
+pub fn toggle_task(state: &EditorState) -> Option<TransactionSpec> {
+    if state.config().read_only {
+        return None;
+    }
+    let mut tasks: Vec<Range<usize>> = state.selection().ranges().iter().filter_map(|r| task_box(state, r.head())).collect();
+    tasks.sort_by_key(|t| t.start);
+    tasks.dedup();
+    if tasks.is_empty() {
+        return None;
+    }
+    let doc = state.doc();
+    Some(structural(TransactionSpec::edits(tasks.iter().map(|t| flip(doc, t))), "toggle task"))
+}
+
 /// Whether `line` opens a fenced code block that has no closing fence.
 fn unclosed_fence_at(state: &EditorState, line: &Line) -> bool {
     let Some((start, block)) = block_at(state, line.from) else { return false };

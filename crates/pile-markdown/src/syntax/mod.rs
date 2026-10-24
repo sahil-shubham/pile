@@ -234,6 +234,13 @@ impl TopBlock {
     pub fn data(&self) -> &BlockData {
         &self.data
     }
+
+    /// A hash of the block's text without the whitespace at its end (blank lines, trailing spaces): the same
+    /// hash that keeps ids across a splice. A layout cache keys a block by it together with the block's length
+    /// and that whitespace tail, which this hash leaves out.
+    pub fn text_hash(&self) -> u64 {
+        self.data.hash
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -98,6 +98,9 @@ fn the_caret_never_stops_inside_a_hidden_prefix() {
     // The delimiter row is passed over. (Where the caret goes inside a row's cells is the table's, D17.)
     check("| a |‸\n|---|\n| b |", move_char_forward, "| a |\n|---|\n‸| b |");
     check("| a |\n|---|\n‸| b |", move_char_backward, "| a |‸\n|---|\n| b |");
+    // A setext underline is passed over; an ATX heading being typed is not hidden.
+    check("Title‸\n===\nnext", move_char_forward, "Title\n===\n‸next");
+    check("a‸\n# \nb", move_char_forward, "a\n# ‸\nb");
 }
 
 #[test]
@@ -122,6 +125,34 @@ fn paragraph_and_document_edges() {
     check("a‸b\nc‸d", move_to_document_end, "ab\ncd‸");
     check("# H\nx‸", move_to_document_start, "# ‸H\nx");
     check("ab‸", select_all, "«ab»");
+}
+
+#[test]
+fn paragraph_motion_follows_appkit() {
+    // `probes/appkit/paragraph.swift`, on "ab\ncd\nef" and "ab\ncd\nef\ngh".
+    check("ab\ncd\nef‸", move_paragraph_backward, "ab\ncd\n‸ef");
+    check("ab\ncd\n‸ef", move_paragraph_backward, "ab\n‸cd\nef");
+    check("ab\nc‸d\nef", move_paragraph_backward, "ab\n‸cd\nef");
+    check("ab\ncd‸\nef", move_paragraph_backward, "ab\n‸cd\nef");
+    check("ab\nc«d»\nef", move_paragraph_backward, "ab\n‸cd\nef");
+    check("‸ab\ncd", move_paragraph_backward, "‸ab\ncd");
+    check("‸ab\ncd\nef", move_paragraph_forward, "ab‸\ncd\nef");
+    check("ab\n‸cd\nef", move_paragraph_forward, "ab\ncd‸\nef");
+    check("ab\ncd‸\nef", move_paragraph_forward, "ab\ncd\nef‸");
+    check("ab\nc«d»\nef", move_paragraph_forward, "ab\ncd‸\nef");
+    check("- a\n- ‸b", move_paragraph_backward, "- ‸a\n- b");
+    // ⌥⇧↑ goes where ⌥↑ goes; ⌥⇧↓ to the next paragraph's start.
+    check("ab\nc‸d\nef", select_paragraph_backward, "ab\n»c«d\nef");
+    check("ab\n»c«d\nef", select_paragraph_backward, "»ab\nc«d\nef");
+    check("ab\nc‸d\nef", select_paragraph_forward, "ab\nc«d\n»ef");
+    check("ab\nc«d\n»ef", select_paragraph_forward, "ab\nc«d\nef»");
+    check("ab\ncd‸\nef", select_paragraph_forward, "ab\ncd«\n»ef");
+    check("ab\n‸\ncd", select_paragraph_forward, "ab\n«\n»cd");
+    // A head that would cross the anchor stops on it.
+    check("ab\nc«d\n»ef\ngh", select_paragraph_backward, "ab\nc‸d\nef\ngh");
+    check("ab\n»cd\ne«f\ngh", select_paragraph_forward, "ab\ncd\n»e«f\ngh");
+    check("ab\ncd\n»e«f\ngh", select_paragraph_forward, "ab\ncd\ne‸f\ngh");
+    check("- a‸\n- b", select_paragraph_forward, "- a«\n- »b");
 }
 
 #[test]
@@ -215,6 +246,18 @@ fn split_line_keeps_the_caret() {
 }
 
 #[test]
+fn literal_inserts_skip_structure_and_pairing() {
+    check("- a‸b", insert_newline_ignoring_field_editor, "- a\n‸b");
+    check("a\r\nb‸c", insert_newline_ignoring_field_editor, "a\r\nb\r\n‸c");
+    check("a«b»c", insert_newline_ignoring_field_editor, "a\n‸c");
+    check("- a‸", insert_tab_ignoring_field_editor, "- a\t‸");
+    check("- a\n- ‸b", insert_tab_ignoring_field_editor, "- a\n- \t‸b");
+    check("‸", insert_double_quote_ignoring_substitution, "\"‸");
+    check("(‸", insert_single_quote_ignoring_substitution, "('‸");
+    check("«ab»", insert_single_quote_ignoring_substitution, "'‸");
+}
+
+#[test]
 fn select_word_and_line() {
     let state = state_of("**bold** it's");
     let range = word_at(&state, 3, Assoc::After);
@@ -231,6 +274,15 @@ fn select_word_and_line() {
     check("a‸b\ncd\nef", select_line, "«ab\n»cd\nef");
     check("a«b\nc»d\nef", select_line, "«ab\ncd\n»ef");
     check("a«b\n»cd", select_line, "«ab\n»cd");
+}
+
+#[test]
+fn select_word_takes_the_word_on_the_carets_side() {
+    check("al‸pha beta", select_word, "«alpha» beta");
+    check("alpha‸ beta", select_word, "«alpha» beta");
+    check("‸alpha beta", select_word, "«alpha» beta");
+    check("al‸pha «be»ta", select_word, "«alpha» «be»ta");
+    no_op("a«lph»a", select_word);
 }
 
 #[test]
@@ -337,6 +389,12 @@ mod corpus {
         ("move_char_forward", move_char_forward),
         ("move_word_backward", move_word_backward),
         ("select_line", select_line),
+        ("move_paragraph_backward", move_paragraph_backward),
+        ("select_paragraph_forward", select_paragraph_forward),
+        ("select_word", select_word),
+        ("insert_newline_ignoring_field_editor", insert_newline_ignoring_field_editor),
+        ("insert_tab_ignoring_field_editor", insert_tab_ignoring_field_editor),
+        ("toggle_task", structure::toggle_task),
         ("bold", |s| inline::toggle(s, inline::Format::Strong)),
         ("code", |s| inline::toggle(s, inline::Format::Code)),
         ("highlight", |s| inline::highlight(s, Some(crate::colour::Colour::Green))),
