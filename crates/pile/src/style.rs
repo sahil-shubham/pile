@@ -357,8 +357,10 @@ impl Style {
             },
             padding: px(0.),
             max_width: None,
-            // A nesting level is two characters, the width of a `- ` marker.
-            indent: self.space.cell * 2.,
+            // A nesting level holds the marker drawn before an item's text in page mode: up to `10.` (three
+            // characters) and the editor's gap of 0.4 em, or a task's box. Two characters clipped `1.` at the
+            // column's edge (found headful, 2026-10-24).
+            indent: self.space.cell * 4.,
             code_padding: self.space.cell,
             table_border: p.faint,
             table_header_background: p.faint.opacity(0.12),
@@ -544,7 +546,7 @@ mod tests {
             // Pile places the column; the editor fills its box.
             assert_eq!(e.padding, px(0.));
             assert_eq!(e.max_width, None);
-            assert_eq!(e.indent, s.space.cell * 2.);
+            assert_eq!(e.indent, s.space.cell * 4.);
             assert_eq!(e.code_padding, s.space.cell);
         }
     }
@@ -599,7 +601,7 @@ mod tests {
             let height = e.line_height(LineKind::Paragraph);
             assert!(height > last_height, "{size} pt lines are taller than the step before");
             last_height = height;
-            assert_eq!(e.indent, px(size * 0.5) * 2.);
+            assert_eq!(e.indent, px(size * 0.5) * 4.);
             let page = style(Appearance::Dark, size).markdown_editor(ViewMode::Page);
             assert_eq!(page.font_size(LineKind::Paragraph), px(size));
             assert_eq!(page.font_size(LineKind::Heading(1)), px(size) * 2.);
