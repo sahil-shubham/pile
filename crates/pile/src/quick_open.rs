@@ -1472,7 +1472,7 @@ fn when(at: Timestamp, now: &Zoned) -> (String, String) {
 fn read_history(path: PathBuf, pile: PileDir, current: String) -> std::io::Result<PageHistory> {
     let text = std::fs::read_to_string(&path)?;
     let id = pile_core::doc::doc_id(&Page::parse(&text), &path, &pile);
-    let managed = pile_core::doc::hidden_lines(&text) > 0;
+    let managed = pile_core::doc::body_start(&text) > 0;
     let records = pile_core::log::history(&pile.private(), pile.writer(), &id)?;
     let stretches = stretches(&records);
     let now = pile_core::time::now();

@@ -96,6 +96,15 @@ impl Op {
             ..self
         }
     }
+
+    /// The same op `by` bytes earlier: an op on a whole file as one on its page's body.
+    pub(crate) fn shifted_back(self, by: usize) -> Op {
+        Op {
+            from: self.from - by,
+            to: self.to - by,
+            ..self
+        }
+    }
 }
 
 /// `(from, to, text)`, as `pile_markdown::ChangeSet::iter_sequential` gives an editor's change.

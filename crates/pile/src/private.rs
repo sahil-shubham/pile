@@ -4,9 +4,9 @@
 //!
 //! Only what's shown changes; the document, the log, saves, copy, the agent and sync see the real
 //! text. The made-up text keeps every character's UTF-8 length and position, so an offset into what's
-//! shown is the same offset into the text: the editor applies it where it shapes a line
-//! (`gpui_kit::base::input::DisplayTransform`) and nothing that maps carets, selections or clicks
-//! changes. In pile's monospaced font each character keeps its width too, so lines wrap the same.
+//! shown is the same offset into the text: the page's editor shapes it in place of each line
+//! (`transform`, pile-editor's display transform), the picker's field through gpui-base's
+//! `DisplayTransform`, and nothing that maps carets, selections or clicks changes.
 //!
 //! What can't be worked out from a screenshot: the words. Each word's replacement is BLAKE3 in its
 //! keyed mode over the word and the word before it, with a 256-bit key from the system's secure random
@@ -58,6 +58,11 @@ pub fn shown(text: &str, cx: &App) -> SharedString {
         Some(key) => disguise(text, key).into(),
         None => SharedString::from(text.to_owned()),
     }
+}
+
+/// What the page's editor shapes in place of its text: the made-up words while the mode is on.
+pub fn transform(cx: &App) -> Option<pile_editor::DisplayTransform> {
+    cx.try_global::<DisplayTransform>().and_then(|t| t.0.clone())
 }
 
 /// Words kept as they are: they say nothing about a note, and keep links looking like links and

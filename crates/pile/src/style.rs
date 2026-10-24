@@ -1,23 +1,22 @@
 //! pile's style system: one set of tokens (colour, type, space) per appearance. Every view reads
 //! `Style::get(cx)`; nothing hard-codes a colour or size.
 //!
-//! The tokens are also projected into gpui-base's theme, so base controls (and the editor's
-//! selection and caret) follow the same palette.
-
-use std::sync::Arc;
+//! The tokens are also projected into gpui-base's theme, so base controls (the picker's and
+//! settings' fields) follow the same palette; the page's editor takes them as an `EditorStyle`.
 
 use gpui_kit::base::Theme;
 use gpui_kit::base::ThemeAppearance;
-use gpui_kit::base::input::{EditorState, HighlightStyleResolver, InputEditorStyle};
+use gpui_kit::base::input::HighlightStyleResolver;
 use gpui_kit::{
-    App, Context, FontStyle, FontWeight, Global, HighlightStyle, Hsla, Pixels, Point, SharedString,
+    App, FontStyle, FontWeight, Global, HighlightStyle, Hsla, Pixels, Point, SharedString,
     StrikethroughStyle, Window, WindowAppearance, point, px, rgb,
 };
 use pile_editor::{Blink, CaretShape, CaretStyle, EditorStyle};
+use pile_markdown::ViewMode;
 
 use crate::markdown::Role;
 
-/// Resolves markdown roles to styles for the editor.
+/// Resolves markdown roles to styles, for text pile styles itself (the picker's preview).
 pub struct MarkdownStyles(Vec<(Role, HighlightStyle)>);
 
 impl HighlightStyleResolver for MarkdownStyles {
@@ -130,8 +129,8 @@ pub struct Space {
     pub sidebar: Pixels,
 }
 
-/// The caret: steady (no blinking) and thin. Vim's Normal-mode block is sized from the text it
-/// covers (`pad::paint_block_caret`).
+/// The caret: steady (no blinking) and thin. Vim's Normal mode shows it as a block over the
+/// character (`CaretShape::Block`).
 #[derive(Clone, Copy, Debug)]
 pub struct Caret {
     pub blink: bool,
@@ -216,29 +215,8 @@ impl Style {
         cx.global::<Style>()
     }
 
-    /// Applies everything the editor takes from the style: colours, markdown styles, the caret.
-    pub fn apply_to(&self, editor: &mut EditorState, cx: &mut Context<EditorState>) {
-        editor.set_editor_style(self.editor());
-        editor.set_cursor_blink(self.caret.blink, cx);
-        editor.set_cursor_width(self.caret.thin, cx);
-    }
-
-    /// The editor's colours and markdown styles. Text colour, font and line height come from the
-    /// surrounding element.
-    pub fn editor(&self) -> InputEditorStyle {
-        InputEditorStyle {
-            foreground: self.palette.ink,
-            muted_foreground: self.palette.muted,
-            background: self.palette.paper,
-            border: self.palette.faint,
-            selection: self.palette.selection,
-            caret: self.palette.accent,
-            highlight_styles: Arc::new(self.markdown()),
-            ..InputEditorStyle::default()
-        }
-    }
-
-    /// How each markdown role looks. Markers are quiet; nothing changes size.
+    /// How each markdown role looks in text pile styles itself (the picker's preview). Markers
+    /// are quiet; nothing changes size.
     pub fn markdown(&self) -> MarkdownStyles {
         let p = &self.palette;
         let struck = StrikethroughStyle {
@@ -330,23 +308,28 @@ impl Style {
         hex(rgb).opacity(alpha)
     }
 
-    /// The page's look for pile-editor's `MarkdownEditor` (docs/PLAN-editor.md D18, E5): the same
-    /// tokens as `editor` and `markdown` give today's editor. One monospaced family and one size for
-    /// everything (headings are bold and accent, not bigger), quiet markers, a steady thin caret.
-    /// The column's width and place stay `Pad::column`'s, so the editor fills its box: no padding,
-    /// no maximum width.
-    pub fn markdown_editor(&self) -> EditorStyle {
+    /// The page's look for pile-editor's `MarkdownEditor` (docs/PLAN-editor.md D18, E5), in pile's
+    /// fonts and colours. The page (`ViewMode::Page`) sizes its headings on Typora's scale (2,
+    /// 1.5, 1.25 em, then the text's size) from pile's text size; source (`ViewMode::Source`) is
+    /// what the page looked like before: one size for everything, headings bold and accent, quiet
+    /// markers. A steady thin caret either way. The column's width and place stay
+    /// `Pad::column`'s, so the editor fills its box: no padding, no maximum width.
+    pub fn markdown_editor(&self, mode: ViewMode) -> EditorStyle {
         let p = &self.palette;
         let family = self.type_.body_family.clone();
         let size = self.type_.body_size;
+        let (heading_sizes, heading_line_height) = match mode {
+            ViewMode::Page => ([size * 2., size * 1.5, size * 1.25, size, size, size], 1.4),
+            ViewMode::Source => ([size; 6], self.type_.line_height),
+        };
         EditorStyle {
             font_family: family.clone(),
             code_font_family: family,
             body_size: size,
             code_size: size,
             line_height: self.type_.line_height,
-            heading_sizes: [size; 6],
-            heading_line_height: self.type_.line_height,
+            heading_sizes,
+            heading_line_height,
             heading_weight: FontWeight::BOLD,
             text: p.ink,
             heading: p.accent,
@@ -520,7 +503,7 @@ mod tests {
         for appearance in [Appearance::Light, Appearance::Dark] {
             let s = style(appearance, ACTUAL_TEXT_SIZE);
             let p = s.palette;
-            let e = s.markdown_editor();
+            let e = s.markdown_editor(ViewMode::Source);
             assert_eq!(e.background, p.paper);
             assert_eq!(e.text, p.ink);
             assert_eq!(e.code_text, p.ink);
@@ -542,12 +525,18 @@ mod tests {
                 assert_eq!(pile.rgb(), colour.rgb());
                 assert_eq!(e.highlights[i], s.highlight_tint(pile));
             }
-            // Type: one family, one size, bold headings.
+            // Type: one family, one size in source, bold headings.
             assert_eq!(e.font_family, s.type_.body_family);
             assert_eq!(e.code_font_family, s.type_.body_family);
             assert_eq!(e.line_height, s.type_.line_height);
             assert_eq!(e.heading_line_height, s.type_.line_height);
             assert_eq!(e.heading_weight, FontWeight::BOLD);
+            // The page is the same but for its headings' sizes.
+            let page = s.markdown_editor(ViewMode::Page);
+            assert_eq!(
+                EditorStyle { heading_sizes: e.heading_sizes, heading_line_height: e.heading_line_height, ..page },
+                e
+            );
             // Pile places the column; the editor fills its box.
             assert_eq!(e.padding, px(0.));
             assert_eq!(e.max_width, None);
@@ -558,8 +547,8 @@ mod tests {
 
     #[test]
     fn light_and_dark_map_to_different_pages() {
-        let light = style(Appearance::Light, ACTUAL_TEXT_SIZE).markdown_editor();
-        let dark = style(Appearance::Dark, ACTUAL_TEXT_SIZE).markdown_editor();
+        let light = style(Appearance::Light, ACTUAL_TEXT_SIZE).markdown_editor(ViewMode::Page);
+        let dark = style(Appearance::Dark, ACTUAL_TEXT_SIZE).markdown_editor(ViewMode::Page);
         assert_ne!(light.background, dark.background);
         assert_ne!(light.text, dark.text);
         assert_ne!(light.highlights, dark.highlights);
@@ -570,16 +559,16 @@ mod tests {
     #[test]
     fn the_caret_is_steady_and_thin_unless_the_style_blinks() {
         let mut s = style(Appearance::Light, ACTUAL_TEXT_SIZE);
-        let caret = s.markdown_editor().caret;
+        let caret = s.markdown_editor(ViewMode::Page).caret;
         assert_eq!(caret.width, px(2.));
         assert_eq!(caret.shape, CaretShape::Bar);
         assert_eq!(caret.blink, None);
         s.caret.blink = true;
-        assert_eq!(s.markdown_editor().caret.blink, Some(Blink::default()));
+        assert_eq!(s.markdown_editor(ViewMode::Page).caret.blink, Some(Blink::default()));
     }
 
     #[test]
-    fn every_text_size_step_maps_and_nothing_changes_size_within_a_page() {
+    fn every_text_size_step_maps_and_headings_scale_with_it() {
         // Bigger from the smallest visits every step; Smaller from the biggest comes back.
         let mut sizes = vec![TEXT_SIZES[0]];
         while let Some(next) = step_text_size(*sizes.last().unwrap(), true) {
@@ -595,10 +584,10 @@ mod tests {
 
         let mut last_height = px(0.);
         for size in TEXT_SIZES {
-            let e = style(Appearance::Dark, size).markdown_editor();
+            let e = style(Appearance::Dark, size).markdown_editor(ViewMode::Source);
             assert_eq!(e.body_size, px(size));
             assert_eq!(e.code_size, px(size));
-            assert_eq!(e.heading_sizes, [px(size); 6]);
+            assert_eq!(e.heading_sizes, [px(size); 6], "source: nothing changes size");
             for kind in [LineKind::Paragraph, LineKind::Heading(1), LineKind::Code { fenced: true }] {
                 assert_eq!(e.font_size(kind), px(size));
                 assert_eq!(e.line_height(kind), (px(size) * 1.65).round());
@@ -607,9 +596,14 @@ mod tests {
             assert!(height > last_height, "{size} pt lines are taller than the step before");
             last_height = height;
             assert_eq!(e.indent, px(size * 0.5) * 2.);
+            let page = style(Appearance::Dark, size).markdown_editor(ViewMode::Page);
+            assert_eq!(page.font_size(LineKind::Paragraph), px(size));
+            assert_eq!(page.font_size(LineKind::Heading(1)), px(size) * 2.);
+            assert_eq!(page.font_size(LineKind::Heading(2)), px(size) * 1.5);
+            assert_eq!(page.font_size(LineKind::Heading(4)), px(size));
         }
         // View → Actual Size.
-        let actual = style(Appearance::Light, ACTUAL_TEXT_SIZE).markdown_editor();
+        let actual = style(Appearance::Light, ACTUAL_TEXT_SIZE).markdown_editor(ViewMode::Page);
         assert_eq!(actual.body_size, px(16.));
     }
 }

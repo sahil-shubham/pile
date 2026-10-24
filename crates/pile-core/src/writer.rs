@@ -5,7 +5,7 @@
 //! strictly in order, so the write-ahead order holds: a change is appended to the log before any
 //! save that includes it, and the save record follows the atomic rename. Taking in other devices'
 //! edits is the one place the thread waits on the UI instead: it works the merge out, and records
-//! it only once the editor has applied it to the body it last sent (`TakeIn`).
+//! it only once the editor has applied it to the text it last sent (`TakeIn`).
 //!
 //! This is the classic Unix arrangement for durable writes: a single writer owns the files, the
 //! log is append-only and `fsync`ed in batches (group commit), the page is replaced by
@@ -26,9 +26,11 @@ use crate::time::now;
 enum Command {
     /// The body as it now reads, the source of the change, and when the change began.
     Update { body: String, src: Src, t0: Zoned },
-    /// The editor's changes to the body, in order (`Doc::apply`), their source, and when they
+    /// The editor's changes to the file, in order (`Doc::apply`), their source, and when they
     /// began.
     Apply { ops: Vec<Op>, src: Src, t0: Zoned },
+    /// The editor's whole text (`Doc::replace`), after a batch that didn't fit.
+    Replace { text: String, src: Src, t0: Zoned },
     /// Write the file if the log is ahead of it.
     Save,
     /// Force the log to stable storage.
@@ -76,7 +78,7 @@ impl Decision {
 /// What a take-in would bring (`TakeIn::try_arrival`).
 #[derive(Debug, Default)]
 pub struct Arrival {
-    /// How the body would change; empty when there's nothing new.
+    /// How the file would change; empty when there's nothing new.
     pub ops: Vec<Op>,
     /// Writing from other devices that couldn't be read and was left out of the merge
     /// (`History::problems`).
@@ -105,7 +107,7 @@ impl TakeIn {
         self.reply.recv().map_err(|_| stopped())?
     }
 
-    /// Tells the writer the editor applies the ops now, onto the body it last sent: the merge is
+    /// Tells the writer the editor applies the ops now, onto the text it last sent: the merge is
     /// recorded before anything sent afterwards. False when the take-in was already called off
     /// (the writer settled or stopped meanwhile): then the editor must apply nothing.
     pub fn apply(self) -> bool {
@@ -160,11 +162,16 @@ impl Writer {
         let _ = self.commands.send(Command::Update { body, src, t0 });
     }
 
-    /// Sends the editor's changes to the body since the last batch (`Doc::apply`): `update`
-    /// without the whole body. A batch that fails is reported as `Event::Failed`, and from then on
-    /// `Event::Saved` counts no batch until `update` with the whole body settles what the page holds.
+    /// Sends the editor's changes to the file since the last batch (`Doc::apply`): no whole
+    /// text. A batch that fails is reported as `Event::Failed`, and from then on `Event::Saved`
+    /// counts no batch until `replace` (or `update`) says again what the page holds.
     pub fn apply(&self, ops: Vec<Op>, src: Src, t0: Zoned) {
         let _ = self.commands.send(Command::Apply { ops, src, t0 });
+    }
+
+    /// Sends the editor's whole text (`Doc::replace`): what settles the page after a failed batch.
+    pub fn replace(&self, text: String, src: Src, t0: Zoned) {
+        let _ = self.commands.send(Command::Replace { text, src, t0 });
     }
 
     pub fn save(&self) {
@@ -189,7 +196,7 @@ impl Writer {
     /// Takes in what other writers wrote (`Doc::incoming`, `Doc::take`), after everything sent
     /// so far, without the caller waiting: the writer works out how the body would change
     /// (`TakeIn::try_arrival`), then carries out nothing more until the caller applies those
-    /// changes to exactly the body it last sent (`TakeIn::apply`) or drops the `TakeIn`, which
+    /// changes to exactly the text it last sent (`TakeIn::apply`) or drops the `TakeIn`, which
     /// leaves the page as it was.
     pub fn take_in(&self) -> TakeIn {
         let (reply, ops) = mpsc::channel();
@@ -256,6 +263,11 @@ fn run(mut doc: Doc, inbox: Receiver<Command>, mut events: impl FnMut(Event)) {
                     doc.apply(ops, src, &t0, at)
                 })
             }
+            Command::Replace { text, src, t0 } => {
+                updates.changed(&mut doc, &mut events, true, |doc, at| {
+                    doc.replace(&text, src, &t0, at)
+                })
+            }
             Command::Save => {
                 let at = now();
                 match doc.save(&at) {
@@ -273,7 +285,7 @@ fn run(mut doc: Doc, inbox: Receiver<Command>, mut events: impl FnMut(Event)) {
             Command::TakeIn { reply, decision } => match doc.incoming(&now()) {
                 Ok(Some(incoming)) => {
                     let arrival = Arrival {
-                        ops: incoming.body_ops().to_vec(),
+                        ops: incoming.ops().to_vec(),
                         problems: incoming.problems().to_vec(),
                     };
                     if reply.send(Ok(arrival)).is_ok() && decision.wait() {
@@ -443,13 +455,11 @@ mod tests {
             let seen = seen.clone();
             move |event| seen.lock().push(event)
         });
-        writer.apply(vec![Op::replace(0, 0, "one")], Src::Key, now());
-        writer.apply(
-            vec![Op::replace(3, 3, " two"), Op::replace(0, 3, "One")],
-            Src::Key,
-            now(),
-        );
-        writer.apply(vec![Op::replace(99, 99, "x")], Src::Key, now());
+        let front = Page::day(date).text().len();
+        let at = |from: usize, to: usize, text: &str| Op::replace(from + front, to + front, text);
+        writer.apply(vec![at(0, 0, "one")], Src::Key, now());
+        writer.apply(vec![at(3, 3, " two"), at(0, 3, "One")], Src::Key, now());
+        writer.apply(vec![at(99, 99, "x")], Src::Key, now());
         writer.save();
         writer.settle();
 
@@ -468,15 +478,16 @@ mod tests {
         }
 
         // A batch made on top of the rejected one may fit the page, but what the page holds is
-        // known again only from the whole body.
-        writer.apply(vec![Op::replace(7, 7, "!")], Src::Key, now());
+        // known again only from the whole text.
+        writer.apply(vec![at(7, 7, "!")], Src::Key, now());
         writer.save();
         writer.settle();
         assert!(matches!(
             seen.lock().last(),
             Some(Event::Saved { updates: 2, .. })
         ));
-        writer.update("One two x!".into(), Src::Key, now());
+        let text = format!("{}One two x!", Page::day(date).text());
+        writer.replace(text, Src::Key, now());
         writer.save();
         writer.settle();
         assert!(matches!(

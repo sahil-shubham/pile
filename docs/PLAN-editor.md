@@ -1,6 +1,6 @@
 # pile-editor — a Typora-model markdown editor for GPUI, built to last
 
-Status: **Plan (2026-10-10), revised 2026-10-23. E0 built (2026-10-23), E1–E4 built (2026-10-24; E4's manual input-method matrix and the iPhone device run pending); E5–E8 not yet.**
+Status: **Plan (2026-10-10), revised 2026-10-23. E0 built (2026-10-23), E1–E5 built (2026-10-24; pending: E4's manual input-method matrix and iPhone device run, E5's launch timings and Sahil's week on the new editor); E6–E8 not yet.**
 It replaces the editor half of `PLAN-v0-core-flows.md` §4 once it lands; the rest of pile (edit log, writer,
 windows, Ask) stays as it is.
 
@@ -1119,7 +1119,7 @@ paste into a cell, switch pages, bytes saved (68); control and zero-width charac
 (102); a 1 MB paste within budget (103); the scroll-frame budget measured (112); byte-order-mark and CRLF files
 round-trip through save (121); two windows on one page (127).
 
-**In progress, wave 1 built 2026-10-24** (nothing in pile switches yet; recipes `research/editor-core/e5/
+**Built 2026-10-24, wave 1** (the APIs the switch needs; recipes `research/editor-core/e5/
 parity.md` and `fold-source.md`): the D26 fold (`Config::own_frontmatter`, `page_start`, a built-in filter that
 keeps a user's edits and selection out of folded frontmatter, re-applied to host filters' replacements; ↑ from the
 page's first row opens it; it folds again on mouse-up; the page starts after the closing `---` and at most one
@@ -1134,6 +1134,38 @@ source; pile's `Style` mapped to `EditorStyle`; pile's tests through `Pad` metho
 confirm): inside pile, pile's own shortcuts win the clashes; one page, one window; indent guides not ported; parser
 faults per device under `.pile/faults/`. Reviewed (three reviewers, findings fixed with tests), 20k property cases,
 parse and edits fuzzed 18 min each. Today's editor exposes nothing to VoiceOver, so parity there is nothing.
+
+**Wave 2, the switch (2026-10-24):** `Pad` holds `MarkdownEditor` over the whole file, pile's frontmatter folded;
+each `Changed` goes to `Writer::apply` as edits (no whole-body diff; a change event arriving after a version gap
+replaces the text rather than dropping every later edit); agents' writes, streamed thread answers and other devices'
+edits go through `apply_external`, which never moves the caret or joins undo; a failed write is resent with the
+editor's full text at once, and closing a page reconciles it. Vim, threads (cards, anchors as host marks, author
+bars), line ages, thread dots, the `[[` list, image preview, highlights, the right-click menu, read-only, files
+over 10 MB, text size, light and dark, private mode, the iPhone's touch and edit menu all run on the new editor;
+markdown.rs's highlighter and Enter handling are gone. Decided while building, for parity with today's pile (Sahil
+to confirm): Enter in a paragraph writes one line break (`EnterMode::Line`; Typora's new paragraph stays the
+default for other hosts); Home and End move the caret (D15's scroll-only keys stay pile-editor's default); a pasted
+URL with nothing selected becomes `[url](url)` (D16, as decided); source mode on ⌘/ (not remembered per page);
+headings at 2, 1.5 and 1.25 times the text size; undo depth 10,000. Two reviewers on the data path and parity,
+findings fixed with tests (a failed batch never resent, a missing page's first edit, remembered carets as file
+offsets, Vim's `k` into the fold, the touch menu in thread cards and its paste). Gate: pile's whole flow suite and
+the iPhone's UI tests green; flows for Typora rows 68, 121 and 127; the corpus property runs every command in every
+combination of Enter, line-break, view and URL-paste modes. Measured (`research/editor-core/e5/measurements.md`,
+load 2.5, medians of 3) against today's editor at 47a4603:
+
+| Measure | Before | Now | Budget |
+|---|---|---|---|
+| Keystroke → frame p50, 25 KB | 0.76 ms | 0.33 ms | — |
+| Keystroke → frame p99, 25 KB | 1.18 ms | 0.57 ms | 16 ms |
+| First render, 25 KB | 42.4 ms | 26.0 ms | 100 ms |
+| 1 MB paste → frame | — | 14.6 ms | 28 ms |
+| Scroll frame p99, 1 MB | — | 0.26 ms | 0.5 ms |
+| Mac binary (release) | 12.5 MB | 15.7 MB | 20 MB |
+
+Of the binary's 3.2 MB, the editor is 0.65 MiB and `panic = "unwind"` 2.4 MiB (D23 layer 4; R11 estimated 2.2 MB).
+Launch to typing: the journal's first round 186 → 182 ms; the rest, and the iPhone's release size, are pending (the
+screen was locked; no phone attached). Still to come for the gate: Sahil's week on his own notes before the old path
+and the vendored patches it needed are deleted.
 
 ### E6 — Blocks: tables, code, images
 

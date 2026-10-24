@@ -116,7 +116,7 @@ impl App<'_> {
     }
 
     fn places(&mut self) -> Vec<Option<std::ops::Range<usize>>> {
-        self.cx.update(|cx| self.pad.read(cx).thread_places())
+        self.cx.update(|cx| self.pad.read(cx).thread_places(cx))
     }
 }
 

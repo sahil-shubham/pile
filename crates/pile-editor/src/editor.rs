@@ -46,8 +46,9 @@ pub enum EditorEvent {
     Blurred,
     /// A right click: where, and the document position under it (the host shows its context menu).
     SecondaryClick { position: Point<Pixels>, pos: usize },
-    /// ⌘-click on a link; ⌘⇧-click asks for a new window. The caret doesn't move and nothing reveals.
-    LinkClicked { url: String, new_window: bool },
+    /// ⌘-click on a link, at document position `pos`; ⌘⇧-click asks for a new window. The caret doesn't move and
+    /// nothing reveals.
+    LinkClicked { url: String, pos: usize, new_window: bool },
     /// A window of the document failed to parse and shows as plain paragraphs until an edit there parses (D23
     /// layer 4). Sent when a syntax with a fault replaces one without; pile writes it to `.pile/faults/`.
     ParserFault(ParserFault),
@@ -1177,7 +1178,7 @@ impl MarkdownEditor {
         if modifiers.platform
             && let Some(url) = link_at(&self.state, hit.0)
         {
-            cx.emit(EditorEvent::LinkClicked { url, new_window: modifiers.shift });
+            cx.emit(EditorEvent::LinkClicked { url, pos: hit.0, new_window: modifiers.shift });
             return false;
         }
         // Freeze before selecting, so the reveal maps the old one instead of following the caret (D10).

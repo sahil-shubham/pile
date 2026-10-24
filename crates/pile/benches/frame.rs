@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
-    AppContext, AssetSource, HeadlessAppContext, Result, SharedString, WindowBounds, px, size,
+    AppContext, AssetSource, HeadlessAppContext, InputEvent as _, Result, SharedString,
+    WindowBounds, px, size,
 };
 use pile::pad::Pad;
 use pile_core::PileDir;
@@ -90,6 +91,11 @@ fn main() {
         "ms",
         "first_render_25kb_ms",
     );
+    // As a window opened by `windows` does: the page takes the keyboard.
+    cx.update_window(handle, |_, window, cx| {
+        pad.update(cx, |pad, cx| pad.focus_page(window, cx))
+    })
+    .unwrap();
 
     // A writing session on that page, one event per keystroke, each followed by its frame:
     // typing at the end, fixing typos, moving around, undo/redo, pasting, and typing at the top
@@ -153,6 +159,75 @@ fn main() {
         "keystroke_frame_p99_ms",
     );
     report("keystroke_frame_worst", worst.as_secs_f64() * 1e3, "ms", "");
+
+    // Typora rows 103 and 112: a 1 MB paste at the end of the page, from ⌘V to its frame; then
+    // the page, now over 1 MB, scrolled by the wheel from the top, one frame per wheel event.
+    let mut big = String::with_capacity(1024 * 1024 + para.len());
+    while big.len() < 1024 * 1024 {
+        big.push_str(para);
+    }
+    let before = cx.update(|cx| pad.read(cx).body(cx).len());
+    cx.update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(big.clone())));
+    cx.update_window(handle, |_, window, cx| {
+        window.press("cmd-down", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let start = Instant::now();
+    cx.update_window(handle, |_, window, cx| window.press("cmd-v", cx))
+        .unwrap();
+    let paste = start.elapsed();
+    let after = cx.update(|cx| pad.read(cx).body(cx).len());
+    assert_eq!(after, before + big.len(), "the whole paste landed");
+    report(
+        "paste_1mb_frame",
+        paste.as_secs_f64() * 1e3,
+        "ms",
+        "paste_1mb_frame_ms",
+    );
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+
+    cx.update_window(handle, |_, window, cx| {
+        window.press("cmd-up", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let top = cx.update(|cx| pad.read(cx).scroll_top(cx));
+    let mut frames = Vec::new();
+    for _ in 0..300 {
+        let start = Instant::now();
+        cx.update_window(handle, |_, window, cx| {
+            window.dispatch_event(
+                gpui_kit::ScrollWheelEvent {
+                    position: gpui_kit::point(px(450.), px(410.)),
+                    delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-40.))),
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+        })
+        .unwrap();
+        frames.push(start.elapsed());
+        cx.advance_clock(std::time::Duration::from_millis(16));
+        cx.run_until_parked();
+    }
+    let scrolled = cx.update(|cx| pad.read(cx).scroll_top(cx));
+    assert!(
+        (scrolled - top).abs() > px(5000.),
+        "the wheel scrolled the page: {top:?} → {scrolled:?}"
+    );
+    let p50 = pct(&mut frames, 0.5);
+    let p99 = pct(&mut frames, 0.99);
+    report("scroll_frame_p50", p50.as_secs_f64() * 1e3, "ms", "");
+    report(
+        "scroll_frame_p99",
+        p99.as_secs_f64() * 1e3,
+        "ms",
+        "scroll_frame_p99_ms",
+    );
 
     std::process::exit(i32::from(failed));
 }

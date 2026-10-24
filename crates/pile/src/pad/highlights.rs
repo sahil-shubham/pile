@@ -2,6 +2,7 @@
 //! the highlight the caret is in, in a colour, or take the highlight away (`crate::highlight`).
 
 use gpui_kit::{Context, Window};
+use pile_markdown::UserEvent;
 
 use super::Pad;
 use crate::highlight::{self, Colour};
@@ -13,7 +14,7 @@ impl Pad {
     pub(super) fn highlight(
         &mut self,
         colour: Option<Colour>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // A page with no writer is read-only here (too large, or it couldn't be opened).
@@ -22,7 +23,8 @@ impl Pad {
         }
         let (text, selection) = {
             let editor = self.editor.read(cx);
-            (editor.value().to_string(), editor.selected_range())
+            let main = editor.selection().main();
+            (editor.text().to_string(), main.from()..main.to())
         };
         let roles = markdown::marks(&text);
         let quiet = |i: usize| {
@@ -30,7 +32,8 @@ impl Pad {
             r.has(Role::Code) || r.has(Role::CodeBlock) || r.has(Role::Meta) || r.has(Role::Url)
         };
         if let Some(edit) = highlight::apply(&text, selection, colour, quiet) {
-            self.edit(edit.range, &edit.with, edit.select, window, cx);
+            let event = UserEvent::Structure("highlight");
+            self.edit(edit.range, &edit.with, edit.select, event, cx);
         }
     }
 }

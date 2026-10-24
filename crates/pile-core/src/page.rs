@@ -118,6 +118,26 @@ impl Page {
     }
 }
 
+/// Whether frontmatter whose lines between its `---`s are `inner` is pile's own: nothing but the
+/// keys pile writes, an `id` that is a ULID and a `created`. The editor folds such a block away
+/// (`pile_markdown::Config::own_frontmatter`, PLAN-editor D26); anything else in it, yours or
+/// another tool's, keeps it shown.
+pub fn is_own_frontmatter(inner: &str) -> bool {
+    let (mut id, mut created) = (false, false);
+    for line in inner.lines().filter(|l| !l.trim().is_empty()) {
+        let Some((key, value)) = line.split_once(':') else {
+            return false;
+        };
+        let value = value.trim();
+        match key {
+            "id" => id = value.parse::<Ulid>().is_ok(),
+            "created" => created = !value.is_empty(),
+            _ => return false,
+        }
+    }
+    id && created
+}
+
 /// A day page's id: a ULID whose time is the date's midnight in UTC and whose rest is a hash of
 /// the date, the same on every device whatever its time zone.
 pub fn day_id(date: Date) -> Ulid {
@@ -187,5 +207,19 @@ mod tests {
         assert_eq!(parsed.id(), Some(id.to_string().as_str()));
         assert_eq!(parsed.field("created"), Some("2026-10-08T09:14:03+05:30"));
         assert_eq!(parsed.field("updated"), None);
+    }
+
+    #[test]
+    fn only_frontmatter_with_just_pile_s_keys_is_its_own() {
+        let day = Page::day("2026-10-08".parse().unwrap()).text();
+        let note = Page::new(Ulid::nil(), &at("2026-10-08T09:14:03[Asia/Kolkata]")).text();
+        for text in [&day, &note] {
+            let inner = text.strip_prefix("---\n").unwrap().split("---\n").next().unwrap();
+            assert!(is_own_frontmatter(inner), "{text:?}");
+            assert!(!is_own_frontmatter(&format!("{inner}tags: [x]\n")), "another key shows it");
+        }
+        for inner in ["", "id: 1\ncreated: today\n", "created: today\n", "title: mine\n", "id\n"] {
+            assert!(!is_own_frontmatter(inner), "{inner:?}");
+        }
     }
 }

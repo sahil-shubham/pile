@@ -14,5 +14,7 @@
   "merge_wasm_kb": 200,
   "parse_keystroke_p99_us": 50,
   "parse_list_150kb_keystroke_p99_us": 2000,
-  "parse_full_1mb_p99_ms": 9
+  "parse_full_1mb_p99_ms": 9,
+  "paste_1mb_frame_ms": 28,
+  "scroll_frame_p99_ms": 0.5
 }

@@ -39,11 +39,11 @@ actions!(
     [
         Today,
         Quit,
-        /// Enter: continues a list or quote, ends it on an empty item.
+        /// Enter in pile's own fields (Settings, the agent's setup): submit.
         NewLine,
-        /// Tab on a list item: nest it one level.
+        /// Tab in pile's own fields: the next field.
         IndentItem,
-        /// Shift-Tab on a list item: un-nest it.
+        /// Shift-Tab in pile's own fields: the field before.
         OutdentItem,
         /// ⌘L (Vim: Space a): a thread about the selection, or the caret's spot, in a card.
         AskAbout,
@@ -106,18 +106,27 @@ actions!(
         CopyLinkAddress,
         /// View → Private Mode (⌃⌘P): every word on screen made up, for showing pile (`private`).
         TogglePrivate,
+        /// View → Source Mode (⌘/): every page shown as styled source, every marker visible, as
+        /// pile showed pages before it hid them (PLAN-editor D18).
+        ToggleSourceMode,
     ]
 );
 
-/// The editor's key context in gpui-base.
+/// gpui-base's key context: pile's own fields (the picker, Settings, the agent's setup).
 const EDITOR: &str = "Input";
+/// The page's key context: pile-editor's.
+const PAGE: &str = pile_editor::keymap::CONTEXT;
 
 /// Registers base behaviour, the style and pile's key bindings. The menu bar is separate
 /// (`set_menus`): building it costs ~10 ms, so the app does it after the first frame.
 pub fn init(cx: &mut App) {
     gpui_kit::base::init(cx);
     style::init(cx);
-    // Bound after base's own bindings, in the editor's context, so these take precedence.
+    // The page's keys: pile-editor's own (the Mac's text keys and Typora's).
+    cx.bind_keys(pile_editor::keymap::key_bindings());
+    // Bound after base's and pile-editor's own bindings, in their contexts, so these take
+    // precedence: pile's app keys win where they clash with the editor's (Typora's ⌘0 ⌘= ⌘- for
+    // headings, ⌘[ ⌘] for indenting, ⌘L to select a line, ⌘↩ for a table row).
     cx.bind_keys([
         KeyBinding::new("cmd-t", Today, None),
         KeyBinding::new("cmd-q", Quit, None),
@@ -125,10 +134,11 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("tab", IndentItem, Some(EDITOR)),
         KeyBinding::new("shift-tab", OutdentItem, Some(EDITOR)),
         KeyBinding::new("cmd-l", AskAbout, None),
+        KeyBinding::new("cmd-l", AskAbout, Some(PAGE)),
         // In the editor too: gpui-base binds ⌘. there.
         KeyBinding::new("cmd-.", StopAnswer, None),
         KeyBinding::new("cmd-.", StopAnswer, Some(EDITOR)),
-        KeyBinding::new("cmd-enter", SendQuestion, Some(EDITOR)),
+        KeyBinding::new("cmd-enter", SendQuestion, Some(PAGE)),
         KeyBinding::new("cmd-o", OpenFile, None),
         KeyBinding::new("cmd-,", settings_page::OpenSettings, None),
         KeyBinding::new("cmd-,", settings_page::OpenSettings, Some(EDITOR)),
@@ -161,18 +171,36 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-shift-f", SearchText, None),
         KeyBinding::new("cmd-shift-f", SearchText, Some(EDITOR)),
         KeyBinding::new("cmd-[", GoBack, None),
-        KeyBinding::new("cmd-[", GoBack, Some(EDITOR)),
+        KeyBinding::new("cmd-[", GoBack, Some(PAGE)),
         KeyBinding::new("cmd-]", GoForward, None),
-        KeyBinding::new("cmd-]", GoForward, Some(EDITOR)),
+        KeyBinding::new("cmd-]", GoForward, Some(PAGE)),
         KeyBinding::new("cmd-n", NewNote, None),
         KeyBinding::new("cmd-n", NewNote, Some(EDITOR)),
         KeyBinding::new("cmd-shift-h", ShowHistory, None),
         KeyBinding::new("cmd-shift-h", ShowHistory, Some(EDITOR)),
         KeyBinding::new("cmd-=", TextBigger, None),
+        KeyBinding::new("cmd-=", TextBigger, Some(PAGE)),
         KeyBinding::new("cmd-+", TextBigger, None),
         KeyBinding::new("cmd--", TextSmaller, None),
+        KeyBinding::new("cmd--", TextSmaller, Some(PAGE)),
         KeyBinding::new("cmd-0", TextActualSize, None),
+        KeyBinding::new("cmd-0", TextActualSize, Some(PAGE)),
         KeyBinding::new("ctrl-cmd-p", TogglePrivate, None),
+        KeyBinding::new("cmd-/", ToggleSourceMode, None),
+        // Home and End move the caret to the line's ends, as pile's page always has (AppKit's, and
+        // pile-editor's, only scroll).
+        KeyBinding::new("home", pile_editor::keymap::MoveToLeftEndOfLine, Some(PAGE)),
+        KeyBinding::new("end", pile_editor::keymap::MoveToRightEndOfLine, Some(PAGE)),
+        KeyBinding::new(
+            "shift-home",
+            pile_editor::keymap::MoveToLeftEndOfLineAndModifySelection,
+            Some(PAGE),
+        ),
+        KeyBinding::new(
+            "shift-end",
+            pile_editor::keymap::MoveToRightEndOfLineAndModifySelection,
+            Some(PAGE),
+        ),
     ]);
     quick_open::init(cx);
     sidebar::init(cx);
@@ -187,6 +215,26 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &TextActualSize, cx| resize_text(None, cx));
     cx.on_action(|_: &ShowShortcuts, cx| shortcuts::open(cx));
     cx.on_action(|_: &TogglePrivate, cx| private::toggle(cx));
+    cx.on_action(|_: &ToggleSourceMode, cx| toggle_source_mode(cx));
+}
+
+/// Whether pages show as styled source (View → Source Mode), in every window.
+pub struct SourceMode(pub bool);
+impl Global for SourceMode {}
+
+/// How pages are shown: the page, or source (`ToggleSourceMode`).
+pub fn view_mode(cx: &App) -> pile_markdown::ViewMode {
+    if cx.try_global::<SourceMode>().is_some_and(|mode| mode.0) {
+        pile_markdown::ViewMode::Source
+    } else {
+        pile_markdown::ViewMode::Page
+    }
+}
+
+fn toggle_source_mode(cx: &mut App) {
+    let on = view_mode(cx) == pile_markdown::ViewMode::Page;
+    cx.set_global(SourceMode(on));
+    set_menus(cx);
 }
 
 /// Whether the page takes Vim keys (`editor.vim` in `.pile/settings.json`), for every window.
@@ -238,12 +286,13 @@ fn resize_text(bigger: Option<bool>, cx: &mut App) {
 pub fn set_menus(cx: &mut App) {
     let vim = vim_keys(cx);
     let private = private::is_on(cx);
-    cx.set_menus(menus(vim, private));
+    let source = view_mode(cx) == pile_markdown::ViewMode::Source;
+    cx.set_menus(menus(vim, private, source));
 }
 
-/// The menus, with Vim Keys ticked when `vim` and Private Mode when `private`. Help → Keyboard
-/// Shortcuts lists the same items with their keys (`shortcuts`).
-pub fn menus(vim: bool, private: bool) -> Vec<Menu> {
+/// The menus, with Vim Keys ticked when `vim`, Private Mode when `private` and Source Mode when
+/// `source`. Help → Keyboard Shortcuts lists the same items with their keys (`shortcuts`).
+pub fn menus(vim: bool, private: bool, source: bool) -> Vec<Menu> {
     vec![
         Menu::new("pile").items([
             MenuItem::action("Settings…", settings_page::OpenSettings),
@@ -301,6 +350,7 @@ pub fn menus(vim: bool, private: bool) -> Vec<Menu> {
             MenuItem::action("Smaller", TextSmaller),
             MenuItem::action("Actual Size", TextActualSize),
             MenuItem::separator(),
+            MenuItem::action("Source Mode", ToggleSourceMode).checked(source),
             MenuItem::action("Private Mode", TogglePrivate).checked(private),
         ]),
         Menu::new("Help").items([MenuItem::action("Keyboard Shortcuts", ShowShortcuts)]),

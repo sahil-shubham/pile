@@ -189,6 +189,78 @@ impl Disk {
     }
 }
 
+/// Writing that failed to reach the log (here its folder can't be written) is kept in the editor
+/// and settled once the disk works again: quitting then saves all of it, not only what got into
+/// the page before the first failure.
+#[gpui_kit::test]
+fn writing_that_failed_to_log_is_all_saved_once_the_disk_works_again(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let disk = Disk::new();
+    let log = disk.pile.private().join("log");
+    std::fs::create_dir_all(&log).unwrap();
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let mut app = launch(cx, &disk.pile);
+    app.type_text("first ");
+    app.wait(200);
+    assert!(matches!(app.save_state(), SaveState::Failed(_)));
+    app.type_text("second");
+    app.wait(200);
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o755)).unwrap();
+    app.quit();
+    assert_eq!(disk.page().body(), "first second");
+}
+
+/// The caret a window keeps for each page is a place in its body: coming back to a note whose
+/// frontmatter changed meanwhile (another tool rewrote `created`) finds it on the same text.
+#[gpui_kit::test]
+fn a_remembered_caret_is_on_the_same_text_when_the_frontmatter_changed(cx: &mut TestAppContext) {
+    use pile::pad::Shown;
+    let disk = Disk::new();
+    let note = disk.pile.root().join("note.md");
+    let id = ulid::Ulid::from_parts(1_760_000_000_000, 7);
+    let front = |created: &str| format!("---\nid: {id}\ncreated: {created}\n---\n\n");
+    std::fs::write(&note, front("2026-10-08T09:14:03+05:30") + "hello world").unwrap();
+    let mut app = launch(cx, &disk.pile);
+    let show = |app: &mut App, shown: Shown| {
+        let pad = app.pad.clone();
+        app.cx
+            .update_window(app.window, |_, window, cx| {
+                pad.update(cx, |pad, cx| pad.show(shown, window, cx))
+            })
+            .unwrap();
+        app.wait(50);
+    };
+    show(&mut app, Shown::File(note.clone()));
+    let pad = app.pad.clone();
+    app.cx.update(|cx| pad.update(cx, |pad, cx| pad.set_selection(6..6, cx)));
+    show(&mut app, Shown::Day(day_of(&now())));
+    std::fs::write(&note, front("2026-10-08") + "hello world").unwrap();
+    show(&mut app, Shown::File(note));
+    assert_eq!(app.body(), "hello world");
+    assert_eq!(app.caret(), 6, "before \"world\"");
+}
+
+/// With Vim keys, `gg` goes to the page's first line and `k` from there opens pile's frontmatter
+/// above it, as ↑ does (PLAN-editor D26); Esc in Normal mode folds it away again.
+#[gpui_kit::test]
+fn in_vim_k_from_the_first_line_opens_the_frontmatter(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let mut app = launch(cx, &disk.pile);
+    app.type_text("one\ntwo\nthree");
+    app.pause();
+    app.cx.dispatch_action(app.window, pile::ToggleVim);
+    app.wait(16);
+    let open = |app: &mut App| app.cx.update(|cx| app.pad.read(cx).frontmatter_open(cx));
+    app.keys("escape g g");
+    assert_eq!(app.caret(), 0, "the page's first line");
+    assert!(!open(&mut app));
+    app.keys("k");
+    assert!(open(&mut app), "k from the first line goes up into it");
+    app.keys("escape");
+    assert!(!open(&mut app), "Esc folds it away");
+    assert_eq!(app.caret(), 0);
+}
+
 #[gpui_kit::test]
 fn a_morning_of_writing_ends_up_on_disk_and_in_history(cx: &mut TestAppContext) {
     let disk = Disk::new();

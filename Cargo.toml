@@ -30,7 +30,9 @@ gpui-pre-mobile = { path = "vendor/gpui-mobile" }
 [profile.release]
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+# Unwinding, so pile-markdown's `catch_unwind` around a parse can keep a parser panic from taking
+# the page down (docs/PLAN-editor.md D23 layer 4).
+panic = "unwind"
 strip = "symbols"
 
 # Release code with symbols, for profilers (samply). `cargo build --profile profiling`.

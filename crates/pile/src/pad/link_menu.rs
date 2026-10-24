@@ -20,14 +20,14 @@ use std::time::Instant;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, EntityInputHandler, KeystrokeEvent, MouseButton, Window, anchored,
+    AnyElement, App, Context, KeystrokeEvent, MouseButton, Window, anchored,
     deferred, div, point, px,
 };
 use nucleo_matcher::{Config, Matcher};
 use pile_core::Doc;
 use pile_core::time::now;
 
-use super::{Lasts, NAMES_FRESH, Pad, in_view};
+use super::{Lasts, NAMES_FRESH, Pad};
 use crate::links::{self, Action, Follow, Note, Suggestion, Token};
 use crate::markdown::{self, Role};
 use crate::style::Style;
@@ -130,11 +130,12 @@ impl Pad {
             return None;
         }
         let editor = self.editor.read(cx);
-        if !editor.selected_range().is_empty() {
+        let main = editor.selection().main();
+        if !main.is_empty() {
             return None;
         }
-        let text = editor.value().to_string();
-        let token = links::token_at(&text, editor.cursor())?;
+        let text = editor.text().to_string();
+        let token = links::token_at(&text, main.head())?;
         let roles = markdown::marks(&text);
         let in_code = roles
             .get(token.start)
@@ -214,10 +215,7 @@ impl Pad {
             return false;
         }
         // An input method composing (Japanese, Chinese) gets its keys.
-        let composing = self
-            .editor
-            .update(cx, |e, cx| e.marked_text_range(window, cx))
-            .is_some();
+        let composing = self.editor.read(cx).marked_range().is_some();
         if composing {
             return false;
         }
@@ -282,10 +280,14 @@ impl Pad {
         let note_dir = self.note_dir();
         let link = links::link(&note_dir, &path, &label);
         self.links.menu = None;
-        self.editor.update(cx, |editor, cx| {
-            editor.set_selected_range(token.replace, cx);
-            editor.replace(link, window, cx);
-        });
+        let at = token.replace.start + link.len();
+        self.edit(
+            token.replace,
+            &link,
+            at..at,
+            pile_markdown::UserEvent::Input(pile_markdown::Input::Type),
+            cx,
+        );
         cx.notify();
     }
 
@@ -325,18 +327,27 @@ impl Pad {
         }
     }
 
-    /// `gd`, ⌘-click: opens what the link under the caret leads to; `gD`, ⌘⇧-click: in a new
-    /// window (`new_window`).
+    /// `gd`: opens what the link under the caret leads to; `gD`: in a new window (`new_window`).
     pub(super) fn follow_link(
         &mut self,
         new_window: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = {
-            let editor = self.editor.read(cx);
-            links::link_at(&editor.value(), editor.cursor())
-        };
+        let head = self.editor.read(cx).selection().main().head();
+        self.follow_link_at(head, new_window, window, cx);
+    }
+
+    /// ⌘-click, ⌘⇧-click (`pile_editor::EditorEvent::LinkClicked`), `gd`: opens what the link at
+    /// byte `at` of the editor's text leads to, here or in a new window.
+    pub(super) fn follow_link_at(
+        &mut self,
+        at: usize,
+        new_window: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = links::link_at(&self.editor.read(cx).text().to_string(), at);
         if let Some(target) = target {
             self.follow(target, new_window, false, window, cx);
         }
@@ -397,11 +408,7 @@ impl Pad {
         if menu.items.is_empty() || !self.editor_focused(window, cx) {
             return None;
         }
-        let editor = self.editor.read(cx);
-        let at = editor.range_to_bounds(&(menu.anchor..menu.anchor))?;
-        if !in_view(at, editor.input_bounds()) {
-            return None;
-        }
+        let at = self.visible_bounds(menu.anchor, cx)?;
         let p = style.palette;
         let rows = menu.items.iter().enumerate().map(|(ix, item)| {
             let (label_color, invalid) = match item.action {

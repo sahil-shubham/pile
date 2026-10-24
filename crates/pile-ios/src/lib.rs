@@ -60,11 +60,12 @@ pub extern "C" fn pile_ios_register() {
                 std::process::exit(1);
             }
         };
-        let pile = PileDir::new(
-            documents().join(if bench { "bench" } else { "Pile" }),
-            writer,
-        );
-        if bench && std::env::var_os("PILE_BENCH_FRESH").is_some() {
+        // UI tests run each launch on a pile of its own, made fresh (`PILE_FRESH_PILE`: its folder's
+        // name in Documents), so what earlier runs typed can't change what a test sees.
+        let fresh = std::env::var("PILE_FRESH_PILE").ok().filter(|n| !n.is_empty() && !n.contains('/'));
+        let name = fresh.as_deref().unwrap_or(if bench { "bench" } else { "Pile" });
+        let pile = PileDir::new(documents().join(name), writer);
+        if fresh.is_some() || (bench && std::env::var_os("PILE_BENCH_FRESH").is_some()) {
             let _ = std::fs::remove_dir_all(pile.root());
         }
         if let Err(error) = pile.ensure() {

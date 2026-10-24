@@ -315,8 +315,9 @@ fn moving_the_caret_narrows_the_name_and_leaving_closes_the_list(cx: &mut TestAp
     app.input("r");
     assert_eq!(app.menu(), None, "typing on after Esc: [[ as text");
     assert_eq!(app.body(), "a [[xReader]]");
-    // Leave it and come back: typing opens it again.
-    app.keys("cmd-left cmd-right left left");
+    // Leave it and come back: typing opens it again. (On the page the link's closing `]]` is
+    // hidden while the caret is outside it: the line's end is after the name's last letter.)
+    app.keys("cmd-left cmd-right");
     app.input("s");
     assert_eq!(app.menu().unwrap().query, "xReaders");
 
@@ -484,7 +485,11 @@ fn a_pasted_bare_address_is_a_link_that_opens_in_the_browser(cx: &mut TestAppCon
     app.input("- [ ] review PR -- ");
     app.cx
         .write_to_clipboard(ClipboardItem::new_string(url.into()));
+    // ⌘V with nothing selected writes a Markdown link (D16, 2026-10-24).
     app.keys("cmd-v");
+    assert_eq!(app.body(), format!("- [ ] review PR -- [{url}]({url})"));
+    // ⇧⌘V pastes it as written: a bare address, which reads as a link.
+    app.keys("cmd-z cmd-shift-v");
     app.input(". Then `see https://code.x`");
     app.keys("escape");
     let body = app.body();

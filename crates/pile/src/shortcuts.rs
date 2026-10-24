@@ -13,7 +13,7 @@ use gpui_kit::{
 
 use crate::style::Style;
 use crate::vim::{self, Leader};
-use crate::{IndentItem, NewLine, OutdentItem, SendQuestion, StopAnswer, quick_open};
+use crate::{SendQuestion, StopAnswer, quick_open};
 
 /// The window's key context.
 pub const CONTEXT: &str = "Shortcuts";
@@ -102,7 +102,7 @@ pub fn sections(cx: &App) -> Vec<Section> {
         })
     };
 
-    let mut sections: Vec<Section> = crate::menus(false, false)
+    let mut sections: Vec<Section> = crate::menus(false, false, false)
         .into_iter()
         .filter_map(|menu| {
             let rows = menu
@@ -119,9 +119,9 @@ pub fn sections(cx: &App) -> Vec<Section> {
     sections.extend(section(
         "Writing",
         vec![
-            row("Continue a list or quote", &NewLine),
-            row("Nest a list item", &IndentItem),
-            row("Un-nest a list item", &OutdentItem),
+            row("Continue a list or quote", &pile_editor::keymap::InsertNewline),
+            row("Nest a list item", &pile_editor::keymap::InsertTab),
+            row("Un-nest a list item", &pile_editor::keymap::InsertBacktab),
         ],
     ));
     sections.extend(section(

@@ -76,8 +76,9 @@ impl Pad {
     }
 
     /// Puts the page's body back to `body`, as one edit of yours: ⌘Z takes it back, and the
-    /// history records it. The caret goes where the two first differ.
-    fn restore(&mut self, body: &str, when: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// history records it. Only what differs is replaced, so the rest keeps its ages and thread
+    /// places. The caret goes where the two first differ.
+    fn restore(&mut self, body: &str, when: &str, _window: &mut Window, cx: &mut Context<Self>) {
         if self.writer.is_none() {
             self.say(
                 "This page is read-only here, so it can't be restored",
@@ -95,15 +96,25 @@ impl Pad {
             .zip(body.bytes())
             .take_while(|(a, b)| a == b)
             .count();
-        while !body.is_char_boundary(at) {
+        while !body.is_char_boundary(at) || !now.is_char_boundary(at) {
             at -= 1;
         }
-        let body = body.to_owned();
-        self.editor.update(cx, |editor, cx| {
-            editor.set_selected_range(0..now.len(), cx);
-            editor.replace(body, window, cx);
-            editor.set_selected_range(at..at, cx);
-        });
+        let mut same_end = now[at..]
+            .bytes()
+            .rev()
+            .zip(body[at..].bytes().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        while !now.is_char_boundary(now.len() - same_end)
+            || !body.is_char_boundary(body.len() - same_end)
+        {
+            same_end -= 1;
+        }
+        let start = self.body_start(cx);
+        let range = start + at..start + now.len() - same_end;
+        let with = &body[at..body.len() - same_end];
+        let caret = start + at;
+        self.edit(range, with, caret..caret, pile_markdown::UserEvent::Input(pile_markdown::Input::Type), cx);
         self.say(
             format!("Restored the page as it was {when}. ⌘Z takes it back."),
             Lasts::Briefly,
@@ -137,7 +148,7 @@ impl Pad {
         let Some(Shown::File(from)) = self.shown.clone() else {
             return;
         };
-        let caret = self.editor.read(cx).selected_range();
+        let caret = self.body_caret(cx);
         self.close_doc(cx);
         let (open, notice): (PathBuf, Option<gpui_kit::SharedString>) =
             match pile_core::doc::move_page(&from, &to, &self.pile, &now()) {

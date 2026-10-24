@@ -274,7 +274,7 @@ impl Pad {
     fn at_top(&self, cx: &App) -> bool {
         self.card.is_some()
             || self.shown.is_none()
-            || self.editor.read(cx).scroll_offset().y >= px(0.)
+            || self.editor.read(cx).at_top()
     }
 
     /// Where the panel is now, 0 in to 1 out, while it slides.

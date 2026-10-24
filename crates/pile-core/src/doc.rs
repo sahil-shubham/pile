@@ -1,11 +1,11 @@
 //! One open document: the page on disk, its edit log, and the write-ahead save path.
 //!
-//! Pages pile created (day pages: `id` and `created` frontmatter) show only their body in the
-//! editor. Every other file is shown and saved whole, frontmatter included, and pile never adds
-//! anything to it. Saving never rewrites frontmatter; when each part changed is in the log. Every
-//! change goes to the log first (`update` with the whole body, or `apply` with the editor's own
-//! changes), then reaches the file on `save`. An editor holding the whole file converts pile's body
-//! offsets with `body_start`.
+//! The editor holds the whole file (`text`); pages pile created (day pages and notes: `id` and
+//! `created` frontmatter) keep that frontmatter apart as their `Page`'s, and the editor folds it
+//! away (D26). Every other file is saved as it is, and pile never adds anything to it. Every change
+//! goes to the log first (`apply` with the editor's own changes, `replace` or `update` with the
+//! whole text or body), then reaches the file on `save`. pile keeps carets and thread places as
+//! body offsets and converts them with `body_start`.
 //!
 //! Files pile didn't create are known by their path. When one is renamed or moved while pile
 //! isn't looking, opening it at the new path takes its history along (`index`).
@@ -55,15 +55,14 @@ pub struct Incoming {
     heads: Vec<log::LogId>,
     ops: Vec<log::Op>,
     next: String,
-    body_ops: Vec<log::Op>,
     /// What was left out of the merge and why (`edits::History::problems`).
     problems: Vec<String>,
 }
 
 impl Incoming {
-    /// How the body changes, in order, for the editor to apply as changes from elsewhere.
-    pub fn body_ops(&self) -> &[log::Op] {
-        &self.body_ops
+    /// How the file changes, in order, for the editor to apply as changes from elsewhere.
+    pub fn ops(&self) -> &[log::Op] {
+        &self.ops
     }
 
     /// Writing from other devices that couldn't be read, so isn't in this merge: one plain
@@ -79,25 +78,19 @@ pub struct AgesJob {
     /// The length of the text the log ends at; a history that replays to another length is
     /// wrong and gives no ages.
     logged: usize,
-    frontmatter: usize,
-    body: usize,
+    /// The file's length, for a history without ages.
+    len: usize,
 }
 
 impl AgesJob {
     pub fn run(self) -> Ages {
-        let unknown = || Ages::unknown(self.body);
-        let Some(mut ages) = self
-            .dir
+        let unknown = || Ages::unknown(self.len);
+        self.dir
             .as_deref()
             .and_then(|dir| crate::log::read_history(dir).ok())
             .and_then(|records| Ages::from_history(&records))
             .filter(|ages| ages.len() == self.logged)
-        else {
-            return unknown();
-        };
-        // The editor shows the body; a pile page's frontmatter comes before it.
-        ages.skip(self.frontmatter);
-        ages
+            .unwrap_or_else(unknown)
     }
 }
 
@@ -198,6 +191,10 @@ impl Doc {
     pub fn open_day(pile: &PileDir, date: Date, now: &Zoned) -> io::Result<(Doc, Opened)> {
         let (mut doc, opened) = Self::open_as(pile.day_page(date), pile, true, now)?;
         doc.day = Some(date);
+        // Before its first keystroke a day page is its frontmatter, as every device makes it.
+        if doc.log.is_none() {
+            doc.page = Page::day(date);
+        }
         Ok((doc, opened))
     }
 
@@ -323,6 +320,11 @@ impl Doc {
         self.page.body()
     }
 
+    /// The whole file as the page holds it, frontmatter and all: what the editor shows.
+    pub fn text(&self) -> String {
+        self.page.text()
+    }
+
     /// Where the body starts in the file (`body_start`): the frontmatter's length on a pile page,
     /// else 0.
     pub fn body_start(&self) -> usize {
@@ -333,15 +335,14 @@ impl Doc {
         self.unsaved
     }
 
-    /// What reading the body's ages needs, to run off the UI thread: running the job reads the
+    /// What reading the file's ages needs, to run off the UI thread: running the job reads the
     /// whole history. Bytes without history (the file as pile first found it, a damaged
     /// stretch) have no age.
     pub fn ages_job(&self) -> AgesJob {
         AgesJob {
             dir: self.log.as_ref().map(|log| log.dir().to_path_buf()),
             logged: self.log.as_ref().map_or(0, |log| log.text().len()),
-            frontmatter: self.page.front_len(),
-            body: self.body().len(),
+            len: self.page.front_len() + self.body().len(),
         }
     }
 
@@ -372,12 +373,12 @@ impl Doc {
         Ok(())
     }
 
-    /// Records the editor's changes to the body (what `body` returns): `ops` in order, each
-    /// against the body the ones before it made, as `pile_markdown::ChangeSet::iter_sequential`
-    /// gives an editor's change. The path beside `update` that needs no diff and no copy of the
-    /// whole body; the first change to a new day page creates it, as `update` does. Fails with
-    /// `ErrorKind::InvalidData`, changing nothing, when an op doesn't fit the body: the editor and
-    /// the page disagree, and the whole body (`update`) settles it.
+    /// Records the editor's changes to the file (what `text` returns): `ops` in order, each
+    /// against the text the ones before it made, as `pile_markdown::ChangeSet::iter_sequential`
+    /// gives an editor's change. The path that needs no diff and no copy of the whole text when
+    /// the changes stay out of the frontmatter; the first change to a new day page creates it, as
+    /// `update` does. Fails with `ErrorKind::InvalidData`, changing nothing, when an op doesn't
+    /// fit the text: the editor and the page disagree, and the whole text (`replace`) settles it.
     pub fn apply(
         &mut self,
         ops: Vec<log::Op>,
@@ -389,7 +390,23 @@ impl Doc {
             return Ok(());
         }
         self.catch_up(now)?;
-        let Some(steps) = log::steps(self.page.body_mut(), ops) else {
+        let front = self.page.front_len();
+        let steps = if ops.iter().all(|op| op.from >= front) {
+            // Only the body changes (an op at the body's start is the body's), so the frontmatter
+            // the ops pass by stays where it is.
+            let body_ops = ops.into_iter().map(|op| op.shifted_back(front));
+            log::steps(self.page.body_mut(), body_ops)
+                .map(|steps| steps.into_iter().map(|op| op.shifted(front)).collect())
+        } else {
+            // Into the frontmatter (open in the editor): the page is split again after.
+            let mut text = self.page.text();
+            let steps = log::steps(&mut text, ops);
+            if steps.is_some() {
+                self.page = self.page_of(&text);
+            }
+            steps
+        };
+        let Some(file_ops) = steps else {
             return Err(invalid(
                 "an edit doesn't fit the page it was made to".into(),
             ));
@@ -397,8 +414,6 @@ impl Doc {
         // The page has the change now; from here a failure leaves the log behind it.
         self.pending = Some((src, t0.clone()));
         self.open_log(now)?;
-        let front = self.page.front_len();
-        let file_ops = steps.into_iter().map(|op| op.shifted(front)).collect();
         let log = self.log.as_mut().expect("open_log opened it");
         log.record_ops(file_ops, src, t0, now)?;
         self.pending = None;
@@ -409,13 +424,25 @@ impl Doc {
         Ok(())
     }
 
-    /// Opens the log when the page has none yet: a new page gets its frontmatter (id, created) and
-    /// its history starts from that; a missing file starts its history empty. The body is kept as
-    /// it is.
+    /// Records the editor's whole text, as one change from what the page holds: how the editor
+    /// settles the page after a batch failed to fit (`apply`).
+    pub fn replace(&mut self, text: &str, src: Src, t0: &Zoned, now: &Zoned) -> io::Result<()> {
+        self.catch_up(now)?;
+        match log::diff(&self.page.text(), text) {
+            Some(op) => self.apply(vec![op], src, t0, now),
+            None => Ok(()),
+        }
+    }
+
+    /// Opens the log when the page has none yet: a new day page's history starts from its
+    /// frontmatter, which it has held from the start (`open_day`); a missing file starts its
+    /// history empty. The page is left as it is: the editor holds the whole file, so a first
+    /// change may already have changed the frontmatter, and the ops it records are against the
+    /// text the history starts from.
     fn open_log(&mut self, now: &Zoned) -> io::Result<()> {
         if self.log.is_none() {
             let log = if self.new_page {
-                let (id, mut page) = match self.day {
+                let (id, start) = match self.day {
                     Some(date) => (page::day_id(date), Page::day(date)),
                     None => {
                         let id = Ulid::generate();
@@ -424,18 +451,15 @@ impl Doc {
                 };
                 // A day page's history starts from its frontmatter, which every device makes the
                 // same, so their histories start from the same text and merge (`PLAN-sync.md`).
-                let log = DocLog::start(
+                DocLog::start(
                     &self.private,
                     &self.writer,
                     &id.to_string(),
                     &self.path,
-                    &page.text(),
+                    &start.text(),
                     None,
                     now,
-                )?;
-                page.set_body(std::mem::take(self.page.body_mut()));
-                self.page = page;
-                log
+                )?
             } else {
                 let id = path_id(&self.path, &self.private);
                 let (log, _) = DocLog::open(&self.private, &self.writer, &id, &self.path, now)?;
@@ -487,7 +511,7 @@ impl Doc {
 
     /// Edits other writers made to this page that this device hasn't taken in yet (their
     /// folders in `log/<doc-id>/`, `docs/PLAN-sync.md` Sync 3): merged into the text, recorded
-    /// (a `merge` record) and saved. Returns how the body changed, in order, for the editor to
+    /// (a `merge` record) and saved. Returns how the file changed, in order, for the editor to
     /// apply as changes from elsewhere; empty when there was nothing new. Fails, changing
     /// nothing, when this device's own text isn't what its history merges to
     /// (`ErrorKind::InvalidData`): your text is kept and nothing is merged.
@@ -495,13 +519,13 @@ impl Doc {
         let Some(incoming) = self.incoming(now)? else {
             return Ok(Vec::new());
         };
-        let body_ops = incoming.body_ops.clone();
+        let ops = incoming.ops.clone();
         self.take(incoming, now)?;
-        Ok(body_ops)
+        Ok(ops)
     }
 
     /// `take_in`'s first half: the merge worked out, nothing recorded or written. `None` when
-    /// there's nothing new. The editor applies `Incoming::body_ops` and then this `Doc` takes
+    /// there's nothing new. The editor applies `Incoming::ops` and then this `Doc` takes
     /// it (`take`), or it's dropped and nothing happened.
     pub fn incoming(&mut self, now: &Zoned) -> io::Result<Option<Incoming>> {
         // Worked out from what the page holds.
@@ -550,13 +574,11 @@ impl Doc {
             merged.heads().iter().map(|id| history.log_id(id)).collect();
         heads.sort();
         let next = merged.text().to_owned();
-        let body_ops = self.body_ops(&ops, &next);
         Ok(Some(Incoming {
             base,
             heads,
             ops,
             next,
-            body_ops,
             problems: history.problems,
         }))
     }
@@ -579,54 +601,6 @@ impl Doc {
         self.unsaved = true;
         self.save(now)?;
         Ok(())
-    }
-
-    /// `ops` (on the whole file, turning it into `next`) as ops on the body. A change that
-    /// reaches into a pile page's frontmatter, which the editor doesn't show, comes out as the
-    /// whole body replaced.
-    fn body_ops(&self, ops: &[log::Op], next: &str) -> Vec<log::Op> {
-        let old = self.page.body();
-        let new = self.page_of(next);
-        let whole = || {
-            let mut out = Vec::new();
-            if !old.is_empty() {
-                out.push(log::Op {
-                    from: 0,
-                    to: old.len(),
-                    text: String::new(),
-                    removed: Some(old.to_owned()),
-                });
-            }
-            if !new.body().is_empty() {
-                out.push(log::Op {
-                    from: 0,
-                    to: 0,
-                    text: new.body().to_owned(),
-                    removed: None,
-                });
-            }
-            out
-        };
-        let mut front = self.page.text().len() - old.len();
-        let mut out = Vec::with_capacity(ops.len());
-        for op in ops {
-            if op.from >= front {
-                out.push(log::Op {
-                    from: op.from - front,
-                    to: op.to - front,
-                    ..op.clone()
-                });
-            } else if op.to <= front {
-                front = front + op.text.len() - (op.to - op.from);
-            } else {
-                return whole();
-            }
-        }
-        let mut body = old.to_owned();
-        let fits = new.text().len() - new.body().len() == front
-            && log::apply(&mut body, &out)
-            && body == new.body();
-        if fits { out } else { whole() }
     }
 
     /// Forces the log, caught up with the page, to stable storage.
@@ -721,13 +695,6 @@ fn invalid(message: String) -> io::Error {
 /// (Dendron's notes have `id` and `created` too, with other formats; those are left alone.)
 fn is_pile_page(page: &Page) -> bool {
     page.id().is_some_and(|id| id.parse::<Ulid>().is_ok()) && page.field("created").is_some()
-}
-
-/// How many lines of a file's `text` come before what pile shows of it: a pile page's
-/// frontmatter (other files are shown whole), so a line number in the file can be found on the
-/// page.
-pub fn hidden_lines(text: &str) -> usize {
-    text[..body_start(text)].matches('\n').count()
 }
 
 /// Where the body starts in a file's `text`, as `Doc` splits it: after a pile page's frontmatter,
@@ -1443,6 +1410,17 @@ mod tests {
             .collect()
     }
 
+    /// Ops on `doc`'s body as the editor, which holds the whole file, sends them.
+    fn on_body(doc: &Doc, ops: Vec<log::Op>) -> Vec<log::Op> {
+        ops.into_iter()
+            .map(|op| op.shifted(doc.body_start()))
+            .collect()
+    }
+
+    fn body_op(doc: &Doc, from: usize, to: usize, text: &str) -> log::Op {
+        log::Op::replace(from, to, text).shifted(doc.body_start())
+    }
+
     /// What a history says, without when it was said.
     fn said(pile: &PileDir, id: &str) -> Vec<(u64, Src, Vec<log::Op>, String)> {
         history(&pile.private(), W, id)
@@ -1469,7 +1447,8 @@ mod tests {
             let next = next.slice_to_string(0..next.len());
             let src = if n % 7 == 0 { Src::Paste } else { Src::Key };
             updated.update(&next, src, &t, &t).unwrap();
-            applied.apply(ops_of(&change), src, &t, &t).unwrap();
+            let ops = on_body(&applied, ops_of(&change));
+            applied.apply(ops, src, &t, &t).unwrap();
             assert_eq!(applied.body(), next);
             if n % 50 == 49 {
                 updated.save(&t).unwrap();
@@ -1508,7 +1487,7 @@ mod tests {
             let change = batch(&mut rng, applied.body());
             let next = change.apply(&pile_markdown::Text::from(applied.body()));
             let next = next.slice_to_string(0..next.len());
-            let ops: Vec<log::Op> = log::diff(applied.body(), &next).into_iter().collect();
+            let ops = on_body(&applied, log::diff(applied.body(), &next).into_iter().collect());
             updated.update(&next, Src::Key, &t, &t).unwrap();
             applied.apply(ops, Src::Key, &t, &t).unwrap();
         }
@@ -1521,7 +1500,7 @@ mod tests {
         let (_dir, pile, day) = setup();
         let now = at("2026-10-08T09:14:03[Asia/Kolkata]");
         let (mut doc, _) = Doc::open_day(&pile, day, &now).unwrap();
-        doc.apply(vec![log::Op::replace(0, 0, "M")], Src::Key, &now, &now)
+        doc.apply(vec![body_op(&doc, 0, 0, "M")], Src::Key, &now, &now)
             .unwrap();
         let id = page::day_id(day);
         assert_eq!(
@@ -1536,13 +1515,37 @@ mod tests {
     }
 
     #[test]
+    fn a_first_change_into_a_new_day_pages_frontmatter_is_saved_as_made() {
+        let (_dir, pile, day) = setup();
+        let now = at("2026-10-08T09:00[Asia/Kolkata]");
+        let (mut doc, _) = Doc::open_day(&pile, day, &now).unwrap();
+        let front = doc.text().len();
+        // The editor's first change replaces the whole frontmatter.
+        doc.apply(vec![log::Op::replace(0, front, "x")], Src::Key, &now, &now)
+            .unwrap();
+        assert_eq!(doc.text(), "x");
+        assert_eq!(std::fs::read_to_string(pile.day_page(day)).unwrap(), "x");
+        let id = page::day_id(day).to_string();
+        let (_, logged) = state_at(&pile.private(), W, &id, Target::Seq(u64::MAX))
+            .unwrap()
+            .unwrap();
+        assert_eq!(logged, "x", "the history ends at what was saved");
+        doc.close(&now).unwrap();
+        let (doc, opened) = Doc::open_day(&pile, day, &now).unwrap();
+        assert_eq!(opened, Opened::Normal, "the save and the history agree");
+        assert_eq!(doc.text(), "x");
+    }
+
+    #[test]
     fn changes_that_do_not_fit_the_body_change_nothing() {
         let (_dir, pile, day) = setup();
         let now = at("2026-10-08T09:00[Asia/Kolkata]");
         let (mut doc, _) = Doc::open_day(&pile, day, &now).unwrap();
-        // Nothing on a new day page: no file, no history.
+        // Nothing on a new day page: no file, no history. (Past its end: before its first
+        // keystroke a day page is its frontmatter.)
+        let past = doc.text().len() + 1;
         let error = doc
-            .apply(vec![log::Op::replace(1, 1, "x")], Src::Key, &now, &now)
+            .apply(vec![log::Op::replace(past, past, "x")], Src::Key, &now, &now)
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(!pile.day_page(day).exists());
@@ -1553,16 +1556,17 @@ mod tests {
         let before = said(&pile, &id);
         for bad in [
             // The second fits only if the first went in; the first does, the second doesn't.
-            vec![log::Op::replace(0, 0, "a"), log::Op::replace(9, 9, "b")],
+            vec![body_op(&doc, 0, 0, "a"), body_op(&doc, 9, 9, "b")],
             // Inside a character.
-            vec![log::Op::replace(1, 1, "x")],
+            vec![body_op(&doc, 1, 1, "x")],
             // Removes something other than it says.
             vec![log::Op {
                 from: 0,
                 to: 3,
                 text: String::new(),
                 removed: Some("本".into()),
-            }],
+            }
+            .shifted(doc.body_start())],
         ] {
             let error = doc.apply(bad, Src::Key, &now, &now).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
@@ -1572,7 +1576,7 @@ mod tests {
         // Ops that change nothing are nothing to record, wherever they are.
         doc.apply(vec![log::Op::replace(1, 1, "")], Src::Key, &now, &now)
             .unwrap();
-        doc.apply(vec![log::Op::replace(3, 3, "")], Src::Key, &now, &now)
+        doc.apply(vec![body_op(&doc, 3, 3, "")], Src::Key, &now, &now)
             .unwrap();
         assert_eq!(said(&pile, &id), before);
     }
@@ -1584,20 +1588,20 @@ mod tests {
         let t1 = at("2026-10-08T09:00[Asia/Kolkata]");
         let t2 = at("2026-10-09T09:00[Asia/Kolkata]");
         let (mut doc, _) = Doc::open_day(&pile, day, &t1).unwrap();
-        doc.apply(vec![log::Op::replace(0, 0, "one")], Src::Key, &t1, &t1)
+        doc.apply(vec![body_op(&doc, 0, 0, "one")], Src::Key, &t1, &t1)
             .unwrap();
         // The next day's segment can't be made: the change reaches the page, not the log.
         let id = page::day_id(day).to_string();
         let dir = pile.private().join("log").join(&id).join(W);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
         assert!(
-            doc.apply(vec![log::Op::replace(3, 3, " two")], Src::Key, &t2, &t2)
+            doc.apply(vec![body_op(&doc, 3, 3, " two")], Src::Key, &t2, &t2)
                 .is_err()
         );
         assert_eq!(doc.body(), "one two");
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        doc.apply(vec![log::Op::replace(7, 7, " three")], Src::Key, &t2, &t2)
+        doc.apply(vec![body_op(&doc, 7, 7, " three")], Src::Key, &t2, &t2)
             .unwrap();
         doc.save(&t2).unwrap();
         let on_disk = std::fs::read_to_string(pile.day_page(day)).unwrap();
@@ -1615,12 +1619,12 @@ mod tests {
         let t1 = at("2026-10-08T09:00[Asia/Kolkata]");
         let t2 = at("2026-10-09T09:00[Asia/Kolkata]");
         let (mut doc, _) = Doc::open_day(pile, day, &t1).unwrap();
-        doc.apply(vec![log::Op::replace(0, 0, "one")], Src::Key, &t1, &t1)
+        doc.apply(vec![body_op(&doc, 0, 0, "one")], Src::Key, &t1, &t1)
             .unwrap();
         let id = page::day_id(day).to_string();
         let dir = pile.private().join("log").join(&id).join(W);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let missed = doc.apply(vec![log::Op::replace(3, 3, " two")], Src::Paste, began, &t2);
+        let missed = doc.apply(vec![body_op(&doc, 3, 3, " two")], Src::Paste, began, &t2);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(missed.is_err());
         assert_eq!(doc.body(), "one two");
@@ -1644,7 +1648,7 @@ mod tests {
                 doc.save(now).unwrap();
             }),
             ("the next batch", |doc, now| {
-                doc.apply(vec![log::Op::replace(7, 7, "!")], Src::Key, now, now)
+                doc.apply(vec![body_op(doc, 7, 7, "!")], Src::Key, now, now)
                     .unwrap()
             }),
         ];
@@ -1692,7 +1696,6 @@ mod tests {
             0,
             "inside the frontmatter is the body's start"
         );
-        assert_eq!(hidden_lines(&file), 5);
         // Frontmatter pile didn't write is part of what's shown, as `Doc` shows it.
         for other in [
             "---\ntitle: x\n---\nhello",
@@ -1701,7 +1704,6 @@ mod tests {
             "---\nunclosed",
         ] {
             assert_eq!(body_start(other), 0, "{other:?}");
-            assert_eq!(hidden_lines(other), 0, "{other:?}");
         }
     }
 

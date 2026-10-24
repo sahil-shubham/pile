@@ -15,8 +15,6 @@
 
 use std::ops::Range;
 
-use crate::markdown::{OnEnter, on_enter};
-
 /// One keystroke, as Vim sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Key {
@@ -138,6 +136,9 @@ pub struct Ctx<'a> {
     pub clipboard: &'a dyn Fn() -> Option<String>,
     /// How many lines fit on screen (Ctrl-D and Ctrl-U move half of it).
     pub page_lines: usize,
+    /// Where the page starts: after the frontmatter the editor folds away (`/` never finds a
+    /// match inside it, PLAN-editor D26); 0 when nothing is folded.
+    pub page_start: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -590,6 +591,17 @@ impl Vim {
             };
             return vec![effect; n];
         }
+        // `k` on the page's first line opens the frontmatter folded above it (PLAN-editor D26),
+        // as ↑ does: the editor's own vertical motion, which knows the fold.
+        if op.is_none()
+            && !self.visual()
+            && motion == Motion::Up
+            && cx.page_start > 0
+            && line_of(t, from) <= line_of(t, cx.page_start.min(t.len()))
+        {
+            self.finish(false);
+            return vec![Effect::RowUp];
+        }
         // `cw` on a word is `ce`.
         let motion = match (op, motion) {
             (Some(Op::Change), Motion::WordStart(big))
@@ -730,7 +742,8 @@ impl Vim {
                 let target = if typed {
                     (n - 1).min(last)
                 } else if motion == Motion::FileStart {
-                    0
+                    // The page's first line: the frontmatter folded above it isn't the page's.
+                    line_of(t, cx.page_start.min(t.len()))
                 } else {
                     last
                 };
@@ -808,7 +821,7 @@ impl Vim {
                 let (pattern, forward) = self.search.clone()?;
                 let mut i = from;
                 for _ in 0..n {
-                    i = search(t, &pattern, i, forward != reverse)?;
+                    i = search(t, &pattern, i, forward != reverse, cx.page_start)?;
                 }
                 (i, Kind::Exclusive)
             }
@@ -1137,8 +1150,8 @@ impl Vim {
             'o' | 'O' => {
                 let line = &t[ls..le];
                 let indent = &t[ls..first_non_blank(t, ls)];
-                let prefix = match (c, on_enter(line, line.len())) {
-                    ('o', OnEnter::Continue(prefix)) => prefix,
+                let prefix = match c {
+                    'o' => next_item_prefix(line).unwrap_or_else(|| indent.to_owned()),
                     _ => indent.to_owned(),
                 };
                 let (range, text, caret) = if c == 'o' {
@@ -1451,6 +1464,7 @@ impl Vim {
                         selection: selection.clone(),
                         clipboard: cx.clipboard,
                         page_lines: cx.page_lines,
+                        page_start: cx.page_start,
                     };
                     self.command(key, &cx)
                 };
@@ -1473,6 +1487,7 @@ impl Vim {
                         selection: selection.clone(),
                         clipboard: cx.clipboard,
                         page_lines: cx.page_lines,
+                        page_start: cx.page_start,
                     };
                     self.escape_insert(&cx)
                 };
@@ -1811,9 +1826,9 @@ fn matching_bracket(t: &str, from: usize) -> Option<usize> {
     None
 }
 
-/// The next match of `pattern` after (or before) `from`, wrapping around. Case is ignored
-/// unless the pattern has a capital (smartcase).
-fn search(t: &str, pattern: &str, from: usize, forward: bool) -> Option<usize> {
+/// The next match of `pattern` after (or before) `from`, wrapping around, at or past `start`.
+/// Case is ignored unless the pattern has a capital (smartcase).
+fn search(t: &str, pattern: &str, from: usize, forward: bool, start: usize) -> Option<usize> {
     if pattern.is_empty() {
         return None;
     }
@@ -1835,18 +1850,61 @@ fn search(t: &str, pattern: &str, from: usize, forward: bool) -> Option<usize> {
             .filter(|i| t.is_char_boundary(*i))
             .collect()
     };
+    let start = start.min(t.len());
     if forward {
-        let after = next(t, from);
+        let after = next(t, from).max(start);
         hits(after..t.len())
             .first()
             .copied()
-            .or_else(|| hits(0..t.len()).first().copied())
+            .or_else(|| hits(start..t.len()).first().copied())
     } else {
-        hits(0..from)
+        hits(start..from.max(start))
             .last()
             .copied()
-            .or_else(|| hits(0..t.len()).last().copied())
+            .or_else(|| hits(start..t.len()).last().copied())
     }
+}
+
+/// What `o` opens a line under a list item or quote line with: the next item's marker (the next
+/// number, an open task box) or the same `>`s. `None` for any other line, and for an empty item.
+fn next_item_prefix(line: &str) -> Option<String> {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    let rest = &line[indent..];
+    let bullet_len = if rest.starts_with(['-', '*', '+']) {
+        1
+    } else {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let delim = rest.as_bytes().get(digits);
+        if (1..=9).contains(&digits) && matches!(delim, Some(b'.' | b')')) {
+            digits + 1
+        } else {
+            0
+        }
+    };
+    let after = &rest[bullet_len..];
+    if bullet_len > 0 && after.starts_with(' ') {
+        let tail = &after[1..];
+        let task = matches!(tail.get(..3), Some("[ ]" | "[x]" | "[X]"))
+            && (tail.len() == 3 || tail[3..].starts_with(' '));
+        let text = if task { &tail[3..] } else { tail };
+        if text.trim().is_empty() {
+            return None;
+        }
+        let bullet = &rest[..bullet_len];
+        let bullet = match bullet.strip_suffix(['.', ')']) {
+            Some(n) => format!(
+                "{}{}",
+                n.parse::<u32>().unwrap_or(0) + 1,
+                &bullet[n.len()..]
+            ),
+            None => bullet.to_owned(),
+        };
+        let task = if task { "[ ] " } else { "" };
+        return Some(format!("{}{bullet} {task}", " ".repeat(indent)));
+    }
+    let quote = line.len() - line.trim_start_matches(['>', ' ']).len();
+    (quote > 0 && line.trim_start().starts_with('>') && !line[quote..].trim().is_empty())
+        .then(|| line[..quote].to_owned())
 }
 
 fn word_object(t: &str, from: usize, big: bool, inner: bool, n: usize) -> Range<usize> {
@@ -2021,6 +2079,7 @@ mod tests {
                         selection: self.selection.clone(),
                         clipboard: &read,
                         page_lines: 20,
+                        page_start: 0,
                     };
                     self.vim.key(&key, &cx)
                 };
@@ -2250,6 +2309,7 @@ mod tests {
             selection: 6..6,
             clipboard: &clip,
             page_lines: 20,
+            page_start: 0,
         };
         assert_eq!(
             page.vim.key(&Key::char('d'), &cx),
@@ -2289,11 +2349,64 @@ mod tests {
             selection: 0..0,
             clipboard: &clip,
             page_lines: 20,
+            page_start: 0,
         };
         assert_eq!(
             page.vim.key(&Key::named("enter"), &cx),
             Some(vec![Effect::Save, Effect::Close])
         );
+    }
+
+    #[test]
+    fn gg_goes_to_the_page_start_and_k_there_opens_the_frontmatter() {
+        let text = "---\nid: one\n---\n\nfirst\nsecond";
+        let start = text.find("first").unwrap();
+        let clip = || None;
+        let cx = |at: usize| Ctx {
+            text,
+            selection: at..at,
+            clipboard: &clip,
+            page_lines: 20,
+            page_start: start,
+        };
+        let mut vim = Vim::new();
+        vim.key(&Key::char('g'), &cx(text.len() - 1));
+        assert_eq!(
+            vim.key(&Key::char('g'), &cx(text.len() - 1)),
+            Some(vec![Effect::Cursor(start)]),
+            "the page's first line, not the frontmatter's"
+        );
+        assert_eq!(
+            vim.key(&Key::char('k'), &cx(start + 2)),
+            Some(vec![Effect::RowUp]),
+            "the editor's ↑, which opens the fold"
+        );
+        // Further down, and with nothing folded, `k` is Vim's own.
+        assert_eq!(
+            vim.key(&Key::char('k'), &cx(text.len() - 1)),
+            Some(vec![Effect::Cursor(start + 4)])
+        );
+    }
+
+    #[test]
+    fn search_never_finds_a_match_before_the_page_start() {
+        let text = "---\nid: one\n---\n\none two";
+        let start = text.find("\n\n").unwrap() + 2;
+        assert_eq!(search(text, "one", start, true, start), Some(start), "wraps to the page's");
+        assert_eq!(search(text, "one", start, false, start), Some(start));
+        assert_eq!(search(text, "id", start, true, start), None);
+    }
+
+    #[test]
+    fn o_continues_lists_numbers_tasks_and_quotes() {
+        assert_eq!(run("- o|ne", "oa"), "- one\n- a|");
+        assert_eq!(run("9. n|ine", "oa"), "9. nine\n10. a|");
+        assert_eq!(run("- [x] d|one", "oa"), "- [x] done\n- [ ] a|", "the next task starts open");
+        assert_eq!(run("> q|uoted", "oa"), "> quoted\n> a|");
+        assert_eq!(run("  pl|ain", "oa"), "  plain\n  a|", "the line's indent");
+        assert_eq!(next_item_prefix("- "), None, "an empty item");
+        assert_eq!(next_item_prefix("-dash"), None, "not a list without the space");
+        assert_eq!(next_item_prefix("2024. A year"), Some("2025. ".into()));
     }
 
     #[test]
@@ -2307,6 +2420,7 @@ mod tests {
             selection: 0..0,
             clipboard: &clip,
             page_lines: 20,
+            page_start: 0,
         };
         let leads = [
             (' ', Leader::FindFile),

@@ -343,8 +343,8 @@ fn a_composition_survives_the_agents_text(cx: &mut TestAppContext) {
     assert_eq!(app.body(), "ZYab漢");
     app.input("!");
     assert_eq!(app.body(), "ZYab漢!");
+    // A committed word joins the typing around it as one step (PLAN-editor D13: a sentence
+    // written through an input method mustn't take a ⌘Z per syllable); the agent's text stays.
     app.keys("cmd-z");
-    assert_eq!(app.body(), "ZYab漢", "your last edit");
-    app.keys("cmd-z");
-    assert_eq!(app.body(), "ZYab", "the composed word");
+    assert_eq!(app.body(), "ZY", "your writing, not the agent's");
 }

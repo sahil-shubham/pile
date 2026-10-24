@@ -8,7 +8,7 @@
 //! shortcuts close it and run as usual. The page keeps the keyboard throughout, so the selection
 //! stays drawn and a chosen command acts on it.
 
-use gpui_kit::base::input::{Copy, Cut, Paste};
+use pile_editor::keymap::{Copy, Cut, Paste};
 use gpui_kit::{
     AnyElement, App, ClipboardItem, Context, InteractiveElement, IntoElement, KeystrokeEvent,
     MouseButton, ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled,
@@ -27,13 +27,14 @@ impl Pad {
     /// moves the caret to where it landed, unless that's inside the selection).
     pub fn context_items(&self, cx: &App) -> Vec<Item> {
         let editor = self.editor.read(cx);
-        let text = editor.value().to_string();
-        let selection = editor.selected_range();
+        let text = editor.text().to_string();
+        let main = editor.selection().main();
+        let selection = main.from()..main.to();
         let selected = !selection.is_empty();
         let editable = self.writer.is_some();
         let mut items = Vec::new();
 
-        if let Some(link) = links::link_at(&text, editor.cursor()) {
+        if let Some(link) = links::link_at(&text, main.head()) {
             items.push(Item::action("Open Link", crate::OpenLink, true));
             items.push(Item::action(
                 "Open Link in New Window",
@@ -79,7 +80,7 @@ impl Pad {
     pub(super) fn copy_link_address(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let target = {
             let editor = self.editor.read(cx);
-            links::link_at(&editor.value(), editor.cursor())
+            links::link_at(&editor.text().to_string(), editor.selection().main().head())
         };
         if let Some(Target::Url(url)) = target {
             cx.write_to_clipboard(ClipboardItem::new_string(url));

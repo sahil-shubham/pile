@@ -230,11 +230,11 @@ fn a_merge_is_taken_only_onto_the_text_it_was_worked_out_from() {
 
     // Worked out again, onto the typing, it's taken.
     let incoming = doc.incoming(&now()).unwrap().unwrap();
-    let mut applied = doc.body().to_owned();
-    assert!(log::apply(&mut applied, incoming.body_ops()));
+    let mut applied = doc.text();
+    assert!(log::apply(&mut applied, incoming.ops()));
     doc.take(incoming, &now()).unwrap();
     assert_eq!(doc.body(), "phone\nshared start\nmac, more\n");
-    assert_eq!(applied, doc.body());
+    assert_eq!(applied, doc.text());
     assert_eq!(merges(&mac), 1);
 }
 

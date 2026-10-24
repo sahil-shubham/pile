@@ -535,10 +535,18 @@ mod corpus {
         fn commands_change_only_what_they_are_about(
             doc in 0usize..10_000,
             steps in proptest::collection::vec((0usize..COMMANDS.len(), 0.0..=1.0f64, 0usize..40), 1..6),
+            modes in 0u8..16,
         ) {
             let docs = &*DOCS;
             let text = &docs[doc % docs.len()];
-            let config = Config::default();
+            // Every combination of the modes that change what commands write or where the caret stops.
+            let config = Config {
+                enter: if modes & 1 == 0 { crate::state::EnterMode::Paragraph } else { crate::state::EnterMode::Line },
+                line_breaks: if modes & 2 == 0 { crate::decoration::LineBreaks::Shown } else { crate::decoration::LineBreaks::Joined },
+                mode: if modes & 4 == 0 { crate::decoration::ViewMode::Page } else { crate::decoration::ViewMode::Source },
+                link_pasted_urls: modes & 8 != 0,
+                ..Config::default()
+            };
             let mut state = EditorState::new(Text::from_str(text), Arc::new(config));
             for (command, at, len) in steps {
                 let doc = state.doc();

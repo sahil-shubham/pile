@@ -283,6 +283,15 @@ pub fn enter(state: &EditorState) -> Option<TransactionSpec> {
         }
     }
 
+    // One line break (`EnterMode::Line`): in a heading or a paragraph, the next line starts under it, a quote's
+    // continued; a heading's text after the caret becomes the next line's.
+    if state.config().enter == crate::state::EnterMode::Line
+        && matches!(&leaf, None | Some((NodeKind::Paragraph | NodeKind::Heading { .. }, _)))
+    {
+        let insert = format!("{lb}{cont}");
+        return edit(vec![Edit::insert(pos, insert.as_str())], pos + insert.len(), "enter");
+    }
+
     // A heading: two headings of the same level, or a paragraph after it at the end (E-h1..3).
     if let Some((NodeKind::Heading { setext: false, .. }, heading)) = &leaf {
         let marker = doc.slice_to_string(line.from..start);

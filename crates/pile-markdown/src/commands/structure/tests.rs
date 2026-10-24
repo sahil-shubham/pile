@@ -24,6 +24,32 @@ fn check_source(before: &str, command: crate::commands::Command, after: &str) {
     assert_eq!(result, after, "{before:?} in source");
 }
 
+/// `enter` with `EnterMode::Line` (pile's journal), on the page and in source.
+#[track_caller]
+fn check_line(before: &str, after: &str) {
+    for mode in [ViewMode::Page, ViewMode::Source] {
+        let state = state_in(before, mode);
+        let config = crate::Config { enter: crate::EnterMode::Line, ..(**state.config()).clone() };
+        let state = state.reconfigure(std::sync::Arc::new(config));
+        let result = enter(&state).map_or_else(|| marked(&state), |spec| marked(&state.update(spec).state()));
+        assert_eq!(result, after, "{before:?} in {mode:?}");
+    }
+}
+
+#[test]
+fn enter_as_a_line_break_keeps_lists_but_writes_one_line_break_elsewhere() {
+    // pile's flows (`lists_continue_and_end_themselves`): one line break after prose and headings, lists and
+    // quotes continue, an empty item leaves the list.
+    check_line("Today:‸", "Today:\n‸");
+    check_line("one‸two", "one\n‸two");
+    check_line("# Title‸", "# Title\n‸");
+    check_line("> quoted‸", "> quoted\n> ‸");
+    check_line("- coffee‸", "- coffee\n- ‸");
+    check_line("1. first‸", "1. first\n2. ‸");
+    check_line("- [x] milk‸", "- [x] milk\n- [ ] ‸");
+    check_line("- one\n- ‸", "- one\n\n‸");
+}
+
 #[test]
 fn enter_in_a_prefix_is_a_plain_line_break() {
     // `e2/structure.md` §0.2, Zed's `test_newline_unordered_list_continuation` case 8.

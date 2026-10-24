@@ -13,6 +13,11 @@ final class PileUITests: XCTestCase {
     override func setUpWithError() throws {
         continueAfterFailure = false
         app = XCUIApplication()
+        // The test that reads today's page runs on a fresh pile, so nothing an earlier run typed
+        // is on it; the others need the shared pile's folders and files to tap on.
+        if name.contains("testReturnContinuesAList") {
+            app.launchEnvironment["PILE_FRESH_PILE"] = "UITestPile"
+        }
         app.launch()
         window = app.windows.firstMatch
         XCTAssertTrue(window.waitForExistence(timeout: 30))
@@ -132,7 +137,7 @@ final class PileUITests: XCTestCase {
         let format = DateFormatter()
         format.locale = Locale(identifier: "en_US_POSIX")
         format.dateFormat = "yyyy-MM-dd"
-        let name = "Documents/Pile/days/\(format.string(from: Date())).md"
+        let name = "Documents/UITestPile/days/\(format.string(from: Date())).md"
         let containers = URL(fileURLWithPath: NSHomeDirectory()).deletingLastPathComponent()
         let files = FileManager.default
         let pages = try files.contentsOfDirectory(

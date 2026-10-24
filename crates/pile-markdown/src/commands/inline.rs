@@ -588,7 +588,7 @@ fn put_text(state: &EditorState, text: &str, plain: bool, input: Input) -> Optio
     let spec = (!state.config().shows_source())
         .then(|| super::table::type_in_cell(state, &text))
         .flatten()
-        .or_else(|| (!plain).then(|| paste_url(state, &text)).flatten())
+        .or_else(|| (!plain && state.config().link_pasted_urls).then(|| paste_url(state, &text)).flatten())
         .or_else(|| structure::paste_lines(state, &text))
         .unwrap_or_else(|| state.replace_selection(&text));
     Some(isolated(spec, UserEvent::Input(input)))

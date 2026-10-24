@@ -373,3 +373,88 @@ fn without_touch_mode_a_trackpad_only_scrolls(cx: &mut TestAppContext) {
     assert!(!phone.panel_open());
     assert_eq!(phone.picker(), None);
 }
+
+impl Phone<'_> {
+    fn type_in(&mut self, pad: &Entity<Pad>, text: &str) {
+        let pad = pad.clone();
+        self.cx
+            .update_window(self.window, |_, window, cx| {
+                pad.update(cx, |pad, cx| pad.focus_page(window, cx))
+            })
+            .unwrap();
+        self.cx.simulate_input(self.window, text);
+        self.settle();
+    }
+
+    /// A long press on byte `offset` of `pad`'s body, held and let go: it selects the word there
+    /// and brings up the edit menu.
+    fn long_press(&mut self, pad: &Entity<Pad>, offset: usize) {
+        let at = self
+            .cx
+            .update(|cx| pad.read(cx).bounds_at(offset, cx))
+            .expect("laid out")
+            .center();
+        let mut visual = VisualTestContext::from_window(self.window, self.cx);
+        // The finger is over the page: what the press lands on is what's under it.
+        visual.simulate_mouse_move(at, None, Modifiers::none());
+        for phase in [TouchPhase::Started, TouchPhase::Ended] {
+            visual.simulate_event(gpui_kit::LongPressEvent {
+                phase,
+                start_position: at,
+                position: at,
+            });
+        }
+        self.settle();
+    }
+}
+
+/// The edit menu's Paste with a screenshot on the clipboard pastes the image, as ⌘V does on a Mac.
+#[gpui_kit::test]
+fn pasting_a_screenshot_from_the_touch_menu_keeps_it_in_the_pile(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let pile = PileDir::new(dir.path(), "01J9ZK3Q6V8M2T4N7R1B5C0D9E");
+    pile.ensure().unwrap();
+    let mut phone = launch(cx, &pile, true);
+    let pad = phone.pad.clone();
+    phone.type_in(&pad, "Slept badly");
+    phone.long_press(&pad, 2);
+    phone.bounds("touch-menu");
+    let png = {
+        let mut bytes = Vec::new();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([200, 0, 0, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+            .unwrap();
+        bytes
+    };
+    phone
+        .cx
+        .write_to_clipboard(gpui_kit::ClipboardItem::new_image(
+            &gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, png),
+        ));
+    phone.tap_on("touch-paste");
+    let stored = std::fs::read_dir(pile.root().join("assets")).unwrap().count();
+    assert_eq!(stored, 1, "the image is kept in the pile");
+    let body = phone.cx.update(|cx| pad.read(cx).body(cx));
+    assert!(body.contains("](../assets/"), "and linked: {body:?}");
+}
+
+/// A thread's card is a page too: a long press in it brings up the edit menu.
+#[gpui_kit::test]
+fn the_touch_menu_shows_in_a_threads_card(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let pile = PileDir::new(dir.path(), "01J9ZK3Q6V8M2T4N7R1B5C0D9E");
+    pile.ensure().unwrap();
+    let mut phone = launch(cx, &pile, true);
+    let pad = phone.pad.clone();
+    phone.type_in(&pad, "Market");
+    phone.cx.dispatch_action(phone.window, pile::AskAbout);
+    phone.settle();
+    let card = phone
+        .cx
+        .update(|cx| pad.read(cx).thread_card().cloned())
+        .expect("a card");
+    phone.type_in(&card, "what to buy");
+    let len = phone.cx.update(|cx| card.read(cx).body(cx).len());
+    phone.long_press(&card, len - 2);
+    phone.bounds("touch-menu");
+}

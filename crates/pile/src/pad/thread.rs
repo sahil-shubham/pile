@@ -4,6 +4,9 @@
 //! opened as a page, sends the note as it is now; the answer streams into it as text from
 //! elsewhere (`Pad::insert_elsewhere`), so the caret and undo stay yours.
 //!
+//! Where each thread sits is kept in the editor's text as it's edited (`map_page_threads`) and
+//! saved as body offsets, after pile's frontmatter, so a saved place needs no frontmatter.
+//!
 //! The agent's events arrive over a channel taken in once a frame while an answer streams, and not
 //! at all otherwise (as `ask` did).
 
@@ -12,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use gpui_kit::base::input::{Editor, RopeExt, TextDecoration, TextDecorationCollection};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, Entity, EntityId, EventEmitter, MouseButton, SharedString,
@@ -21,14 +23,17 @@ use gpui_kit::{
 use pile_agent::{Config, Event, Question, Session};
 use pile_core::time::now;
 use pile_core::{Doc, Page, Src};
+use pile_editor::HostMark;
+use pile_markdown::rangeset::{Entry, RangeSet};
+use pile_markdown::{Assoc, Selection};
 
-use super::{AgesState, Lasts, Pad, in_view, paint_block_caret};
+use super::{AgesState, Lasts, Pad, in_view, row_height};
 use crate::agent::{self, Setup, SetupEvent};
 use crate::sidebar::ThreadItem;
 use crate::style::Style;
 use crate::thread::{self, Meta};
 use crate::vim;
-use crate::{IndentItem, NewLine, OutdentItem, SendQuestion, StopAnswer};
+use crate::{SendQuestion, StopAnswer};
 
 /// How often the agent's events are taken in while an answer streams: once a frame.
 const POLL: Duration = Duration::from_millis(16);
@@ -60,15 +65,14 @@ pub(super) struct NoteThread {
     status: ThreadStatus,
     polling: bool,
     setup: Option<(Entity<Setup>, Subscription)>,
-    /// The muted colour on pile's own text (the quote), so your words stand apart from it.
-    quote_marks: Option<TextDecorationCollection>,
 }
 
 /// A thread about the page shown, and where it sits now.
 struct PageThread {
     id: String,
     meta: Meta,
-    /// Its text, or an empty range for a spot; `None` once that text is gone from the page.
+    /// Its text in the editor's text, or an empty range for a spot; `None` once that text is gone
+    /// from the page.
     place: Option<Range<usize>>,
 }
 
@@ -78,8 +82,6 @@ pub(super) struct PageThreads {
     list: Vec<PageThread>,
     /// Places moved since they were last saved.
     dirty: bool,
-    /// The highlighter mark under their text.
-    marks: Option<TextDecorationCollection>,
 }
 
 /// The card under a line of the page, with a thread note in it.
@@ -119,7 +121,6 @@ impl Pad {
                     status: ThreadStatus::Idle,
                     polling: false,
                     setup: None,
-                    quote_marks: None,
                 }
             });
     }
@@ -143,12 +144,16 @@ impl Pad {
             .map(|card| &card.pad)
     }
 
-    /// Where each thread about the page sits now, newest first.
-    pub fn thread_places(&self) -> Vec<Option<Range<usize>>> {
+    /// Where each thread about the page sits now in its body, newest first.
+    pub fn thread_places(&self, cx: &App) -> Vec<Option<Range<usize>>> {
+        let start = self.body_start(cx);
         self.page_threads
             .list
             .iter()
-            .map(|t| t.place.clone())
+            .map(|t| {
+                let place = t.place.clone()?;
+                Some(place.start.saturating_sub(start)..place.end.saturating_sub(start))
+            })
             .collect()
     }
 
@@ -156,7 +161,8 @@ impl Pad {
     /// is about and when it started.
     pub fn thread_items(&self, cx: &App) -> Vec<ThreadItem> {
         let today = now().date();
-        let body = self.editor.read(cx).text();
+        let text = self.editor.read(cx).text();
+        let first_line = text.line_of(self.body_start(cx));
         self.page_threads
             .list
             .iter()
@@ -170,10 +176,8 @@ impl Pad {
                 let label = match (quote, &t.place) {
                     (Some(q), _) => q.lines().next().unwrap_or(q).chars().take(80).collect(),
                     (None, Some(place)) => {
-                        format!(
-                            "A spot on line {}",
-                            body.offset_to_point(place.start).row + 1
-                        )
+                        let line = text.line_of(place.start.min(text.len())) - first_line;
+                        format!("A spot on line {}", line + 1)
                     }
                     (None, None) => "A spot".to_owned(),
                 };
@@ -226,9 +230,10 @@ impl Pad {
         Some(rel.display().to_string())
     }
 
-    /// The threads about the page just loaded, found again in its text.
+    /// The threads about the page just loaded, found again in its body.
     pub(super) fn load_page_threads(&mut self, cx: &mut Context<Self>) {
         let body = self.body(cx);
+        let start = self.body_start(cx);
         let list = self
             .page_rel()
             .map(|page| thread::about(&self.pile.private(), &page))
@@ -238,19 +243,20 @@ impl Pad {
             .into_iter()
             .map(|(id, meta)| {
                 let saved = meta.range.map(|[s, e]| s..e);
-                let place = match (&saved, &meta.quote) {
+                let found = match (&saved, &meta.quote) {
                     (Some(range), Some(quote)) if !meta.removed => {
                         thread::refind(&body, range, quote)
                     }
                     _ => None,
                 };
-                dirty |= place != saved || (place.is_none() && !meta.removed);
+                dirty |= found != saved || (found.is_none() && !meta.removed);
+                let place = found.map(|p| p.start + start..p.end + start);
                 PageThread { id, meta, place }
             })
             .collect();
         self.page_threads.list = list;
         self.page_threads.dirty = dirty;
-        self.refresh_thread_marks(cx);
+        self.refresh_marks(cx);
     }
 
     /// Moves every thread's place through an edit of the page.
@@ -275,24 +281,30 @@ impl Pad {
             self.page_threads.dirty = true;
         }
         if gone {
-            self.refresh_thread_marks(cx);
+            self.refresh_marks(cx);
             self.update_sidebar(cx);
         }
     }
 
-    /// Writes where the threads sit now, with their text and a little around it.
+    /// Writes where the threads sit now in the body, with their text and a little around it.
     pub(super) fn save_page_threads(&mut self, cx: &mut Context<Self>) {
         if !self.page_threads.dirty {
             return;
         }
         self.page_threads.dirty = false;
         let body = self.body(cx);
+        let start = self.body_start(cx);
         let private = self.pile.private();
         for t in &mut self.page_threads.list {
-            match &t.place {
+            let place = t
+                .place
+                .as_ref()
+                .filter(|p| p.start >= start)
+                .map(|p| p.start - start..p.end - start);
+            match place {
                 Some(place) if place.end <= body.len() => {
                     t.meta.range = Some([place.start, place.end]);
-                    t.meta.quote = Some(thread::quote_at(&body, place));
+                    t.meta.quote = Some(thread::quote_at(&body, &place));
                     t.meta.removed = false;
                 }
                 _ => t.meta.removed = true,
@@ -301,38 +313,55 @@ impl Pad {
         }
     }
 
-    /// A highlighter's colour under each thread's text (`Palette::thread`), amber against the
-    /// selection's blue so a mark never reads as a selection. Called again when the style
-    /// changes, so marks follow light and dark.
-    pub(super) fn refresh_thread_marks(&mut self, cx: &mut Context<Self>) {
-        let mark = gpui_kit::HighlightStyle {
-            background_color: Some(Style::get(cx).palette.thread),
-            ..Default::default()
-        };
-        let marks: Vec<TextDecoration> = self
+    /// What pile draws over the text, as the editor's host marks, made again on every change
+    /// (the places are pile's, mapped by `map_page_threads`): a highlighter's colour under each
+    /// thread's text (`Palette::thread`, amber against the selection's blue, so a mark never
+    /// reads as a selection), and in a thread note pile's own text (the quote it opens with, from
+    /// the log) muted, so your words and the agent's stand apart from it. Called again when the
+    /// style changes, so marks follow light and dark.
+    pub(super) fn refresh_marks(&mut self, cx: &mut Context<Self>) {
+        let palette = Style::get(cx).palette;
+        let mut marks: Vec<Entry<HostMark>> = self
             .page_threads
             .list
             .iter()
             .filter_map(|t| t.place.clone().filter(|p| !p.is_empty()))
-            .map(|place| TextDecoration::new(place, mark))
+            .map(|place| Entry {
+                from: place.start,
+                to: place.end,
+                value: HostMark {
+                    background: Some(palette.thread),
+                    text: None,
+                },
+            })
             .collect();
-        match &self.page_threads.marks {
-            Some(collection) => collection.set(marks, cx),
-            None if marks.is_empty() => {}
-            None => {
-                let collection = self
-                    .editor
-                    .update(cx, |e, cx| e.create_decorations_collection(marks, cx));
-                self.page_threads.marks = Some(collection);
-            }
+        if self.thread.is_some()
+            && let AgesState::Ready(ages) = &self.ages
+        {
+            marks.extend(ages.written_by(Src::Meta).into_iter().map(|range| Entry {
+                from: range.start,
+                to: range.end,
+                value: HostMark {
+                    background: None,
+                    text: Some(palette.muted),
+                },
+            }));
         }
+        let len = self.editor.read(cx).text().len();
+        marks.retain(|m| m.from < m.to && m.to <= len);
+        if marks.is_empty() && self.editor.read(cx).host_marks().is_empty() {
+            return;
+        }
+        self.editor
+            .update(cx, |editor, cx| editor.set_host_marks(RangeSet::of(marks), cx));
     }
 
     /// The thread the caret is on: inside (or at either end of) its text, or on its spot's line;
     /// a selection, only when it's exactly a thread's text. The narrowest wins.
     fn thread_at(&self, cx: &Context<Self>) -> Option<String> {
         let editor = self.editor.read(cx);
-        let selection = editor.selected_range();
+        let main = editor.selection().main();
+        let selection = main.from()..main.to();
         if !selection.is_empty() {
             return self
                 .page_threads
@@ -342,14 +371,15 @@ impl Pad {
                 .map(|t| t.id.clone());
         }
         let caret = selection.start;
-        let line = editor.text().offset_to_point(caret).row;
+        let text = editor.text();
+        let line = text.line_of(caret);
         self.page_threads
             .list
             .iter()
             .filter_map(|t| {
                 let place = t.place.as_ref()?;
                 let on = if place.is_empty() {
-                    editor.text().offset_to_point(place.start).row == line
+                    text.line_of(place.start.min(text.len())) == line
                 } else {
                     place.start <= caret && caret <= place.end
                 };
@@ -372,7 +402,12 @@ impl Pad {
             return;
         };
         let body = self.body(cx);
-        let selection = self.editor.read(cx).selected_range();
+        let start = self.body_start(cx);
+        let place = {
+            let main = self.editor.read(cx).selection().main();
+            main.from().max(start)..main.to().max(start)
+        };
+        let selection = place.start - start..place.end - start;
         let quote = body[selection.clone()].to_owned();
         let at = now();
         let note = thread::new_note_path(self.pile.root(), &at);
@@ -407,10 +442,10 @@ impl Pad {
             PageThread {
                 id: id.clone(),
                 meta,
-                place: Some(selection),
+                place: Some(place),
             },
         );
-        self.refresh_thread_marks(cx);
+        self.refresh_marks(cx);
         self.update_sidebar(cx);
         self.open_card(&id, window, cx);
     }
@@ -571,13 +606,11 @@ impl Pad {
     /// The caret into this page's editor, at the end for a thread note just opened.
     fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let fresh = self.embedded && self.batch.is_none() && self.sent == 0;
-        self.editor.update(cx, |editor, cx| {
-            if fresh {
-                let end = editor.text().len();
-                editor.set_selected_range(end..end, cx);
-            }
-            editor.focus(window, cx);
-        });
+        if fresh {
+            let end = self.editor.read(cx).text().len();
+            self.select(Selection::cursor(end), true, cx);
+        }
+        self.focus_page(window, cx);
         self.sync_caret(cx);
     }
 
@@ -607,8 +640,15 @@ impl Pad {
         if body.trim().is_empty() {
             return;
         }
+        // What the agent wrote, as places in the note's body.
+        let start = self.body_start(cx);
         let agent = match &self.ages {
-            AgesState::Ready(ages) => ages.written_by(Src::Agent),
+            AgesState::Ready(ages) => ages
+                .written_by(Src::Agent)
+                .into_iter()
+                .filter(|r| r.start >= start)
+                .map(|r| r.start - start..r.end - start)
+                .collect(),
             AgesState::Loading { .. } => Vec::new(),
         };
         let root = self.pile.root().to_path_buf();
@@ -634,12 +674,11 @@ impl Pad {
             _ if body.ends_with('\n') => "\n",
             _ => "\n\n",
         };
-        let end = body.len();
-        let answer_at = end + self.insert_elsewhere(end, separator, Src::Meta, window, cx);
-        let after = self.insert_elsewhere(answer_at, "\n\n", Src::Meta, window, cx);
+        let end = self.editor.read(cx).text().len();
+        let answer_at = end + self.insert_external(end, separator, Src::Meta, cx);
+        let after = self.insert_external(answer_at, "\n\n", Src::Meta, cx);
         let caret = answer_at + after;
-        self.editor
-            .update(cx, |editor, cx| editor.set_selected_range(caret..caret, cx));
+        self.select(Selection::cursor(caret), true, cx);
 
         let Some(thread) = self.thread.as_mut() else {
             return;
@@ -688,7 +727,7 @@ impl Pad {
                 if let Some(thread) = this.thread.as_mut() {
                     thread.setup = None;
                 }
-                this.editor.update(cx, |e, cx| e.focus(window, cx));
+                this.focus_page(window, cx);
                 cx.notify();
             }
         });
@@ -737,7 +776,7 @@ impl Pad {
         answering
     }
 
-    fn on_thread_event(&mut self, event: Event, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_thread_event(&mut self, event: Event, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(thread) = self.thread.as_mut() else {
             return;
         };
@@ -748,7 +787,7 @@ impl Pad {
         match event {
             Event::Text(text) => {
                 if let Some(at) = thread.answer_at {
-                    let added = self.insert_elsewhere(at, &text, Src::Agent, window, cx);
+                    let added = self.insert_external(at, &text, Src::Agent, cx);
                     if let Some(thread) = self.thread.as_mut() {
                         thread.answer_at = Some(at + added);
                     }
@@ -835,7 +874,7 @@ impl Pad {
         }
         let _ = thread::remove_meta(&self.pile.private(), &card.id);
         self.page_threads.list.retain(|t| t.id != card.id);
-        self.refresh_thread_marks(cx);
+        self.refresh_marks(cx);
         self.update_sidebar(cx);
         self.say("Thread deleted; its note is in the Trash", Lasts::Briefly, cx);
         self.focus_editor(window, cx);
@@ -893,17 +932,15 @@ impl Pad {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let style = Style::get(cx).clone();
-        let block = self.block_caret(window, cx);
         let link_menu = self.render_link_menu(&style, window, cx);
         let footer = self.thread_footer(&style);
-        // As tall as the note's rows as wrapped now (not as last laid out, which lags a frame and
-        // made the card jump), plus the room you write in. The card caps it; past the cap the note
-        // scrolls and the footer stays.
-        let note = self.editor.read(cx);
-        let line = note
-            .line_height()
-            .unwrap_or(style.type_.body_size * style.type_.line_height);
-        let rows = note.display_row_count().max(1) + CARD_ROOM;
+        // As tall as the note as laid out for its text now (not as last laid out, which lags a
+        // frame and made the card jump), plus the room you write in. The card caps it; past the
+        // cap the note scrolls and the footer stays.
+        let (content, row) = self.editor.update(cx, |note, _| {
+            (px(note.measured_height(window)), row_height(note.style()))
+        });
+        let height = content.max(row) + row * CARD_ROOM as f32;
         let top = px(8.);
         let page = self.edit_actions(
             div()
@@ -919,63 +956,21 @@ impl Pad {
             cx,
         );
         self.thread_actions(page, cx)
-            .on_action(cx.listener(|this, _: &NewLine, window, cx| this.new_line(window, cx)))
-            .on_action(
-                cx.listener(|this, _: &IndentItem, window, cx| this.indent_item(false, window, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &OutdentItem, window, cx| this.indent_item(true, window, cx)),
-            )
             .child(
                 div()
                     .relative()
-                    .h(top + line * rows as f32)
+                    .h(top + height)
                     .flex_shrink(1.)
                     .min_h_0()
                     .px(style.space.chrome)
                     .pt(top)
-                    .child(Editor::new(&self.editor))
+                    .child(self.editor.clone())
                     .children(self.paint_authors(&style, cx))
-                    .when(block, |d| {
-                        d.child(paint_block_caret(self.editor.clone(), &style))
-                    })
-                    .children(link_menu),
+                    .children(link_menu)
+                    .children(self.render_touch_menu(cx)),
             )
             .children(footer)
             .into_any_element()
-    }
-
-    /// Colours pile's own text in a thread note (the quote it opens with) muted, from the log:
-    /// your words and the agent's stand apart from what was quoted.
-    pub(super) fn refresh_quote_marks(&mut self, cx: &mut Context<Self>) {
-        let Some(thread) = self.thread.as_ref() else {
-            return;
-        };
-        let AgesState::Ready(ages) = &self.ages else {
-            return;
-        };
-        // Faded rather than recoloured: a colour is blended with the Markdown styling's, a fade
-        // quiets whatever colour the text has.
-        let muted = gpui_kit::HighlightStyle {
-            fade_out: Some(0.45),
-            ..Default::default()
-        };
-        let marks: Vec<TextDecoration> = ages
-            .written_by(Src::Meta)
-            .into_iter()
-            .map(|range| TextDecoration::new(range, muted))
-            .collect();
-        match &thread.quote_marks {
-            Some(collection) => collection.set(marks, cx),
-            None => {
-                let collection = self
-                    .editor
-                    .update(cx, |e, cx| e.create_decorations_collection(marks, cx));
-                if let Some(thread) = self.thread.as_mut() {
-                    thread.quote_marks = Some(collection);
-                }
-            }
-        }
     }
 
     /// Who wrote each line of a thread note, from the edit log, as a bar left of it: the agent's
@@ -989,10 +984,12 @@ impl Pad {
         let agent = ages.written_by(Src::Agent);
         let meta = ages.written_by(Src::Meta);
         let p = style.palette;
-        let body = self.editor.read(cx).text().to_string();
+        // The body's lines: pile's frontmatter is folded away above them.
+        let body_start = self.body_start(cx);
+        let body = self.body(cx);
         // Each line with its colour and whether it starts or ends its run.
         let mut lines: Vec<(Range<usize>, gpui_kit::Hsla, bool, bool)> = Vec::new();
-        let mut start = 0;
+        let mut start = body_start;
         let mut after_blank = true;
         for line in body.split_inclusive('\n') {
             let end = start + line.trim_end_matches('\n').len();
@@ -1038,10 +1035,10 @@ impl Pad {
                 |_, _, _| (),
                 move |_, _, window, cx| {
                     let editor = editor.read(cx);
-                    let view = editor.input_bounds();
-                    let Some(shown) = editor.visible_byte_range() else {
+                    let Some(view) = editor.bounds() else {
                         return;
                     };
+                    let shown = editor.visible_range();
                     for (range, color, first, last) in &lines {
                         // Only the part laid out this frame has bounds: a run that starts above
                         // the view is drawn from the view's top, one that ends below it to its
@@ -1052,8 +1049,8 @@ impl Pad {
                             continue;
                         }
                         let (Some(top), Some(bottom)) = (
-                            editor.range_to_bounds(&(start..start)),
-                            editor.range_to_bounds(&(end..end)),
+                            editor.bounds_for_offset(start, Assoc::After),
+                            editor.bounds_for_offset(end, Assoc::Before),
                         ) else {
                             continue;
                         };
@@ -1099,9 +1096,11 @@ impl Pad {
                 |_, _, _| (),
                 move |_, _, window, cx| {
                     let editor = editor.read(cx);
-                    let view = editor.input_bounds();
+                    let Some(view) = editor.bounds() else {
+                        return;
+                    };
                     for at in &spots {
-                        let Some(line) = editor.range_to_bounds(&(*at..*at)) else {
+                        let Some(line) = editor.bounds_for_offset(*at, Assoc::After) else {
                             continue;
                         };
                         if !in_view(line, view) {
@@ -1137,7 +1136,6 @@ impl Pad {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let card = self.thread_card.as_ref().filter(|c| c.open)?;
-        let editor = self.editor.read(cx);
         let place = self
             .page_threads
             .list
@@ -1145,20 +1143,18 @@ impl Pad {
             .find(|t| t.id == card.id)
             .and_then(|t| t.place.clone());
         // A thread whose text is gone hangs from the caret.
+        let editor = self.editor.read(cx);
         let anchor = place
-            .map_or(editor.cursor(), |p| p.end)
+            .map_or(editor.selection().main().head(), |p| p.end)
             .min(editor.text().len());
-        let at = editor.range_to_bounds(&(anchor..anchor))?;
-        if !in_view(at, editor.input_bounds()) {
-            return None;
-        }
-        let left = editor.input_bounds().left();
+        let at = self.visible_bounds(anchor, cx)?;
+        let left = editor.bounds()?.left();
         let style = Style::get(cx);
         let p = style.palette;
         let most = (window.viewport_size().height * 0.45).max(px(220.));
         // Until the note has been laid out once its rows aren't wrapped yet: the card is drawn
         // unseen for that frame, so it never shows at a height it's about to leave.
-        let measured = card.pad.read(cx).editor.read(cx).line_height().is_some();
+        let measured = card.pad.read(cx).editor.read(cx).bounds().is_some();
         if !measured {
             window.request_animation_frame();
         }

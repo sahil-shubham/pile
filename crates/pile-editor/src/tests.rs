@@ -679,8 +679,8 @@ fn cmd_click_on_a_link_reports_it_without_moving_the_caret() {
     let editor = h.editor.clone();
     h.cx.update(|cx| {
         cx.subscribe(&editor, move |_, e: &crate::EditorEvent, _| {
-            if let crate::EditorEvent::LinkClicked { url, new_window } = e {
-                sink.borrow_mut().push((url.clone(), *new_window));
+            if let crate::EditorEvent::LinkClicked { url, pos, new_window } = e {
+                sink.borrow_mut().push((url.clone(), *pos, *new_window));
             }
         })
         .detach()
@@ -689,7 +689,8 @@ fn cmd_click_on_a_link_reports_it_without_moving_the_caret() {
     let cmd = Modifiers { platform: true, ..Modifiers::default() };
     h.down(p, 1, cmd);
     h.up(p, 1);
-    assert_eq!(*links.borrow(), vec![("https://example.com".to_string(), false)]);
+    let site = doc.find("site").unwrap();
+    assert_eq!(*links.borrow(), vec![("https://example.com".to_string(), site, false)]);
     assert_eq!(h.head(), 0);
 }
 

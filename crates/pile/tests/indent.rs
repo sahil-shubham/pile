@@ -81,9 +81,10 @@ fn a_wrapped_list_item_hangs_under_its_text(cx: &mut TestAppContext) {
         })
         .flatten()
         .expect("the item wraps");
-    assert_eq!(
-        bounds(continued, cx).left(),
-        text_start.left(),
-        "the second row starts under the item's text"
+    // Within float rounding of the layout's positions (pile-editor's rows are placed in f32).
+    let (row, text) = (bounds(continued, cx).left(), text_start.left());
+    assert!(
+        (f32::from(row) - f32::from(text)).abs() < 0.01,
+        "the second row starts under the item's text: {row:?} vs {text:?}"
     );
 }

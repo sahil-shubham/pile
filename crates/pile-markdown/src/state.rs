@@ -86,6 +86,23 @@ pub struct Config {
     /// with its line break). The host's own frontmatter is folded and protected while no selection end is inside
     /// it (D26); any other frontmatter shows. `None` shows every frontmatter.
     pub own_frontmatter: Option<OwnFrontmatter>,
+    /// What Enter writes in a paragraph or heading: a new paragraph (Typora's rule, D16) or one line break.
+    pub enter: EnterMode,
+    /// A pasted URL becomes a link (Typora: `[url](url)`, or `[selection](url)` over a selection). Off, it's
+    /// pasted as written (pile, whose bare addresses already read as links).
+    pub link_pasted_urls: bool,
+}
+
+/// What Enter does in a paragraph or a heading ([`Config::enter`]). Lists, quotes' empty lines, fences, rules
+/// and tables follow Typora's rules (D16) either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum EnterMode {
+    /// Typora's: a new paragraph, a blank line between (`research/typora/hands.md`, E-p1..4, E-h1..3).
+    #[default]
+    Paragraph,
+    /// One line break, the next line in the same paragraph shown as its own line ([`LineBreaks::Shown`]):
+    /// line-per-thought pages such as pile's journal.
+    Line,
 }
 
 /// The host's test for its own frontmatter ([`Config::own_frontmatter`]).
@@ -107,6 +124,8 @@ impl Default for Config {
             mode: ViewMode::default(),
             parse: true,
             own_frontmatter: None,
+            enter: EnterMode::default(),
+            link_pasted_urls: true,
         }
     }
 }

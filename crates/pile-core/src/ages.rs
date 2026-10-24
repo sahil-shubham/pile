@@ -136,13 +136,6 @@ impl Ages {
         self.join(first);
     }
 
-    /// Drops the first `n` bytes (frontmatter the editor doesn't show).
-    pub fn skip(&mut self, n: usize) {
-        let first = self.cut(n);
-        self.runs.drain(..first);
-        self.len -= n;
-    }
-
     /// The latest change to the bytes in `range`. An empty range (an empty line) asks about the
     /// byte at its start, the line break that made it.
     pub fn latest(&self, range: Range<usize>) -> Option<Change> {
@@ -334,17 +327,15 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_line_is_as_old_as_its_line_break_and_skipping_shifts_offsets() {
+    fn an_empty_line_is_as_old_as_its_line_break() {
         let t1 = change("2026-10-05T09:00:00Z[UTC]", Src::Meta);
         let t2 = change("2026-10-06T09:00:00Z[UTC]", Src::Key);
         let mut ages = Ages::unknown(0);
         ages.replace(0..0, 4, t1); // "---\n"
         ages.replace(4..4, 3, t2); // "a\n\n" typed a day later
         assert_eq!(ages.latest(6..6), t2, "the empty last line");
-        ages.skip(4);
-        assert_eq!(ages.len(), 3);
-        assert_eq!(ages.latest(0..1), t2);
-        assert_eq!(ages.latest(3..3), None, "past the end");
+        assert_eq!(ages.latest(0..1), t1);
+        assert_eq!(ages.latest(7..7), None, "past the end");
     }
 
     #[test]
@@ -389,11 +380,6 @@ mod tests {
             let inserted = next(6);
             ages.replace(from..to, inserted, change);
             model.splice(from..to, std::iter::repeat_n(change, inserted));
-            if step % 500 == 499 {
-                let n = next(model.len() / 4 + 1);
-                ages.skip(n);
-                model.drain(..n);
-            }
             assert_eq!(ages.len(), model.len(), "step {step}");
             let a = next(model.len() + 1);
             let b = a + next(model.len() - a + 1);
