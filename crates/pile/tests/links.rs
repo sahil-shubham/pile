@@ -11,10 +11,10 @@ use gpui_kit::{
 };
 use pile::markdown::{Role, marks};
 use pile::pad::{MenuShown, Pad, Shown};
-use pile::vim::Mode;
 use pile_core::PileDir;
 use pile_core::pile::day_of;
 use pile_core::time::now;
+use pile_vim::Mode;
 
 struct App<'a> {
     cx: &'a mut TestAppContext,

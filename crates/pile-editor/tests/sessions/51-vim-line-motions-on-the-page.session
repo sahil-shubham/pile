@@ -1,0 +1,12 @@
+title: Vim: j, gg and G on the page land in the text, a column counted from where each line's text starts
+setups: line paragraph
+vim: normal
+start: "plain\n  - item\n- [ ] task"
+expect both: "Aplain\n  - Xitem\n- [ ] Ytask"
+---
+// `gg` to `plain`; `j` keeps column 0 of the text: `item`'s first letter, not the hidden indentation.
+ggjiX<escape>
+// From `X` (the text's first column), `j` to `task`'s, not into the box's `]`.
+jiY<escape>
+// `gg` to the page's first text, typed at.
+ggiA<escape>

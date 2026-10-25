@@ -38,6 +38,51 @@ pub fn pile(cx: &App) -> PileDir {
     cx.global::<Windows>().pile.clone()
 }
 
+/// The title bar of every pile window on the Mac: no system bar (pile draws its own, `titlebar`),
+/// the window buttons where the page's are.
+pub fn titlebar_options(title: &str, cx: &App) -> gpui_kit::TitlebarOptions {
+    gpui_kit::TitlebarOptions {
+        title: Some(title.to_owned().into()),
+        appears_transparent: true,
+        traffic_light_position: Some(crate::style::Style::get(cx).space.window_buttons),
+    }
+}
+
+/// pile's own title bar, the same in every window: the title centred, `trailing` at the right
+/// (a page's failed save), room for the window buttons. Dragging it moves the window;
+/// double-clicking zooms, as the system title bar would.
+pub fn titlebar<E: IntoElement>(
+    style: &crate::style::Style,
+    title: impl IntoElement,
+    trailing: impl IntoIterator<Item = E>,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    gpui_kit::div()
+        .id("titlebar")
+        .relative()
+        .flex_none()
+        .h(style.space.titlebar)
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(style.type_.small_size)
+        .text_color(style.palette.muted)
+        .on_mouse_down(gpui_kit::MouseButton::Left, |event, window, _| {
+            if event.click_count == 2 {
+                window.titlebar_double_click();
+            } else {
+                window.start_window_move();
+            }
+        })
+        .child(gpui_kit::div().id("title").child(title))
+        .child(
+            gpui_kit::div()
+                .absolute()
+                .right(style.space.chrome)
+                .children(trailing),
+        )
+}
+
 /// A window and the pile view in it.
 #[derive(Clone)]
 pub struct PadWindow {
@@ -73,6 +118,7 @@ pub fn init(pile: PileDir, cx: &mut App) {
     let settings = crate::settings::Settings::load(&pile);
     cx.set_global(crate::VimKeys(settings.editor.vim));
     cx.set_global(crate::LineNumbers(settings.editor.line_numbers));
+    cx.set_global(settings.editor.image_previews);
     cx.set_global(crate::WritingModes {
         focus: settings.editor.focus,
         typewriter: settings.editor.typewriter,

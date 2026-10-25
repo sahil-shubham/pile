@@ -26,12 +26,12 @@ use gpui_kit::{
 use nucleo_matcher::{Config, Matcher};
 use pile_core::Doc;
 use pile_core::time::now;
+use pile_vim::Mode;
 
 use super::{Lasts, NAMES_FRESH, Pad};
 use crate::links::{self, Action, Follow, Note, Suggestion, Token};
 use crate::markdown::{self, Role};
 use crate::style::Style;
-use crate::vim::Mode;
 
 /// The list under a `[[` being typed.
 pub(super) struct LinkMenu {

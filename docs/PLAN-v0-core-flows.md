@@ -212,7 +212,7 @@ window widens; focus moves to the page if it was in the sidebar), then the Ask p
 
 pile → Vim Keys turns them on in every window; `editor.vim` in `.pile/settings.json` remembers it.
 
-- **How:** `crates/pile/src/vim.rs` is a state machine with no GPUI in it: a key and the page's text go in, effects
+- **How:** the `pile-vim` crate (`crates/pile-vim`, no dependencies) is a state machine with no GPUI in it: a key and the page's text go in, effects
   come out (edits, caret moves, selections, the clipboard, undo/redo). The pad sees every key first through a
   keystroke interceptor while the page has the caret, and applies the effects through the editor. Vim's edits are
   ordinary editor changes: one undo step each, logged as `key` like typing, attributed and in the line's age.
@@ -220,7 +220,8 @@ pile → Vim Keys turns them on in every window; `editor.vim` in `.pile/settings
   + -`, `gj`/`gk` by displayed row, Ctrl-D/U; the operators `d c y > <` with any motion or text object (`iw aw iW
   aW`, quotes, brackets, `ip ap`), doubled for whole lines; `x X s S r D C Y p P J ~ u` Ctrl-R; `i a I A o O`
   (`o` on a list item continues the list, like Enter); `.`; `/ ? n N * #` (plain text, smartcase); `:w :q :wq :x
-  :N`; `jk` within a second leaves Insert mode (your Obsidian `imap jk <Esc>`).
+  :N`; `jk` within a second leaves Insert mode (your Obsidian `imap jk <Esc>`); Tab and ⇧Tab in Normal and Visual
+  mode nest list items and move them out, as the page's own keys (a count repeats them), and change nothing else.
 - **Undo:** `u` and Ctrl-R take back one Vim change at a time, as Vim does: an Insert session together with the
   command that started it (`o`, `cw`, `A`…) up to Esc, and a command that edits in several places (`3J`, `.`).
   This holds an undo group open in the editor (a gpui-base patch, `vendor/README.md`); ⌘Z, a new page or turning

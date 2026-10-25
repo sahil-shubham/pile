@@ -1,0 +1,960 @@
+//! Signing in with Cloudflare to make this device's bucket (`docs/research/sync-release.md` §2.2):
+//! OAuth's Authorization Code flow with PKCE, the browser coming back to a loopback address on
+//! a free port (RFC 8252 §7.3), then a few calls on the account the person picks:
+//!
+//! 1. the bucket: a new one (`pile-<8 letters>`), or one that's there and empty;
+//! 2. an account API token for that bucket only (*Workers R2 Storage Bucket Item Write*), named
+//!    for this device: R2's S3 API takes its id as the access key and the SHA-256 of its value
+//!    as the secret, since it takes no OAuth token. The bucket is listed with it, whole;
+//! 3. last, a lock on `c/` and `o/` (chunks and snapshots, never removed or replaced), so a
+//!    leaked key can at worst remove manifests, which the devices write again.
+//!
+//! A step that fails takes back the ones before (`Session::undo`). The OAuth token is revoked
+//! as soon as that's done (`Session::revoke`); pile keeps only the bucket's key, in the
+//! Keychain, as for any bucket.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use rusty_s3::UrlStyle;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::connection::{Connection, r2_endpoint};
+use crate::store::{S3Store, Store, agent};
+
+/// What pile asks Cloudflare for: the accounts (to pick one), R2 (to make the bucket and lock
+/// it), and making account tokens (the bucket's key). No `offline_access`: nothing outlives
+/// the sign-in.
+pub const SCOPES: [&str; 3] = [
+    "account:read",
+    "workers-r2.write",
+    "account_api_tokens:create",
+];
+
+/// The path the browser comes back to on the loopback address.
+pub const CALLBACK: &str = "/oauth/callback";
+
+/// The permission group a device's token gets, on its bucket only.
+const BUCKET_ITEM_WRITE: &str = "Workers R2 Storage Bucket Item Write";
+
+/// Where Cloudflare is: the real one (`Cloudflare::new`), or a test's stand-in.
+#[derive(Clone, Debug)]
+pub struct Cloudflare {
+    /// The OAuth client's id (a public client: PKCE, no secret).
+    pub client_id: String,
+    pub authorize: String,
+    pub token: String,
+    pub revoke: String,
+    /// The REST API's base, `…/client/v4`.
+    pub api: String,
+    /// The loopback port the browser comes back to; 0 for any free one.
+    pub port: u16,
+    /// The S3 endpoint of an account's buckets, when not R2's: a test's stand-in (a plain-http
+    /// fake S3, or a `file://` folder).
+    pub s3_endpoint: Option<String>,
+}
+
+impl Cloudflare {
+    pub fn new(client_id: &str) -> Cloudflare {
+        Cloudflare {
+            client_id: client_id.to_owned(),
+            authorize: "https://dash.cloudflare.com/oauth2/auth".into(),
+            token: "https://dash.cloudflare.com/oauth2/token".into(),
+            revoke: "https://dash.cloudflare.com/oauth2/revoke".into(),
+            api: "https://api.cloudflare.com/client/v4".into(),
+            port: 0,
+            s3_endpoint: None,
+        }
+    }
+
+    /// pile's OAuth client, if this build has one: `PILE_CLOUDFLARE_CLIENT_ID` in the
+    /// environment, else as it was when pile was built. `PILE_CLOUDFLARE_PORT` pins the
+    /// loopback port, should Cloudflare want the registered one exactly.
+    pub fn configured() -> Option<Cloudflare> {
+        let id = std::env::var("PILE_CLOUDFLARE_CLIENT_ID")
+            .ok()
+            .or_else(|| option_env!("PILE_CLOUDFLARE_CLIENT_ID").map(str::to_owned))
+            .filter(|id| !id.trim().is_empty())?;
+        let mut cloudflare = Cloudflare::new(id.trim());
+        if let Some(port) = std::env::var("PILE_CLOUDFLARE_PORT")
+            .ok()
+            .or_else(|| option_env!("PILE_CLOUDFLARE_PORT").map(str::to_owned))
+            .and_then(|p| p.trim().parse().ok())
+        {
+            cloudflare.port = port;
+        }
+        Some(cloudflare)
+    }
+}
+
+/// Why signing in or making the bucket stopped, as people read it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Failure {
+    Cancelled,
+    TimedOut,
+    /// The browser came back from a sign-in that isn't this one.
+    StateMismatch,
+    /// Cloudflare's page didn't give pile access: the person said no, or Cloudflare refused.
+    Denied(String),
+    /// Signed in, but without these scopes.
+    MissingScopes(Vec<String>),
+    /// R2 isn't on for the account yet.
+    NoR2,
+    /// The bucket picked holds another pile's history already.
+    BucketInUse(String),
+    /// The bucket picked holds something else: pile locks what it writes against removal, so
+    /// it takes only an empty bucket.
+    BucketNotEmpty(String),
+    Network(String),
+    Api(String),
+}
+
+impl Failure {
+    /// Whether the way on is a bucket made by hand (the S3 section), not signing in again.
+    pub fn use_s3_instead(&self) -> bool {
+        matches!(self, Failure::MissingScopes(_))
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Failure::Cancelled => write!(f, "Sign-in cancelled."),
+            Failure::TimedOut => write!(
+                f,
+                "Cloudflare didn't come back to pile in time. Sign in again when you're ready."
+            ),
+            Failure::StateMismatch => write!(
+                f,
+                "The browser came back from a different sign-in, so pile ignored it. Sign in again."
+            ),
+            Failure::Denied(why) => write!(f, "Cloudflare didn't give pile access ({why})."),
+            Failure::MissingScopes(scopes) => write!(
+                f,
+                "Cloudflare signed in without letting pile {}. Make the bucket and its key in \
+                 the dashboard instead, and enter them under \"Use any S3-compatible bucket\".",
+                scopes
+                    .iter()
+                    .map(|s| match s.as_str() {
+                        "account:read" => "see your accounts",
+                        "workers-r2.write" => "make R2 buckets",
+                        "account_api_tokens:create" =>
+                            "make the bucket's key (an account API token)",
+                        other => other,
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", or ")
+            ),
+            Failure::NoR2 => write!(
+                f,
+                "R2 isn't on for this account yet. Turn it on in the dashboard (R2 → Overview, \
+                 free up to 10 GB), then sign in again."
+            ),
+            Failure::BucketInUse(bucket) => write!(
+                f,
+                "{bucket} already holds a pile synced with another key. Join from a device \
+                 that syncs through it (Settings → Copy link), or pick a new bucket."
+            ),
+            Failure::BucketNotEmpty(bucket) => write!(
+                f,
+                "{bucket} isn't empty. pile locks what it writes there against removal, so it \
+                 takes only an empty bucket: pick another, or a new one."
+            ),
+            Failure::Network(e) => write!(f, "Couldn't reach Cloudflare ({e})."),
+            Failure::Api(e) => write!(f, "Cloudflare said: {e}"),
+        }
+    }
+}
+
+/// A sign-in under way: the browser has Cloudflare's page; this waits for it to come back.
+pub struct SignIn {
+    cloudflare: Cloudflare,
+    listener: TcpListener,
+    verifier: String,
+    state: String,
+    redirect: String,
+}
+
+impl SignIn {
+    /// Listens on the loopback address and gives the page to open in the browser.
+    pub fn start(cloudflare: &Cloudflare) -> Result<(SignIn, String), Failure> {
+        let listener = TcpListener::bind(("127.0.0.1", cloudflare.port))
+            .map_err(|e| Failure::Network(format!("can't listen on 127.0.0.1: {e}")))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| Failure::Network(e.to_string()))?
+            .port();
+        let redirect = format!("http://127.0.0.1:{port}{CALLBACK}");
+        let verifier = base64url(&random::<32>()?);
+        let state = base64url(&random::<16>()?);
+        let challenge = base64url(&Sha256::digest(verifier.as_bytes()));
+        let url = format!(
+            "{}?{}",
+            cloudflare.authorize,
+            form(&[
+                ("response_type", "code"),
+                ("client_id", &cloudflare.client_id),
+                ("redirect_uri", &redirect),
+                ("scope", &SCOPES.join(" ")),
+                ("state", &state),
+                ("code_challenge", &challenge),
+                ("code_challenge_method", "S256"),
+            ])
+        );
+        Ok((
+            SignIn {
+                cloudflare: cloudflare.clone(),
+                listener,
+                verifier,
+                state,
+                redirect,
+            },
+            url,
+        ))
+    }
+
+    /// The address the browser comes back to.
+    pub fn redirect(&self) -> &str {
+        &self.redirect
+    }
+
+    /// Waits for the browser to come back (until `cancel` is set or `timeout` passes), checks
+    /// it's this sign-in's, and trades the code for a token. The listener closes as soon as the
+    /// browser is back (or the wait ends). A cancel that comes while the code is being traded
+    /// revokes the token it gets: nobody is left to use it.
+    pub fn finish(self, cancel: &AtomicBool, timeout: Duration) -> Result<Session, Failure> {
+        let code = self.wait(cancel, timeout)?;
+        let SignIn {
+            cloudflare,
+            listener,
+            verifier,
+            redirect,
+            ..
+        } = self;
+        drop(listener);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Failure::Cancelled);
+        }
+        let http = agent();
+        let response = http
+            .post(&cloudflare.token)
+            .content_type("application/x-www-form-urlencoded")
+            .send(form(&[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", &redirect),
+                ("client_id", &cloudflare.client_id),
+                ("code_verifier", &verifier),
+            ]))
+            .map_err(|e| Failure::Network(e.to_string()))?;
+        let status = response.status().as_u16();
+        let body: Value = response
+            .into_body()
+            .read_to_string()
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(Value::Null);
+        let Some(token) = body["access_token"].as_str().filter(|_| status == 200) else {
+            return Err(Failure::Denied(oauth_error(&body, status)));
+        };
+        let session = Session {
+            cloudflare,
+            token: token.to_owned(),
+            http,
+        };
+        if cancel.load(Ordering::Relaxed) {
+            session.revoke();
+            return Err(Failure::Cancelled);
+        }
+        // Cloudflare says which scopes it granted; one left out is known now, not at the call
+        // that needs it.
+        if let Some(granted) = body["scope"].as_str() {
+            let granted: Vec<&str> = granted.split_whitespace().collect();
+            let missing: Vec<String> = SCOPES
+                .iter()
+                .filter(|s| !granted.contains(s))
+                .map(|s| (*s).to_owned())
+                .collect();
+            if !missing.is_empty() {
+                session.revoke();
+                return Err(Failure::MissingScopes(missing));
+            }
+        }
+        Ok(session)
+    }
+
+    fn wait(&self, cancel: &AtomicBool, timeout: Duration) -> Result<String, Failure> {
+        self.listener
+            .set_nonblocking(true)
+            .map_err(|e| Failure::Network(e.to_string()))?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Failure::Cancelled);
+            }
+            if Instant::now() >= deadline {
+                return Err(Failure::TimedOut);
+            }
+            let mut stream = match self.listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                Err(e) => return Err(Failure::Network(e.to_string())),
+            };
+            let Some(target) = request_target(&mut stream) else {
+                continue;
+            };
+            let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+            if path != CALLBACK {
+                // A favicon, or anything else the browser asks for on the way.
+                reply(&mut stream, 404, "Not here.");
+                continue;
+            }
+            let params = parse_form(query);
+            let param = |name: &str| {
+                params
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.as_str())
+            };
+            if param("state") != Some(self.state.as_str()) {
+                reply(
+                    &mut stream,
+                    400,
+                    "This isn't the sign-in pile started. Go back to pile and sign in again.",
+                );
+                return Err(Failure::StateMismatch);
+            }
+            if let Some(error) = param("error") {
+                reply(
+                    &mut stream,
+                    200,
+                    "pile didn't get access. You can close this tab and go back to pile.",
+                );
+                let why = param("error_description").unwrap_or(error);
+                return Err(Failure::Denied(why.to_owned()));
+            }
+            let Some(code) = param("code").filter(|c| !c.is_empty()) else {
+                reply(
+                    &mut stream,
+                    400,
+                    "Cloudflare sent no code. Go back to pile.",
+                );
+                return Err(Failure::Denied("no code came back".into()));
+            };
+            reply(
+                &mut stream,
+                200,
+                "Signed in. You can close this tab and go back to pile.",
+            );
+            return Ok(code.to_owned());
+        }
+    }
+}
+
+/// A Cloudflare account the person can make buckets in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Account {
+    pub id: String,
+    pub name: String,
+}
+
+/// Which bucket to sync through.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Bucket {
+    /// A new one, named `pile-<8 letters>`.
+    New,
+    Existing(String),
+}
+
+/// What `Session::make` made.
+#[derive(Debug)]
+pub struct Made {
+    /// The bucket and this device's key for it, with a new encryption key.
+    pub connection: Connection,
+    /// Whether `c/` and `o/` are locked; why not, if not (the bucket works either way).
+    pub locked: Result<(), String>,
+    /// How to take it all back, should keeping the connection fail (`Session::undo`).
+    pub undo: Undo,
+}
+
+/// What `Session::make` changed in the account, to take back.
+#[derive(Clone, Debug)]
+pub struct Undo {
+    account: String,
+    bucket: String,
+    /// The bucket is pile's own, made by this sign-in.
+    created: bool,
+    /// The token minted for this device.
+    token: Option<String>,
+    /// The bucket's lock rules before pile set its own, if it did.
+    rules_before: Option<Vec<Value>>,
+}
+
+/// Signed in: the OAuth token, until `revoke`.
+pub struct Session {
+    cloudflare: Cloudflare,
+    token: String,
+    http: ureq::Agent,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session").finish_non_exhaustive()
+    }
+}
+
+impl Session {
+    pub fn accounts(&self) -> Result<Vec<Account>, Failure> {
+        let mut out = Vec::new();
+        for page in 1.. {
+            let body = self.call("GET", &format!("/accounts?per_page=50&page={page}"), None)?;
+            let result = body["result"].as_array().cloned().unwrap_or_default();
+            out.extend(result.iter().filter_map(|a| {
+                Some(Account {
+                    id: a["id"].as_str()?.to_owned(),
+                    name: a["name"].as_str().unwrap_or_default().to_owned(),
+                })
+            }));
+            let total = body["result_info"]["total_pages"].as_u64().unwrap_or(1);
+            if result.is_empty() || page >= total {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// The account's buckets, by name.
+    pub fn buckets(&self, account: &str) -> Result<Vec<String>, Failure> {
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let mut path = format!("/accounts/{account}/r2/buckets?per_page=1000");
+            if let Some(cursor) = &cursor {
+                path.push_str(&format!("&cursor={}", encode(cursor)));
+            }
+            let body = self.call("GET", &path, None).map_err(no_r2)?;
+            out.extend(
+                body["result"]["buckets"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|b| b["name"].as_str().map(str::to_owned)),
+            );
+            match body["result_info"]["cursor"]
+                .as_str()
+                .filter(|c| !c.is_empty())
+            {
+                Some(next) if cursor.as_deref() != Some(next) => cursor = Some(next.to_owned()),
+                _ => break,
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// Makes (or takes) the bucket and mints this device's key for it, named
+    /// `pile · <device> · <date>`; waits for the key to work (a new token takes a moment on R2)
+    /// and, for a bucket that was there, that it's empty; then, last, locks its history. A
+    /// step that fails takes back what came before it (`undo`): no token, bucket or lock is
+    /// left for a bucket pile didn't take.
+    pub fn make(
+        &self,
+        account: &str,
+        bucket: &Bucket,
+        device: &str,
+        date: &str,
+    ) -> Result<Made, Failure> {
+        let endpoint = match &self.cloudflare.s3_endpoint {
+            Some(endpoint) => endpoint.clone(),
+            None => r2_endpoint(account).map_err(|e| Failure::Api(e.to_string()))?,
+        };
+        let name = match bucket {
+            Bucket::Existing(name) => name.clone(),
+            Bucket::New => {
+                let name = new_bucket_name()?;
+                self.call(
+                    "POST",
+                    &format!("/accounts/{account}/r2/buckets"),
+                    Some(json!({ "name": name })),
+                )
+                .map_err(no_r2)?;
+                name
+            }
+        };
+        let mut undo = Undo {
+            account: account.to_owned(),
+            bucket: name.clone(),
+            created: *bucket == Bucket::New,
+            token: None,
+            rules_before: None,
+        };
+        let made = self.mint(&mut undo, &endpoint, device, date);
+        let connection = match made {
+            Ok(connection) => connection,
+            Err(failure) => {
+                self.undo(&undo);
+                return Err(failure);
+            }
+        };
+        let locked = self.lock(&mut undo);
+        Ok(Made {
+            connection,
+            locked,
+            undo,
+        })
+    }
+
+    /// The token for `undo.bucket` and the connection through it, once it works and the
+    /// bucket is one pile takes. What it makes goes in `undo`.
+    fn mint(
+        &self,
+        undo: &mut Undo,
+        endpoint: &str,
+        device: &str,
+        date: &str,
+    ) -> Result<Connection, Failure> {
+        let (account, name) = (undo.account.clone(), undo.bucket.clone());
+        let group = tokens_scope(self.call(
+            "GET",
+            &format!(
+                "/accounts/{account}/tokens/permission_groups?name={}",
+                encode(BUCKET_ITEM_WRITE)
+            ),
+            None,
+        ))?;
+        let Some(group) = group["result"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|g| g["name"].as_str() == Some(BUCKET_ITEM_WRITE))
+            .and_then(|g| g["id"].as_str())
+        else {
+            return Err(Failure::Api(format!(
+                "no \"{BUCKET_ITEM_WRITE}\" permission for account tokens"
+            )));
+        };
+        let token = tokens_scope(self.call(
+            "POST",
+            &format!("/accounts/{account}/tokens"),
+            Some(json!({
+                "name": format!("pile · {device} · {date}"),
+                "policies": [{
+                    "effect": "allow",
+                    "resources": {
+                        format!("com.cloudflare.edge.r2.bucket.{account}_default_{name}"): "*"
+                    },
+                    "permission_groups": [{ "id": group }],
+                }],
+            })),
+        ))?;
+        let id = token["result"]["id"].as_str();
+        undo.token = id.map(str::to_owned);
+        let (Some(id), Some(value)) = (id, token["result"]["value"].as_str()) else {
+            return Err(Failure::Api(
+                "the new token came back without its id or value".into(),
+            ));
+        };
+        let mut connection = Connection::s3(
+            &r2_endpoint(&account).map_err(|e| Failure::Api(e.to_string()))?,
+            "auto",
+            &name,
+            id,
+            &hex(&Sha256::digest(value.as_bytes())),
+        )
+        .map_err(|e| Failure::Api(e.to_string()))?;
+        connection.endpoint = endpoint.to_owned();
+        // Everything in it, whatever the prefix: pile locks `c/` and `o/` for good, so it
+        // takes no bucket that holds anything.
+        let held = self.usable(&connection)?;
+        if held.iter().any(|n| n.starts_with("m/")) {
+            return Err(Failure::BucketInUse(name));
+        }
+        if !held.is_empty() {
+            return Err(Failure::BucketNotEmpty(name));
+        }
+        Ok(connection)
+    }
+
+    /// Takes back what `make` did (best effort; each step is tried): the bucket's lock rules
+    /// as they were, the token, and a bucket this sign-in made.
+    pub fn undo(&self, undo: &Undo) {
+        let Undo {
+            account, bucket, ..
+        } = undo;
+        if let Some(rules) = &undo.rules_before {
+            let path = format!("/accounts/{account}/r2/buckets/{bucket}/lock");
+            if let Err(e) = self.call("PUT", &path, Some(json!({ "rules": rules }))) {
+                eprintln!("pile: couldn't take back the lock on {bucket}: {e}");
+            }
+        }
+        if let Some(token) = &undo.token
+            && let Err(e) = self.call(
+                "DELETE",
+                &format!("/accounts/{account}/tokens/{token}"),
+                None,
+            )
+        {
+            eprintln!("pile: couldn't remove the token made for {bucket}: {e}");
+        }
+        if undo.created
+            && let Err(e) = self.call(
+                "DELETE",
+                &format!("/accounts/{account}/r2/buckets/{bucket}"),
+                None,
+            )
+        {
+            eprintln!("pile: couldn't remove the bucket {bucket}: {e}");
+        }
+    }
+
+    /// Lists the whole bucket through `connection` until the new key works (R2 takes a moment
+    /// to know a new token), for up to half a minute. A stand-in's plain-http or folder
+    /// endpoint is reached as it is; pile's own connections take https only.
+    fn usable(&self, connection: &Connection) -> Result<Vec<String>, Failure> {
+        let store: Box<dyn Store> = if connection.endpoint.starts_with("file://") {
+            connection.store()
+        } else {
+            S3Store::new(
+                &connection.endpoint,
+                connection.region(),
+                UrlStyle::Path,
+                &connection.bucket,
+                &connection.key_id,
+                &connection.secret,
+            )
+            .map(|s| Box::new(s) as Box<dyn Store>)
+        }
+        .map_err(|e| Failure::Api(e.to_string()))?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match store.list("") {
+                Ok(names) => return Ok(names),
+                Err(e) if Instant::now() >= deadline => {
+                    return Err(Failure::Api(format!(
+                        "the bucket's new key doesn't work: {e}"
+                    )));
+                }
+                Err(_) => std::thread::sleep(Duration::from_secs(2)),
+            }
+        }
+    }
+
+    /// Locks `c/` and `o/` for good. The bucket's other rules stay (setting the rules replaces
+    /// them all); a rule under pile's id stays only if it's exactly pile's (enabled, that
+    /// prefix, indefinite), else pile's takes its place. The rules before go in `undo`.
+    fn lock(&self, undo: &mut Undo) -> Result<(), String> {
+        let path = format!("/accounts/{}/r2/buckets/{}/lock", undo.account, undo.bucket);
+        let before: Vec<Value> = match self.call("GET", &path, None) {
+            Ok(body) => body["result"]["rules"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
+            // A new bucket has none to keep.
+            Err(_) if undo.created => Vec::new(),
+            Err(e) => return Err(e.to_string()),
+        };
+        let rules = with_pile_locks(&before);
+        if rules == before {
+            return Ok(());
+        }
+        // Kept before the call: one that went through though its answer was lost is taken
+        // back too.
+        undo.rules_before = Some(before);
+        self.call("PUT", &path, Some(json!({ "rules": rules })))
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Ends the sign-in: the token stops working, whether or not this device could say so
+    /// (it's dropped either way, and Cloudflare's access tokens expire on their own).
+    pub fn revoke(&self) {
+        let sent = self
+            .http
+            .post(&self.cloudflare.revoke)
+            .content_type("application/x-www-form-urlencoded")
+            .send(form(&[
+                ("token", &self.token),
+                ("token_type_hint", "access_token"),
+                ("client_id", &self.cloudflare.client_id),
+            ]));
+        match sent {
+            Ok(r) if r.status().is_success() => {}
+            Ok(r) => eprintln!(
+                "pile: Cloudflare didn't revoke the sign-in: HTTP {}",
+                r.status()
+            ),
+            Err(e) => eprintln!("pile: couldn't revoke the Cloudflare sign-in: {e}"),
+        }
+    }
+
+    /// One API call: its `result` envelope, or what Cloudflare said went wrong.
+    fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, Failure> {
+        let url = format!("{}{path}", self.cloudflare.api);
+        let auth = format!("Bearer {}", self.token);
+        let sent = match (method, body) {
+            ("GET", _) => self.http.get(&url).header("Authorization", &auth).call(),
+            ("DELETE", _) => self.http.delete(&url).header("Authorization", &auth).call(),
+            ("PUT", body) => self
+                .http
+                .put(&url)
+                .header("Authorization", &auth)
+                .content_type("application/json")
+                .send(body.unwrap_or(Value::Null).to_string()),
+            (_, body) => self
+                .http
+                .post(&url)
+                .header("Authorization", &auth)
+                .content_type("application/json")
+                .send(body.unwrap_or(Value::Null).to_string()),
+        };
+        let response = sent.map_err(|e| Failure::Network(e.to_string()))?;
+        let status = response.status().as_u16();
+        let body: Value = response
+            .into_body()
+            .read_to_string()
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(Value::Null);
+        if (200..300).contains(&status) && body["success"].as_bool() != Some(false) {
+            return Ok(body);
+        }
+        let errors: Vec<(i64, String)> = body["errors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|e| {
+                (
+                    e["code"].as_i64().unwrap_or(0),
+                    e["message"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect();
+        Err(ApiError { status, errors }.into())
+    }
+}
+
+/// An API call Cloudflare refused.
+struct ApiError {
+    status: u16,
+    errors: Vec<(i64, String)>,
+}
+
+impl From<ApiError> for Failure {
+    fn from(e: ApiError) -> Failure {
+        let said: Vec<String> = e
+            .errors
+            .iter()
+            .map(|(code, message)| format!("{message} ({code})"))
+            .collect();
+        let said = if said.is_empty() {
+            format!("HTTP {}", e.status)
+        } else {
+            format!("HTTP {}: {}", e.status, said.join("; "))
+        };
+        Failure::Api(said)
+    }
+}
+
+/// The rules pile locks its history with: chunks and snapshots, for good.
+const PILE_LOCKS: [(&str, &str); 2] = [("pile-chunks", "c/"), ("pile-objects", "o/")];
+
+/// `rules` with pile's locks in. A rule under one of pile's ids counts only if it's exactly
+/// pile's (on, that prefix, indefinite); one that's off, on another prefix or for a time is
+/// replaced. The bucket's other rules stay as they are; rules that are already right come
+/// back unchanged.
+fn with_pile_locks(rules: &[Value]) -> Vec<Value> {
+    let exact = |rule: &Value, id: &str, prefix: &str| {
+        rule["id"] == id
+            && rule["enabled"] == true
+            && rule["prefix"] == prefix
+            && rule["condition"]["type"] == "Indefinite"
+    };
+    let right = PILE_LOCKS.iter().all(|(id, prefix)| {
+        let mut same = rules.iter().filter(|r| r["id"] == *id);
+        same.next().is_some_and(|r| exact(r, id, prefix)) && same.next().is_none()
+    });
+    if right {
+        return rules.to_vec();
+    }
+    let mut out: Vec<Value> = rules
+        .iter()
+        .filter(|r| PILE_LOCKS.iter().all(|(id, _)| r["id"] != *id))
+        .cloned()
+        .collect();
+    out.extend(PILE_LOCKS.map(|(id, prefix)| {
+        json!({
+            "id": id,
+            "enabled": true,
+            "prefix": prefix,
+            "condition": { "type": "Indefinite" },
+        })
+    }));
+    out
+}
+
+/// R2 off for the account says so (error 10042, "Please enable R2 through the Cloudflare
+/// Dashboard").
+fn no_r2(failure: Failure) -> Failure {
+    match &failure {
+        Failure::Api(said) if said.contains("(10042)") || said.contains("enable R2") => {
+            Failure::NoR2
+        }
+        _ => failure,
+    }
+}
+
+/// A refusal to list permission groups or make a token is the token scope missing.
+fn tokens_scope(result: Result<Value, Failure>) -> Result<Value, Failure> {
+    match result {
+        Err(Failure::Api(said)) if said.starts_with("HTTP 401") || said.starts_with("HTTP 403") => {
+            Err(Failure::MissingScopes(vec![
+                "account_api_tokens:create".into(),
+            ]))
+        }
+        other => other,
+    }
+}
+
+fn oauth_error(body: &Value, status: u16) -> String {
+    match (body["error"].as_str(), body["error_description"].as_str()) {
+        (_, Some(description)) => description.to_owned(),
+        (Some(error), None) => error.to_owned(),
+        _ => format!("HTTP {status}"),
+    }
+}
+
+/// `pile-` and eight random lowercase letters and digits.
+fn new_bucket_name() -> Result<String, Failure> {
+    const ALPHABET: &[u8; 36] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let bytes = random::<8>()?;
+    let suffix: String = bytes
+        .iter()
+        .map(|b| ALPHABET[usize::from(*b) % ALPHABET.len()] as char)
+        .collect();
+    Ok(format!("pile-{suffix}"))
+}
+
+fn random<const N: usize>() -> Result<[u8; N], Failure> {
+    let mut bytes = [0u8; N];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|e| Failure::Network(format!("no randomness: {e}")))?;
+    Ok(bytes)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Base64url without padding (RFC 7636's encoding for PKCE).
+fn base64url(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..=chunk.len() {
+            out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Percent-encodes everything but RFC 3986's unreserved characters.
+fn encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn form(pairs: &[(&str, &str)]) -> String {
+    pairs
+        .iter()
+        .map(|(k, v)| format!("{}={}", encode(k), encode(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                let digit = |b: u8| (b as char).to_digit(16);
+                match (digit(bytes[i + 1]), digit(bytes[i + 2])) {
+                    (Some(high), Some(low)) => {
+                        out.push((high * 16 + low) as u8);
+                        i += 2;
+                    }
+                    _ => out.push(b'%'),
+                }
+            }
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_form(query: &str) -> Vec<(String, String)> {
+    query
+        .split('&')
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let (k, v) = p.split_once('=').unwrap_or((p, ""));
+            (decode(k), decode(v))
+        })
+        .collect()
+}
+
+/// The target of the request on `stream` (`/oauth/callback?code=…`), from its first line.
+fn request_target(stream: &mut TcpStream) -> Option<String> {
+    stream.set_nonblocking(false).ok()?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    let mut head = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 16 * 1024 {
+        let n = stream.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        head.extend_from_slice(&buf[..n]);
+    }
+    let head = String::from_utf8_lossy(&head);
+    let mut parts = head.lines().next()?.split_whitespace();
+    (parts.next()? == "GET").then_some(())?;
+    parts.next().map(str::to_owned)
+}
+
+fn reply(stream: &mut TcpStream, status: u16, text: &str) {
+    let page = format!(
+        "<!doctype html><meta charset=utf-8><title>pile</title>\
+         <body style=\"font:16px -apple-system,sans-serif;margin:4em auto;max-width:28em\">\
+         <p>{text}</p>"
+    );
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status} OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n{page}",
+        page.len()
+    );
+}
+
+#[cfg(test)]
+mod tests;

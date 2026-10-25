@@ -1,4 +1,4 @@
-//! Writing feel (W1–W9, `research/editor-core/writing-feel.md` §4): every row of its behaviour table typed key by
+//! Writing feel (W1–W10, `research/editor-core/writing-feel.md` §4): every row of its behaviour table typed key by
 //! key through the commands and the state, as a writer types it. Each row checks what shows while the caret is
 //! still on the line, what shows once Enter is pressed or the caret leaves, and the bytes. After every key the
 //! syntax is the full parse of the same reading (I9 with I4′).
@@ -15,7 +15,7 @@ use super::tests::{marked, state_of};
 use super::*;
 use crate::change::ChangeSet;
 use crate::decoration::{InlineDeco, InlineDecorations, InlineStyle, InlineWidget, LineKind, line_infos, parse_hidden};
-use crate::reveal::{HangingMarker, Reveal, RevealInput, hanging_marker};
+use crate::reveal::{Reveal, RevealInput};
 use crate::state::{Config, EnterMode};
 use crate::transaction::{Origin, Select};
 
@@ -116,24 +116,29 @@ fn type_char(state: &EditorState, c: char) -> EditorState {
     run(state, Some(spec))
 }
 
-/// Presses `keys`: characters are typed; `⏎` Enter, `⇧⏎` a soft break, `⌫` Backspace, `⇥` Tab, `⇧⇥` Shift-Tab,
-/// `↑`/`↓` a row (`layout` laid out), `←`/`→` a character, `⌘←` the line's start.
+/// Presses `keys`: characters are typed; `⏎` Enter, `⇧⏎` a soft break, `⌫` Backspace, `⌦` Delete, `⇥` Tab, `⇧⇥`
+/// Shift-Tab, `↑`/`↓` a row (`layout` laid out), `←`/`→` a character, `⇧←`/`⇧→` a character selected, `⌥←` a
+/// word, `⌘←` the line's start.
 fn keys_in(state: &EditorState, keys: &str, laid_out: bool) -> EditorState {
     let mut state = state.clone();
     let mut chars = keys.chars().peekable();
     while let Some(c) = chars.next() {
-        let modifier = matches!(c, '⇧' | '⌘').then(|| chars.next().expect("a key after a modifier"));
+        let modifier = matches!(c, '⇧' | '⌘' | '⌥').then(|| chars.next().expect("a key after a modifier"));
         let layout: Box<dyn Layout> = if laid_out { Box::new(Rows::of(&state)) } else { Box::new(Unlaid) };
         state = match (c, modifier) {
             ('⏎', None) => run(&state, structure::enter(&state)),
             ('⇧', Some('⏎')) => run(&state, structure::soft_break(&state)),
             ('⌫', None) => run(&state, inline::backspace_pair(&state, inline::AutoPair::default()).or_else(|| structure::backspace(&state))),
+            ('⌦', None) => run(&state, delete_char_forward(&state)),
             ('⇥', None) => run(&state, structure::indent(&state)),
             ('⇧', Some('⇥')) => run(&state, structure::outdent(&state)),
             ('↑', None) => run(&state, move_vertically(&state, &*layout, false, None)),
             ('↓', None) => run(&state, move_vertically(&state, &*layout, true, None)),
             ('←', None) => run(&state, move_char_backward(&state)),
             ('→', None) => run(&state, move_char_forward(&state)),
+            ('⇧', Some('←')) => run(&state, select_char_backward(&state)),
+            ('⇧', Some('→')) => run(&state, select_char_forward(&state)),
+            ('⌥', Some('←')) => run(&state, move_word_backward(&state)),
             ('⌘', Some('←')) => run(&state, move_to_line_boundary(&state, &*layout, false)),
             (c, None) => type_char(&state, c),
             (c, Some(m)) => panic!("no key {c}{m}"),
@@ -157,7 +162,7 @@ fn leave(state: &EditorState) -> EditorState {
 fn show(state: &EditorState) -> Vec<String> {
     let doc = state.doc();
     let none = ChangeSet::empty(doc.len());
-    let reveal = Reveal::compute(state.syntax(), state.selection(), RevealInput { freeze: None }, &Reveal::default(), none.desc());
+    let reveal = Reveal::compute(doc, state.syntax(), state.selection(), RevealInput { freeze: None }, &Reveal::default(), none.desc());
     let mut out = Vec::new();
     for (start, block) in state.syntax().blocks() {
         let text = doc.slice_to_string(start..start + block.len());
@@ -281,9 +286,9 @@ fn a_bare_marker_is_text_on_every_line() {
 
 #[test]
 fn a_space_commits_a_marker_at_once() {
-    row(PAGE, "# ", &["H1", "·", "P end"], &["H1", "·", "P end"]);
-    row(PAGE, "## ", &["H2", "·", "P end"], &["H2", "·", "P end"]);
-    row(PAGE, "# T", &["H1 T", "·", "P end"], &["H1 T", "·", "P end"]);
+    row(PAGE, "# ", &["H1 ⟨# ⟩", "·", "P end"], &["H1", "·", "P end"]);
+    row(PAGE, "## ", &["H2 ⟨## ⟩", "·", "P end"], &["H2", "·", "P end"]);
+    row(PAGE, "# T", &["H1 ⟨# ⟩T", "·", "P end"], &["H1 T", "·", "P end"]);
     for bullet in ["- ", "* ", "+ "] {
         row(PAGE, bullet, &["ul", "·", "P end"], &["ul", "·", "P end"]);
     }
@@ -323,24 +328,122 @@ fn inline_markup_and_lone_delimiters_stay_text() {
     row(PAGE, "a **b**", &["P a ⟨**⟩b⟨**⟩", "·", "P end"], &["P a b", "·", "P end"]);
 }
 
-// --- W4: the heading's marker beside the caret's line. ---
+// --- W10: a block marker shows as its source while the caret is in it. ---
+
+/// What shows of `doc` (`‸` the caret) after `typed`, and the document with its caret.
+fn walk(doc: &str, typed: &str) -> (Vec<String>, String) {
+    let state = keys(&page(EnterMode::Line, doc), typed);
+    (show(&state), marked(&state))
+}
 
 #[test]
-fn a_headings_marker_hangs_beside_the_carets_line() {
-    let hanging = |doc: &str| hanging_marker(&page(EnterMode::Line, doc));
-    assert_eq!(hanging("# ‸"), Some(HangingMarker { range: 0..1, level: 1 }), "an empty heading shows its marker at once");
-    assert_eq!(hanging("### T‸"), Some(HangingMarker { range: 0..3, level: 3 }));
-    assert_eq!(hanging("‸###### T ##"), Some(HangingMarker { range: 0..6, level: 6 }));
-    assert_eq!(hanging("> ## q‸"), Some(HangingMarker { range: 2..4, level: 2 }));
-    assert_eq!(hanging("# T\n\nx‸"), None, "only the caret's line");
-    assert_eq!(hanging("T‸\n==="), None, "a setext heading has no `#`s");
-    assert_eq!(hanging("#‸"), None, "a bare `#` is text");
-    let source = page(EnterMode::Line, "# T‸");
-    let source = source.reconfigure(Arc::new(Config { mode: crate::ViewMode::Source, ..(**source.config()).clone() }));
-    assert_eq!(hanging_marker(&source), None, "source shows the marker in the text");
-    // Typing `# ` shows it at once; the marker in the text stays hidden.
-    let typed = keys(&page(EnterMode::Line, PAGE), "# ");
-    assert_eq!((hanging_marker(&typed), show(&typed)[0].as_str()), (Some(HangingMarker { range: 0..1, level: 1 }), "H1"));
+fn a_headings_marker_shows_in_the_line_while_the_caret_is_on_it() {
+    let shown = |doc: &str| show(&page(EnterMode::Line, doc));
+    assert_eq!(shown("## T‸"), ["H2 ⟨## ⟩T"]);
+    assert_eq!(shown("‸###### T ##"), ["H6 ⟨###### ⟩T"], "the closing sequence stays hidden");
+    assert_eq!(shown("> ## q‸"), [">H2 ⟨## ⟩q"], "the quote's `>` stays hidden");
+    assert_eq!(shown("# T\n\nx‸"), ["H1 T", "·", "P x"], "only on the caret's line");
+    assert_eq!(shown("T‸\n==="), ["H1 T", "(hidden)"], "a setext heading has no `#`s to show");
+    assert_eq!(shown("#‸"), ["P ⟨#⟩"], "a bare `#` is text (W2)");
+    // A selection shows the markers of the lines its ends are on.
+    assert_eq!(shown("# «a\n\n# b»\n\n# c"), ["H1 ⟨# ⟩a", "·", "H1 ⟨# ⟩b", "·", "H1 c"]);
+}
+
+#[test]
+fn left_from_an_items_text_walks_into_its_marker() {
+    // Where the text starts the marker is drawn; ← steps into it, and every byte of it is a stop.
+    assert_eq!(walk("a\n- [ ] ‸task", ""), (vec!["P a".into(), "ul ☐task".into()], "a\n- [ ] ‸task".into()));
+    assert_eq!(walk("a\n- [ ] ‸task", "←"), (vec!["P a".into(), "ul ⟨- [ ] ⟩task".into()], "a\n- [ ]‸ task".into()));
+    let stops: Vec<String> = (1..=7).map(|n| walk("a\n- [ ] ‸task", &"←".repeat(n)).1).collect();
+    assert_eq!(stops, ["a\n- [ ]‸ task", "a\n- [ ‸] task", "a\n- [‸ ] task", "a\n- ‸[ ] task", "a\n-‸ [ ] task", "a\n‸- [ ] task", "a‸\n- [ ] task"]);
+    assert_eq!(walk("a\n- [ ] ‸task", "←←←←←←←").0, ["P a", "ul ☐task"], "off the line, drawn again");
+    // → back out: the text's start draws it again.
+    assert_eq!(walk("a\n- [ ] ‸task", "←→").0, ["P a", "ul ☐task"]);
+    // Arriving from the line above lands where the text starts, the marker drawn.
+    assert_eq!(walk("a‸\n- [ ] task", "→"), (vec!["P a".into(), "ul ☐task".into()], "a\n- [ ] ‸task".into()));
+    // Numbers, quotes, nested items: the innermost marker only, its indentation and outer quotes still hidden.
+    assert_eq!(walk("1. ‸one", "←"), (vec!["ol ⟨1. ⟩one".into()], "1.‸ one".into()));
+    assert_eq!(walk("> ‸q", "←"), (vec![">P ⟨> ⟩q".into()], ">‸ q".into()));
+    assert_eq!(walk("- a\n  - ‸b", "←←"), (vec!["ul a".into(), "ul2 ⟨- ⟩b".into()], "- a\n  ‸- b".into()));
+    assert_eq!(walk("- a\n  - ‸b", "←←←").1, "- a‸\n  - b", "the indentation is no stop");
+    assert_eq!(walk("> - ‸x", "←"), (vec![">ul ⟨- ⟩x".into()], "> -‸ x".into()));
+    // A line with no marker of its own: ← goes on to the line above.
+    assert_eq!(walk("- a\n  ‸b", "←").1, "- a‸\n  b");
+    // ⌥← in a marker goes to its start; from the text's start, to the line above's last word.
+    assert_eq!(walk("x\n- [ ] ‸task", "←←⌥←").1, "x\n‸- [ ] task");
+    assert_eq!(walk("x\n- [ ] ‸task", "⌥←").1, "‸x\n- [ ] task");
+}
+
+#[test]
+fn the_line_start_keys_land_on_the_text_not_in_the_marker() {
+    // ⌘← (laid out or not) from inside the marker, and from the text.
+    for laid in [false, true] {
+        assert_eq!(marked(&keys_in(&page(EnterMode::Line, "- [ ] ta‸sk"), "⌘←", laid)), "- [ ] ‸task");
+        assert_eq!(marked(&keys_in(&page(EnterMode::Line, "- [ ] ‸task"), "←←⌘←", laid)), "- [ ] ‸task");
+        assert_eq!(marked(&keys_in(&page(EnterMode::Line, "## ‸T"), "←⌘←", laid)), "## ‸T");
+    }
+    let start = |doc: &str| marked(&run(&page(EnterMode::Line, doc), move_to_paragraph_start(&page(EnterMode::Line, doc))));
+    assert_eq!(start("- [ ]‸ task"), "- [ ] ‸task", "⌃A");
+}
+
+#[test]
+fn a_selection_shows_the_marker_its_end_is_in() {
+    let (shown, _) = walk("- [ ] ‸task", "⇧←");
+    assert_eq!(shown, ["ul ⟨- [ ] ⟩task"]);
+    // Ending where the text starts, it leaves the marker drawn; covering a marker doesn't show it.
+    assert_eq!(walk("- [ ] ‸task", "⇧→").0, ["ul ☐task"]);
+    assert_eq!(show(&page(EnterMode::Line, "«a\n- [ ] b\nc»")), ["P a", "ul ☐b", "ul+ c"]);
+}
+
+#[test]
+fn typing_in_a_marker_edits_its_source() {
+    // The box ticked by typing: select the space inside it, type `x`.
+    assert_eq!(walk("- [ ] ‸task", "←←⇧←x"), (vec!["ul ⟨- [x] ⟩task".into()], "- [x‸] task".into()));
+    assert_eq!(walk("- [ ] ‸task", "←←⇧←x→→").0, ["ul ☑task"]);
+    // Or the space deleted, then `x`: in between the line is a bullet whose text is `[]`.
+    assert_eq!(walk("- [ ] ‸task", "←←⌫"), (vec!["ul [] task".into()], "- [‸] task".into()));
+    assert_eq!(walk("- [ ] ‸task", "←←⌫x"), (vec!["ul ⟨- [x] ⟩task".into()], "- [x‸] task".into()));
+    // A heading's level, one `#` at a time.
+    assert_eq!(walk("## ‸Title", "←⌫"), (vec!["H1 ⟨# ⟩Title".into()], "#‸ Title".into()));
+    assert_eq!(walk("## ‸Title", "←⌫#"), (vec!["H2 ⟨## ⟩Title".into()], "##‸ Title".into()));
+    // A number retyped.
+    assert_eq!(walk("1. one\n1. ‸two", "←←⌫2"), (vec!["ol one".into(), "ol ⟨2. ⟩two".into()], "1. one\n2‸. two".into()));
+    // ⌦ in the marker takes the character after the caret.
+    assert_eq!(walk("- [x] ‸done", "←←←⌦").1, "- [‸] done");
+}
+
+#[test]
+fn structure_keys_in_a_marker_act_where_the_text_starts() {
+    // The same bytes as the key where the text starts (a key that does nothing there does nothing here).
+    let same = |doc: &str, into: &str, key: &str| {
+        let inside = keys(&keys(&page(EnterMode::Line, doc), into), key);
+        let at_text = keys(&page(EnterMode::Line, doc), key);
+        assert_eq!(bytes(&inside), bytes(&at_text), "{doc:?}: {into}{key}");
+    };
+    for key in ["⏎", "⇧⏎", "⇥", "⇧⇥"] {
+        same("- a\n- [ ] ‸b", "←←", key);
+        same("- a\n  - ‸b", "←", key);
+        same("1. a\n2. ‸b", "←←←", key);
+        same("## ‸T", "←", key);
+    }
+    // ⌫ at the marker's start too (W7: the whole marker goes), and elsewhere in it one character.
+    same("a\n\n- [ ] ‸b", "←←←←←←", "⌫");
+    same("- a\n  - ‸b", "←←", "⌫");
+    same("## ‸T", "←←←", "⌫");
+    assert_eq!(marked(&keys(&page(EnterMode::Line, "- [ ] ‸b"), "←⌫")), "- [ ‸ b");
+}
+
+#[test]
+fn the_page_keeps_a_caret_in_a_marker_and_moves_one_in_hidden_indentation() {
+    let placed = |doc: &str| {
+        let state = page(EnterMode::Line, doc);
+        page_selection(&state, state.selection()).map(|s| s.main().head())
+    };
+    assert_eq!(placed("‸- [ ] a"), None);
+    assert_eq!(placed("- [ ‸] a"), None);
+    assert_eq!(placed("- a\n ‸ - b"), Some(8), "inside the indentation: to where the text starts");
+    assert_eq!(placed(">‸ > q"), Some(4), "an outer quote's `>` is no stop");
+    assert_eq!(placed("> ‸> q"), None, "the inner one is the line's marker");
 }
 
 // --- W5: lines that reshape other lines wait. ---
@@ -450,8 +553,8 @@ fn other_markers_under_text() {
     under("***", &["P something", "P ***"]);
     assert_eq!(show(&keys(&under("***", &["P something", "P ***"]), "↑")), ["P something", "rule"]);
     under("#", &["P something", "P ⟨#⟩"]);
-    under("# ", &["P something", "H1"]);
-    under("# a", &["P something", "H1 a"]);
+    under("# ", &["P something", "H1 ⟨# ⟩"]);
+    under("# a", &["P something", "H1 ⟨# ⟩a"]);
     under(">", &["P something", "P ⟨>⟩"]);
     under("> a", &["P something", ">P a"]);
     under("1.", &["P something", "P ⟨1.⟩"]);

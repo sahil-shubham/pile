@@ -114,8 +114,12 @@ fn character_motion_steps_over_clusters_and_whole_line_breaks() {
 #[test]
 fn the_caret_never_stops_inside_a_hidden_prefix() {
     check("- a‸\n- b", move_char_forward, "- a\n- ‸b");
-    check("- a\n- ‸b", move_char_backward, "- a‸\n- b");
-    check("> > ‸q", move_char_backward, "> > ‸q");
+    // ← walks into the line's own marker, which shows as its source there (W10); then to the line above.
+    check("- a\n- ‸b", move_char_backward, "- a\n-‸ b");
+    check("- a\n‸- b", move_char_backward, "- a‸\n- b");
+    // Only the innermost marker: an outer quote's `>` is no stop.
+    check("> > ‸q", move_char_backward, "> >‸ q");
+    no_op("> ‸> q", move_char_backward);
     check("# Ti‸tle", move_to_paragraph_start, "# ‸Title");
     check("- [ ] ta‸sk", move_to_paragraph_start, "- [ ] ‸task");
     check("‸x\n\n| a |\n|---|\n| b |", move_to_document_end, "x\n\n| a |\n|---|\n| b‸ |");
@@ -787,8 +791,9 @@ fn check_in(mode: ViewMode, before: &str, command: Command, after: &str) {
 
 #[test]
 fn in_source_the_caret_stands_before_a_bullet_and_on_every_line() {
-    // The page keeps the caret out of the hidden prefix; source shows it, so the caret goes there.
-    check_in(ViewMode::Page, "a\n- ‸b", move_char_backward, "a‸\n- b");
+    // The page keeps the caret out of the hidden prefix but for the line's own marker (W10); source shows it all.
+    check_in(ViewMode::Page, "a\n- ‸b", move_char_backward, "a\n-‸ b");
+    check_in(ViewMode::Page, "a\n‸- b", move_char_backward, "a‸\n- b");
     check_in(ViewMode::Source, "a\n- ‸b", move_char_backward, "a\n-‸ b");
     check_in(ViewMode::Source, "a\n‸- b", move_char_backward, "a‸\n- b");
     check_in(ViewMode::Source, "a‸\n- b", move_char_forward, "a\n‸- b");

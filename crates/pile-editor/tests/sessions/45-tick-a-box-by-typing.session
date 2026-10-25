@@ -1,0 +1,10 @@
+title: ← into a task's box, its `[ ]` made `[x]` by typing: the source shows while the caret is in it
+setups: line paragraph
+start: "- [ ] buy milk\n- [ ] call mum"
+expect both: "- [x] buy milk\n- [x] call mum"
+---
+// The first: the space inside the box selected and replaced. Keys only, so it replays headful
+// (47 gets to its item by a click).
+<up><cmd-left><left><left><s-left>x<right><right>
+// The second: the space deleted (a bullet whose text is `[]` for a moment), then `x`.
+<down><cmd-left><left><left><bs>x<right><right>

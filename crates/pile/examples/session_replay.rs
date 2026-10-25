@@ -16,7 +16,8 @@
 //!
 //! Needs Accessibility (to post events) and Screen Recording (for `screencapture`) for the terminal.
 //! `<click:…>` and `<click-box>` need the page's layout, which only the headless run has: a session
-//! with them is refused.
+//! with them is refused. So is a `vim:` one: its keys are Vim's, and a scratch pile starts with
+//! Vim off (the headless run drives `pile-vim` itself).
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -286,6 +287,7 @@ mod mac {
             match line.split_once(':') {
                 Some(("setups", v)) => pile = v.split_whitespace().any(|s| s == "line"),
                 Some(("start", v)) => start = unescape(v.trim().trim_matches('"')),
+                Some(("vim", _)) => return Err("a `vim:` session's keys are Vim's, and a scratch pile has Vim off: replay it headless".into()),
                 _ => {}
             }
         }

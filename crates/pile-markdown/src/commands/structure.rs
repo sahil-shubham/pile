@@ -182,6 +182,10 @@ fn enter_by_rule(state: &EditorState) -> Option<TransactionSpec> {
     if state.config().read_only || state.selection().ranges().len() != 1 {
         return None;
     }
+    // From inside a line's marker shown as its source, Enter does what it does where the text starts (W10).
+    if let Some(at_text) = super::caret_out_of_marker(state, false) {
+        return enter(&at_text);
+    }
     if let Some(committed) = committed_for_enter(state) {
         return enter(&committed);
     }
@@ -218,8 +222,9 @@ fn enter_by_rule(state: &EditorState) -> Option<TransactionSpec> {
     let pieces = pieces(state, &line);
     let text = line_text(doc, &line);
     let content = &text[start - line.from..];
-    // A caret inside the container prefix, which only source mode allows: a plain line break, the spaces after
-    // the caret going with it (`e2/structure.md` §0.2; Zed's `test_newline_unordered_list_continuation` case 8:
+    // A caret inside the container prefix, which only source mode allows (on the page a caret in the line's marker
+    // went to the text's start above): a plain line break, the spaces after the caret going with it
+    // (`e2/structure.md` §0.2; Zed's `test_newline_unordered_list_continuation` case 8:
     // `‸- item` gives a blank line above, `-‸ item` gives `-\nitem`).
     if pos < start {
         let gap = &text[pos - line.from..start - line.from];
@@ -386,10 +391,14 @@ fn underline_enter(state: &EditorState, line: &Line, leaf: &Option<(NodeKind, Ra
     Some(TransactionSpec { changes: Changes::Set(changes), ..rest })
 }
 
-/// Shift-Enter (⇧⏎): a soft line break in the same paragraph, inline spans split as Enter splits them.
+/// Shift-Enter (⇧⏎): a soft line break in the same paragraph, inline spans split as Enter splits them; from inside
+/// a line's marker shown as its source, where the text starts (W10).
 pub fn soft_break(state: &EditorState) -> Option<TransactionSpec> {
     if state.config().read_only || state.selection().ranges().len() != 1 || !state.selection().main().is_empty() {
         return None;
+    }
+    if let Some(at_text) = super::caret_out_of_marker(state, false) {
+        return soft_break(&at_text);
     }
     let doc = state.doc();
     let pos = state.selection().main().head();
@@ -476,15 +485,17 @@ fn covered_lines(doc: &Text, range: &SelRange) -> std::ops::RangeInclusive<usize
     first..=last
 }
 
-/// The first lines of the innermost list items `range` touches, in document order: the item at its start, and
-/// the one holding each further line's text. A line in code touches its item only when `in_code`.
+/// The first lines of the innermost list items `range` touches, in document order: the item holding each covered
+/// line's text, and on the first line the one at the range's start once that's in the text (a range starting in
+/// the line's indentation or marker, as Vim's Visual-line one does, touches the line's own item, not the item
+/// around it). A line in code touches its item only when `in_code`.
 fn touched_items(state: &EditorState, range: &SelRange, in_code: bool) -> Vec<Line> {
     let doc = state.doc();
     let lines = covered_lines(doc, range);
     let first = *lines.start();
     let mut out: Vec<Line> = Vec::new();
     for n in lines {
-        let pos = if n == first { range.from() } else { content_start(state, &doc.line(n)) };
+        let pos = if n == first { range.from().max(content_start(state, &doc.line(n))) } else { content_start(state, &doc.line(n)) };
         if !in_code && matches!(leaf_at(state, pos), Some((NodeKind::Code { .. }, _))) {
             continue;
         }
@@ -756,9 +767,11 @@ mod tests;
 /// a top-level one into a paragraph that splits the list), a quote level, a heading's or fence's markup, or merges
 /// with the block above. On an empty item it does what Enter does; right after the space that completed a marker
 /// was typed, it takes only that space, so the marker is text again (W7, `research/editor-core/writing-feel.md`
-/// §4). In a table, at a cell's text start, it goes to the previous cell's text end. Anywhere else, and with a
-/// selection, it is the plain ⌫ ([`crate::commands::delete_char_backward`]), which on the page clears a selection
-/// reaching into a table per cell, keeping every pipe and the delimiter row (D17).
+/// §4). At the start of a line's marker shown as its source it does what it does at the text's start; elsewhere in
+/// the marker it takes one character, as in text (W10). In a table, at a cell's text start, it goes to the previous
+/// cell's text end. Anywhere else, and with a selection, it is the plain ⌫
+/// ([`crate::commands::delete_char_backward`]), which on the page clears a selection reaching into a table per
+/// cell, keeping every pipe and the delimiter row (D17).
 pub fn backspace(state: &EditorState) -> Option<TransactionSpec> {
     let plain = || crate::commands::delete_char_backward(state);
     if state.config().read_only || state.selection().ranges().len() != 1 || !state.selection().main().is_empty() {
@@ -767,6 +780,9 @@ pub fn backspace(state: &EditorState) -> Option<TransactionSpec> {
     let doc = state.doc();
     if let Some(spec) = super::table::backspace_in_cell(state) {
         return Some(spec);
+    }
+    if let Some(at_text) = super::caret_out_of_marker(state, true) {
+        return backspace(&at_text);
     }
     let pos = state.selection().main().head();
     let line = doc.line_at(pos);
@@ -963,20 +979,23 @@ fn renumber_from(state: &EditorState, from: usize, column: usize, first: i64) ->
 /// previous sibling by the list's indent unit, with everything in it (typora-bugs.md row 57); a run of touched
 /// siblings nests under the sibling before the run. Otherwise a caret inserts the block's indent unit in code
 /// (D17) and a tab in a paragraph; a selection, even within one line, indents each line it covers instead, its
-/// text kept (row 80). The selection maps through the change.
+/// text kept (row 80). The selection maps through the change. From inside a line's marker shown as its source, it
+/// does what it does where the text starts (W10).
 pub fn indent(state: &EditorState) -> Option<TransactionSpec> {
     if state.config().read_only || state.selection().ranges().len() != 1 {
         return None;
     }
+    if let Some(at_text) = super::caret_out_of_marker(state, false) {
+        return indent(&at_text);
+    }
     if let Some(spec) = super::table::next_cell(state) {
+        return Some(spec);
+    }
+    if let Some(spec) = list_items(state, false) {
         return Some(spec);
     }
     let doc = state.doc();
     let range = state.selection().main();
-    let items = touched_items(state, &range, false);
-    if !items.is_empty() {
-        return Some(nest_items(state, &items));
-    }
     // A caret takes the unit or a tab; a selection, even of one line, indents its lines and keeps its text.
     if range.is_empty() {
         let unit = match leaf_at(state, range.head()) {
@@ -993,20 +1012,23 @@ pub fn indent(state: &EditorState) -> Option<TransactionSpec> {
 /// Shift-Tab (⇧⇥): in a table, the previous cell. Over list items, moves each item the selection touches out
 /// to its parent's level, with everything in it, an ordered one renumbered after its parent (row 57). Otherwise
 /// it removes one tab, or up to two spaces (code: the block's indent unit), from the start of each line the
-/// selection covers (row 80). The selection maps through the change.
+/// selection covers (row 80). The selection maps through the change. From inside a line's marker shown as its
+/// source, as from where the text starts (W10).
 pub fn outdent(state: &EditorState) -> Option<TransactionSpec> {
     if state.config().read_only || state.selection().ranges().len() != 1 {
         return None;
     }
+    if let Some(at_text) = super::caret_out_of_marker(state, false) {
+        return outdent(&at_text);
+    }
     if let Some(spec) = super::table::previous_cell(state) {
+        return Some(spec);
+    }
+    if let Some(spec) = list_items(state, true) {
         return Some(spec);
     }
     let doc = state.doc();
     let range = state.selection().main();
-    let items = touched_items(state, &range, false);
-    if !items.is_empty() {
-        return Some(lift_items(state, &items));
-    }
     let mut edits = Vec::new();
     for n in covered_lines(doc, &range) {
         let line = doc.line(n);
@@ -1021,6 +1043,43 @@ pub fn outdent(state: &EditorState) -> Option<TransactionSpec> {
         return None;
     }
     Some(mapped(state, edits, "outdent"))
+}
+
+/// Tab and Shift-Tab (`out`) on list items only, `count` times: what [`indent`] and [`outdent`] do to the items the
+/// selection touches (from inside a line's marker too, W10), each time over the selection as the last one mapped
+/// it, as one structural step; `None` when it touches none or there's more than one range. A host's own Tab
+/// (pile's Vim, in Normal and Visual mode, a count repeating it) changes no text that isn't a list item.
+pub fn nest_list_items(state: &EditorState, out: bool, count: usize) -> Option<TransactionSpec> {
+    if state.config().read_only || state.selection().ranges().len() != 1 {
+        return None;
+    }
+    if let Some(at_text) = super::caret_out_of_marker(state, false) {
+        return nest_list_items(&at_text, out, count);
+    }
+    let first = list_items(state, out)?;
+    if count <= 1 {
+        return Some(first);
+    }
+    let tr = state.update(first);
+    let mut changes = tr.changes().clone();
+    let mut current = tr.state();
+    for _ in 1..count {
+        let Some(spec) = list_items(&current, out) else { break };
+        let tr = current.update(spec);
+        changes = changes.compose(tr.changes());
+        current = tr.state();
+    }
+    let spec = TransactionSpec { changes: Changes::Set(changes), ..TransactionSpec::default() }.with_selection(current.selection().clone());
+    Some(structural(spec, if out { "outdent" } else { "indent" }))
+}
+
+/// The list items the main selection touches nested under their previous siblings, or moved out one level (`out`).
+fn list_items(state: &EditorState, out: bool) -> Option<TransactionSpec> {
+    let items = touched_items(state, &state.selection().main(), false);
+    if items.is_empty() {
+        return None;
+    }
+    Some(if out { lift_items(state, &items) } else { nest_items(state, &items) })
 }
 
 /// `edits` as one structural step, the selection mapped through them.

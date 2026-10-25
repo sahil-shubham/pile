@@ -86,8 +86,9 @@ change from outside pile or another device. ↓ previews the page as it was then
 takes back. The notices after a crash or an outside change point here.
 
 **Vim keys**: pile → Vim Keys (saved as `editor.vim` in `.pile/settings.json`). Normal, Insert, Visual and Visual
-Line; counts, motions, `d c y > <` with motions and text objects, `.`, `/ ? n N * #`, `:w :q :N`, and `jk` to leave
-Insert mode. Yanks go to the system clipboard. The full list is at the top of `crates/pile/src/vim.rs`.
+Line; counts, motions, `d c y > <` with motions and text objects, `.`, `/ ? n N * #`, `:w :q :N`, Tab and ⇧Tab on
+list items, and `jk` to leave Insert mode. Yanks go to the system clipboard. The full list is at the top of
+`crates/pile-vim/src/lib.rs`.
 
 **Snapshots**: pile → Backup Folder… picks a folder (an external disk, iCloud Drive, a NAS; saved as `backup.folder`
 in `.pile/settings.json`) and pile backs up the whole pile there, `.pile/` included: 60 s after launch, every hour,

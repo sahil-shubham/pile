@@ -49,6 +49,10 @@ pub enum EditorEvent {
     /// ⌘-click on a link, at document position `pos`; ⌘⇧-click asks for a new window. The caret doesn't move and
     /// nothing reveals.
     LinkClicked { url: String, pos: usize, new_window: bool },
+    /// A click on an image (its row, or the preview under the caret's line): the host opens it in its viewer.
+    /// `at` is its reference's document range, `reference` its source as written ([`MarkdownEditor::page_images`]
+    /// lists the page's images to step through).
+    OpenImage { at: Range<usize>, reference: SharedString },
     /// A window of the document failed to parse and shows as plain paragraphs until an edit there parses (D23
     /// layer 4). Sent when a syntax with a fault replaces one without; pile writes it to `.pile/faults/`.
     ParserFault(ParserFault),
@@ -95,11 +99,22 @@ pub struct ViewConfig {
     /// Typewriter mode (D25): the caret's row kept at the view's middle, with half a view of room above the first
     /// line and below the last (`modes.rs`).
     pub typewriter: bool,
+    /// Where images show (PLAN E6, decided 2026-10-25): in rows under their lines, or only in a card under the
+    /// caret's line (`figure.rs`).
+    pub images: crate::figure::ImagePlacement,
 }
 
 impl Default for ViewConfig {
     fn default() -> Self {
-        ViewConfig { overscroll: px(200.), scroll_margin: px(140.), label: None, line_numbers: false, focus: false, typewriter: false }
+        ViewConfig {
+            overscroll: px(200.),
+            scroll_margin: px(140.),
+            label: None,
+            line_numbers: false,
+            focus: false,
+            typewriter: false,
+            images: crate::figure::ImagePlacement::InPage,
+        }
     }
 }
 
@@ -222,23 +237,6 @@ const DRAG_ZONE: f32 = 16.0;
 /// Where under the scroll top the anchor is taken, as `ScrollAnchor` does (CM6 `scrollAnchorAt`).
 const ANCHOR_PROBE: f32 = 8.0;
 
-/// The heading marker hung left of the caret's heading line ([`MarkdownEditor::hanging_marker`]).
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct HangingMarker {
-    /// The `#`s as written, and their document range.
-    pub text: SharedString,
-    pub range: Range<usize>,
-    /// The heading's line kind: the marker is drawn in its font and size, in the marker colour.
-    pub kind: LineKind,
-    pub size: Pixels,
-    /// Where the marker's right edge stands, column-relative (a gap left of the heading's text).
-    pub right: f32,
-    /// The top of the heading's first row in document coordinates, and the row's height: the marker shares the
-    /// text's baseline.
-    pub top: f32,
-    pub line_height: f32,
-}
-
 /// The view: layout, heights, viewport and scroll.
 pub(crate) struct View {
     pub cache: LayoutCache,
@@ -340,7 +338,7 @@ impl MarkdownEditor {
         let oracle = oracle_for(&style, window, 700.0, state.config());
         let heights = HeightTree::new(state.syntax(), state.doc(), &oracle);
         let anchor = ScrollAnchor::from_scroll_top(state.syntax(), &heights, 0.0);
-        let reveal = Reveal::compute(state.syntax(), state.selection(), RevealInput { freeze: None }, &Reveal::default(), ChangeSet::empty(state.doc().len()).desc());
+        let reveal = Reveal::compute(state.doc(), state.syntax(), state.selection(), RevealInput { freeze: None }, &Reveal::default(), ChangeSet::empty(state.doc().len()).desc());
         let mut editor = MarkdownEditor {
             state,
             focus,
@@ -546,30 +544,6 @@ impl MarkdownEditor {
         }
     }
 
-    /// W4 (`writing-feel.md` §4, Sahil 2026-10-25): the caret's heading line shows its marker, muted, hung in the
-    /// margin left of the text column, so nothing on the line moves when the caret arrives (iA Writer's look). The
-    /// marker stays hidden in the line itself. `None` off an ATX heading's line, in source mode, or when the line
-    /// isn't laid out.
-    pub(crate) fn hanging_marker(&self) -> Option<HangingMarker> {
-        let marker = pile_markdown::reveal::hanging_marker(&self.state)?;
-        let (i, start, _) = self.state.syntax().block_at(marker.range.start)?;
-        let layout = self.view.laid.get(&i)?;
-        let k = layout.plan.unit_at(marker.range.start - start);
-        let (slot, unit) = (&layout.slots[k], layout.slots[k].unit.as_ref()?);
-        let kind = LineKind::Heading(marker.level);
-        let size = self.style.font_size(kind);
-        Some(HangingMarker {
-            text: self.state.doc().slice_to_string(marker.range.clone()).into(),
-            range: marker.range,
-            kind,
-            size,
-            // A third of the heading's size between the marker and the text: the space it stands for.
-            right: unit.inset - f32::from(size) * 0.3,
-            top: self.view.heights.top_of(i) + slot.top,
-            line_height: unit.line_height,
-        })
-    }
-
     /// Document rectangles of `from..to` over what is laid out (a caret-wide one for an empty range).
     pub(crate) fn rects_for_range(&self, from: usize, to: usize) -> Vec<Rect> {
         let syntax = self.state.syntax();
@@ -679,12 +653,25 @@ impl MarkdownEditor {
 
     /// New view settings. Turning typewriter mode on or off changes the room above the first line, which moves
     /// nothing on screen: the next frame keeps the top row where it was (row 138), and the caret isn't centred
-    /// until the next key (Typora's toggle, `e7/modes-find.md` §2.4).
+    /// until the next key (Typora's toggle, `e7/modes-find.md` §2.4). Moving images between the page and the
+    /// caret's line adds or takes away their rows: the caret's row stays where it is on screen (the top row when
+    /// the caret is out of view), and the caret stays.
     pub fn set_view_config(&mut self, config: ViewConfig, cx: &mut Context<Self>) {
         // Line numbers move code's inset: every code unit lays out again.
         if config.line_numbers != self.view_config.line_numbers {
             self.epoch += 1;
             self.view.laid.clear();
+        }
+        if config.images != self.view_config.images {
+            let keep = self.caret_row().or_else(|| self.top_row().map(|(pos, dy)| (pos, Assoc::After, dy)));
+            self.view.oracle.images = self.images.get_mut().has_source() && config.images == crate::figure::ImagePlacement::InPage;
+            self.epoch += 1;
+            self.view.laid.clear();
+            // From the bottom too: the caret's row is what stays, and the view leaves the bottom for an anchor if
+            // that's where the row puts it.
+            if let Some((pos, assoc, dy)) = keep {
+                self.view.autoscroll = Some(AutoscrollRequest { pos, assoc, strategy: Autoscroll::Keep { dy } });
+            }
         }
         // Each mode's state starts over only when that mode is turned on or off (a pending centring survives
         // toggling focus; a lifted veil survives toggling typewriter).
@@ -696,6 +683,18 @@ impl MarkdownEditor {
         }
         self.view_config = config;
         cx.notify();
+    }
+
+    /// The caret's head and side, and how far its row's top is below the view's top, while that row is laid out
+    /// and in view.
+    fn caret_row(&self) -> Option<(usize, Assoc, f32)> {
+        let p = self.view.placement?;
+        let main = self.state.selection().main();
+        let (pos, assoc) = (main.head(), main.assoc().unwrap_or(Assoc::After));
+        let (i, start, _) = self.state.syntax().block_at(pos)?;
+        let row = self.view.laid.get(&i)?.row_box(pos - start, assoc)?;
+        let dy = self.view.heights.top_of(i) + p.pad + row.top - p.scroll_top;
+        (0.0..f32::from(p.bounds.size.height)).contains(&dy).then_some((pos, assoc, dy))
     }
 
     /// A new state configuration (read-only, word breaker, history, view mode, parsing); document, selection and
@@ -845,13 +844,14 @@ impl MarkdownEditor {
         self.display.as_ref()
     }
 
-    /// Draws images through `source` in rows under the lines that hold them (D18, PLAN E6); `None` draws none.
-    /// What the old source said is dropped.
+    /// Draws images through `source` (D18, PLAN E6): in rows under the lines that hold them, or under the caret's
+    /// line ([`ViewConfig::images`]); `None` draws none. What the old source said is dropped.
     pub fn set_image_source(&mut self, source: Option<Arc<dyn crate::image::ImageSource>>, cx: &mut Context<Self>) {
         let images = self.images.get_mut();
         images.set_source(source);
-        if self.view.oracle.images != images.has_source() {
-            self.view.oracle.images = images.has_source();
+        let rows = images.has_source() && self.view_config.images == crate::figure::ImagePlacement::InPage;
+        if self.view.oracle.images != rows {
+            self.view.oracle.images = rows;
             self.view.heights.reestimate(self.state.syntax(), self.state.doc(), &self.view.oracle);
         }
         self.view.laid.clear();
@@ -907,6 +907,18 @@ impl MarkdownEditor {
             .collect()
     }
 
+    /// The host's image source, for its viewer to read the images it opens with.
+    pub fn image_source(&self) -> Option<Arc<dyn crate::image::ImageSource>> {
+        self.images.borrow().source().cloned()
+    }
+
+    /// Every image in the document, in order: what the viewer steps through with ← and →.
+    pub fn page_images(&self) -> Vec<crate::figure::PageImage> {
+        let doc = self.state.doc();
+        let blocks = self.state.syntax().blocks().map(|(start, block)| (start, block, doc.slice_to_string(start..start + block.len())));
+        crate::figure::page_images(blocks)
+    }
+
     pub fn set_host_marks(&mut self, marks: RangeSet<HostMark>, cx: &mut Context<Self>) {
         self.host_marks = marks;
         let host_text = host_text(&self.host_marks);
@@ -938,7 +950,7 @@ impl MarkdownEditor {
         } else {
             None
         };
-        Reveal::compute(self.state.syntax(), self.state.selection(), RevealInput { freeze }, previous, changes)
+        Reveal::compute(self.state.doc(), self.state.syntax(), self.state.selection(), RevealInput { freeze }, previous, changes)
     }
 
     /// The one place a transaction lands: state, heights (once per installed `Syntax`, `e3/layout.md` §3.3),
@@ -1112,7 +1124,8 @@ impl MarkdownEditor {
             host_text: &self.host_text,
             preview: self.column_drag.as_ref().and_then(|d| d.preview.as_ref()),
             code,
-            images: Some(&self.images),
+            // Under the caret's line, images take no rows (`figure.rs`).
+            images: (self.view_config.images == crate::figure::ImagePlacement::InPage).then_some(&self.images),
             math: Some(&self.formulas),
             scale: window.scale_factor(),
             line_numbers: self.view_config.line_numbers,
@@ -1246,11 +1259,8 @@ impl MarkdownEditor {
         let style = &self.style;
         let width = f32::from(bounds.size.width);
         let side = f32::from(style.padding);
-        // The marker gutter (W4) is the box's left edge; the column is placed in what's right of it.
-        let gutter = f32::from(style.marker_gutter).min(width);
-        let room = width - gutter - 2.0 * side;
-        let column_width = style.max_width.map_or(room, |m| f32::from(m).min(room)).max(f32::from(style.body_size));
-        let column_left = f32::from(bounds.origin.x) + gutter + (width - gutter - column_width) / 2.0;
+        let column_width = style.max_width.map_or(width - 2.0 * side, |m| f32::from(m).min(width - 2.0 * side)).max(f32::from(style.body_size));
+        let column_left = f32::from(bounds.origin.x) + (width - column_width) / 2.0;
         let view_height = f32::from(bounds.size.height);
         let (pad, _) = self.rooms(view_height);
         // The room above changing (typewriter mode turned on or off, the view resized in it) would move the page by
@@ -1671,6 +1681,20 @@ impl MarkdownEditor {
             })
             .ok();
         }));
+    }
+
+    /// A press on an image: on a row's, the caret goes to the end of its reference as a click there puts it, with
+    /// no drag after; on the preview card, which lies over other text, the caret stays. Either way the host is asked
+    /// to open it.
+    pub(crate) fn image_press(&mut self, p: Point<Pixels>, at: Range<usize>, reference: SharedString, caret: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if caret {
+            self.mouse_down(p, Modifiers::default(), 1, window, cx);
+            self.mouse_up(cx);
+        } else {
+            self.end_composition(End::Commit, cx);
+            window.focus(&self.focus, cx);
+        }
+        cx.emit(EditorEvent::OpenImage { at, reference });
     }
 
     /// A click on a task's checkbox: flips it, leaving the caret where it is (`e3/interaction.md` §3.3).

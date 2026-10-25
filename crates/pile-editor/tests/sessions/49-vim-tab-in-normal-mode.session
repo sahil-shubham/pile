@@ -1,0 +1,16 @@
+title: Vim: Tab and ⇧Tab in Normal mode nest an item under the one above and bring it back out
+setups: line paragraph
+vim: normal
+start: "- [ ] pack\n- [ ] passport\n- [ ] tickets\n- [ ] snacks"
+expect both: "- [ ] pack\n  - [ ] passport\n    - [ ] tickets\n- [ ] snacks"
+---
+// On `tickets`: under `passport`; then `passport`, with it, under `pack`.
+k<tab>k<tab>
+// `Vj` selects the lines of `passport` and `tickets` (from the start of `passport`'s line, in its
+// indentation); ⇧Tab moves the items they touch out a level, as Vim's `<` shifts each line once and
+// as the page moves an item with everything in it: `passport` to the top, `tickets` still under it.
+// The caret goes to the selection's start, on `passport`. Tab has no Vim meaning, so its count
+// repeats pile's key (as Visual `2>` shifts twice; `2>>` is there for a count of lines): the first
+// Tab nests `passport`, with `tickets`, under `pack`; the second finds no item above `passport` at
+// its new level, and does nothing. Tab on the list's first item does nothing either.
+Vj<s-tab>2<tab>k<tab>

@@ -165,13 +165,15 @@ impl InlineDecorations {
             let range = span.range.clone();
             match span.kind {
                 SpanKind::Marker(kind) => match kind {
-                    // Block markers never show (D10); fences are the code card's, shown with it. A shown
+                    // A block marker shows as its source only where a selection end shows its line's marker region
+                    // (W10), marked whole with the prefix below; fences are the code card's, shown with it. A shown
                     // frontmatter's delimiter lines are drawn faint, as pile drew them (D26).
-                    MarkerKind::Heading
-                    | MarkerKind::Quote
-                    | MarkerKind::ListBullet
-                    | MarkerKind::TableDelimiter
-                    | MarkerKind::Rule => hide(&mut entries, range),
+                    MarkerKind::Heading | MarkerKind::Quote | MarkerKind::ListBullet => {
+                        if source || !reveal.shows(&abs(&range)) {
+                            hide(&mut entries, range);
+                        }
+                    }
+                    MarkerKind::TableDelimiter | MarkerKind::Rule => hide(&mut entries, range),
                     MarkerKind::Frontmatter => mark(&mut entries, range, InlineStyle::Marker),
                     MarkerKind::Fence => {
                         if source || reveal.shows_fences(block.id()) {
@@ -200,7 +202,7 @@ impl InlineDecorations {
                 SpanKind::TaskMarker { checked } => {
                     if source {
                         mark(&mut entries, range, InlineStyle::Marker);
-                    } else if range.start < range.end && lines.start <= range.start && range.end <= lines.end {
+                    } else if !reveal.shows(&abs(&range)) && range.start < range.end && lines.start <= range.start && range.end <= lines.end {
                         entries.push(Entry { from: range.start, to: range.end, value: InlineDeco::Replace(Some(InlineWidget::Checkbox { checked })) });
                     }
                 }
@@ -233,11 +235,12 @@ impl InlineDecorations {
                 SpanKind::Escape | SpanKind::HardBreak => {}
             }
         }
-        // The rest of each line's container prefix (the indentation inside list items and quotes) hides too. The
-        // spans in a prefix start on its line, so one pass over the sorted spans serves every line. Source shows it.
+        // The rest of each line's container prefix (the indentation inside list items and quotes) hides too, up to
+        // a marker region shown as its source (W10), which is marked as a marker, its spacing included. The spans
+        // in a prefix start on its line, so one pass over the sorted spans serves every line. Source shows it.
         let mut next = 0;
         for line in given.iter().filter(|_| !source) {
-            let (at, prefix) = (line.start, line.prefix);
+            let (at, prefix) = (line.start, hidden_prefix(block, line, start, reveal));
             while spans.get(next).is_some_and(|s| s.range.start < at) {
                 next += 1;
             }
@@ -253,6 +256,9 @@ impl InlineDecorations {
             }
             if at + prefix > gap_start {
                 hide(&mut entries, gap_start..at + prefix);
+            }
+            if prefix < line.prefix {
+                mark(&mut entries, at + prefix..at + line.prefix, InlineStyle::Marker);
             }
         }
         InlineDecorations::checked(&text, base, entries)
@@ -547,8 +553,9 @@ fn is_prefix_marker(s: &Span) -> bool {
 
 /// How many bytes at the start of the line at `at` (relative to the block, whose text is `block_text`) are
 /// container syntax: quote markers, a list bullet and its task box, a heading's `#`s, the indentation that puts a
-/// line inside a list item or quote, and a paragraph's or heading's own indentation. None of it shows (D10) and the caret never stops inside it: the
-/// line's text starts after it. Inside a code block that started on an earlier line, indentation counts only up
+/// line inside a list item or quote, and a paragraph's or heading's own indentation. None of it shows (D10), but the
+/// line's own marker shows as its source while the caret is in it ([`line_marker`], W10): the line's text starts
+/// after the prefix. Inside a code block that started on an earlier line, indentation counts only up
 /// to the column the code block starts at, so code keeps its own indentation.
 pub fn line_prefix(block: &TopBlock, block_text: &str, at: usize) -> usize {
     let rest = block_text.get(at..).unwrap_or("");
@@ -560,6 +567,47 @@ pub fn line_prefix(block: &TopBlock, block_text: &str, at: usize) -> usize {
     });
     let marker_at = |i: usize| block.spans().iter().find(|s| s.range.start == at + i && is_prefix_marker(s));
     prefix_from(line, at, style, code_column, marker_at)
+}
+
+/// The marker region of `line` (W10, [`crate::reveal::MarkerRegion`]), block-relative: from the first byte of the
+/// line's own block marker to where its text starts, and the marker's kind. The line's own marker is the innermost
+/// one before its text (`- > q`: the `>`; `> - q`: the `-`): an ATX heading's `#`s, the bullet or number on an
+/// item's first line (its task box after it is in the region), or a quote paragraph line's `>`. `None` for any other
+/// line.
+pub fn line_marker(block: &TopBlock, line: &LineInfo) -> Option<(Range<usize>, MarkerKind)> {
+    let text = line.start + line.prefix;
+    let spans = block.spans();
+    let from = spans.partition_point(|s| s.range.start < line.start);
+    let marker = spans[from..]
+        .iter()
+        .take_while(|s| s.range.start < text)
+        .filter(|s| {
+            matches!(s.kind, SpanKind::Marker(MarkerKind::Heading | MarkerKind::ListBullet | MarkerKind::Quote))
+                && s.range.start < s.range.end
+                && s.range.end <= text
+        })
+        .last()?;
+    let SpanKind::Marker(kind) = marker.kind else { return None };
+    let own = match kind {
+        // A setext heading's underline is a Heading marker too, but no ATX heading starts at it: it never shows.
+        MarkerKind::Heading => {
+            matches!(line.style.kind, LineKind::Heading(_))
+                && block.nodes().iter().any(|n| matches!(n.kind, NodeKind::Heading { setext: false, .. }) && n.range.start == marker.range.start)
+        }
+        MarkerKind::ListBullet => matches!(line.style.kind, LineKind::Item { first: true, .. }),
+        // A quote line holding a paragraph, or an item's first line whose text is a quote's (`- > q`).
+        _ => line.style.quote_depth > 0 && matches!(line.style.kind, LineKind::Paragraph | LineKind::Item { first: true, .. }),
+    };
+    own.then_some((marker.range.start..text, kind))
+}
+
+/// How much of `line`'s prefix (in a block starting at `start` in the document) hides under `reveal`: all of it,
+/// or when its marker region shows (W10), only what comes before the marker (the indentation, outer quotes).
+pub fn hidden_prefix(block: &TopBlock, line: &LineInfo, start: usize, reveal: &Reveal) -> usize {
+    match line_marker(block, line) {
+        Some((region, _)) if reveal.shows(&(start + region.start..start + region.end)) => region.start - line.start,
+        _ => line.prefix,
+    }
 }
 
 /// The prefix of `line` (starting at `at`), given its style, the column a code block holding it started at, and

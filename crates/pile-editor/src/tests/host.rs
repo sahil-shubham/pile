@@ -140,6 +140,11 @@ fn an_unparsed_document_shows_every_line_as_written() {
     assert_eq!(h.read(|ed| ed.shown_text(0)).as_deref(), Some("# not a heading"));
     assert_eq!(h.read(|ed| ed.shown_text(17)).as_deref(), Some("- [ ] nor a task **x**"));
     assert_eq!(h.read(|ed| ed.shown_text(40)).as_deref(), Some("  indented"), "indentation shows");
+    // No marker is ever a reveal's (W10): a caret on the `#` line or in the `- [ ] ` shows nothing more.
+    for at in [0, 3, 18] {
+        h.select(Selection::cursor(at));
+        assert!(h.read(|ed| ed.reveal.spans().is_empty()), "{at}");
+    }
     let body = h.read(|ed| f32::from(ed.style().line_height(pile_markdown::decoration::LineKind::Paragraph)));
     let row = h.caret(0, Assoc::After);
     assert!((f32::from(row.size.height) - body).abs() < body * 0.5, "the first line is a body line, not a heading");
@@ -149,7 +154,10 @@ fn an_unparsed_document_shows_every_line_as_written() {
     assert!(h.read(|ed| !ed.state().syntax().is_stale()), "and no parse is ever wanted");
     // Turned on, the same text is Markdown.
     h.update(|ed, cx| ed.set_config(Arc::new(Config::default()), cx));
+    h.select(Selection::cursor(doc.len() + 1));
     assert_eq!(h.read(|ed| ed.shown_text(1)).as_deref(), Some("not a heading"));
+    h.select(Selection::cursor(1));
+    assert_eq!(h.read(|ed| ed.shown_text(1)).as_deref(), Some("# not a heading"), "the caret's heading line shows its `#` (W10)");
 }
 
 // --- Private mode's display transform. ---
@@ -261,7 +269,9 @@ fn the_caret_can_stand_before_a_bullet_in_source_mode() {
     let mut h = harness(doc, Config::default());
     h.select(Selection::cursor(8));
     h.press("left");
-    assert_eq!(h.head(), 5, "the page steps over the hidden bullet");
+    assert_eq!(h.head(), 7, "the page steps into the bullet, shown as its source (W10)");
+    h.press("left left");
+    assert_eq!(h.head(), 5, "and from its start to the line above");
     toggle(&mut h, ViewMode::Source);
     h.select(Selection::cursor(8));
     h.press("left");
@@ -296,32 +306,36 @@ fn source_mode_twice_returns_the_same_selection() {
 
 #[test]
 fn source_to_page_moves_a_caret_out_of_a_prefix_only() {
-    let doc = "- item\n\nHeading\n---\n\nplain";
+    let doc = "- item\n  - sub\n\nHeading\n---\n\nplain";
     let mut h = harness(doc, Config::default());
     toggle(&mut h, ViewMode::Source);
     h.select(Selection::cursor(1));
     toggle(&mut h, ViewMode::Page);
-    assert_eq!((h.head(), h.main().assoc()), (2, Some(Assoc::After)), "out of the bullet to the text's start");
+    assert_eq!(h.head(), 1, "in the bullet: the page shows it as its source there (W10)");
     toggle(&mut h, ViewMode::Source);
-    h.select(Selection::cursor(18));
+    h.select(Selection::cursor(8));
     toggle(&mut h, ViewMode::Page);
-    assert_eq!(h.head(), 15, "off the underline to the end of the line above");
+    assert_eq!((h.head(), h.main().assoc()), (11, Some(Assoc::After)), "out of the indentation to the text's start");
     toggle(&mut h, ViewMode::Source);
-    h.select(Selection::cursor(23));
+    h.select(Selection::cursor(26));
     toggle(&mut h, ViewMode::Page);
-    assert_eq!(h.head(), 23, "a caret the page can show stays");
+    assert_eq!(h.head(), 23, "off the underline to the end of the line above");
+    toggle(&mut h, ViewMode::Source);
+    h.select(Selection::cursor(31));
+    toggle(&mut h, ViewMode::Page);
+    assert_eq!(h.head(), 31, "a caret the page can show stays");
 }
 
 #[test]
 fn an_undo_on_the_page_keeps_a_selection_from_source_on_the_page() {
-    let mut h = harness("- item", Config::default());
+    let mut h = harness("- a\n  - item", Config::default());
     toggle(&mut h, ViewMode::Source);
-    h.select(Selection::cursor(1));
+    h.select(Selection::cursor(5));
     h.input("x");
     toggle(&mut h, ViewMode::Page);
     h.update(|ed, cx| assert!(ed.undo(cx)));
-    assert_eq!(h.text(), "- item");
-    assert_eq!(h.head(), 2, "the selection before the edit was in the bullet; the page puts it at the text");
+    assert_eq!(h.text(), "- a\n  - item");
+    assert_eq!(h.head(), 8, "the selection before the edit was in the indentation; the page puts it at the text");
 }
 
 #[test]

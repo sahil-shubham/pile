@@ -1,0 +1,10 @@
+title: ⌘← and ⌃A on an item land where its text starts, from its text and from inside its marker
+setups: line paragraph
+start: "- [ ] pack the bags"
+expect both: "- [ ] Then now pack the bags"
+---
+<cmd-left>now<sp>
+// Back into the box, then ⌘←: the text's start, the box drawn again.
+<left><left><left><left><left><left><cmd-left>
+// Into the box again, then ⌃A.
+<left><left><ctrl-a>Then<sp>

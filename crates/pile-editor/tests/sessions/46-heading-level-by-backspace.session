@@ -1,0 +1,6 @@
+title: ← into a heading's `##` and one `#` deleted: the heading a level up, its marker in the line
+setups: line paragraph
+start: "## Groceries\n\nmilk"
+expect both: "# Groceries\n\nmilk"
+---
+<up><up><cmd-left><left><bs><down>

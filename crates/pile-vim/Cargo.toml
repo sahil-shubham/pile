@@ -1,0 +1,10 @@
+[package]
+name = "pile-vim"
+description = "Vim keys for pile's page as a state machine: keys and the page's text in, edits and caret moves out (no GPUI)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# No dependencies: the pad applies its effects through the editor, and the writing sessions replay them headless.
+[dependencies]

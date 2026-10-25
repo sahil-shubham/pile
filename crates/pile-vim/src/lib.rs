@@ -5,13 +5,16 @@
 //! What's here is the part of Vim people use for prose: Normal, Insert, Visual and Visual Line
 //! modes; counts; motions (`h j k l w b e W B E 0 ^ $ gg G { } f F t T ; , % + - gj gk`, Ctrl-D/U);
 //! the operators `d c y > <` with any motion or text object (`iw aw iW aW` quotes, brackets, `ip
-//! ap`); `x X s S r D C Y p P J ~ u` Ctrl-R; `i a I A o O`; `.`; search with `/ ? n N * #`; a
+//! ap`); `x X s S r D C Y p P J ~ u` Ctrl-R; `i a I A o O`; `.`; Tab and Shift-Tab on list items
+//! (as the page's own Tab and Shift-Tab); search with `/ ? n N * #`; a
 //! small command line (`:w`, `:q`, `:wq`, `:x`, `:N`); `gd` / `gD` to follow the link under the
 //! caret here or in a new window; and Space as the leader (`Leader`). Yanks and deletes go to the
 //! system clipboard (as `clipboard=unnamed`), and `p` pastes whatever is on it.
 //!
 //! Positions are byte offsets into the text, always on character boundaries. In Normal mode the
-//! caret sits on a character (never past the last one of a non-empty line).
+//! caret sits on a character (never past the last one of a non-empty line). On the page a line's
+//! block marker hides until the caret steps into it (`Ctx::page`): `0` goes to the marker's start,
+//! `^` and `I` to where the line's text starts, `h` stops at the marker's start.
 
 use std::ops::Range;
 
@@ -74,6 +77,10 @@ pub enum Effect {
     },
     /// Put the caret at this offset.
     Cursor(usize),
+    /// Nest the list items the selection touches under the item before (`out`: move them out one
+    /// level), as the page's Tab and Shift-Tab do, `count` times over the selection each time
+    /// leaves (one undo step); then put the caret at the selection's start.
+    Nest { out: bool, count: usize },
     /// Select `range`; `head` is where its moving end is (Visual mode's caret), to keep in view.
     Select { range: Range<usize>, head: usize },
     /// Put this on the system clipboard.
@@ -139,6 +146,11 @@ pub struct Ctx<'a> {
     /// Where the page starts: after the frontmatter the editor folds away (`/` never finds a
     /// match inside it, PLAN-editor D26); 0 when nothing is folded.
     pub page_start: usize,
+    /// On the page, the line holding an offset: its first caret stop (the start of its block
+    /// marker, which shows as source while the caret is in it) and where its text starts. `None`
+    /// in source, and for text Vim edits on its own (a `.` being replayed), where every byte is
+    /// a stop.
+    pub page: Option<&'a dyn Fn(usize) -> (usize, usize)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -462,9 +474,11 @@ impl Vim {
             "right" => return self.motion(Motion::Right, cx),
             "up" => return self.motion(Motion::Up, cx),
             "down" => return self.motion(Motion::Down, cx),
-            "home" => return self.motion(Motion::LineStart, cx),
+            // Home lands where the line's text starts, as it does outside Vim (`0` is the first column).
+            "home" => return self.motion(Motion::FirstNonBlank, cx),
             "end" => return self.motion(Motion::LineEnd, cx),
             "enter" => return self.motion(Motion::NextLine, cx),
+            "tab" | "shift-tab" if self.op.is_none() => return self.nest(key.name == "shift-tab"),
             _ => {}
         }
         let Some(c) = key.ch else {
@@ -564,6 +578,19 @@ impl Vim {
         vec![effect]
     }
 
+    /// Tab and Shift-Tab (`out`) in Normal and Visual mode: the page's own, nesting the list items
+    /// the caret's line or the selection touches under the item before, or moving them out one
+    /// level; a count repeats it, and Visual mode ends. The editor makes the change, so `.`
+    /// doesn't repeat it.
+    fn nest(&mut self, out: bool) -> Vec<Effect> {
+        let (n, _) = self.take_count();
+        if self.visual() {
+            self.mode = Mode::Normal;
+        }
+        self.finish(false);
+        vec![Effect::Nest { out, count: n }]
+    }
+
     fn escape(&mut self, cx: &Ctx) -> Vec<Effect> {
         self.reset();
         if self.visual() {
@@ -635,7 +662,13 @@ impl Vim {
             }
             None => {
                 self.finish(false);
-                vec![Effect::Cursor(clamp_normal(t, to))]
+                let mut at = clamp_normal(t, to);
+                // A line motion lands in the text, never in a marker it would show (an empty
+                // item's text starts at its end: the caret stands there).
+                if cx.page.is_some() && kind == Kind::Linewise {
+                    at = at.max(text_start(cx, to));
+                }
+                vec![Effect::Cursor(at)]
             }
         }
     }
@@ -655,7 +688,7 @@ impl Vim {
         let last = line_of(t, t.len());
         Some(match motion {
             Motion::Left => {
-                let start = line_start(t, from);
+                let start = first_stop(cx, from).min(from);
                 let mut i = from;
                 for _ in 0..n {
                     if i > start {
@@ -693,11 +726,13 @@ impl Vim {
                 if target == line {
                     return None;
                 }
-                let goal = *self.goal.get_or_insert_with(|| column(t, from));
-                (to_column(t, line_start_at(t, target), goal), Kind::Linewise)
+                // On the page, columns count from where each line's text starts: a line's hidden
+                // indentation and its marker are no columns, so `j` never lands in them.
+                let goal = *self.goal.get_or_insert_with(|| page_column(cx, from));
+                (to_page_column(cx, line_start_at(t, target), goal), Kind::Linewise)
             }
-            Motion::LineStart => (line_start(t, from), Kind::Exclusive),
-            Motion::FirstNonBlank => (first_non_blank(t, line_start(t, from)), Kind::Exclusive),
+            Motion::LineStart => (first_stop(cx, from), Kind::Exclusive),
+            Motion::FirstNonBlank => (text_start(cx, from), Kind::Exclusive),
             Motion::LineEnd => {
                 self.goal = Some(usize::MAX);
                 let target = line_start_at(t, (line + n - 1).min(last));
@@ -747,7 +782,7 @@ impl Vim {
                 } else {
                     last
                 };
-                (first_non_blank(t, line_start_at(t, target)), Kind::Linewise)
+                (text_start(cx, line_start_at(t, target)), Kind::Linewise)
             }
             Motion::ParagraphNext => {
                 let mut l = line;
@@ -815,7 +850,7 @@ impl Vim {
                 if target == line {
                     return None;
                 }
-                (first_non_blank(t, line_start_at(t, target)), Kind::Linewise)
+                (text_start(cx, line_start_at(t, target)), Kind::Linewise)
             }
             Motion::SearchNext { reverse } => {
                 let (pattern, forward) = self.search.clone()?;
@@ -1145,7 +1180,7 @@ impl Vim {
                 let to = if le > ls { next(t, at).min(le) } else { at };
                 self.enter_insert(to, t.len())
             }
-            'I' => self.enter_insert(first_non_blank(t, ls), t.len()),
+            'I' => self.enter_insert(text_start(cx, ls), t.len()),
             'A' => self.enter_insert(le, t.len()),
             'o' | 'O' => {
                 let line = &t[ls..le];
@@ -1465,6 +1500,7 @@ impl Vim {
                         clipboard: cx.clipboard,
                         page_lines: cx.page_lines,
                         page_start: cx.page_start,
+                        page: None,
                     };
                     self.command(key, &cx)
                 };
@@ -1488,6 +1524,7 @@ impl Vim {
                         clipboard: cx.clipboard,
                         page_lines: cx.page_lines,
                         page_start: cx.page_start,
+                        page: None,
                     };
                     self.escape_insert(&cx)
                 };
@@ -1641,6 +1678,18 @@ fn line_start_at(t: &str, n: usize) -> usize {
         .map_or_else(|| line_start(t, t.len()), |(i, _)| i + 1)
 }
 
+/// The first caret stop of the line holding `at`: on the page the start of its block marker
+/// (`Ctx::page`), else the line's start.
+fn first_stop(cx: &Ctx, at: usize) -> usize {
+    cx.page.map_or_else(|| line_start(cx.text, at), |page| page(at).0)
+}
+
+/// Where the text of the line holding `at` starts: on the page after its block marker
+/// (`Ctx::page`), else at its first non-blank.
+fn text_start(cx: &Ctx, at: usize) -> usize {
+    cx.page.map_or_else(|| first_non_blank(cx.text, line_start(cx.text, at)), |page| page(at).1)
+}
+
 fn first_non_blank(t: &str, line_start: usize) -> usize {
     let end = line_end(t, line_start);
     let line = &t[line_start..end];
@@ -1661,6 +1710,24 @@ fn clamp_normal(t: &str, i: usize) -> usize {
 
 fn column(t: &str, i: usize) -> usize {
     t[line_start(t, i)..i].chars().count()
+}
+
+/// The column of `at` for vertical motions: on the page, characters after where its line's text
+/// starts (0 inside the marker); else characters after the line's start.
+fn page_column(cx: &Ctx, at: usize) -> usize {
+    match cx.page {
+        Some(_) => {
+            let start = text_start(cx, at).min(at);
+            cx.text[start..at].chars().count()
+        }
+        None => column(cx.text, at),
+    }
+}
+
+/// The offset `col` columns ([`page_column`]) into the line starting at `ls`.
+fn to_page_column(cx: &Ctx, ls: usize, col: usize) -> usize {
+    let from = if cx.page.is_some() { text_start(cx, ls) } else { ls };
+    to_column(cx.text, from, col)
 }
 
 /// The offset `col` characters into the line starting at `ls`, on its last character at most.
@@ -2047,6 +2114,9 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
+    /// The page's caret stops for a line (`Ctx::page`): the marker's start and the text's.
+    type Stops = fn(&str, usize) -> (usize, usize);
+
     /// Runs `keys` on `text`, where `|` marks the caret. Returns the text with `|` at the caret
     /// (or `[` `]` around a selection) after applying every effect as the page would.
     struct Page {
@@ -2055,6 +2125,8 @@ mod tests {
         vim: Vim,
         clipboard: RefCell<Option<String>>,
         undo: Vec<String>,
+        /// The page's caret stops for a line (`Ctx::page`), from the text; `None` is source.
+        page: Option<Stops>,
     }
 
     impl Page {
@@ -2066,6 +2138,7 @@ mod tests {
                 vim: Vim::new(),
                 clipboard: RefCell::new(None),
                 undo: Vec::new(),
+                page: None,
             }
         }
 
@@ -2074,12 +2147,15 @@ mod tests {
                 let clip = self.clipboard.borrow().clone();
                 let read = move || clip.clone();
                 let effects = {
+                    let text = &self.text;
+                    let page = self.page.map(|f| move |at: usize| f(text, at));
                     let cx = Ctx {
-                        text: &self.text,
+                        text,
                         selection: self.selection.clone(),
                         clipboard: &read,
                         page_lines: 20,
                         page_start: 0,
+                        page: page.as_ref().map(|p| p as &dyn Fn(usize) -> (usize, usize)),
                     };
                     self.vim.key(&key, &cx)
                 };
@@ -2310,6 +2386,7 @@ mod tests {
             clipboard: &clip,
             page_lines: 20,
             page_start: 0,
+            page: None,
         };
         assert_eq!(
             page.vim.key(&Key::char('d'), &cx),
@@ -2350,6 +2427,7 @@ mod tests {
             clipboard: &clip,
             page_lines: 20,
             page_start: 0,
+            page: None,
         };
         assert_eq!(
             page.vim.key(&Key::named("enter"), &cx),
@@ -2368,6 +2446,7 @@ mod tests {
             clipboard: &clip,
             page_lines: 20,
             page_start: start,
+            page: None,
         };
         let mut vim = Vim::new();
         vim.key(&Key::char('g'), &cx(text.len() - 1));
@@ -2421,6 +2500,7 @@ mod tests {
             clipboard: &clip,
             page_lines: 20,
             page_start: 0,
+            page: None,
         };
         let leads = [
             (' ', Leader::FindFile),
@@ -2465,5 +2545,107 @@ mod tests {
         assert_eq!(run("hé|llo", "x"), "hé|lo");
         assert_eq!(run("|日本語", "lx"), "日|語");
         assert_eq!(run("|日本語", "$"), "日本|語");
+    }
+
+    /// The page's caret stops on a line of Markdown, as the editor gives them (W10): its block
+    /// marker's start (a bullet, a number with its task box, `#`s, the innermost `>`) and where
+    /// its text starts; indentation and outer `>`s are no stop.
+    fn markdown_page(t: &str, at: usize) -> (usize, usize) {
+        let ls = line_start(t, at);
+        let line = &t.as_bytes()[ls..line_end(t, at)];
+        // Past indentation and quote markers, the innermost `>` remembered.
+        let (mut i, mut quote) = (0, None);
+        loop {
+            while line.get(i) == Some(&b' ') {
+                i += 1;
+            }
+            if line.get(i) != Some(&b'>') {
+                break;
+            }
+            quote = Some(i);
+            i += 1 + usize::from(line.get(i + 1) == Some(&b' '));
+        }
+        let rest = &line[i..];
+        let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        let len = if matches!(rest.first(), Some(b'-' | b'*' | b'+')) && rest.get(1) == Some(&b' ') {
+            let task = [b"[ ] ", b"[x] ", b"[X] "].iter().any(|b| rest[2..].starts_with(*b));
+            2 + if task { 4 } else { 0 }
+        } else if digits > 0 && matches!(rest.get(digits), Some(b'.' | b')')) && rest.get(digits + 1) == Some(&b' ') {
+            digits + 2
+        } else if rest.first() == Some(&b'#') {
+            rest.iter().take_while(|&&b| b == b'#').count() + 1
+        } else {
+            return quote.map_or((ls + i, ls + i), |q| (ls + q, ls + i));
+        };
+        (ls + i, ls + (i + len).min(line.len()))
+    }
+
+    fn run_on_page(marked: &str, keys: &str) -> String {
+        let mut page = Page::new(marked);
+        page.page = Some(markdown_page);
+        page.keys(keys).shown()
+    }
+
+    #[test]
+    fn on_the_page_0_goes_to_the_marker_and_caret_and_i_to_the_text() {
+        assert_eq!(run_on_page("- [ ] pa|ck", "0"), "|- [ ] pack");
+        assert_eq!(run_on_page("  - [ ] pa|ck", "0"), "  |- [ ] pack", "indentation is no stop");
+        assert_eq!(run_on_page("- [ ] pa|ck", "^"), "- [ ] |pack");
+        assert_eq!(run_on_page("## Ti|tle", "^"), "## |Title");
+        assert_eq!(run_on_page("> > q|uote", "0"), "> |> quote");
+        assert_eq!(run_on_page("- [ ] pa|ck", "<home>"), "- [ ] |pack", "Home: the text, as outside Vim");
+        assert_eq!(run_on_page("1. o|ne", "Ix<esc>"), "1. |xone");
+        // `h` walks into the marker and stops at its start.
+        assert_eq!(run_on_page("  - p|ack", "hh"), "  -| pack");
+        assert_eq!(run_on_page("  - p|ack", "9h"), "  |- pack");
+        // In source (no page), Vim's own: the line's first column and first non-blank.
+        assert_eq!(run("  - [ ] pa|ck", "0"), "|  - [ ] pack");
+        assert_eq!(run("  - [ ] pa|ck", "^"), "  |- [ ] pack");
+        assert_eq!(run("  - [ ] pa|ck", "<home>"), "  |- [ ] pack");
+    }
+
+    #[test]
+    fn on_the_page_line_motions_count_columns_from_the_text_and_land_in_it() {
+        // `j`/`k` keep the column after where each line's text starts; never in a marker or indentation.
+        assert_eq!(run_on_page("|plain\n- item", "j"), "plain\n- |item");
+        assert_eq!(run_on_page("pl|ain\n  - item", "j"), "plain\n  - it|em");
+        assert_eq!(run_on_page("plain\n  - it|em", "k"), "pl|ain\n  - item");
+        assert_eq!(run_on_page("- [ ] |a\n- [ ] b", "j"), "- [ ] a\n- [ ] |b");
+        assert_eq!(run_on_page("> q|uote\n> more", "j"), "> quote\n> m|ore");
+        // From inside a marker the column is the text's first.
+        assert_eq!(run_on_page("-| a\n- bee", "j"), "- a\n- |bee");
+        // An empty item's text starts at its end: the caret stands there, not on its space.
+        assert_eq!(run_on_page("|x\n- ", "j"), "x\n- |");
+        // `+`, `-`, `gg` and `G` go to where the text starts.
+        assert_eq!(run_on_page("|x\n  - item", "+"), "x\n  - |item");
+        assert_eq!(run_on_page("x\n  - it|em", "-"), "|x\n  - item");
+        assert_eq!(run_on_page("|x\n- [ ] item", "G"), "x\n- [ ] |item");
+        assert_eq!(run_on_page("## Head\nx|", "gg"), "## |Head\nx");
+        // In source, Vim's own columns and first non-blanks.
+        assert_eq!(run("|plain\n- item", "j"), "plain\n|- item");
+        assert_eq!(run("|x\n  - item", "+"), "x\n  |- item");
+    }
+
+    #[test]
+    fn tab_and_shift_tab_nest_list_items_in_normal_and_visual_mode() {
+        let clip = || None;
+        let cx = Ctx { text: "- a\n- b", selection: 4..4, clipboard: &clip, page_lines: 20, page_start: 0, page: None };
+        let mut vim = Vim::new();
+        assert_eq!(vim.key(&Key::named("tab"), &cx), Some(vec![Effect::Nest { out: false, count: 1 }]));
+        assert_eq!(vim.key(&Key::named("shift-tab"), &cx), Some(vec![Effect::Nest { out: true, count: 1 }]));
+        // A count repeats it, in one effect: the host keeps the selection through every repetition.
+        vim.key(&Key::char('3'), &cx);
+        assert_eq!(vim.key(&Key::named("tab"), &cx), Some(vec![Effect::Nest { out: false, count: 3 }]));
+        assert_eq!(vim.mode(), Mode::Normal);
+        // In Visual mode, over the selection; Visual mode ends.
+        let mut vim = Vim::new();
+        vim.key(&Key::char('V'), &cx);
+        assert_eq!(vim.key(&Key::named("shift-tab"), &cx), Some(vec![Effect::Nest { out: true, count: 1 }]));
+        assert_eq!(vim.mode(), Mode::Normal);
+        // After an operator it's no motion: the operator is cancelled.
+        let mut vim = Vim::new();
+        vim.key(&Key::char('d'), &cx);
+        assert_eq!(vim.key(&Key::named("tab"), &cx), Some(Vec::new()));
+        assert_eq!(vim.status(), None);
     }
 }

@@ -466,7 +466,7 @@ fn a_still_caret_says_when_its_line_changed_and_what_changed_it(
 
 #[gpui_kit::test]
 fn vim_keys_edit_the_page_through_the_log(cx: &mut TestAppContext) {
-    use pile::vim::Mode;
+    use pile_vim::Mode;
     let disk = Disk::new();
     let mut app = launch(cx, &disk.pile);
     let mode = |app: &mut App| app.cx.update(|cx| app.pad.read(cx).vim_mode());

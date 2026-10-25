@@ -38,6 +38,8 @@ image_frames = { package = "image", version = "0.25", default-features = false, 
 proptest = "1"
 # Reads the checked-in `StandardKeyBinding.json` in the keymap's table test.
 serde_json = "1"
+# pile's Vim keys, for the writing sessions a writer types in Vim (`vim: normal`).
+pile-vim = { path = "../pile-vim" }
 
 # The real text system off the main thread, for the headless flow tests (the Mac platform must be made on the
 # main thread, which test threads aren't).

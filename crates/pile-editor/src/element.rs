@@ -8,8 +8,8 @@ use std::rc::Rc;
 use gpui::{
     App, BorderStyle, Bounds, ContentMask, Corners, CursorStyle, DispatchPhase, Element, ElementId, ElementInputHandler,
     Entity, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, KeyContext, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, ScrollWheelEvent, ShapedLine,
-    SharedString, Style, TextAlign, TextRun, Window, accesskit, fill, point, px, quad, relative, size,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, ScrollWheelEvent, SharedString,
+    Style, TextAlign, TextRun, Window, accesskit, fill, point, px, quad, relative, size,
 };
 use pile_markdown::Assoc;
 use pile_markdown::decoration::LineKind;
@@ -86,14 +86,14 @@ pub struct Frame {
     touch: crate::touch::TouchFrame,
     /// The image rows on screen (`figure.rs`).
     figures: crate::figure::FigureFrame,
+    /// What a click opens: the images on screen and the preview card, each with its hit area.
+    image_hits: Vec<(Hitbox, crate::figure::ImageHit)>,
     hitbox: Hitbox,
     focused: bool,
     /// Private mode (D25): formulas paint only their mosaics.
     private: bool,
     /// Focus mode's veil (D25): the element less the focus bands, painted before the caret.
     veil: Vec<Bounds<Pixels>>,
-    /// The caret's heading marker in the margin (W4): shaped, its origin and row height.
-    hanging: Option<(ShapedLine, Point<Pixels>, Pixels)>,
 }
 
 /// The caret as paint draws it: its box, and on a block the grapheme under it, each glyph at its window origin (x
@@ -282,19 +282,14 @@ impl Element for EditorElement {
             }
         }
         let touch = crate::touch::prepaint(ed, window);
-        let figures = crate::figure::prepaint(ed, blocks.iter().map(|p| (&*p.layout, p.y)), placement.column_left, screen, window);
+        let shown = blocks.iter().zip(&starts).map(|(p, &start)| (&*p.layout, p.y, start..start + p.len));
+        let figures = crate::figure::prepaint(ed, shown, placement.column_left, bounds, focused, window);
+        let image_hits = figures.insert_hitboxes(window);
         let private = ed.display_transform().is_some();
         let veil = match &ed.modes.ranges {
             Some(ranges) if ed.focus_veiled() => focus_veil(bounds, &blocks, ranges, syntax),
             _ => Vec::new(),
         };
-        // Shown with the caret: an unfocused card keeps its margin clear.
-        let hanging = focused.then(|| ed.hanging_marker()).flatten().map(|m| {
-            let run = TextRun { len: m.text.len(), font: ed.style.base_font(m.kind), color: ed.style.marker, ..TextRun::default() };
-            let line = window.text_system().shape_line(m.text, m.size, &[run], None);
-            let origin = point(px(placement.column_left + m.right) - line.width, px(origin_y + m.top));
-            (line, origin, px(m.line_height))
-        });
         let frame = Frame {
             placement,
             style: ed.style.clone(),
@@ -309,9 +304,9 @@ impl Element for EditorElement {
             focused,
             touch,
             figures,
+            image_hits,
             private,
             veil,
-            hanging,
         };
         // Paint asked for pixels: send for them now, and free on the GPU what the image cache let go.
         self.editor.update(cx, |ed, cx| {
@@ -347,10 +342,6 @@ impl Element for EditorElement {
             for placed in &frame.blocks {
                 paint_text(placed, &frame.placement, frame.private, style, window, cx);
             }
-            // The caret's heading marker, in the marker gutter or the padding left of the column (W4), inside the box.
-            if let Some((line, origin, lh)) = &frame.hanging {
-                line.paint(*origin, *lh, TextAlign::Left, None, window, cx).ok();
-            }
             crate::figure::paint(&frame.figures, style, window, cx);
             for placed in &frame.blocks {
                 if let Some((label, at)) = &placed.label {
@@ -367,6 +358,8 @@ impl Element for EditorElement {
             for b in &frame.veil {
                 window.paint_quad(fill(*b, style.focus_veil));
             }
+            // The image preview under the caret's line lies over the page, veil included.
+            crate::figure::paint_preview(&frame.figures, style, window, cx);
             if let Some(caret) = &frame.caret {
                 window.with_content_mask(caret.clip.map(|bounds| ContentMask { bounds }), |window| {
                     window.paint_quad(fill(caret.bounds, style.caret.color));
@@ -386,6 +379,9 @@ impl Element for EditorElement {
 
         window.set_cursor_style(CursorStyle::IBeam, &frame.hitbox);
         for (hitbox, _, _) in &frame.checkboxes {
+            window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+        }
+        for (hitbox, _) in &frame.image_hits {
             window.set_cursor_style(CursorStyle::PointingHand, hitbox);
         }
         for (hitbox, _) in &frame.borders {
@@ -431,6 +427,7 @@ impl EditorElement {
         let hitbox = frame.hitbox.clone();
         let checkboxes: Vec<(Hitbox, usize)> = frame.checkboxes.iter().map(|(h, pos, _)| (h.clone(), *pos)).collect();
         let borders = frame.borders.clone();
+        let images = frame.image_hits.clone();
         let editor = self.editor.clone();
         window.on_mouse_event(move |e: &MouseDownEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || !hitbox.is_hovered(window) || window.default_prevented() {
@@ -448,6 +445,11 @@ impl EditorElement {
                     if let Some((_, border)) = borders.iter().find(|(h, _)| h.is_hovered(window)) {
                         let border = *border;
                         editor.update(cx, |ed, cx| ed.column_press(border, e.position, e.click_count, window, cx));
+                    } else if let Some((_, hit)) = images.iter().rev().find(|(h, _)| h.is_hovered(window) && !e.modifiers.shift) {
+                        // A click on an image opens it (the host's viewer); on a row's, the caret goes to its reference's
+                        // end as well.
+                        let hit = hit.clone();
+                        editor.update(cx, |ed, cx| ed.image_press(e.position, hit.at, hit.reference, hit.caret, window, cx));
                     } else if let Some((_, pos)) = checkboxes.iter().find(|(h, _)| h.is_hovered(window)) {
                         let pos = *pos;
                         editor.update(cx, |ed, cx| ed.toggle_checkbox(pos, window, cx));

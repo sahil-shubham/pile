@@ -216,6 +216,11 @@ impl Images {
         self.source.is_some()
     }
 
+    /// The host's source, if it gave one.
+    pub fn source(&self) -> Option<&Arc<dyn ImageSource>> {
+        self.source.as_ref()
+    }
+
     /// Changes with every answer layout reads: a size landing, a new source, files changed.
     pub fn revision(&self) -> u64 {
         self.revision

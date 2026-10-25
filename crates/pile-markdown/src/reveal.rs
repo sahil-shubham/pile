@@ -3,44 +3,55 @@
 //! Inline: the markers of the outermost inline span whose closed range contains a selection end show, with every
 //! marker nested in it (Typora's `brush.expand`, `research/typora/source.md` §1.3). `assoc` decides between two
 //! spans that touch at the caret. A caret in plain text reveals nothing; a selection reveals the spans at its
-//! two ends, not the ones it merely covers. Block markers (`#`, bullets, `>`, table pipes) never show. A fenced
-//! code block shows its fences while a selection end is inside it. While text is being composed or the pointer
-//! is down, the reveal is frozen: the previous one is mapped through changes, not recomputed.
+//! two ends, not the ones it merely covers. A fenced code block shows its fences while a selection end is inside
+//! it. While text is being composed or the pointer is down, the reveal is frozen: the previous one is mapped
+//! through changes, not recomputed.
+//!
+//! Block markers (W10, `research/editor-core/writing-feel.md` §4): a heading's `#`s show, in the line, while a
+//! selection end is on its line; a list item's bullet or number with its task box, and a quote line's `>`, show
+//! as their source while a selection end is inside them ([`MarkerRegion`]). Table pipes never show.
 
 use std::ops::Range;
 
 use crate::change::{Assoc, ChangeDesc};
+use crate::decoration::{line_infos, line_marker};
 use crate::selection::Selection;
-use crate::state::EditorState;
 use crate::syntax::{BlockId, MarkerKind, NodeKind, SpanKind, Syntax};
+use crate::text::{Line, Text};
 
-/// A heading's `#`s, shown beside the caret's line (W4, `research/editor-core/writing-feel.md` §4): the editor
-/// draws them muted in the margin left of the heading's text, so its level shows and nothing in the text moves.
-/// They stay hidden in the text as every block marker is (D10).
+/// The block marker in front of a line's text that the caret can stand in, and that shows as its source while it
+/// does (W10): an ATX heading's `#`s, a list item's bullet or number with its task box (on the item's first line),
+/// or a quote line's innermost `>`, each with the spacing up to the text. Indentation before it stays hidden.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HangingMarker {
-    /// The `#`s in the document, without the space after them.
+pub struct MarkerRegion {
+    /// From the marker's first byte to where the line's text starts, in document positions.
     pub range: Range<usize>,
-    pub level: u8,
+    /// An ATX heading's `#`s: they show while a selection end is anywhere on the line, not only inside them.
+    pub heading: bool,
 }
 
-/// The heading marker to hang beside the main selection head's line: `Some` on the page when that line is an
-/// ATX heading's (empty or not), `None` elsewhere, for a setext heading and in source, where markers show.
-pub fn hanging_marker(state: &EditorState) -> Option<HangingMarker> {
-    if state.config().shows_source() {
-        return None;
+impl MarkerRegion {
+    /// Whether a selection end at `pos`, on the region's line, shows it. Where the text starts is the text's, not
+    /// the marker's: a caret there leaves an item's bullet drawn.
+    pub fn shown_at(&self, pos: usize) -> bool {
+        self.heading || (self.range.start <= pos && pos < self.range.end)
     }
-    let doc = state.doc();
-    let line = doc.line_at(state.selection().main().head());
-    let (_, start, block) = state.syntax().block_at(line.from)?;
-    let (at, end) = (line.from - start, line.to - start);
-    let (heading, level) = block.nodes().iter().find_map(|n| match n.kind {
-        NodeKind::Heading { level, setext: false } if at <= n.range.start && n.range.start <= end => Some((n.range.start, level)),
-        _ => None,
-    })?;
-    let marker = block.spans().iter().find(|s| s.kind == SpanKind::Marker(MarkerKind::Heading) && s.range.start == heading)?;
-    let hashes = doc.slice_to_string(start + marker.range.start..start + marker.range.end).bytes().take_while(|&b| b == b'#').count();
-    (hashes > 0).then(|| HangingMarker { range: start + marker.range.start..start + marker.range.start + hashes, level })
+
+    /// Whether `pos` is a caret stop inside the marker (before where the text starts).
+    pub fn holds(&self, pos: usize) -> bool {
+        self.range.start <= pos && pos < self.range.end
+    }
+}
+
+/// The marker region of `line` ([`MarkerRegion`]), as the parse reads it (the line being typed read as the page
+/// shows it, I4′). `None` for a line with none: a paragraph outside a quote, an item's later lines, a setext
+/// heading, code, a table row.
+pub fn marker_region(doc: &Text, syntax: &Syntax, line: &Line) -> Option<MarkerRegion> {
+    let (_, start, block) = syntax.block_at(line.from)?;
+    let text = doc.slice_to_string(line.from..line.to);
+    let info = *line_infos(doc, start, block, &text, line.from - start).first()?;
+    let (range, kind) = line_marker(block, &info)?;
+    Some(MarkerRegion { range: start + range.start..start + range.end, heading: kind == MarkerKind::Heading })
 }
 
 /// Why the reveal is frozen.
@@ -58,10 +69,12 @@ pub struct RevealInput {
     pub freeze: Option<Freeze>,
 }
 
-/// What shows: inline spans whose markers are revealed, and code blocks whose fences are.
+/// What shows: inline spans whose markers are revealed, block markers shown as their source, and code blocks whose
+/// fences are.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Reveal {
-    /// Document ranges of the revealed outermost spans, sorted, disjoint.
+    /// Document ranges of the revealed outermost spans and shown marker regions ([`MarkerRegion::range`]), sorted,
+    /// disjoint: a marker region lies before its line's text, where no inline span is.
     spans: Vec<Range<usize>>,
     /// Fenced code blocks whose fence lines show.
     fences: Vec<BlockId>,
@@ -91,8 +104,8 @@ fn reveals(kind: SpanKind) -> bool {
 }
 
 impl Reveal {
-    /// The reveal for `selection` over `syntax`, or `previous` mapped through `changes` while frozen.
-    pub fn compute(syntax: &Syntax, selection: &Selection, input: RevealInput, previous: &Reveal, changes: &ChangeDesc) -> Reveal {
+    /// The reveal for `selection` over `syntax` (of `doc`), or `previous` mapped through `changes` while frozen.
+    pub fn compute(doc: &Text, syntax: &Syntax, selection: &Selection, input: RevealInput, previous: &Reveal, changes: &ChangeDesc) -> Reveal {
         if input.freeze.is_some() {
             return previous.map(changes);
         }
@@ -107,6 +120,15 @@ impl Reveal {
                     range.assoc().unwrap_or(Assoc::Before)
                 };
                 reveal.add_at(syntax, end, assoc);
+                // A selection's end at a line's start looks back: it ends with the line above's break, not in this
+                // line's marker (as `add_at` takes the block before for inline spans).
+                let line = doc.line_at(end);
+                if !range.is_empty() && assoc == Assoc::Before && end == line.from && line.number > 0 {
+                    continue;
+                }
+                if let Some(region) = marker_region(doc, syntax, &line).filter(|r| r.shown_at(end)) {
+                    reveal.spans.push(region.range);
+                }
             }
         }
         reveal.spans.sort_by_key(|r| (r.start, r.end));
@@ -149,6 +171,16 @@ impl Reveal {
     /// a hidden span's source by, so it keeps the room the source takes shown (I4).
     pub fn of_span(span: Range<usize>) -> Reveal {
         Reveal { spans: vec![span], fences: Vec::new() }
+    }
+
+    /// This reveal with `ranges` (marker regions) shown too: what a layout measures a line's rows by with its marker
+    /// as source, so the caret entering the marker never changes a height (I4, W10).
+    pub fn and_shown(&self, ranges: impl IntoIterator<Item = Range<usize>>) -> Reveal {
+        let mut spans = self.spans.clone();
+        spans.extend(ranges);
+        spans.sort_by_key(|r| (r.start, r.end));
+        spans.dedup();
+        Reveal { spans, fences: self.fences.clone() }
     }
 
     /// The revealed span ranges, in document positions.

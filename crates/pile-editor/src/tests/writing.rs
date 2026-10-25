@@ -1,12 +1,14 @@
-//! Writing feel (`research/editor-core/writing-feel.md` §4) as the editor shows it: the heading marker hung in the
-//! margin of the caret's line (W4), and the line being typed read as typed text until it commits, in one step the
-//! scroll anchor absorbs (W1, W5, I4′); and a quote's first line typed key by key, through a window resize, lays out
-//! as the same line laid out fresh (`writing-sessions.md` B8).
+//! Writing feel (`research/editor-core/writing-feel.md` §4) as the editor shows it: a block marker in the line as
+//! its source while the caret is in it (W10: a heading's `#`s on the caret's line, an item's bullet, number or box
+//! and a quote's `>` once the caret steps into them), never changing a height; the line being typed read as typed
+//! text until it commits, in one step the scroll anchor absorbs (W1, W5, I4′); and a quote's first line typed key
+//! by key, through a window resize, lays out as the same line laid out fresh (`writing-sessions.md` B8).
 
 use gpui::{px, size};
 use pile_markdown::{Assoc, Config, EnterMode, Selection};
 
 use super::Harness;
+use crate::layout::Gutter;
 use crate::style::EditorStyle;
 
 fn line_mode(text: &str, width: f32, height: f32) -> Harness {
@@ -19,55 +21,151 @@ fn column_left(h: &mut Harness) -> f32 {
     h.read(|ed| ed.view.placement.unwrap().column_left)
 }
 
+/// What the unit holding `pos` draws left of its text (`""`, `•`, `[ ]`, `1.`…) and its height.
+fn unit_look(h: &mut Harness, pos: usize) -> (String, f32) {
+    h.read(|ed| {
+        let (i, start, _) = ed.state().syntax().block_at(pos).unwrap();
+        let layout = &ed.view.laid[&i];
+        let unit = layout.slots[layout.plan.unit_at(pos - start)].unit.as_ref().unwrap();
+        let gutter = match &unit.gutter {
+            Some(Gutter::Marker(line)) => line.text.to_string(),
+            Some(Gutter::Bullet { shape, .. }) => shape.glyph().to_string(),
+            Some(Gutter::Checkbox { checked, .. }) => (if *checked { "[x]" } else { "[ ]" }).to_string(),
+            None => String::new(),
+        };
+        (gutter, unit.height())
+    })
+}
+
 #[test]
-fn the_caret_heading_line_hangs_its_marker_left_of_the_text() {
+fn the_caret_heading_line_shows_its_marker_in_the_line() {
     let mut h = Harness::new("Intro\n\n", 700., 400.);
     h.press("cmd-down");
     h.input("## Agenda");
     let heading = "Intro\n\n".len();
-    let marker = h.read(|ed| ed.hanging_marker()).expect("the caret's heading line hangs its marker");
-    assert_eq!(marker.text.as_ref(), "##");
-    assert_eq!(marker.range, heading..heading + 2);
-    // Left of the text, the line itself unchanged: the text starts where it does without the caret.
-    let text_x = f32::from(h.caret(heading + 3, Assoc::After).origin.x);
-    assert!(column_left(&mut h) + marker.right < text_x, "the marker ends left of the heading's text");
-    let row_top = f32::from(h.caret(heading + 3, Assoc::After).origin.y);
-    let top = h.read(|ed| ed.view.placement.unwrap().origin_y()) + marker.top;
-    assert!(top <= row_top && row_top < top + marker.line_height, "on the heading's row");
+    // In the line, muted, before the text: the text moves right by its width, the row keeps its height.
+    assert_eq!(h.read(|ed| ed.shown_text(heading)).as_deref(), Some("## Agenda"));
+    let shown_x = f32::from(h.caret(heading + 3, Assoc::After).origin.x);
+    let height = unit_look(&mut h, heading).1;
+    assert!(shown_x > column_left(&mut h) + 10.0, "the text starts after the `## `");
 
-    // The caret leaves: the margin clears and nothing on the heading's line moves.
+    // The caret leaves: the marker hides, the text starts at the column's edge, nothing changes height.
     h.select(Selection::cursor(0));
-    assert_eq!(h.read(|ed| ed.hanging_marker()), None);
-    assert_eq!(f32::from(h.caret(heading + 3, Assoc::After).origin.x), text_x);
-    // Back on it by arrow: the marker again, the text where it was.
+    assert_eq!(h.read(|ed| ed.shown_text(heading)).as_deref(), Some("Agenda"));
+    let hidden_x = f32::from(h.caret(heading + 3, Assoc::After).origin.x);
+    assert!((hidden_x - column_left(&mut h)).abs() < 0.5 && hidden_x < shown_x, "{hidden_x} {shown_x}");
+    assert_eq!(unit_look(&mut h, heading).1, height);
+    // Back on it, anywhere on the line: the marker again.
     h.select(Selection::cursor(heading + 5));
-    assert!(h.read(|ed| ed.hanging_marker()).is_some());
-    assert_eq!(f32::from(h.caret(heading + 3, Assoc::After).origin.x), text_x);
+    assert_eq!(h.read(|ed| ed.shown_text(heading)).as_deref(), Some("## Agenda"));
+    assert_eq!(f32::from(h.caret(heading + 3, Assoc::After).origin.x), shown_x);
 }
 
 #[test]
-fn a_hash_shows_as_typed_and_its_space_hangs_it_at_once() {
-    let mut h = Harness::new("", 700., 400.);
+fn a_hash_shows_as_typed_and_its_space_makes_a_heading_at_once() {
+    let mut h = line_mode("", 700., 400.);
     h.input("#");
     assert_eq!(h.read(|ed| ed.shown_text(0)).as_deref(), Some("#"), "a bare marker is text (W2)");
-    assert_eq!(h.read(|ed| ed.hanging_marker()), None);
     h.input(" ");
-    let marker = h.read(|ed| ed.hanging_marker()).expect("`# ` is a heading, its marker in the margin");
-    assert_eq!(marker.text.as_ref(), "#");
+    assert_eq!(h.read(|ed| ed.shown_text(0)).as_deref(), Some("# "), "`# ` is a heading, its marker in the line");
     // `###` stays text until its space too.
     h.press("enter");
     h.input("###");
-    assert_eq!(h.read(|ed| ed.hanging_marker()), None);
+    assert_eq!(h.read(|ed| ed.shown_text(3)).as_deref(), Some("###"));
     h.input(" T");
-    assert_eq!(h.read(|ed| ed.hanging_marker()).map(|m| m.text.to_string()).as_deref(), Some("###"));
+    assert_eq!(h.read(|ed| ed.shown_text(3)).as_deref(), Some("### T"));
 }
 
 #[test]
-fn source_mode_hangs_nothing() {
-    let config = Config { mode: pile_markdown::ViewMode::Source, ..Config::default() };
-    let mut h = Harness::build("# Title", 700., 400., EditorStyle { max_width: None, ..EditorStyle::default() }, config);
-    h.select(Selection::cursor(4));
-    assert_eq!(h.read(|ed| ed.hanging_marker()), None);
+fn left_into_a_task_shows_its_source_and_right_draws_the_box_again() {
+    let mut h = Harness::new("Plan\n- [ ] pack\n", 700., 400.);
+    let item = "Plan\n".len();
+    h.select(Selection::cursor(item + 6));
+    assert_eq!((h.read(|ed| ed.shown_text(item)).as_deref(), unit_look(&mut h, item).0.as_str()), (Some("pack"), "[ ]"));
+    let (_, height) = unit_look(&mut h, item);
+    let text_x = f32::from(h.caret(item + 6, Assoc::After).origin.x);
+    h.press("left");
+    assert_eq!(h.main().head(), item + 5);
+    // The source in the line, no box: the text moves right of `- [ ] `, the row's height is the same.
+    assert_eq!((h.read(|ed| ed.shown_text(item)).as_deref(), unit_look(&mut h, item)), (Some("- [ ] pack"), (String::new(), height)));
+    assert!(f32::from(h.caret(item + 6, Assoc::After).origin.x) > text_x);
+    // A click in the shown source puts the caret there (inside the box's brackets); the keys after it come once
+    // the pointer's freeze is over, as a writer's do.
+    let p = h.point_at(item + 3);
+    h.click(p, 1);
+    h.cx.advance_clock(crate::editor::FREEZE_TAIL);
+    assert_eq!(h.main().head(), item + 3);
+    assert_eq!(h.read(|ed| ed.shown_text(item)).as_deref(), Some("- [ ] pack"));
+    // → to where the text starts draws the box again, the text back where it was.
+    h.press("right right right");
+    assert_eq!(h.main().head(), item + 6);
+    assert_eq!((h.read(|ed| ed.shown_text(item)).as_deref(), unit_look(&mut h, item).0.as_str()), (Some("pack"), "[ ]"));
+    assert_eq!(f32::from(h.caret(item + 6, Assoc::After).origin.x), text_x);
+    // ⌘← from inside the marker lands where the text starts.
+    h.press("left left cmd-left");
+    assert_eq!(h.main().head(), item + 6);
+}
+
+/// The display ranges struck through in the unit holding `pos`.
+fn struck(h: &mut Harness, pos: usize) -> Vec<std::ops::Range<usize>> {
+    h.read(|ed| {
+        let (i, start, _) = ed.state().syntax().block_at(pos).unwrap();
+        let layout = &ed.view.laid[&i];
+        layout.slots[layout.plan.unit_at(pos - start)].unit.as_ref().unwrap().text_struck().to_vec()
+    })
+}
+
+/// A ticked task's text is struck; its `- [x] ` shown as source is not (Obsidian's way).
+#[test]
+fn a_ticked_tasks_shown_source_is_not_struck() {
+    let mut h = Harness::new("Plan\n- [x] pack\n", 700., 400.);
+    let item = "Plan\n".len();
+    h.select(Selection::cursor(item + 6));
+    assert_eq!(struck(&mut h, item), vec![0..4], "drawn: the text struck");
+    h.press("left");
+    assert_eq!(h.read(|ed| ed.shown_text(item)).as_deref(), Some("- [x] pack"));
+    let runs = struck(&mut h, item);
+    assert!(runs.iter().all(|r| r.start >= 6) && runs.iter().map(|r| r.end).max() == Some(10), "{runs:?}");
+}
+
+/// An item whose text is a quote (`- > q`): the caret in the `>` shows only `> `, the bullet still drawn.
+#[test]
+fn a_quote_in_an_item_shows_its_own_marker_with_the_bullet_drawn() {
+    let mut h = Harness::new("Plan\n- > quote\n", 700., 400.);
+    let item = "Plan\n".len();
+    h.select(Selection::cursor(item + 4));
+    let drawn = unit_look(&mut h, item).0;
+    assert!(!drawn.is_empty(), "a bullet");
+    h.press("left");
+    assert_eq!(h.main().head(), item + 3);
+    assert_eq!(h.read(|ed| ed.shown_text(item)).as_deref(), Some("> quote"));
+    assert_eq!(unit_look(&mut h, item).0, drawn, "the bullet stays drawn");
+    h.press("left");
+    assert_eq!(h.main().head(), item + 2, "the `>`'s start: the marker's first stop");
+    h.press("left");
+    assert_eq!(h.main().head(), item - 1, "then the line above, never the hidden `- `");
+}
+
+/// I4 under W10: a marker shown as its source can make its line wrap; the line keeps the rows that takes whether
+/// or not the caret is in it, so no height on the page depends on the caret.
+#[test]
+fn a_shown_marker_never_changes_a_height() {
+    for (marker, into) in [("## ", "right"), ("- [ ] ", "left"), ("1. ", "left"), ("> ", "left")] {
+        for words in 1..40 {
+            let text = format!("{marker}{}", vec!["word"; words].join(" "));
+            let mut h = Harness::new(&format!("{text}\n\nend"), 300., 800.);
+            h.select(Selection::cursor(text.len() + 2));
+            let away = h.read(|ed| ed.content_height());
+            // In the marker: a heading's shows anywhere on its line; an item's or quote's once ← steps into it.
+            h.select(Selection::cursor(if into == "right" { 0 } else { marker.len() }));
+            if into == "left" {
+                h.press("left");
+            }
+            let shown = h.read(|ed| ed.shown_text(0)).unwrap();
+            assert!(shown.starts_with(marker.trim_end()), "{shown:?}");
+            assert_eq!(h.read(|ed| ed.content_height()), away, "{text:?}");
+        }
+    }
 }
 
 /// I4′: a line committed off screen above the view (its underline makes the paragraph above it a heading) changes
@@ -101,7 +199,8 @@ fn a_commit_above_the_view_keeps_the_view_still() {
 
 /// B8 (seen once headful): a quote's first line typed key by key, the window resized partway as the headful
 /// replay does, drew its letters spread apart. Every caret stop on the typed line stands where it does on the same
-/// text laid out fresh, so no stale shaping survives the typing or the resize.
+/// text laid out fresh, so no stale shaping survives the typing or the resize: with the caret after the text, the
+/// `>` drawn as the quote's bar, and with it in the `>`, shown as its source (W10).
 #[test]
 fn a_quote_typed_key_by_key_through_a_resize_lays_out_as_fresh() {
     let line = "> The best way out is always through.";
@@ -114,9 +213,14 @@ fn a_quote_typed_key_by_key_through_a_resize_lays_out_as_fresh() {
     }
     let mut fresh = Harness::new(line, 700., 640.);
     assert_eq!(typed.text(), line);
-    for pos in 2..=line.len() {
-        let (a, b) = (typed.caret(pos, Assoc::Before), fresh.caret(pos, Assoc::Before));
-        assert!((f32::from(a.origin.x) - f32::from(b.origin.x)).abs() < 0.5, "x at {pos}: typed {a:?}, fresh {b:?}");
-        assert_eq!(a.origin.y, b.origin.y, "row at {pos}");
+    for caret in [line.len(), 0] {
+        typed.select(Selection::cursor(caret));
+        fresh.select(Selection::cursor(caret));
+        assert_eq!(typed.read(|ed| ed.shown_text(0)), fresh.read(|ed| ed.shown_text(0)));
+        for pos in 2..=line.len() {
+            let (a, b) = (typed.caret(pos, Assoc::Before), fresh.caret(pos, Assoc::Before));
+            assert!((f32::from(a.origin.x) - f32::from(b.origin.x)).abs() < 0.5, "x at {pos}: typed {a:?}, fresh {b:?}");
+            assert_eq!(a.origin.y, b.origin.y, "row at {pos}");
+        }
     }
 }

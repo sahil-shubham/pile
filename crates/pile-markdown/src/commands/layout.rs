@@ -211,16 +211,22 @@ fn row_boundary(state: &EditorState, layout: &dyn Layout, pos: usize, assoc: Opt
 /// ⌘←/⌘→: the visual row's start/end (`After` at a row start, `Before` at a row end, CM6 cursor.ts:65-77); goal
 /// cleared. Unlaid-out fallback: the hard line's caret floor / end.
 pub fn move_to_line_boundary(state: &EditorState, layout: &dyn Layout, forward: bool) -> Option<TransactionSpec> {
-    select(state, |r| caret(row_boundary(state, layout, r.head(), r.assoc(), forward), forward))
+    select(state, |r| caret(text_side(state, row_boundary(state, layout, r.head(), r.assoc(), forward)), forward))
 }
 
 /// ⌘⇧←/⌘⇧→. The head takes the boundary's side, so a head at a row end that is also the next row's start is
 /// drawn at the end it went to.
 pub fn select_to_line_boundary(state: &EditorState, layout: &dyn Layout, forward: bool) -> Option<TransactionSpec> {
     select(state, |r| {
-        let head = row_boundary(state, layout, r.head(), r.assoc(), forward);
+        let head = text_side(state, row_boundary(state, layout, r.head(), r.assoc(), forward));
         SelRange::range(r.anchor(), head).with_assoc(caret(head, forward).assoc())
     })
+}
+
+/// A row's start at the latest where its line's text starts: a row shown with its marker as source (W10) starts at
+/// the marker, and ⌘← lands on the text, as it does with the marker drawn.
+fn text_side(state: &EditorState, pos: usize) -> usize {
+    pos.max(caret_floor(state, &state.doc().line_at(pos)))
 }
 
 /// ⌘⌫ (forward = false) and its forward twin: deletes from each caret to the visual row's start/end; a non-empty

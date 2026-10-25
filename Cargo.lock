@@ -5680,6 +5680,7 @@ dependencies = [
  "pile-editor",
  "pile-markdown",
  "pile-sync",
+ "pile-vim",
  "pulldown-cmark",
  "serde",
  "serde_json",
@@ -5736,6 +5737,7 @@ dependencies = [
  "gpui-pre-sum-tree",
  "image",
  "pile-markdown",
+ "pile-vim",
  "png 0.17.16",
  "proptest",
  "ratex-layout",
@@ -5808,9 +5810,14 @@ dependencies = [
  "security-framework-sys",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "ureq",
 ]
+
+[[package]]
+name = "pile-vim"
+version = "0.0.1"
 
 [[package]]
 name = "pin-project"

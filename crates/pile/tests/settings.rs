@@ -104,10 +104,8 @@ fn joining_with_a_link_brings_the_other_devices_pages(cx: &mut TestAppContext) {
     let _phone = phone_publishes(bucket.path(), &key);
     let link = Connection {
         endpoint: format!("file://{}", bucket.path().display()),
-        bucket: String::new(),
-        key_id: String::new(),
-        secret: String::new(),
         key: key.iter().map(|b| format!("{b:02x}")).collect(),
+        ..Connection::default()
     }
     .link();
 
@@ -172,8 +170,9 @@ fn the_agents_model_and_key_are_kept_and_a_model_without_zero_retention_flagged(
     cx.simulate_keystrokes(main, "cmd-,");
     cx.run_until_parked();
     let (window, _) = settings(cx);
-    // Past the five sync fields to the model.
-    cx.simulate_keystrokes(window, "tab tab tab tab tab tab cmd-a");
+    // Past the seven sync fields (the link; R2's account ID, endpoint, region, bucket, key ID,
+    // secret) to the model.
+    cx.simulate_keystrokes(window, "tab tab tab tab tab tab tab tab cmd-a");
     cx.simulate_input(window, "some/chat-only");
     cx.run_until_parked();
     assert!(text_of(cx, window).contains("none with tools"));
@@ -245,7 +244,7 @@ fn the_models_verdict_follows_each_edit(cx: &mut TestAppContext) {
     cx.simulate_keystrokes(main, "cmd-,");
     cx.run_until_parked();
     let (window, page) = settings(cx);
-    cx.simulate_keystrokes(window, "tab tab tab tab tab tab");
+    cx.simulate_keystrokes(window, "tab tab tab tab tab tab tab tab");
     // The page draws again only when it's told to: count each time it is.
     let told = Rc::new(Cell::new(0));
     cx.update(|cx| {
@@ -303,7 +302,7 @@ fn a_key_is_saved_only_once_the_keychain_has_it(cx: &mut TestAppContext) {
     cx.simulate_keystrokes(main, "cmd-,");
     cx.run_until_parked();
     let (window, page) = settings(cx);
-    cx.simulate_keystrokes(window, "tab tab tab tab tab tab cmd-a");
+    cx.simulate_keystrokes(window, "tab tab tab tab tab tab tab tab cmd-a");
     cx.simulate_input(window, "z-ai/glm-5.3-flash");
     cx.simulate_keystrokes(window, "tab");
     cx.simulate_input(window, "sk-one");

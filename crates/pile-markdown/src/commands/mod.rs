@@ -2,8 +2,10 @@
 //! it doesn't apply (read-only, nothing to do), so a key can fall through to the next binding.
 //!
 //! Positions are bytes; a line break is the whole of it (`\n`, `\r` or `\r\n`). Motion and deletion step over
-//! extended grapheme clusters within a line, cross lines whole, and never leave the caret inside a line's
-//! container prefix (quote markers, a bullet, the indentation inside a list item), which doesn't show (D10).
+//! extended grapheme clusters within a line, cross lines whole, and never leave the caret inside a line's hidden
+//! container prefix (outer quote markers, the indentation inside a list item), which doesn't show (D10). A line's
+//! own block marker is the exception (W10): ← from where the text starts walks into it, and it shows as its source
+//! while the caret is there.
 //! Rules and their sources: `research/editor-core/e2/commands.md`.
 
 pub mod inline;
@@ -20,6 +22,7 @@ use unicode_script::{Script, UnicodeScript};
 use crate::change::{Assoc, ChangeSet, Edit};
 use crate::decoration::{self, line_prefix};
 use crate::selection::{Px, SelRange, Selection};
+use crate::reveal::marker_region;
 use crate::state::{EditorState, RangeChange};
 use crate::syntax::{MarkerKind, SpanKind};
 use crate::text::{Line, Text};
@@ -41,9 +44,10 @@ pub fn content_start(state: &EditorState, line: &Line) -> usize {
     line.from + line_prefix(block, &block_text, line.from - start).min(line.to - line.from)
 }
 
-/// The furthest left the caret stands in `line`: the line's start in source (`Config::shows_source`), where the
+/// The furthest left the caret lands in `line`: the line's start in source (`Config::shows_source`), where the
 /// prefix shows as text; on the page, where its text starts ([`content_start`]), or in a table row its first cell's
-/// text (pipes and padding don't show, D17). Motion and selection stop here. Structure rules still decide "at the
+/// text (pipes and padding don't show, D17). Arriving from another line, ⌘←, ⌃A and clicks stop here; only ← and
+/// ⇧← from here walk on into the line's marker ([`marker_floor`], W10). Structure rules still decide "at the
 /// text's start" by [`content_start`], so Enter, Backspace and Tab make the same bytes in both modes
 /// (`typora-bugs.md` row 14).
 pub fn caret_floor(state: &EditorState, line: &Line) -> usize {
@@ -53,17 +57,45 @@ pub fn caret_floor(state: &EditorState, line: &Line) -> usize {
     table::page_cells(state, line).map_or_else(|| content_start(state, line), |cells| cells[0].start)
 }
 
+/// The furthest left a character step reaches in `line`: on the page, the start of the line's marker region when
+/// it has one (W10: the marker shows as its source while the caret is in it), else [`caret_floor`]. With
+/// [`caret_floor`], the line's stops a host's own keys use (pile's Vim: `0` and `^`).
+pub fn marker_floor(state: &EditorState, line: &Line) -> usize {
+    let floor = caret_floor(state, line);
+    if state.config().shows_source() {
+        return floor;
+    }
+    marker_region(state.doc(), state.syntax(), line).map_or(floor, |r| r.range.start.min(floor))
+}
+
+/// W10: `state` with its one caret moved from inside a marker region shown as its source to where the line's text
+/// starts, for the keys that act on the line's structure from anywhere in its marker (Enter, ⇧Enter, Tab, ⇧Tab;
+/// ⌫ only from the marker's start, `at_start`). `None` for anything else: a selection, several carets, a caret
+/// outside a marker, source mode.
+pub(crate) fn caret_out_of_marker(state: &EditorState, at_start: bool) -> Option<EditorState> {
+    if state.config().shows_source() || state.selection().ranges().len() != 1 {
+        return None;
+    }
+    let r = state.selection().main();
+    let pos = r.head();
+    let region = marker_region(state.doc(), state.syntax(), &state.doc().line_at(pos)).filter(|m| r.is_empty() && m.holds(pos))?;
+    if at_start && pos != region.range.start {
+        return None;
+    }
+    Some(state.update(TransactionSpec::select(Selection::cursor(region.range.end))).state())
+}
+
 /// The furthest right the caret stands in `line`: its end, or on the page in a table row its last cell's text end.
 pub(crate) fn caret_ceiling(state: &EditorState, line: &Line) -> usize {
     table::page_cells(state, line).and_then(|cells| cells.last().map(|c| c.end)).unwrap_or(line.to)
 }
 
 /// `selection` with every end moved to where the page can show a caret: out of a line's hidden prefix to where
-/// its text starts, out of a table row's pipes and padding to the end of the cell before (the first cell's start
-/// before it), and off a line that is all hidden syntax (a setext underline, a table's delimiter row) to the end
-/// of the line above. `None` when every end already is one, or when the state shows source, where the caret
-/// stands anywhere. Coming back from source, and an undo on the page bringing back a selection made in source,
-/// run it.
+/// its text starts (a line's marker region is a place it can, W10), out of a table row's pipes and padding to the
+/// end of the cell before (the first cell's start before it), and off a line that is all hidden syntax (a setext
+/// underline, a table's delimiter row) to the end of the line above. `None` when every end already is one, or when
+/// the state shows source, where the caret stands anywhere. Coming back from source, and an undo on the page
+/// bringing back a selection made in source, run it.
 pub fn page_selection(state: &EditorState, selection: &Selection) -> Option<Selection> {
     if state.config().shows_source() {
         return None;
@@ -84,7 +116,8 @@ pub fn page_selection(state: &EditorState, selection: &Selection) -> Option<Sele
             });
         }
         let start = content_start(state, &line);
-        (pos < start).then_some((start, Assoc::After))
+        let in_marker = || marker_region(doc, state.syntax(), &line).is_some_and(|r| r.holds(pos));
+        (pos < start && !in_marker()).then_some((start, Assoc::After))
     };
     let mut moved = false;
     let ranges: Vec<SelRange> = selection
@@ -135,10 +168,19 @@ pub(crate) fn first_line(state: &EditorState) -> usize {
 }
 
 /// One step from `pos`: the next or previous grapheme boundary in the line, or across the line break to where
-/// the adjacent line's text starts or ends. In a table row on the page it steps within a cell's text, from one
-/// cell's text to the next, and out of the row from its last cell (D17, `e6/tables.md` §0.3): never onto a pipe or
-/// padding, which don't show. `None` at the document's edges.
+/// the adjacent line's text starts or ends. Back from where a line's text starts it walks into the line's marker,
+/// grapheme by grapheme (W10, [`marker_floor`]); arriving from another line it lands where the text starts. In a
+/// table row on the page it steps within a cell's text, from one cell's text to the next, and out of the row from
+/// its last cell (D17, `e6/tables.md` §0.3): never onto a pipe or padding, which don't show. `None` at the
+/// document's edges.
 pub(crate) fn step(state: &EditorState, pos: usize, forward: bool) -> Option<usize> {
+    step_by(state, pos, forward, true)
+}
+
+/// [`step`], walking into a line's marker only with `markers` (paragraph motion steps over it, as a word motion
+/// does: the marker is not the text).
+fn step_by(state: &EditorState, pos: usize, forward: bool, markers: bool) -> Option<usize> {
+    let floor = |line: &Line| if markers { marker_floor(state, line) } else { caret_floor(state, line) };
     let doc = state.doc();
     let mut line = doc.line_at(pos);
     let cells = table::page_cells(state, &line);
@@ -156,12 +198,12 @@ pub(crate) fn step(state: &EditorState, pos: usize, forward: bool) -> Option<usi
             line = doc.line(next);
             caret_floor(state, &line)
         } else {
-            let from = caret_floor(state, &line).max(pos);
+            let from = floor(&line).max(pos);
             let text = line_text(doc, &line);
             line.from + next_grapheme(&text, from - line.from)
         }
     } else {
-        let start = caret_floor(state, &line);
+        let start = floor(&line);
         if pos <= start || cells.is_some() {
             if line.number <= first_line(state) {
                 return (pos < start).then_some(start);
@@ -275,10 +317,15 @@ fn word_end_after(state: &EditorState, pos: usize) -> Option<usize> {
     }
 }
 
-/// ⌥←'s target: the start of the previous word.
+/// ⌥←'s target: the start of the previous word. Inside a line's marker shown as its source (W10), the marker's
+/// start: a marker is not a word of the text.
 fn word_start_before(state: &EditorState, pos: usize) -> Option<usize> {
     let doc = state.doc();
     let mut line = doc.line_at(pos);
+    let floor = marker_floor(state, &line);
+    if floor < pos && pos < caret_floor(state, &line) {
+        return Some(floor);
+    }
     let mut at = pos.min(caret_ceiling(state, &line));
     loop {
         let text = line_text(doc, &line);
@@ -362,13 +409,13 @@ pub fn select_to_paragraph_end(state: &EditorState) -> Option<TransactionSpec> {
 /// ⌥↑'s target, AppKit's `[moveBackward:, moveToBeginningOfParagraph:]`: one step back, then where that
 /// paragraph's text starts, so a caret already at a paragraph's start reaches the previous one's.
 fn paragraph_backward(state: &EditorState, pos: usize) -> usize {
-    let pos = step(state, pos, false).unwrap_or(pos);
+    let pos = step_by(state, pos, false, false).unwrap_or(pos);
     paragraph_start(state, pos).unwrap_or(pos)
 }
 
 /// ⌥↓'s target, `[moveForward:, moveToEndOfParagraph:]`: one step forward, then that paragraph's end.
 fn paragraph_forward(state: &EditorState, pos: usize) -> usize {
-    let pos = step(state, pos, true).unwrap_or(pos);
+    let pos = step_by(state, pos, true, false).unwrap_or(pos);
     paragraph_end(state, pos).unwrap_or(pos)
 }
 
@@ -652,13 +699,14 @@ fn delete_by(state: &EditorState, target: impl Fn(usize) -> Option<usize>) -> Op
 
 /// ⌫'s target: the line break before the line's text (with the line's hidden prefix), or the cluster before the
 /// caret, or for Arabic, Hebrew, Indic and Southeast Asian scripts only its last code point (AppKit). In source a
-/// caret inside the prefix takes one character of it; at the text's start the line break goes with the prefix as
-/// on the page, so the bytes are the same in both modes (`typora-bugs.md` row 14).
+/// caret inside the prefix takes one character of it, and on the page one inside the line's marker shown as its
+/// source does (W10); at the text's start the line break goes with the prefix as on the page, so the bytes are the
+/// same in both modes (`typora-bugs.md` row 14).
 fn char_before(state: &EditorState, pos: usize) -> Option<usize> {
     let doc = state.doc();
     let line = doc.line_at(pos);
     let start = content_start(state, &line);
-    let floor = caret_floor(state, &line);
+    let floor = marker_floor(state, &line);
     if pos <= floor || pos == start {
         return (line.number > first_line(state)).then(|| doc.line(line.number - 1).to);
     }
@@ -675,7 +723,8 @@ fn char_before(state: &EditorState, pos: usize) -> Option<usize> {
     Some((line.from + cluster_start).max(start))
 }
 
-/// ⌦'s target: the next cluster, or the line break with the next line's hidden prefix.
+/// ⌦'s target: the next cluster (in a line's marker shown as its source too, W10), or the line break with the next
+/// line's hidden prefix.
 fn char_after(state: &EditorState, pos: usize) -> Option<usize> {
     let doc = state.doc();
     let line = doc.line_at(pos);
@@ -686,7 +735,7 @@ fn char_after(state: &EditorState, pos: usize) -> Option<usize> {
         return Some(content_start(state, &doc.line(line.number + 1)));
     }
     let text = line_text(doc, &line);
-    let from = pos.max(caret_floor(state, &line));
+    let from = pos.max(marker_floor(state, &line));
     Some(line.from + next_grapheme(&text, from - line.from))
 }
 

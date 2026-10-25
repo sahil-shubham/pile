@@ -39,12 +39,12 @@ Numbers marked *measured* come from a throwaway probe (`/tmp/pile-sync-probe`, o
 | What | State | Where |
 |---|---|---|
 | Engine, log v2, taking in, carrier, encryption | Built (Sync 0–3, 5) | `PLAN-sync.md:3-6` |
-| Connection | Paste an R2 bucket's details or another device's link; checked by a sealed test write; kept in the Keychain (`quest.pile.sync`, per writer) | `PLAN-sync.md:409-412`; `crates/pile-sync/src/connection.rs:14-25, 37, 128-137` |
+| Connection | Built 2026-10-25 (`PLAN-sync.md`, "The connect screen"): **Sign in with Cloudflare** first (PKCE, loopback, makes the bucket, locks `c/` `o/`, mints this device's bucket token, revokes the OAuth token), then another device's link, then any S3-compatible bucket (endpoint presets, region, Test connection naming the failed capability); checked by a sealed test write; kept in the Keychain (`quest.pile.sync`, per writer). Waits on pile's OAuth client: §2.5 | `crates/pile-sync/src/cloudflare.rs`, `connection.rs`; `crates/pile/src/settings_page.rs` |
 | The link | Endpoint, bucket, **the bucket token and the master key** in one hex string: a password | `connection.rs:109-113`; `PLAN-sync.md:461-466` |
 | When it syncs | Coming to the front, every 30 s in front, once going to the back; never in the back; one at a time | `crates/pile/src/sync.rs:1-6, 30, 186-196` |
 | One sync | Push (LIST own manifests, walk every document's log folder, PUT new chunks and snapshots, PUT a whole new manifest, DELETE the eleventh-oldest), then pull (LIST all manifests, GET every other device's newest, GET missing chunks) | `crates/pile-sync/src/lib.rs:188-193, 238, 271-300, 655-663, 695-722` |
 | Write-once | `If-None-Match: *` on every PUT; a client courtesy, not enforced by the bucket | `crates/pile-sync/src/store.rs:150-171` |
-| Not yet | Making the bucket and token from pile (OAuth); recovery phrase; images and other files; deletes; thread places; uploads one at a time | `PLAN-sync.md:412-417` |
+| Not yet | A token per added device minted from the Mac; recovery phrase; images and other files; deletes; thread places; uploads one at a time | `PLAN-sync.md`, "Not yet" under the connect screen |
 | Deferred to the Cloudflare connection | Per-device signing keys; one-time expiring invites with scoped, non-delete tokens | `PLAN-sync.md:461-466` |
 
 ## 2. Connecting Cloudflare
@@ -73,8 +73,8 @@ carrier (`PLAN-sync.md:15-16`); "dependable" matters most for **not losing what 
 for the token flow working when you add a device.
 
 Unverified: whether a *self-managed* client may request the API-token scope (the `cf` client has it; confirm with
-`GET /oauth/scopes` once the client exists). If it can't, §2.2 falls back to one pasted parent token plus temporary
-credentials (row 4 of §2.3).
+`GET /oauth/scopes` once the client exists). If it can't, Settings says so and points to the S3 section, where an R2
+token made in the dashboard works as before (§2.5, step 4).
 
 ### 2.2 First sign-in, as pile would do it
 
@@ -132,6 +132,53 @@ and Associated Domains whose AASA file also declares `webcredentials`
 ([Auth0 note](https://support.auth0.com/center/s/article/auth0-https-scheme-does-not-work-for-ios-universal-link));
 the project targets iOS 17.0 (`project.yml:7`). A custom-scheme callback works on 17.0, if Cloudflare accepts
 non-`https` redirect URIs (unverified). With option 1, none of this is needed now.
+
+### 2.5 Making pile's OAuth client (for Sahil, once)
+
+pile reads the client id from `PILE_CLOUDFLARE_CLIENT_ID`: in the environment when it runs, or baked in when it's
+built (`option_env!`, `crates/pile-sync/src/cloudflare.rs`, `Cloudflare::configured`). Until it's set, the button
+says this build has no Cloudflare sign-in and points to the S3 section.
+
+1. Cloudflare dashboard → your account → **Manage Account → OAuth clients → Create client**
+   ([direct](https://dash.cloudflare.com/?to=/:account/oauth-clients)). You need Super Administrator,
+   Administrator or OAuth Client Write on the account.
+2. Client name `pile`. Response type **code**. Grant type **authorization_code**. Token authentication method
+   **none** (a public client: PKCE `S256`, no secret; pile never holds one).
+3. Redirect URL: **`http://127.0.0.1/oauth/callback`**. pile listens on a free port each time and sends
+   `http://127.0.0.1:<port>/oauth/callback`; RFC 8252 §7.3 says the server must accept any port for a loopback IP,
+   and Cloudflare's OAuth runs on Ory Hydra 2.x ([blog](https://blog.cloudflare.com/oauth-for-all/)), whose fosite
+   matches `127.0.0.1`/`[::1]` redirects port-agnostically (`isMatchingAsLoopback`; `localhost` isn't, so don't use
+   it) `[INFERENCE: not tried against Cloudflare yet]`. If the form wants a port, or the consent page says the
+   redirect doesn't match: register `http://127.0.0.1:8976/oauth/callback` and set `PILE_CLOUDFLARE_PORT=8976`
+   beside the client id.
+4. Scopes, all **required**: `account:read` (pick the account), `workers-r2.write` (make the bucket, set its lock),
+   `account_api_tokens:create` (the bucket's token). No `offline_access`: pile keeps nothing after the sign-in. If
+   `account_api_tokens:create` isn't offered to a self-managed client, create the client without it and tell me:
+   the sign-in then fails with "without letting pile make the bucket's key" and the S3 section is the way in.
+5. Leave it **private** (only your account can use it; no domain check). Create it and copy the **Client ID**.
+   The same, by API (a token with *OAuth Clients Write*):
+   ```bash
+   curl -X POST "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/oauth_clients" \
+     -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" \
+     -d '{"client_name":"pile","grant_types":["authorization_code"],"response_types":["code"],
+          "token_endpoint_auth_method":"none","redirect_uris":["http://127.0.0.1/oauth/callback"],
+          "scopes":["account:read","workers-r2.write","account_api_tokens:create"]}'
+   ```
+6. R2 must be on in the account (R2 → Overview, once; the free tier needs a card). pile says so if it isn't.
+7. `export PILE_CLOUDFLARE_CLIENT_ID=<the id>` where the build runs (the git hook's `scripts/install-latest.sh`
+   inherits your shell's environment `[INFERENCE]`), rebuild, then Settings → **Sign in with Cloudflare**. Cargo
+   rebuilds when the variable changes. The iPhone doesn't need it: it joins with the Mac's link.
+
+What pile then does, verified against Cloudflare's API reference (2026-10-25) and a stand-in in the tests:
+`GET /accounts`; `GET`/`POST /accounts/{id}/r2/buckets` (`{"name":"pile-<8>"}`); `GET
+/accounts/{id}/tokens/permission_groups?name=Workers R2 Storage Bucket Item Write`; `POST /accounts/{id}/tokens`
+with that group on `com.cloudflare.edge.r2.bucket.{id}_default_{bucket}`; lists the whole bucket with the new key
+until it works (up to 30 s; a bucket that was there must be empty); then, last, `GET` and `PUT
+/accounts/{id}/r2/buckets/{bucket}/lock` (rules `pile-chunks` `c/` and `pile-objects` `o/`, `Indefinite`, the
+bucket's other rules kept, as `PUT` replaces them all; a rule under pile's id that isn't exactly that is
+replaced); `POST /oauth2/revoke`. A failure after the bucket or token exists takes them back (`DELETE
+…/tokens/{token}`, the lock rules as they were, `DELETE …/r2/buckets/{bucket}` for a bucket pile made). Not yet tried
+against the real Cloudflare: it needs the client.
 
 ## 3. How often, and how
 

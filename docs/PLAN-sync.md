@@ -259,7 +259,7 @@ tripwire.
 | **Sync 2** *(built 2026-10-18)* | Log v2 (per-writer layout, one op per record with deletes carrying their text, `base` snaps and their `v`), moving older history, real-log replay | Every real history replays to its hashes through the engine; migration leaves old logs readable |
 | **Sync 3** *(built 2026-10-18, but review marks)* | Other writers' edits into an open page (changes from elsewhere, generalised to deletes), `merge` records, review marks | Flow tests: two simulated writers on one page, caret and undo untouched |
 | **Sync 4** | Edits from outside pile: detection, swap save, capture | The overwrite bug is gone; flow tests with another writer changing the file mid-typing |
-| **Sync 5** *(built 2026-10-18, but the Cloudflare connection)* | Transport: a folder carrier first, then R2 with encryption and the Cloudflare connection | Two piles on one Mac converge through a folder, then through R2 |
+| **Sync 5** *(built 2026-10-18; the Cloudflare connection 2026-10-25, waiting on the OAuth client)* | Transport: a folder carrier first, then R2 with encryption and the Cloudflare connection | Two piles on one Mac converge through a folder, then through R2 |
 | **Sync 6** | The iPhone | Write offline on both, reconnect, same text |
 
 **Sync 0, as built** (2026-10-18):
@@ -409,12 +409,46 @@ tripwire.
 - Settings connects a device (2026-10-18, `crates/pile/src/settings_page.rs`): paste another device's link (Copy
   link on that one; the phone and the Mac share a clipboard), or an R2 bucket's details, checked with a test
   write before anything is kept; `pile sync …` and `scripts/ios.sh device --sync` remain for a terminal. A
-  connection can also be a folder (`file://…`), which the tests use. Not yet: making the bucket and token from
-  pile (Cloudflare's OAuth); a recovery phrase for the key (lose every device and the bucket can't be read; the piles
-  on the devices are the copies that matter); images and other files in the pile; deleting a page on one device
-  (the others keep it); thread places (`.pile/threads`); two devices that both had the same plain file before
-  syncing, with different text, get both texts in it; a busy first sync opening a page you open at that moment
-  says it's busy; uploads are one at a time.
+  connection can also be a folder (`file://…`), which the tests use.
+- **The connect screen** (2026-10-25): three ways in, in this order. (1) **Sign in with Cloudflare**
+  (`pile_sync::cloudflare`): OAuth Authorization Code with PKCE (S256), the system browser, a loopback redirect to
+  `http://127.0.0.1:<free port>/oauth/callback` (RFC 8252 §7.3), the state checked; then the account (chosen if
+  there are several), a new bucket `pile-<8 letters>` or one that's there; an account API token for that bucket
+  only (*Workers R2 Storage Bucket Item Write*, named `pile · <device> · <date>`; S3 key = its id, secret = SHA-256
+  of its value); the whole bucket listed with it (a bucket that was there must be empty: manifests mean another
+  pile, which joins with its link; anything else is refused too, as pile's locks are for good); then, last, a lock
+  on `c/` and `o/` (indefinite; the bucket's other rules kept; a rule under pile's id counts only if it's on, that
+  prefix and indefinite, else it's replaced). Checked, kept, and the OAuth token revoked. Any step that fails after
+  the bucket or token was made takes them back (`Session::undo`: the lock rules as they were, the token, a bucket
+  pile made), Settings included when the connection can't be kept (a Keychain that refuses). Closing Settings stops
+  a wait for the browser (the listener closes; a code that arrives during the cancel is revoked once traded) and
+  revokes a sign-in nobody will finish. Scopes `account:read workers-r2.write account_api_tokens:create`; one
+  left out sends you to (3).
+  The client id is a build/run-time value, `PILE_CLOUDFLARE_CLIENT_ID` (unset: the button says so); setting it up:
+  `docs/research/sync-release.md` §2.5. (2) **Join your other device** with its link, as before. (3) **Any
+  S3-compatible bucket**: endpoint (presets: Cloudflare R2, whose account ID fills the endpoint; AWS S3; Backblaze
+  B2; Wasabi; MinIO or other), region (blank: the endpoint's; `auto` on R2; SigV4 signs with it), bucket, key id,
+  secret, each problem naming its field; AWS endpoints put the bucket in the host unless its name has dots, the
+  rest in the path (`Connection { region, virtual_host }`, both serde-defaulted, so older links read as R2's).
+  **Test connection** runs the check without keeping anything and says which capability failed: listing, writing,
+  write-once (a second `If-None-Match: *` write to the same name must be refused), reading back, removing
+  (`connection::Capability`, `CheckFailed`). Connect runs the same check, so a bucket that ignores `If-None-Match`
+  (Backblaze B2, per Backblaze's own sample; Wasabi doesn't document it) isn't kept. MinIO
+  (RELEASE.2025-10-15) passes it (`tests/s3.rs` against a local MinIO). On the iPhone the screen has the same shape;
+  signing in with Cloudflare there says to do it on the Mac and join with the link (the loopback can't answer
+  while the browser has the screen; `ASWebAuthenticationSession` would need an iOS bridge and a redirect scheme
+  Cloudflare accepts, unverified). `pile sync connect` asks for the endpoint (or an R2 account id) and region too.
+  Tests: `cloudflare/tests.rs` against a stand-in Cloudflare (the whole flow, a lock kept, a used bucket refused,
+  state mismatch, consent denied, a refused code, no network, cancel, timeout, a scope left out, R2 off, several
+  accounts, RFC 7636's PKCE vector), `connection.rs` against a stand-in S3 (each capability failing, the region,
+  addressing), `crates/pile/tests/sync_connect.rs` through the window (the order, signing in to a connected
+  bucket, a scope left out, presets, validation).
+- Not yet: a token per added device from the Mac (the phone joins with the Mac's link, so shares its token);
+  removing a device's token from Settings; a recovery phrase for the key (lose every device and the bucket can't be
+  read; the piles on the devices are the copies that matter); images and other files in the pile; deleting a page on
+  one device (the others keep it); thread places (`.pile/threads`); two devices that both had the same plain file
+  before syncing, with different text, get both texts in it; a busy first sync opening a page you open at that
+  moment says it's busy; uploads are one at a time.
 
 **Sync 5, hardened** (2026-10-19, after `docs/reviews/review2-sync.md`):
 - **Threat model.** The bucket, and whatever carries it (R2, a synced folder, the network), isn't trusted: it sees
@@ -453,8 +487,9 @@ tripwire.
   a device that joins only the new bucket.
 - **Connections**: endpoints are `https://` or a folder (`file:///<absolute path>`), refused otherwise when a link is
   read, a connection made or a bucket opened (`S3Store::new` itself takes any, for MinIO in the tests); an R2 account
-  id is letters, digits and `-`. The connection's check writes a random probe sealed with its key under an opaque
-  name, reads and opens it, and always removes it; a failed check and a failed removal are told apart
+  id is letters, digits and `-`. The connection's check lists, writes a random probe sealed with its key under an
+  opaque name, writes the same name again (which must be refused), reads and opens it, and always removes it; each
+  failure names its capability, and a failed check and a failed removal are told apart
   (`check_store`). On the iPhone the Keychain item is `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`: readable
   once the phone has been unlocked after starting, never carried by a backup to another phone; it's updated in
   place, never removed and added again. Master-key material isn't zeroed on drop (defence in depth, not taken).

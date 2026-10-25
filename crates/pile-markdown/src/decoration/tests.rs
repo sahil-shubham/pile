@@ -138,7 +138,7 @@ fn formulas_come_from_the_parse_and_not_the_caret() {
     assert_eq!(blocks.math().count(), 1);
     let none = crate::change::ChangeSet::empty(text.len());
     let styles = |caret: usize| {
-        let reveal = Reveal::compute(&syntax, &Selection::cursor(caret), crate::reveal::RevealInput { freeze: None }, &Reveal::default(), none.desc());
+        let reveal = Reveal::compute(&text, &syntax, &Selection::cursor(caret), crate::reveal::RevealInput { freeze: None }, &Reveal::default(), none.desc());
         let decos = InlineDecorations::for_block(&text, start, block, &reveal);
         decos.set().entries().iter().map(|e| (e.from..e.to, e.value.clone())).collect::<Vec<_>>()
     };
@@ -286,7 +286,7 @@ fn source_mode_is_the_same_whatever_the_reveal() {
     let infos = line_infos(&text, start, block, doc, 0);
     let none = InlineDecorations::for_lines(&text, start, block, &Reveal::default(), &infos, 0, ViewMode::Source);
     let caret = Selection::cursor(4);
-    let reveal = Reveal::compute(&syntax, &caret, crate::reveal::RevealInput { freeze: None }, &Reveal::default(), ChangeSet::empty(text.len()).desc());
+    let reveal = Reveal::compute(&text, &syntax, &caret, crate::reveal::RevealInput { freeze: None }, &Reveal::default(), ChangeSet::empty(text.len()).desc());
     let revealed = InlineDecorations::for_lines(&text, start, block, &reveal, &infos, 0, ViewMode::Source);
     assert_eq!(none, revealed);
 }
@@ -313,7 +313,7 @@ proptest! {
         let syntax = Syntax::parse(&text);
         let caret = text.floor_char_boundary((at * text.len() as f64) as usize);
         let none = ChangeSet::empty(text.len());
-        let reveal = Reveal::compute(&syntax, &Selection::cursor(caret), crate::reveal::RevealInput { freeze: None }, &Reveal::default(), none.desc());
+        let reveal = Reveal::compute(&text, &syntax, &Selection::cursor(caret), crate::reveal::RevealInput { freeze: None }, &Reveal::default(), none.desc());
         for (start, block) in syntax.blocks() {
             let inline = InlineDecorations::for_block(&text, start, block, &reveal);
             let block_text = text.slice_to_string(start..start + block.len());
@@ -344,7 +344,7 @@ proptest! {
         let syntax = Syntax::parse(&text);
         let caret = text.floor_char_boundary((at * text.len() as f64) as usize);
         let none = ChangeSet::empty(text.len());
-        let reveal = Reveal::compute(&syntax, &Selection::cursor(caret), crate::reveal::RevealInput { freeze: None }, &Reveal::default(), none.desc());
+        let reveal = Reveal::compute(&text, &syntax, &Selection::cursor(caret), crate::reveal::RevealInput { freeze: None }, &Reveal::default(), none.desc());
         for (start, block) in syntax.blocks() {
             let block_text = text.slice_to_string(start..start + block.len());
             let infos = line_infos(&text, start, block, &block_text, 0);

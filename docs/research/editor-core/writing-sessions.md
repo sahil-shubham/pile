@@ -8,12 +8,14 @@ on 4497655, after Sahil found the new editor finicky to write in ("test it like 
 **Status (2026-10-25, after W1–W9 of [`writing-feel.md`](writing-feel.md) §4 and Sahil's answers there).** B1–B7
 fixed; pile's Enter was paragraph Enter for an afternoon and is one line again (`EnterMode::Line`, Sahil reverted
 it the evening of 2026-10-25 after trying it). The suite runs every session under `line` (pile's Enter, as shipped)
-and `paragraph` (`EnterMode::Paragraph`); all 44 pass un-ignored, the only `allow`s left are W3's (a space commits a bullet,
+and `paragraph` (`EnterMode::Paragraph`); all 51 pass un-ignored, the only `allow`s left are W3's (a space commits a bullet,
 number, box or bar and shows as it) and D10's fence hide on ↓ (S09). Locality exempts the one-step commit of a line
 the page read differently while it was typed (I4′: the line above, its block, below an opening fence). What changed
 for the writer: every lone marker shows as typed (`#`, `-`, `*`, `+`, `>`, `1.`, `2024.`: S01–S06, S14–S16, S21–S27,
-S32–S35, S37–S38, S41–S43); a heading's `#`s hang muted in the left margin while the caret is on it (S01, S04, S12,
-S14, S33, S35); Enter after text leaves a blank line (S01, S04, S06, S09, S12, S14, S20, S35, S36); `something⏎-`
+S32–S35, S37–S38, S41–S43); a heading's `#`s show muted in the line while the caret is on it (S01, S04, S12,
+S14, S33, S35, S46); a box ticked, a number retyped and a heading's level changed by editing the marker's source
+once ← steps into it (W10: S45–S47), ⌘← and ⌃A from inside it land at the text (S48), and Vim's Tab and ⇧Tab nest
+and lift items (S49, a `vim:` session the harness runs through `pile-vim`); Enter after text leaves a blank line (S01, S04, S06, S09, S12, S14, S20, S35, S36); `something⏎-`
 never turns `something` into a heading (S20, B2) and Tab on an empty bullet never heads the item above (S37, B3);
 Tab/⇧Tab nest and lift empty tasks (S02, S23, S44, B4); leaving a quote writes the blank line in Line mode (S06,
 B5); ↓ from a code block's last line leaves it (S09, B6); ```` ``` ```` typed mid-page changes nothing below until
@@ -22,7 +24,9 @@ empty task ends the list in one press (S42), `- ␣⌫` gives back `-` and `1.�
 gets one blank line, not two (S07, S39). Headful replays on this build: `target/sessions/` 01, 02, 04, 06 (three
 complete runs), 09, 17, 20, 23, 37, 42, 44, each `page.md` equal to the headless `pile` bytes. B8 did not recur;
 `tests::writing` pins a quote typed key by key through a resize to its fresh layout. The driver twice delivered no
-keys to a window it had just launched (blank frames, no `page.md`): 43's headful run is one of those.
+keys to a window it had just launched (blank frames, no `page.md`): 43's headful run is one of those. W10's
+sessions 45, 46 and 48 replayed headful after a warm-up run of 01 (keys only: 45 and 46 reach their lines with ↑ and
+↓, 47 keeps its clicks for the headless run), each `page.md` the expected bytes; 49 is a `vim:` session, headless only.
 
 **Where things are.**
 - Sessions: `crates/pile-editor/tests/sessions/*.session`, one per file, data only (format in the module doc of
@@ -58,8 +62,9 @@ headless window would otherwise type a tab where a Mac types nothing (checked he
 **Checks, after every key** (violations recorded, never stopping at the first):
 - **echo**: a printable character just typed shows as itself at the caret: the unit's display text holds it
   (`DisplayUnit::to_display` over its bytes) and its line isn't collapsed. A closer typed over its auto-paired twin
-  counts as shown where it stands; a heading's `#`s and their space count as shown in the margin, where the caret's
-  heading line hangs them (W4).
+  counts as shown where it stands; a heading's `#`s and their space, and a marker shown as its source, count as
+  shown in the line (W4, W10). The time between keys (150 ms, three seconds for `<pause>`) passes for the editor's
+  timers too, so a click's reveal freeze has ended by the next key, as it has for a writer.
 - **locality**: every line the key didn't write in (followed through the key's `ChangeSet`) keeps its kind, its
   size (row height and text height), its inset and its gutter kind. Exempt: ⌘ keys, ⌃X and the checkbox click
   (all lines), Tab / ⇧Tab / Enter / Backspace on a list item (the lines of that list's block), and the one-step

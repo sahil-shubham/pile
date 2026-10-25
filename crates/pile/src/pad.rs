@@ -31,11 +31,14 @@ use pile_core::pile::day_of;
 use pile_core::time::now;
 use pile_core::writer::{Event, TakeIn, Writer};
 use pile_core::{Doc, Opened, PileDir, Src};
-use pile_editor::{Autoscroll, CaretShape, EditorEvent, MarkdownEditor, ViewConfig};
+use pile_editor::{
+    Autoscroll, CaretShape, EditorEvent, ImageViewer, MarkdownEditor, ViewConfig, ViewerEvent,
+};
 use pile_markdown::{
     Assoc, ChangeSet, Config, Edit, HistoryPolicy, Input, Isolate, Origin, Selection, Text,
     TransactionSpec, UserEvent,
 };
+use pile_vim::{self as vim, Mode, Vim};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -46,7 +49,6 @@ use crate::quick_open::{self, QuickOpen};
 use crate::sidebar::{Sidebar, SidebarEvent, View};
 use crate::style::{self, Style};
 use crate::touch;
-use crate::vim::{self, Mode, Vim};
 use crate::windows::{self, WindowState};
 use crate::{
     AskAbout, CloseWindow, GoBack, GoForward, NextDay, OpenFile, PreviousDay, QuickOpenFile,
@@ -146,9 +148,8 @@ impl AgesState {
     }
 }
 
-/// The writing column in the page: its text width, the editor box that holds it (the text and,
-/// left of it, the editor's marker gutter for the caret's heading marker), and the margin left of
-/// that box.
+/// The writing column in the page: its text width, the editor box that holds it (as wide: the
+/// editor keeps no margins of its own), and the margin left of that box.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Column {
     pub text: Pixels,
@@ -288,6 +289,8 @@ pub struct Pad {
     /// pile's images for the page's folder, handed to the editor, which draws each image in a row
     /// under its line (`images::Source`).
     image_source: Option<(PathBuf, Arc<images::Source>)>,
+    /// The image viewer, while an image clicked on the page is open in it (`pile_editor::viewer`).
+    image_viewer: Option<(Entity<ImageViewer>, Subscription)>,
     /// The paper and ink last handed to the editor (`sync_caret`).
     page_colours: (gpui_kit::Hsla, gpui_kit::Hsla),
     _subscriptions: Vec<Subscription>,
@@ -376,6 +379,8 @@ impl Pad {
                         this.follow_link_at(*pos, *new_window, window, cx);
                     }
                     EditorEvent::ParserFault(fault) => this.record_fault(fault, cx),
+                    // A click on an image, in its row or under the caret's line, opens it.
+                    EditorEvent::OpenImage { at, .. } => this.open_image(at.clone(), window, cx),
                     EditorEvent::SelectionChanged
                     | EditorEvent::Scrolled
                     | EditorEvent::Focused => {}
@@ -461,6 +466,14 @@ impl Pad {
                     .update(cx, |editor, cx| editor.set_view_config(config, cx));
                 cx.notify();
             }),
+            // View → Image Previews: images in the page or under the caret's line, the caret's
+            // line staying where it is on screen.
+            cx.observe_global::<crate::settings::ImagePreviews>(|this, cx| {
+                let config = view_config(this.embedded, cx);
+                this.editor
+                    .update(cx, |editor, cx| editor.set_view_config(config, cx));
+                cx.notify();
+            }),
             // View → Focus Mode, Typewriter Mode: the page's veil and centring, keeping what's in
             // view and the selection (row 138).
             cx.observe_global::<crate::WritingModes>(|this, cx| {
@@ -469,9 +482,14 @@ impl Pad {
                     .update(cx, |editor, cx| editor.set_view_config(config, cx));
                 cx.notify();
             }),
-            // View → Private Mode: what the page shapes instead of its text.
+            // View → Private Mode: what the page shapes instead of its text, and what an open image
+            // viewer shows (its mosaic and a made-up name, D25).
             cx.observe_global::<gpui_kit::base::input::DisplayTransform>(|this, cx| {
                 let transform = crate::private::transform(cx);
+                if let Some((viewer, _)) = &this.image_viewer {
+                    let transform = transform.clone();
+                    viewer.update(cx, |viewer, cx| viewer.set_display_transform(transform, cx));
+                }
                 this.editor
                     .update(cx, |editor, cx| editor.set_display_transform(transform, cx));
             }),
@@ -585,6 +603,7 @@ impl Pad {
             links: Default::default(),
             context_menu: None,
             image_source: None,
+            image_viewer: None,
             _subscriptions: subscriptions,
         };
         this.load(shown, window, cx);
@@ -1165,23 +1184,19 @@ impl Pad {
 
     /// Where the writing column sits in a window `width` wide: wider in wider windows
     /// (`Space::column`), narrowed to what the page leaves beside the sidebar, always a whole
-    /// number of characters. The editor's box is the column and the marker gutter left of it
-    /// (`Style::marker_gutter`), so the hanging heading marker never reaches the thread dots and
-    /// author bars drawn left of the box.
+    /// number of characters. The editor keeps nothing around its text, so its box is the column.
     pub fn column(&self, width: Pixels, cx: &App) -> Column {
-        let style = Style::get(cx);
-        let space = style.space;
-        let gutter = style.marker_gutter();
+        let space = Style::get(cx).space;
         let layout = self.layout(width, cx);
         let mut page = width - space.side * 2.;
         if layout.sidebar {
             page -= space.sidebar;
         }
-        let text = space.cells(space.column(width).min(page - gutter)).max(px(0.));
+        let text = space.cells(space.column(width).min(page)).max(px(0.));
         Column {
             text,
             margin: px(0.),
-            editor: text + gutter,
+            editor: text,
         }
     }
 
@@ -1789,6 +1804,46 @@ impl Pad {
             .update(cx, |editor, cx| editor.set_image_source(Some(source), cx));
     }
 
+    /// Opens the image whose reference is at `at` in the viewer over the window, focused; Esc, a
+    /// click off the image or Done gives the page its focus back.
+    fn open_image(&mut self, at: Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(viewer) = ImageViewer::open(&self.editor, at, window, cx) else {
+            return;
+        };
+        let closed = cx.subscribe_in(&viewer, window, |this, _, event, window, cx| match event {
+            ViewerEvent::Closed => {
+                this.image_viewer = None;
+                this.focus_page(window, cx);
+                cx.notify();
+            }
+        });
+        self.image_viewer = Some((viewer, closed));
+        cx.notify();
+    }
+
+    /// The image viewer, while one is open.
+    pub fn image_viewer(&self) -> Option<&Entity<ImageViewer>> {
+        self.image_viewer.as_ref().map(|(viewer, _)| viewer)
+    }
+
+    /// The open image viewer, over the whole window (a thread note's too, not just its card).
+    pub(super) fn render_image_viewer(&self, window: &Window) -> Option<gpui_kit::AnyElement> {
+        let (viewer, _) = self.image_viewer.as_ref()?;
+        let viewport = window.viewport_size();
+        Some(
+            gpui_kit::deferred(
+                gpui_kit::anchored().position(point(px(0.), px(0.))).child(
+                    div()
+                        .w(viewport.width)
+                        .h(viewport.height)
+                        .child(viewer.clone()),
+                ),
+            )
+            .with_priority(3)
+            .into_any_element(),
+        )
+    }
+
     /// Files dropped on the page: images are copied into the folder's `assets/` and linked on
     /// their own line(s) at the caret.
     fn drop_files(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
@@ -2266,6 +2321,7 @@ impl Pad {
         }
         // Enter and Tab carry "\n" and "\t" as their characters; Vim knows them by name ("enter"
         // runs the command line, "tab" is no text), so only printable characters count as typed.
+        // ⇧Tab is a key of its own ("shift-tab").
         let typed = stroke
             .key_char
             .as_deref()
@@ -2275,12 +2331,17 @@ impl Pad {
                 chars.next().filter(|_| chars.next().is_none())
             })
             .filter(|c| !c.is_control());
+        let name = match typed {
+            Some(c) => c.to_string(),
+            None if stroke.key == "tab" && mods.shift => "shift-tab".to_owned(),
+            None => stroke.key.clone(),
+        };
         let key = vim::Key {
-            name: typed.map_or_else(|| stroke.key.clone(), String::from),
+            name,
             ch: typed,
             ctrl: mods.control,
         };
-        let (text, selection, rows, page_start) = {
+        let (text, selection, rows, page_start, state) = {
             let editor = self.editor.read(cx);
             let main = editor.selection().main();
             let rows = match editor.visible_rows() {
@@ -2289,16 +2350,32 @@ impl Pad {
             };
             // `/` searches the page, not the frontmatter folded above it.
             let page_start = editor.state().fold().map_or(0, |fold| fold.end);
-            (editor.text().to_string(), main.from()..main.to(), rows, page_start)
+            (
+                editor.text().to_string(),
+                main.from()..main.to(),
+                rows,
+                page_start,
+                editor.state().clone(),
+            )
         };
         let now = cx.background_executor().now();
         let clipboard = || cx.read_from_clipboard().and_then(|item| item.text());
+        // The page's stops on a line: its block marker's start and where its text starts (W10).
+        let stops = |at: usize| {
+            let line = state.doc().line_at(at.min(state.doc().len()));
+            (
+                pile_markdown::commands::marker_floor(&state, &line),
+                pile_markdown::commands::caret_floor(&state, &line),
+            )
+        };
+        let page = (!state.config().shows_source()).then_some(&stops as &dyn Fn(usize) -> (usize, usize));
         let ctx = vim::Ctx {
             text: &text,
             selection: selection.clone(),
             clipboard: &clipboard,
             page_lines: rows,
             page_start,
+            page,
         };
         let Some(vim) = self.vim.as_mut() else {
             return false;
@@ -2325,6 +2402,7 @@ impl Pad {
                         clipboard: &clipboard,
                         page_lines: rows,
                         page_start,
+                        page: None,
                     };
                     let mut effects = vec![vim::Effect::Edit {
                         range: caret - 1..caret,
@@ -2387,6 +2465,17 @@ impl Pad {
                         .update(cx, |editor, cx| editor.dispatch(Some(spec), cx));
                 }
                 vim::Effect::Cursor(at) => self.select(Selection::cursor(at), true, cx),
+                // Tab / ⇧Tab on the list items the caret's line or the selection touches, as the
+                // page's own keys, `count` times over the selection as each leaves it, in one step;
+                // the caret stays on its character, at the selection's start.
+                vim::Effect::Nest { out, count } => {
+                    self.editor.update(cx, |editor, cx| {
+                        let spec = pile_markdown::commands::structure::nest_list_items(editor.state(), out, count);
+                        editor.dispatch(spec, cx);
+                    });
+                    let at = self.editor.read(cx).selection().main().from();
+                    self.select(Selection::cursor(at), true, cx);
+                }
                 // The view follows the end that moves, as it follows the caret in Normal mode.
                 vim::Effect::Select { range, head } => {
                     // `head` is the end that moves (in Visual-line mode the caret, inside the
@@ -2459,34 +2548,9 @@ impl Pad {
         self.caret_bounds(cx)
     }
 
-    /// pile's own title bar: the title, a failed save if there is one, and room for the window
-    /// buttons. Dragging it moves the window; double-clicking zooms, as the system title bar would.
+    /// pile's own title bar (`windows::titlebar`): the title, and a failed save if there is one.
     fn titlebar(&self, style: &Style, cx: &App) -> impl IntoElement {
-        div()
-            .id("titlebar")
-            .relative()
-            .flex_none()
-            .h(style.space.titlebar)
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(style.type_.small_size)
-            .text_color(style.palette.muted)
-            .on_mouse_down(MouseButton::Left, |event, window, _| {
-                if event.click_count == 2 {
-                    window.titlebar_double_click();
-                } else {
-                    window.start_window_move();
-                }
-            })
-            .child(div().id("title").child(self.shown_title(cx)))
-            .child(
-                div()
-                    .absolute()
-                    .right(style.space.chrome)
-                    .children(self.indicator(style, cx)),
-            )
+        crate::windows::titlebar(style, self.shown_title(cx), self.indicator(style, cx))
     }
 
     /// Focus back on the document; without one (a folder window, a card), on the sidebar or the
@@ -2614,6 +2678,7 @@ fn view_config(embedded: bool, cx: &App) -> ViewConfig {
         line_numbers: crate::line_numbers(cx),
         focus: modes.focus && !embedded,
         typewriter: modes.typewriter && !embedded,
+        images: crate::image_previews(cx).placement(),
     }
 }
 
@@ -3156,6 +3221,7 @@ impl Render for Pad {
                     .size_0()
             }))
             .children(touch.then(|| self.watch_pans(cx)))
+            .children(self.render_image_viewer(window))
             .into_any_element()
     }
 }

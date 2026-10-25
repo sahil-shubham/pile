@@ -223,6 +223,18 @@ fn register_metal_view_class() -> &'static AnyClass {
             handle_touches(this, touches, event);
         }
 
+        // pile patch: UIPinchGestureRecognizer action (see `IosWindow::handle_pinch`).
+        extern "C" fn handle_pinch(this: *mut AnyObject, _sel: Sel, recognizer: *mut AnyObject) {
+            unsafe {
+                #[allow(deprecated)]
+                let window_ptr: *mut c_void = *(*this).get_ivar(GPUI_WINDOW_IVAR);
+                if window_ptr.is_null() {
+                    return;
+                }
+                (*(window_ptr as *const IosWindow)).handle_pinch(recognizer);
+            }
+        }
+
         unsafe {
             // Add class method for layerClass
             decl.add_class_method(
@@ -247,6 +259,10 @@ fn register_metal_view_class() -> &'static AnyClass {
                 sel!(touchesCancelled:withEvent:),
                 touches_cancelled
                     as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
+            );
+            decl.add_method(
+                sel!(handlePinch:),
+                handle_pinch as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
             );
         }
 
@@ -799,6 +815,16 @@ impl IosWindow {
             let _: () = msg_send![view, setUserInteractionEnabled: true];
             let _: () = msg_send![view, setMultipleTouchEnabled: true];
 
+            // pile patch: gpui's touch recognizer has no pinch, so UIKit recognises it and the
+            // view forwards it as `PlatformInput::Pinch`. `cancelsTouchesInView` stays YES:
+            // once the pinch begins, its contacts reach gpui as `Cancelled`, which ends an
+            // in-flight pan without momentum and keeps a pending tap from clicking.
+            let pinch: *mut AnyObject = msg_send![class!(UIPinchGestureRecognizer), alloc];
+            let pinch: *mut AnyObject =
+                msg_send![pinch, initWithTarget: view, action: sel!(handlePinch:)];
+            let _: () = msg_send![view, addGestureRecognizer: pinch];
+            let _: () = msg_send![pinch, release];
+
             // Set the view as the view controller's view
             let _: () = msg_send![view_controller, setView: view];
 
@@ -1091,6 +1117,37 @@ impl IosWindow {
         }
         if matches!(phase, gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled) {
             self.active_touches.borrow_mut().remove(&key);
+        }
+    }
+
+    /// pile patch: forward a UIPinchGestureRecognizer update as a [`gpui::PinchEvent`] with
+    /// macOS magnification semantics: `delta` is the zoom since the previous event (0.1 =
+    /// +10 %), so the recognizer's cumulative scale is reset to 1 after each event.
+    pub fn handle_pinch(&self, recognizer: *mut AnyObject) {
+        unsafe {
+            // UIGestureRecognizerState: Began = 1, Changed = 2, Ended = 3, Cancelled = 4,
+            // Failed = 5.
+            let state: isize = msg_send![recognizer, state];
+            let phase = match state {
+                1 => gpui::TouchPhase::Started,
+                2 => gpui::TouchPhase::Moved,
+                3..=5 => gpui::TouchPhase::Ended,
+                _ => return,
+            };
+            let scale: f64 = msg_send![recognizer, scale];
+            let _: () = msg_send![recognizer, setScale: 1.0_f64];
+            let location: super::cg_types::ObjcCGPoint =
+                msg_send![recognizer, locationInView: self.view];
+            let event = gpui::PinchEvent {
+                // Same space as `touch_location_in_view`: view points.
+                position: point(px(location.x as f32), px(location.y as f32)),
+                delta: (scale - 1.0) as f32,
+                modifiers: Modifiers::default(),
+                phase,
+            };
+            if let Some(callback) = self.input_callback.borrow_mut().as_mut() {
+                callback(PlatformInput::Pinch(event));
+            }
         }
     }
 

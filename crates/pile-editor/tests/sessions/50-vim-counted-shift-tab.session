@@ -1,0 +1,9 @@
+title: Vim: a count on ⇧Tab over a Visual selection moves every selected item out that many levels
+setups: line paragraph
+vim: normal
+start: "- a\n  - b\n    - c\n    - d"
+expect both: "- a\n  - b\n- c\n- d"
+---
+// On `c` (the caret starts at the end, on `d`); `Vj` selects `c` and `d`; `2⇧Tab` moves both out
+// twice, the selection kept between the two, and Visual mode ends.
+kVj2<s-tab>

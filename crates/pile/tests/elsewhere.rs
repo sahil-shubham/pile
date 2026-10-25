@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext};
 use pile::pad::Pad;
-use pile::vim::Mode;
 use pile_core::log::{Record, history};
 use pile_core::pile::day_of;
 use pile_core::time::now;
 use pile_core::{Page, PileDir, Src};
+use pile_vim::Mode;
 
 struct App<'a> {
     cx: &'a mut TestAppContext,

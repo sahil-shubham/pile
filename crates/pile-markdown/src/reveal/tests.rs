@@ -82,7 +82,7 @@ fn check(marked: &str, expected: &str) {
     let text = Text::from_str(&doc);
     let syntax = Syntax::parse(&text);
     let none = crate::change::ChangeSet::empty(text.len());
-    let reveal = Reveal::compute(&syntax, &selection, RevealInput { freeze: None }, &Reveal::default(), none.desc());
+    let reveal = Reveal::compute(&text, &syntax, &selection, RevealInput { freeze: None }, &Reveal::default(), none.desc());
     assert_eq!(shown(&text, &syntax, &reveal), expected, "{marked:?}");
 }
 
@@ -128,13 +128,35 @@ fn links_show_their_destination_only_when_revealed() {
 }
 
 #[test]
-fn block_markers_never_show() {
-    check("# Ti‸tle", "Title");
+fn block_markers_show_only_where_the_caret_is() {
+    // A heading's `#`s show while the caret is on its line (W10); an item's or a quote's marker only while the
+    // caret is inside it, never where the text starts.
+    check("# Ti‸tle", "# Title");
+    check("# Title\n\nx‸", "Title\n\nx");
     check("- it‸em", "item");
+    check("- ‸item", "item");
+    check("-‸ item", "- item");
     check("> qu‸ote", "quote");
-    // The space after the box is the widget's to draw: the caret never stops between the box and the text.
+    check(">‸ quote", "> quote");
+    // The space after a drawn box is the widget's to draw; with the caret in the marker, it is source like the rest.
     check("- [ ] ta‸sk\n- [x] done", "☐task\n☑done");
+    check("- [ ]‸ task\n- [x] done", "- [ ] task\n☑done");
     check("1. o‸ne\n2. two", "one\ntwo");
+    check("1. one\n‸2. two", "one\n2. two");
+    // Only the line's own marker: the indentation and outer quotes before it stay hidden.
+    check("- a\n  ‸- b", "a\n- b");
+    check("> > ‸q", "q");
+    check("> >‸ q", "> q");
+    // The innermost marker is the line's own, whichever container is outside: `- > q` shows only its `>`.
+    check("- >‸ q", "> q");
+    check("-‸ > q", "q");
+    check("> -‸ q", "- q");
+    check(">‸ - q", "q");
+    // A selection's end at a line's start looks back to the line above: its marker stays hidden.
+    check("«first\n»- item", "first\nitem");
+    check("«# first\n»- item", "# first\nitem");
+    // Its start there looks forward, into the marker.
+    check("first\n«- it»em", "first\n- item");
     // Pipes are the grid widget's to draw (the widget covers the table), so only the delimiter row hides inline.
     check("| a‸ | b |\n|---|---|\n| c | d |", "| a | b |\n\n| c | d |");
 }
@@ -212,15 +234,15 @@ fn a_frozen_reveal_is_mapped_not_recomputed() {
     let text = Text::from_str(&doc);
     let syntax = Syntax::parse(&text);
     let none = crate::change::ChangeSet::empty(text.len());
-    let first = Reveal::compute(&syntax, &selection, RevealInput { freeze: None }, &Reveal::default(), none.desc());
+    let first = Reveal::compute(&text, &syntax, &selection, RevealInput { freeze: None }, &Reveal::default(), none.desc());
     // The caret moves into the emphasis while the pointer is down, and a character is typed at the start.
     let changes = crate::change::ChangeSet::of([crate::change::Edit::insert(0, "x")], text.len());
     let moved = Selection::cursor(18);
-    let frozen = Reveal::compute(&syntax, &moved, RevealInput { freeze: Some(Freeze::Pointer) }, &first, changes.desc());
+    let frozen = Reveal::compute(&text, &syntax, &moved, RevealInput { freeze: Some(Freeze::Pointer) }, &first, changes.desc());
     assert_eq!(frozen.spans(), std::slice::from_ref(&(3..11)));
     // Text typed at a revealed span's edges stays outside it: its ends map inward.
     let edges = crate::change::ChangeSet::of([crate::change::Edit::insert(2, "x"), crate::change::Edit::insert(10, "y")], text.len());
-    let frozen = Reveal::compute(&syntax, &moved, RevealInput { freeze: Some(Freeze::Pointer) }, &first, edges.desc());
+    let frozen = Reveal::compute(&text, &syntax, &moved, RevealInput { freeze: Some(Freeze::Pointer) }, &first, edges.desc());
     assert_eq!(frozen.spans(), std::slice::from_ref(&(3..11)));
 }
 

@@ -251,6 +251,17 @@ fn tab_over_several_items_nests_each() {
     check("- «a\n- b»", indent, "- «a\n- b»");
     check("- a\n- «b\n»- c", indent, "- a\n  - «b\n»- c");
     check("- «a\n  - b»", outdent, "- «a\n- b»");
+    // A selection starting in a line's indentation (Vim's Visual-line) touches that line's item, not its parent.
+    check("- a\n«  - b\n    - c»", outdent, "- a\n«- b\n  - c»");
+}
+
+#[test]
+fn a_counted_nest_repeats_over_the_selection_each_time_leaves() {
+    // pile's Vim `2⇧Tab` over two items: both move out twice, one step.
+    check("- a\n  - b\n    - «c\n    - d»", |s| nest_list_items(s, true, 2), "- a\n  - b\n- «c\n- d»");
+    // `2Tab`: under `b`, then no item above at that level.
+    check("- a\n- b\n- «c»", |s| nest_list_items(s, false, 2), "- a\n- b\n  - «c»");
+    check("text‸", |s| nest_list_items(s, false, 3), "text‸");
 }
 
 #[test]

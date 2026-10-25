@@ -23,7 +23,6 @@ pub mod style;
 pub mod sync;
 pub mod thread;
 pub mod touch;
-pub mod vim;
 pub mod windows;
 
 use gpui_kit::base::input as editor;
@@ -32,7 +31,7 @@ use gpui_kit::{
     WindowOptions, actions, px, size,
 };
 
-use crate::settings::Settings;
+use crate::settings::{ImagePreviews, Settings};
 use crate::style::Style;
 
 actions!(
@@ -119,6 +118,12 @@ actions!(
         /// View → Typewriter Mode (F9, Typora's key): the caret's line kept at the window's
         /// middle, in every window, remembered in `.pile/settings.json` (PLAN-editor D25).
         ToggleTypewriterMode,
+        /// View → Image Previews → In Page: each image in a row under its line, in every
+        /// window, remembered in `.pile/settings.json` (PLAN-editor E6).
+        ImagesInPage,
+        /// View → Image Previews → Under the Caret's Line: references stay text and the caret's
+        /// line shows its image under it, as pile did before E6.
+        ImagesUnderCaretLine,
     ]
 );
 
@@ -214,6 +219,9 @@ pub fn init(cx: &mut App) {
             Some(PAGE),
         ),
     ]);
+    // The image viewer's (Esc, ⌘+ ⌘− ⌘0 ⌘9, ← →), bound last: in its context they tie in depth
+    // with pile's context-free ⌘= ⌘- ⌘0 (text size), and the later binding wins the tie.
+    cx.bind_keys(pile_editor::viewer::key_bindings());
     quick_open::init(cx);
     sidebar::init(cx);
     cx.on_action(|_: &Quit, cx| cx.quit());
@@ -231,6 +239,10 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &ToggleLineNumbers, cx| toggle_line_numbers(cx));
     cx.on_action(|_: &ToggleFocusMode, cx| toggle_writing_mode(WritingMode::Focus, cx));
     cx.on_action(|_: &ToggleTypewriterMode, cx| toggle_writing_mode(WritingMode::Typewriter, cx));
+    cx.on_action(|_: &ImagesInPage, cx| set_image_previews(ImagePreviews::InPage, cx));
+    cx.on_action(|_: &ImagesUnderCaretLine, cx| {
+        set_image_previews(ImagePreviews::UnderCaretLine, cx)
+    });
 }
 
 /// Whether pages show as styled source (View → Source Mode), in every window.
@@ -287,6 +299,29 @@ pub(crate) fn toggle_line_numbers(cx: &mut App) {
     let pile = windows::pile(cx);
     let mut settings = Settings::load(&pile);
     settings.editor.line_numbers = on;
+    if let Err(error) = settings.save(&pile) {
+        eprintln!("pile: couldn't save settings: {error}");
+    }
+    set_menus(cx);
+}
+
+/// Where images show (`editor.image_previews` in `.pile/settings.json`), in every window.
+impl Global for ImagePreviews {}
+
+pub fn image_previews(cx: &App) -> ImagePreviews {
+    cx.try_global::<ImagePreviews>().copied().unwrap_or_default()
+}
+
+/// View → Image Previews: images in the page or under the caret's line, in every window,
+/// remembered. Each page keeps its caret's line where it is on screen.
+pub(crate) fn set_image_previews(to: ImagePreviews, cx: &mut App) {
+    if image_previews(cx) == to {
+        return;
+    }
+    cx.set_global(to);
+    let pile = windows::pile(cx);
+    let mut settings = Settings::load(&pile);
+    settings.editor.image_previews = to;
     if let Err(error) = settings.save(&pile) {
         eprintln!("pile: couldn't save settings: {error}");
     }
@@ -396,13 +431,21 @@ pub fn set_menus(cx: &mut App) {
     let private = private::is_on(cx);
     let source = view_mode(cx) == pile_markdown::ViewMode::Source;
     let numbers = line_numbers(cx);
-    cx.set_menus(menus(vim, private, source, numbers, writing_modes(cx)));
+    cx.set_menus(menus(vim, private, source, numbers, writing_modes(cx), image_previews(cx)));
 }
 
 /// The menus, with Vim Keys ticked when `vim`, Private Mode when `private`, Source Mode when
-/// `source`, Line Numbers when `numbers` and Focus and Typewriter Mode as `modes` says. Help →
-/// Keyboard Shortcuts lists the same items with their keys (`shortcuts`).
-pub fn menus(vim: bool, private: bool, source: bool, numbers: bool, modes: WritingModes) -> Vec<Menu> {
+/// `source`, Line Numbers when `numbers`, Focus and Typewriter Mode as `modes` says and where
+/// images show as `images` says. Help → Keyboard Shortcuts lists the same items with their keys
+/// (`shortcuts`).
+pub fn menus(
+    vim: bool,
+    private: bool,
+    source: bool,
+    numbers: bool,
+    modes: WritingModes,
+    images: ImagePreviews,
+) -> Vec<Menu> {
     vec![
         Menu::new("pile").items([
             MenuItem::action("Settings…", settings_page::OpenSettings),
@@ -464,6 +507,12 @@ pub fn menus(vim: bool, private: bool, source: bool, numbers: bool, modes: Writi
             MenuItem::action("Focus Mode", ToggleFocusMode).checked(modes.focus),
             MenuItem::action("Typewriter Mode", ToggleTypewriterMode).checked(modes.typewriter),
             MenuItem::action("Line Numbers", ToggleLineNumbers).checked(numbers),
+            MenuItem::submenu(Menu::new("Image Previews").items([
+                MenuItem::action("In Page", ImagesInPage)
+                    .checked(images == ImagePreviews::InPage),
+                MenuItem::action("Under the Caret's Line", ImagesUnderCaretLine)
+                    .checked(images == ImagePreviews::UnderCaretLine),
+            ])),
             MenuItem::action("Private Mode", TogglePrivate).checked(private),
         ]),
         Menu::new("Help").items([MenuItem::action("Keyboard Shortcuts", ShowShortcuts)]),

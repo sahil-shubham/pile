@@ -20,7 +20,7 @@ pub struct Settings {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EditorSettings {
-    /// Vim keys in the page (`crate::vim`).
+    /// Vim keys in the page (the `pile-vim` crate).
     #[serde(default)]
     pub vim: bool,
     /// The page's text size in points (View → Bigger / Smaller / Actual Size). Settings written
@@ -45,6 +45,31 @@ pub struct EditorSettings {
     /// The same for typewriter mode.
     #[serde(default)]
     pub typewriter_explained: bool,
+    /// Where images show (View → Image Previews): in the page, under their lines, or only under
+    /// the caret's line while it's on one. Settings written before it existed read as in the page.
+    #[serde(default)]
+    pub image_previews: ImagePreviews,
+}
+
+/// Where images show (PLAN-editor E6, decided with Sahil 2026-10-25: "both, a setting").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImagePreviews {
+    /// Each image in a row under the line that holds it.
+    #[default]
+    InPage,
+    /// The references stay text; the caret's line shows its image in a card under it.
+    UnderCaretLine,
+}
+
+impl ImagePreviews {
+    /// What the editor is told.
+    pub fn placement(self) -> pile_editor::ImagePlacement {
+        match self {
+            ImagePreviews::InPage => pile_editor::ImagePlacement::InPage,
+            ImagePreviews::UnderCaretLine => pile_editor::ImagePlacement::UnderCaretLine,
+        }
+    }
 }
 
 impl Default for EditorSettings {
@@ -57,6 +82,7 @@ impl Default for EditorSettings {
             typewriter: false,
             focus_explained: false,
             typewriter_explained: false,
+            image_previews: ImagePreviews::InPage,
         }
     }
 }

@@ -40,7 +40,7 @@ fn blocks(doc: &str, caret: Option<usize>, mode: LineBreaks) -> Vec<(Vec<Display
     let text = Text::from_str(doc);
     let syntax = Syntax::parse(&text);
     let reveal = match caret {
-        Some(at) => Reveal::compute(&syntax, &Selection::cursor(at), RevealInput { freeze: None }, &Reveal::default(), ChangeSet::empty(text.len()).desc()),
+        Some(at) => Reveal::compute(&text, &syntax, &Selection::cursor(at), RevealInput { freeze: None }, &Reveal::default(), ChangeSet::empty(text.len()).desc()),
         None => Reveal::default(),
     };
     syntax
@@ -50,7 +50,9 @@ fn blocks(doc: &str, caret: Option<usize>, mode: LineBreaks) -> Vec<(Vec<Display
             let infos = line_infos(&text, start, block, &block_text, 0);
             let inline = InlineDecorations::for_block(&text, start, block, &reveal);
             let joins = pile_markdown::decoration::soft_breaks(block, &infos, mode);
-            (display_lines(&block_text, 0, block, &infos, &inline, &joins, false, &Extra::default()), joins)
+            // As the layout does: a line whose marker shows (W10) hides only what comes before it.
+            let shown: Vec<_> = infos.iter().map(|l| pile_markdown::decoration::LineInfo { prefix: pile_markdown::decoration::hidden_prefix(block, l, start, &reveal), ..*l }).collect();
+            (display_lines(&block_text, 0, block, &shown, &inline, &joins, false, &Extra::default()), joins)
         })
         .collect()
 }

@@ -100,8 +100,11 @@ impl Store for FolderStore {
     }
 }
 
-/// An S3-compatible bucket: Cloudflare R2 (`https://<account>.r2.cloudflarestorage.com`), or any
-/// other that honours `If-None-Match: *` on writes, as R2 does atomically.
+/// An S3-compatible bucket: Cloudflare R2 (`https://<account>.r2.cloudflarestorage.com`), AWS
+/// S3, MinIO, or any other that honours `If-None-Match: *` on writes, as R2 does atomically
+/// (`connection::check_store` finds out). Requests are signed with SigV4 for `region` (`auto` on
+/// R2), and name the bucket in the path (`https://host/bucket/key`) or, `UrlStyle::VirtualHost`,
+/// in the host (`https://bucket.host/key`), which AWS prefers.
 pub struct S3Store {
     bucket: Bucket,
     credentials: Credentials,
@@ -112,34 +115,68 @@ pub struct S3Store {
 const SIGNED_FOR: Duration = Duration::from_secs(120);
 
 impl S3Store {
-    pub fn new(endpoint: &str, bucket: &str, key_id: &str, secret: &str) -> io::Result<S3Store> {
+    pub fn new(
+        endpoint: &str,
+        region: &str,
+        style: UrlStyle,
+        bucket: &str,
+        key_id: &str,
+        secret: &str,
+    ) -> io::Result<S3Store> {
         let url = endpoint
             .parse()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("endpoint: {e}")))?;
-        let bucket = Bucket::new(url, UrlStyle::Path, bucket.to_owned(), "auto")
+        let bucket = Bucket::new(url, style, bucket.to_owned(), region.to_owned())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("bucket: {e}")))?;
-        let tls = ureq::tls::TlsConfig::builder()
-            .provider(ureq::tls::TlsProvider::NativeTls)
-            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-            .build();
-        let http = ureq::Agent::config_builder()
-            .tls_config(tls)
-            .http_status_as_error(false)
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_global(Some(Duration::from_secs(120)))
-            .build()
-            .into();
         Ok(S3Store {
             bucket,
             credentials: Credentials::new(key_id, secret),
-            http,
+            http: agent(),
         })
+    }
+
+    /// Where an object is, unsigned: what the addressing style makes of the endpoint.
+    pub fn url(&self, name: &str) -> io::Result<String> {
+        self.bucket
+            .object_url(name)
+            .map(String::from)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{name}: {e}")))
     }
 }
 
+/// An HTTPS client with the system's trust store, answering every status as a response.
+pub(crate) fn agent() -> ureq::Agent {
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    ureq::Agent::config_builder()
+        .tls_config(tls)
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(120)))
+        .build()
+        .into()
+}
+
+/// An S3 error answers `<Error><Code>…</Code><Message>…</Message></Error>`: those, when it's
+/// that, else the start of whatever came.
 fn failed(what: &str, status: u16, body: &str) -> io::Error {
-    let detail: String = body.chars().take(300).collect();
-    io::Error::other(format!("{what}: HTTP {status} {detail}"))
+    let tag = |name: &str| {
+        let start = body.find(&format!("<{name}>"))? + name.len() + 2;
+        let len = body[start..].find(&format!("</{name}>"))?;
+        Some(body[start..start + len].trim())
+    };
+    let detail: String = match (tag("Code"), tag("Message")) {
+        (Some(code), Some(message)) => format!("{code}: {message}"),
+        (Some(code), None) => code.to_owned(),
+        _ => body.trim().chars().take(300).collect(),
+    };
+    io::Error::other(
+        format!("{what}: HTTP {status} {detail}")
+            .trim_end()
+            .to_owned(),
+    )
 }
 
 fn unreachable(e: ureq::Error) -> io::Error {

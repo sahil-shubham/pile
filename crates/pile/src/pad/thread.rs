@@ -26,13 +26,13 @@ use pile_core::{Doc, Page, Src};
 use pile_editor::HostMark;
 use pile_markdown::rangeset::{Entry, RangeSet};
 use pile_markdown::{Assoc, Selection};
+use pile_vim as vim;
 
 use super::{AgesState, Lasts, Pad, in_view, row_height};
 use crate::agent::{self, Setup, SetupEvent};
 use crate::sidebar::ThreadItem;
 use crate::style::Style;
 use crate::thread::{self, Meta};
-use crate::vim;
 use crate::{SendQuestion, StopAnswer};
 
 /// How often the agent's events are taken in while an answer streams: once a frame.
@@ -970,6 +970,7 @@ impl Pad {
                     .children(self.render_touch_menu(cx)),
             )
             .children(footer)
+            .children(self.render_image_viewer(window))
             .into_any_element()
     }
 

@@ -348,8 +348,8 @@ pub fn take_link_file(path: &std::path::Path, cx: &mut App) -> io::Result<bool> 
 // ---- `pile sync …` --------------------------------------------------------------------------
 
 const USAGE: &str = "usage: pile sync connect | link | join | now | status | forget\n\
-connect   ask for a bucket's details (Cloudflare R2: account id, bucket, an R2 API token's key id and secret), \
-check it, and keep it in the Keychain with a new encryption key\n\
+connect   ask for an S3-compatible bucket's details (its endpoint, or a Cloudflare account id for R2; the region; \
+the bucket; an access key id and secret), check it, and keep it in the Keychain with a new encryption key\n\
 link      print this device's connection, for another device to join with (it holds the key: treat it as a password)\n\
 join      connect this device with a link another printed (asked for, not typed after `join`)\n\
 now       sync this pile once and say what happened\n\
@@ -370,12 +370,21 @@ fn cli_run(args: &[String]) -> Result<(), String> {
     let saved = |c: &Connection| c.save(&account()).map_err(|e| e.to_string());
     match args.first().map(String::as_str) {
         Some("connect") => {
-            let account = ask("Cloudflare account id: ")?;
-            let bucket = ask("R2 bucket: ")?;
-            let key_id = ask("R2 API token: Access Key ID: ")?;
-            let secret = ask_secret("R2 API token: Secret Access Key: ")?;
-            let connection =
-                Connection::r2(&account, &bucket, &key_id, &secret).map_err(|e| e.to_string())?;
+            let endpoint = ask("Endpoint (https://…), or a Cloudflare account id for R2: ")?;
+            let endpoint = if endpoint.contains("://") {
+                endpoint
+            } else {
+                connection::r2_endpoint(&endpoint).map_err(|e| e.to_string())?
+            };
+            let region = ask_or_blank(&format!(
+                "Region (blank for {}): ",
+                connection::region_for(&endpoint)
+            ))?;
+            let bucket = ask("Bucket: ")?;
+            let key_id = ask("Access Key ID: ")?;
+            let secret = ask_secret("Secret Access Key: ")?;
+            let connection = Connection::s3(&endpoint, &region, &bucket, &key_id, &secret)
+                .map_err(|e| e.to_string())?;
             check(&connection)?;
             saved(&connection)?;
             println!("Connected. `pile sync link` prints the link your other devices join with.");
@@ -448,6 +457,14 @@ fn check(connection: &Connection) -> Result<(), String> {
 }
 
 fn ask(prompt: &str) -> Result<String, String> {
+    let line = ask_or_blank(prompt)?;
+    if line.is_empty() {
+        return Err("nothing entered".into());
+    }
+    Ok(line)
+}
+
+fn ask_or_blank(prompt: &str) -> Result<String, String> {
     print!("{prompt}");
     io::stdout().flush().map_err(|e| e.to_string())?;
     let mut line = String::new();
@@ -455,11 +472,7 @@ fn ask(prompt: &str) -> Result<String, String> {
         .lock()
         .read_line(&mut line)
         .map_err(|e| e.to_string())?;
-    let line = line.trim().to_owned();
-    if line.is_empty() {
-        return Err("nothing entered".into());
-    }
-    Ok(line)
+    Ok(line.trim().to_owned())
 }
 
 /// Like `ask`, without echoing what's typed.

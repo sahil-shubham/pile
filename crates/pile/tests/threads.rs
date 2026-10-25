@@ -533,7 +533,7 @@ fn in_vim_esc_leaves_insert_then_closes_the_card(cx: &mut TestAppContext) {
     assert!(app.card().is_some(), "the first Esc leaves Insert mode");
     assert_eq!(
         app.cx.update(|cx| note.read(cx).vim_mode()),
-        Some(pile::vim::Mode::Normal)
+        Some(pile_vim::Mode::Normal)
     );
     app.keys("escape");
     assert!(app.card().is_none());

@@ -1,0 +1,7 @@
+title: ← into an item's `1. ` and the number typed again: a list renumbered by hand
+setups: line paragraph
+start: "1. flour\n1. eggs\n1. milk"
+expect both: "1. flour\n2. eggs\n3. milk"
+---
+<click:eggs><cmd-left><left><left><bs>2<right><right>
+<click:milk><cmd-left><left><left><bs>3<right><right>

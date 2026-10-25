@@ -13,7 +13,8 @@ use std::sync::Arc;
 
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
-    AppContext, AssetSource, HeadlessAppContext, Result, SharedString, WindowBounds, px, size,
+    AppContext, AssetSource, HeadlessAppContext, Result, SharedString, WindowBounds, WindowOptions,
+    px, size,
 };
 use pile::pad::Pad;
 use pile_core::PileDir;
@@ -164,23 +165,62 @@ fn main() {
         cx.run_until_parked();
     }
     // Stand still long enough for the caret's line to show its age.
-    // PILE_SNAPSHOT_SETTINGS=1: the Settings window instead (sync not connected, the agent's
-    // zero-retention list a small fixture, so nothing goes over the network).
+    // PILE_SNAPSHOT_SETTINGS=1: the Settings window instead (sync not connected, no Cloudflare
+    // client, the agent's zero-retention list a small fixture, so nothing goes over the network).
+    // PILE_SNAPSHOT_SHORTCUTS=1: the Keyboard Shortcuts window. PILE_SNAPSHOT_HEIGHT=1400 makes
+    // either that tall, to see all of it.
     let settings = std::env::var_os("PILE_SNAPSHOT_SETTINGS").is_some();
+    let shortcuts = std::env::var_os("PILE_SNAPSHOT_SHORTCUTS").is_some();
+    let tall = std::env::var("PILE_SNAPSHOT_HEIGHT")
+        .ok()
+        .and_then(|h| h.parse::<f32>().ok());
+    // As the app opens it, or that tall, with the same title bar.
+    let options = |width: f32, height: f32, title: &str, cx: &mut gpui_kit::App| WindowOptions {
+        window_bounds: Some(WindowBounds::centered(size(px(width), px(height)), cx)),
+        titlebar: Some(pile::windows::titlebar_options(title, cx)),
+        ..Default::default()
+    };
+    let mut tall_window = None;
     if settings {
         cx.update(|cx| {
             pile::sync::init(Some("Mac".into()), Arc::new(pile::sync::InMemory::default()), cx);
             let zdr = br#"{"data": [{"model_id": "anthropic/claude-sonnet-4.5", "supported_parameters": ["tools"]}]}"#;
             pile::agent::set_retention(pile_agent::zdr::ZeroRetention::parse(zdr).unwrap(), cx);
-            pile::settings_page::open(cx);
+            cx.set_global(pile::settings_page::CloudflareClient(None));
+            match tall {
+                Some(height) => {
+                    let pile = pile.clone();
+                    let opened = gpui_kit::open_window(options(560., height, "Settings", cx), cx, |window, cx| {
+                        cx.new(|cx| pile::settings_page::SettingsPage::new(pile, window, cx))
+                    });
+                    tall_window = Some(opened.unwrap().0);
+                }
+                None => pile::settings_page::open(cx),
+            }
+        });
+    } else if shortcuts {
+        cx.update(|cx| match tall {
+            Some(height) => {
+                let opened = gpui_kit::open_window(
+                    options(520., height, "Keyboard Shortcuts", cx),
+                    cx,
+                    |window, cx| cx.new(|cx| pile::shortcuts::Shortcuts::new(window, cx)),
+                );
+                tall_window = Some(opened.unwrap().0);
+            }
+            None => pile::shortcuts::open(cx),
         });
     }
     for _ in 0..12 {
         cx.advance_clock(std::time::Duration::from_millis(100));
         cx.run_until_parked();
     }
-    let handle = if settings {
+    let handle = if let Some(window) = tall_window {
+        window
+    } else if settings {
         cx.update(|cx| pile::settings_page::window(cx)).unwrap().0
+    } else if shortcuts {
+        cx.update(|cx| pile::shortcuts::window(cx)).unwrap().0
     } else {
         handle
     };

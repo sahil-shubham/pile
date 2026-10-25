@@ -2,17 +2,26 @@
 //! keys and backups. One view on both: its own window on the Mac (⌘, or pile → Settings…), a
 //! sheet over the page on the iPhone (Settings at the bottom of the panel). Everything applies
 //! as soon as it's set; nothing waits for a Save of the whole page.
+//!
+//! A device that doesn't sync yet has three ways in, in this order: signing in with Cloudflare
+//! (pile makes the bucket and this device's key: `pile_sync::cloudflare`), joining another
+//! device with its link, or any S3-compatible bucket made by hand, tested before it's kept.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use gpui_kit::base::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, Hsla, IntoElement, MouseButton, Render, ScrollHandle, SharedString, Subscription,
-    Window, WindowBounds, WindowOptions, div, px, size,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, EventEmitter,
+    FocusHandle, Focusable, Global, Hsla, IntoElement, MouseButton, Render, ScrollHandle,
+    SharedString, Subscription, Window, WindowBounds, WindowOptions, div, px, size,
 };
 use pile_agent::zdr::Verdict;
 use pile_core::PileDir;
-use pile_sync::connection::Connection;
+use pile_sync::cloudflare::{Account, Bucket, Cloudflare, Failure, Session, SignIn};
+use pile_sync::connection::{self, Capability, CheckFailed, Connection};
 
 use crate::settings::Settings;
 use crate::style::Style;
@@ -57,11 +66,8 @@ pub fn open(cx: &mut App) {
     }
     let pile = windows::pile(cx);
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::centered(size(px(560.), px(720.)), cx)),
-        titlebar: Some(gpui_kit::TitlebarOptions {
-            title: Some("Settings".into()),
-            ..Default::default()
-        }),
+        window_bounds: Some(WindowBounds::centered(size(px(560.), px(760.)), cx)),
+        titlebar: Some(windows::titlebar_options("Settings", cx)),
         focus: true,
         ..Default::default()
     };
@@ -97,7 +103,22 @@ pub fn window(cx: &App) -> Option<(gpui_kit::AnyWindowHandle, Entity<SettingsPag
     cx.windows().contains(&open.0).then_some((open.0, page))
 }
 
-/// What the page last heard from a check it started, per section.
+/// The Cloudflare OAuth client Settings signs in with, when set: a test's stand-in, or none.
+/// Unset, it's this build's (`Cloudflare::configured`).
+pub struct CloudflareClient(pub Option<Cloudflare>);
+impl Global for CloudflareClient {}
+
+fn cloudflare_client(cx: &App) -> Option<Cloudflare> {
+    match cx.try_global::<CloudflareClient>() {
+        Some(client) => client.0.clone(),
+        None => Cloudflare::configured(),
+    }
+}
+
+/// How long Settings waits for the browser to come back from Cloudflare.
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// What the page last heard from a check it started.
 #[derive(Clone)]
 enum Note {
     Busy(SharedString),
@@ -105,17 +126,133 @@ enum Note {
     Problem(SharedString),
 }
 
+/// Which part of Sync a note is about: it shows under that part.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Part {
+    Cloudflare,
+    Link,
+    S3,
+    Connected,
+}
+
+/// Signing in with Cloudflare, as far as it's got.
+enum Signing {
+    Idle,
+    /// Cloudflare's page is open in the browser; setting this stops waiting for it.
+    Waiting(Arc<AtomicBool>),
+    /// Signed in: which account and which bucket.
+    Choosing(Choice),
+    /// Making the bucket and this device's key, then checking it.
+    Making,
+}
+
+struct Choice {
+    session: Arc<Session>,
+    accounts: Vec<Account>,
+    account: usize,
+    /// The account's buckets, once listed.
+    buckets: Option<Vec<String>>,
+    bucket: Bucket,
+}
+
+/// Where an S3-compatible bucket is: presets fill the endpoint and region, and say what that
+/// provider needs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Preset {
+    R2,
+    Aws,
+    B2,
+    Wasabi,
+    Other,
+}
+
+impl Preset {
+    pub const ALL: [Preset; 5] = [
+        Preset::R2,
+        Preset::Aws,
+        Preset::B2,
+        Preset::Wasabi,
+        Preset::Other,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Preset::R2 => "Cloudflare R2",
+            Preset::Aws => "AWS S3",
+            Preset::B2 => "Backblaze B2",
+            Preset::Wasabi => "Wasabi",
+            Preset::Other => "MinIO or other",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Preset::R2 => "s3-preset-r2",
+            Preset::Aws => "s3-preset-aws",
+            Preset::B2 => "s3-preset-b2",
+            Preset::Wasabi => "s3-preset-wasabi",
+            Preset::Other => "s3-preset-other",
+        }
+    }
+
+    /// The endpoint it fills in (R2's comes from the account ID).
+    fn endpoint(self) -> &'static str {
+        match self {
+            Preset::R2 | Preset::Other => "",
+            Preset::Aws => "https://s3.us-east-1.amazonaws.com",
+            Preset::B2 => "https://s3.us-west-004.backblazeb2.com",
+            Preset::Wasabi => "https://s3.us-east-1.wasabisys.com",
+        }
+    }
+
+    fn placeholder(self) -> &'static str {
+        match self {
+            Preset::R2 => "https://<account id>.r2.cloudflarestorage.com",
+            Preset::Aws => "https://s3.<region>.amazonaws.com",
+            Preset::B2 => "https://s3.<region>.backblazeb2.com",
+            Preset::Wasabi => "https://s3.<region>.wasabisys.com",
+            Preset::Other => "https://minio.example.com:9000",
+        }
+    }
+
+    /// What the bucket needs there, and whether it refuses a second write to a name
+    /// (`If-None-Match: *`), which pile needs.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Preset::R2 => {
+                "In Cloudflare: R2 → Create bucket, then Manage API tokens → Create token with Object Read & Write on that bucket. The account ID is on R2's overview; it fills in the endpoint. Region: auto. R2 refuses second writes (If-None-Match), as pile needs."
+            }
+            Preset::Aws => {
+                "The region is the bucket's (us-east-1, eu-west-2…) and the endpoint names it. The key needs s3:ListBucket, GetObject, PutObject and DeleteObject on the bucket. AWS refuses second writes (If-None-Match) since 2024."
+            }
+            Preset::B2 => {
+                "The endpoint and region are on the bucket's page (s3.us-west-004…). Backblaze B2 doesn't honour If-None-Match: *, which pile needs so nothing it wrote is replaced: Test connection will say so."
+            }
+            Preset::Wasabi => {
+                "The endpoint names the bucket's region (s3.eu-central-2.wasabisys.com). Wasabi doesn't document If-None-Match: *, which pile needs: Test connection finds out."
+            }
+            Preset::Other => {
+                "Any S3-compatible store over https://: MinIO, Tigris and others. The region is often us-east-1. pile needs If-None-Match: * on writes (MinIO and Tigris honour it): Test connection checks."
+            }
+        }
+    }
+}
+
 pub struct SettingsPage {
     pile: PileDir,
     focus: FocusHandle,
     scroll: ScrollHandle,
     // Sync.
+    signing: Signing,
     link: Entity<InputState>,
+    preset: Preset,
     account: Entity<InputState>,
+    endpoint: Entity<InputState>,
+    region: Entity<InputState>,
     bucket: Entity<InputState>,
     key_id: Entity<InputState>,
     secret: Entity<InputState>,
-    sync_note: Option<Note>,
+    sync_note: Option<(Part, Note)>,
     // Agent.
     model: Entity<InputState>,
     key: Entity<InputState>,
@@ -149,6 +286,16 @@ impl SettingsPage {
         };
         let model = agent::endpoint(cx).map_or(agent::DEFAULT_MODEL.to_owned(), |e| e.model);
         let model = field(agent::DEFAULT_MODEL, model, false, window, cx);
+        let preset = Preset::R2;
+        let account = field(
+            "on R2's overview; fills in the endpoint",
+            String::new(),
+            false,
+            window,
+            cx,
+        );
+        let endpoint = field(preset.placeholder(), String::new(), false, window, cx);
+        let region = field("blank: the endpoint's", "auto".into(), false, window, cx);
         let observe = vec![
             cx.observe_global::<sync::State>(|_, cx| cx.notify()),
             cx.observe_global::<agent::AgentEndpoint>(|_, cx| cx.notify()),
@@ -159,17 +306,58 @@ impl SettingsPage {
                     cx.notify();
                 }
             }),
+            // R2's account ID is its endpoint's first label.
+            cx.subscribe_in(
+                &account,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Change) && this.preset == Preset::R2 {
+                        let id = this.account.read(cx).value().to_string();
+                        let endpoint = connection::r2_endpoint(&id).unwrap_or_default();
+                        this.endpoint
+                            .update(cx, |input, cx| input.set_value(endpoint, window, cx));
+                    }
+                },
+            ),
+            // A preset's region follows its endpoint (AWS's names it).
+            cx.subscribe_in(
+                &endpoint,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Change) && this.preset != Preset::Other {
+                        let endpoint = this.endpoint.read(cx).value().trim().to_owned();
+                        if !endpoint.is_empty() {
+                            let region = connection::region_for(&endpoint);
+                            if this.region.read(cx).value() != region.as_str() {
+                                this.region
+                                    .update(cx, |input, cx| input.set_value(region, window, cx));
+                            }
+                        }
+                    }
+                },
+            ),
         ];
         agent::check_retention(cx);
+        cx.on_release(|this, cx| this.let_go(cx)).detach();
         let page = Self {
             pile,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            signing: Signing::Idle,
             link: field("pile-sync:…", String::new(), true, window, cx),
-            account: field("Account ID", String::new(), false, window, cx),
-            bucket: field("Bucket name", String::new(), false, window, cx),
-            key_id: field("Access Key ID", String::new(), false, window, cx),
-            secret: field("Secret Access Key", String::new(), true, window, cx),
+            preset,
+            account,
+            endpoint,
+            region,
+            bucket: field(
+                "lowercase letters, digits, dots, hyphens",
+                String::new(),
+                false,
+                window,
+                cx,
+            ),
+            key_id: field("", String::new(), false, window, cx),
+            secret: field("", String::new(), true, window, cx),
             sync_note: None,
             model,
             key: field(Self::key_placeholder(cx), String::new(), true, window, cx),
@@ -192,56 +380,378 @@ impl SettingsPage {
         cx.emit(SettingsEvent::Close);
     }
 
-    // ---- Sync -------------------------------------------------------------------------------
+    fn say(&mut self, part: Part, note: Note, cx: &mut Context<Self>) {
+        self.sync_note = Some((part, note));
+        cx.notify();
+    }
+
+    // ---- Sync: signing in with Cloudflare ---------------------------------------------------
+
+    /// Sign in with Cloudflare: its page in the browser, which comes back to this device.
+    pub fn sign_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.signing, Signing::Idle) {
+            return;
+        }
+        let Some(client) = cloudflare_client(cx) else {
+            self.say(
+                Part::Cloudflare,
+                Note::Problem(
+                    "This build of pile has no Cloudflare sign-in yet (it's built with PILE_CLOUDFLARE_CLIENT_ID). Make the bucket and its key in Cloudflare's dashboard and enter them below, under Cloudflare R2."
+                        .into(),
+                ),
+                cx,
+            );
+            return;
+        };
+        let (sign_in, url) = match SignIn::start(&client) {
+            Ok(started) => started,
+            Err(failure) => {
+                self.say(
+                    Part::Cloudflare,
+                    Note::Problem(failure.to_string().into()),
+                    cx,
+                );
+                return;
+            }
+        };
+        cx.open_url(&url);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.signing = Signing::Waiting(cancel.clone());
+        self.say(
+            Part::Cloudflare,
+            Note::Busy(
+                "Waiting for Cloudflare in your browser: allow pile there, then come back.".into(),
+            ),
+            cx,
+        );
+        let signed_in = cx.background_spawn(async move {
+            let session = sign_in.finish(&cancel, SIGN_IN_TIMEOUT)?;
+            match session.accounts() {
+                Ok(accounts) if !accounts.is_empty() => Ok((session, accounts)),
+                listed => {
+                    session.revoke();
+                    Err(listed.err().unwrap_or_else(|| {
+                        Failure::Api("this sign-in can't see any account".into())
+                    }))
+                }
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let mut result = Some(signed_in.await);
+            let taken = this.update(cx, |this, cx| match result.take() {
+                Some(Ok((session, accounts))) => {
+                    this.signing = Signing::Choosing(Choice {
+                        session: Arc::new(session),
+                        accounts,
+                        account: 0,
+                        buckets: None,
+                        bucket: Bucket::New,
+                    });
+                    this.sync_note = None;
+                    this.list_buckets(cx);
+                }
+                Some(Err(failure)) => this.signed_out(failure, cx),
+                None => {}
+            });
+            // Settings closed as the sign-in came back: nobody takes the token.
+            if taken.is_err()
+                && let Some(Ok((session, _))) = result
+            {
+                cx.background_spawn(async move { session.revoke() })
+                    .detach();
+            }
+        })
+        .detach();
+    }
+
+    /// Settings going away: a wait for the browser stops (and its listener closes), and a
+    /// sign-in nobody will finish is revoked. A bucket being made finishes on its own and
+    /// revokes the sign-in itself.
+    fn let_go(&mut self, cx: &mut App) {
+        match std::mem::replace(&mut self.signing, Signing::Idle) {
+            Signing::Waiting(cancel) => cancel.store(true, Ordering::Relaxed),
+            Signing::Choosing(choice) => {
+                let session = choice.session;
+                cx.background_spawn(async move { session.revoke() })
+                    .detach();
+            }
+            Signing::Idle | Signing::Making => {}
+        }
+    }
+
+    fn signed_out(&mut self, failure: Failure, cx: &mut Context<Self>) {
+        self.signing = Signing::Idle;
+        let note = match failure {
+            Failure::Cancelled => Note::Done(failure.to_string().into()),
+            failure => Note::Problem(failure.to_string().into()),
+        };
+        self.say(Part::Cloudflare, note, cx);
+    }
+
+    /// Stops waiting for the browser, or lets go of the sign-in.
+    pub fn cancel_sign_in(&mut self, cx: &mut Context<Self>) {
+        match std::mem::replace(&mut self.signing, Signing::Idle) {
+            Signing::Waiting(cancel) => {
+                // The wait ends and says so.
+                cancel.store(true, Ordering::Relaxed);
+                self.signing = Signing::Waiting(cancel);
+            }
+            Signing::Choosing(choice) => {
+                let session = choice.session;
+                cx.background_spawn(async move { session.revoke() })
+                    .detach();
+                self.sync_note = None;
+            }
+            other => self.signing = other,
+        }
+        cx.notify();
+    }
+
+    fn list_buckets(&mut self, cx: &mut Context<Self>) {
+        let Signing::Choosing(choice) = &mut self.signing else {
+            return;
+        };
+        choice.buckets = None;
+        let (session, account, at) = (
+            choice.session.clone(),
+            choice.accounts[choice.account].id.clone(),
+            choice.account,
+        );
+        let listed = cx.background_spawn(async move { session.buckets(&account) });
+        cx.spawn(async move |this, cx| {
+            let result = listed.await;
+            this.update(cx, |this, cx| {
+                if let Signing::Choosing(choice) = &mut this.signing
+                    && choice.account == at
+                {
+                    match result {
+                        Ok(buckets) => choice.buckets = Some(buckets),
+                        Err(failure) => {
+                            choice.buckets = Some(Vec::new());
+                            this.sync_note =
+                                Some((Part::Cloudflare, Note::Problem(failure.to_string().into())));
+                        }
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn choose_account(&mut self, at: usize, cx: &mut Context<Self>) {
+        if let Signing::Choosing(choice) = &mut self.signing
+            && at < choice.accounts.len()
+            && at != choice.account
+        {
+            choice.account = at;
+            choice.bucket = Bucket::New;
+            self.sync_note = None;
+            self.list_buckets(cx);
+        }
+    }
+
+    pub fn choose_bucket(&mut self, bucket: Bucket, cx: &mut Context<Self>) {
+        if let Signing::Choosing(choice) = &mut self.signing {
+            choice.bucket = bucket;
+            cx.notify();
+        }
+    }
+
+    /// Connect, once signed in: makes the bucket (or takes the empty one picked), mints this
+    /// device's key, locks the history, checks and keeps the connection; then lets go of the
+    /// sign-in. A connection that can't be kept takes back what was made for it.
+    pub fn make_bucket(&mut self, cx: &mut Context<Self>) {
+        let Signing::Choosing(choice) = std::mem::replace(&mut self.signing, Signing::Making)
+        else {
+            return;
+        };
+        let (session, account, bucket) = (
+            choice.session,
+            choice.accounts[choice.account].id.clone(),
+            choice.bucket,
+        );
+        let device = if touch::enabled(cx) { "iPhone" } else { "Mac" };
+        self.say(
+            Part::Cloudflare,
+            Note::Busy(format!("Making the bucket and this {device}'s key…").into()),
+            cx,
+        );
+        let made = {
+            let session = session.clone();
+            cx.background_spawn(async move {
+                let date = pile_core::time::now().strftime("%Y-%m-%d").to_string();
+                session.make(&account, &bucket, &connection::device_name(), &date)
+            })
+        };
+        cx.spawn(async move |this, cx| {
+            let mut undo = None;
+            let note = match made.await {
+                // `make` took back what it did.
+                Err(failure) => Note::Problem(failure.to_string().into()),
+                Ok(made) => {
+                    let bucket = made.connection.bucket.clone();
+                    let connecting = cx.update(|cx| sync::connect(made.connection, cx));
+                    match connecting.await {
+                        Err(error) => {
+                            // Not kept here: the token, the lock and a bucket pile made for it
+                            // are of no use to anyone, so they go, while the sign-in still can.
+                            undo = Some(made.undo);
+                            Note::Problem(error.into())
+                        }
+                        Ok(()) => Note::Done(match made.locked {
+                            Ok(()) => format!(
+                                "Connected to {bucket}. Its history is locked: nothing pile wrote there can be removed or replaced."
+                            )
+                            .into(),
+                            Err(why) => format!(
+                                "Connected to {bucket}, but Cloudflare didn't lock its history ({why}): it syncs, and a leaked key could remove what's there."
+                            )
+                            .into(),
+                        }),
+                    }
+                }
+            };
+            // Nothing outlives the sign-in.
+            cx.background_spawn(async move {
+                if let Some(undo) = undo {
+                    session.undo(&undo);
+                }
+                session.revoke();
+            })
+            .detach();
+            this.update(cx, |this, cx| {
+                this.signing = Signing::Idle;
+                this.say(
+                    if matches!(note, Note::Done(_)) {
+                        Part::Connected
+                    } else {
+                        Part::Cloudflare
+                    },
+                    note,
+                    cx,
+                );
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    // ---- Sync: a link, or any S3 bucket ------------------------------------------------------
 
     fn join(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let link = self.link.read(cx).value().to_string();
         match Connection::from_link(&link) {
-            Ok(connection) => self.connect(connection, window, cx),
-            Err(_) => {
-                self.sync_note = Some(Note::Problem(
+            Ok(connection) => self.connect(connection, Part::Link, window, cx),
+            Err(_) => self.say(
+                Part::Link,
+                Note::Problem(
                     "That isn't a sync link. On your other device: Settings → Copy link.".into(),
-                ));
-                cx.notify();
-            }
+                ),
+                cx,
+            ),
         }
     }
 
-    fn set_up_bucket(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let value = |input: &Entity<InputState>, cx: &App| input.read(cx).value().trim().to_owned();
-        let (account, bucket, key_id, secret) = (
-            value(&self.account, cx),
-            value(&self.bucket, cx),
-            value(&self.key_id, cx),
-            value(&self.secret, cx),
-        );
-        if [&account, &bucket, &key_id, &secret]
-            .iter()
-            .any(|v| v.is_empty())
+    /// Picks where the bucket is: its endpoint and region, as that provider has them.
+    pub fn choose_preset(&mut self, preset: Preset, window: &mut Window, cx: &mut Context<Self>) {
+        self.preset = preset;
+        let endpoint = match preset {
+            Preset::R2 => {
+                connection::r2_endpoint(self.account.read(cx).value().as_ref()).unwrap_or_default()
+            }
+            preset => preset.endpoint().to_owned(),
+        };
+        let region = match preset {
+            Preset::Other => String::new(),
+            _ if endpoint.is_empty() => "auto".into(),
+            _ => connection::region_for(&endpoint),
+        };
+        self.endpoint.update(cx, |input, cx| {
+            input.set_placeholder(preset.placeholder(), window, cx);
+            input.set_value(endpoint, window, cx);
+        });
+        self.region
+            .update(cx, |input, cx| input.set_value(region, window, cx));
+        if self
+            .sync_note
+            .as_ref()
+            .is_some_and(|(part, _)| *part == Part::S3)
         {
-            self.sync_note = Some(Note::Problem("All four are needed.".into()));
-            cx.notify();
-            return;
+            self.sync_note = None;
         }
-        match Connection::r2(&account, &bucket, &key_id, &secret) {
-            Ok(connection) => self.connect(connection, window, cx),
+        cx.notify();
+    }
+
+    /// The bucket the S3 fields describe, or the note saying which field is wrong.
+    fn s3_connection(&mut self, cx: &mut Context<Self>) -> Option<Connection> {
+        let value = |input: &Entity<InputState>, cx: &App| input.read(cx).value().to_string();
+        let made = Connection::s3(
+            &value(&self.endpoint, cx),
+            &value(&self.region, cx),
+            &value(&self.bucket, cx),
+            &value(&self.key_id, cx),
+            &value(&self.secret, cx),
+        );
+        match made {
+            Ok(connection) => Some(connection),
             Err(error) => {
-                self.sync_note = Some(Note::Problem(error.to_string().into()));
-                cx.notify();
+                self.say(Part::S3, Note::Problem(error.to_string().into()), cx);
+                None
             }
         }
     }
 
-    fn connect(&mut self, connection: Connection, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync_note = Some(Note::Busy("Checking the bucket…".into()));
-        cx.notify();
+    /// Test connection: what the bucket can do of what pile needs, nothing kept.
+    pub fn test_bucket(&mut self, cx: &mut Context<Self>) {
+        let Some(connection) = self.s3_connection(cx) else {
+            return;
+        };
+        self.say(
+            Part::S3,
+            Note::Busy(
+                "Testing: listing, writing, writing the same name again, reading back, removing…"
+                    .into(),
+            ),
+            cx,
+        );
+        let checked = cx.background_spawn(async move { connection.check() });
+        cx.spawn(async move |this, cx| {
+            let note = match checked.await {
+                Ok(()) => Note::Done(
+                    "It does all pile needs: listing, writing, write-once, reading back and removing. Connect keeps it."
+                        .into(),
+                ),
+                Err(error) => Note::Problem(test_failure(&error).into()),
+            };
+            this.update(cx, |this, cx| this.say(Part::S3, note, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn connect_bucket(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(connection) = self.s3_connection(cx) {
+            self.connect(connection, Part::S3, window, cx);
+        }
+    }
+
+    fn connect(
+        &mut self,
+        connection: Connection,
+        part: Part,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.say(part, Note::Busy("Checking the bucket…".into()), cx);
         let task = sync::connect(connection, cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
                 this.sync_note = match result {
                     Ok(()) => None,
-                    Err(error) => Some(Note::Problem(error.into())),
+                    Err(error) => Some((part, Note::Problem(error.into()))),
                 };
                 if this.sync_note.is_none() {
                     // The secrets are in the keychain now; the fields don't keep them. They're
@@ -261,16 +771,21 @@ impl SettingsPage {
     fn copy_link(&mut self, cx: &mut Context<Self>) {
         if let Some(link) = sync::link(cx) {
             cx.write_to_clipboard(ClipboardItem::new_string(link));
-            self.sync_note = Some(Note::Done(
-                "Copied. Paste it into Settings on your other device; it holds your key, so only there."
-                    .into(),
-            ));
-            cx.notify();
+            self.say(
+                Part::Connected,
+                Note::Done(
+                    "Copied. Paste it into Settings on your other device; it holds your key, so only there."
+                        .into(),
+                ),
+                cx,
+            );
         }
     }
 
     fn disconnect(&mut self, cx: &mut Context<Self>) {
-        self.sync_note = sync::disconnect(cx).err().map(|e| Note::Problem(e.into()));
+        self.sync_note = sync::disconnect(cx)
+            .err()
+            .map(|e| (Part::Connected, Note::Problem(e.into())));
         cx.notify();
     }
 
@@ -335,11 +850,8 @@ impl SettingsPage {
         let focused = |input: &Entity<InputState>| input.focus_handle(cx).is_focused(window);
         if focused(&self.link) {
             self.join(window, cx);
-        } else if [&self.account, &self.bucket, &self.key_id, &self.secret]
-            .into_iter()
-            .any(focused)
-        {
-            self.set_up_bucket(window, cx);
+        } else if self.s3_fields().into_iter().any(|f| focused(&f)) {
+            self.connect_bucket(window, cx);
         } else if focused(&self.model) || focused(&self.key) {
             self.save_agent(window, cx);
         }
@@ -362,20 +874,31 @@ impl SettingsPage {
         fields[next].update(cx, |input, cx| input.focus(window, cx));
     }
 
+    /// The S3 section's fields, in order (the account ID only for R2).
+    fn s3_fields(&self) -> Vec<Entity<InputState>> {
+        let mut out = Vec::new();
+        if self.preset == Preset::R2 {
+            out.push(self.account.clone());
+        }
+        out.extend(
+            [
+                &self.endpoint,
+                &self.region,
+                &self.bucket,
+                &self.key_id,
+                &self.secret,
+            ]
+            .map(Clone::clone),
+        );
+        out
+    }
+
     /// The fields on screen, in order.
     fn fields(&self, cx: &App) -> Vec<Entity<InputState>> {
         let mut out = Vec::new();
         if sync::status(cx).place.is_none() {
-            out.extend(
-                [
-                    &self.link,
-                    &self.account,
-                    &self.bucket,
-                    &self.key_id,
-                    &self.secret,
-                ]
-                .map(Clone::clone),
-            );
+            out.push(self.link.clone());
+            out.extend(self.s3_fields());
         }
         out.extend([self.model.clone(), self.key.clone()]);
         out
@@ -437,8 +960,11 @@ impl Render for SettingsPage {
             .on_action(cx.listener(|this, _: &CloseSettings, _, cx| this.close(cx)))
             .on_action(cx.listener(|this, _: &crate::CloseWindow, _, cx| this.close(cx)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            // On the Mac the window has its title and closes with Esc or ⌘W; a sheet on the
-            // phone needs its own way back.
+            // On the Mac the window has pile's title bar (as a page's window does) and closes
+            // with Esc or ⌘W; a sheet on the phone needs its own way back.
+            .when(!phone, |d| {
+                d.child(windows::titlebar(&style, "Settings", None::<gpui_kit::Div>))
+            })
             .when(phone, |d| d.child(header))
             .child(
                 div()
@@ -453,7 +979,7 @@ impl Render for SettingsPage {
                             .flex_col()
                             .gap(px(28.))
                             .px(style.space.chrome * 2.)
-                            .pt(px(20.))
+                            .pt(px(if phone { 20. } else { 8. }))
                             .pb(px(if phone { 120. } else { 40. }))
                             .max_w(px(620.))
                             .text_size(body)
@@ -495,6 +1021,31 @@ fn sync_line(status: &sync::Status) -> (String, bool) {
     }
 }
 
+/// A failed Test connection: what worked before the capability that didn't, then that.
+fn test_failure(error: &std::io::Error) -> String {
+    let Some(failed) = CheckFailed::of(error) else {
+        return error.to_string();
+    };
+    let passed: Vec<&str> = Capability::ALL
+        .iter()
+        .take_while(|c| **c != failed.capability)
+        .map(|c| c.what())
+        .collect();
+    match passed.as_slice() {
+        [] => error.to_string(),
+        [only] => format!("{} works. {error}", capitalized(only)),
+        [rest @ .., last] => format!("{} and {last} work. {error}", capitalized(&rest.join(", "))),
+    }
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
 /// What's known of whether a zero-retention provider runs `model`: (text, whether it's a
 /// problem).
 fn verdict_line(model: &str, cx: &App) -> Option<(String, bool)> {
@@ -521,32 +1072,77 @@ fn verdict_line(model: &str, cx: &App) -> Option<(String, bool)> {
     })
 }
 
-fn note_line(note: &Option<Note>) -> Option<(SharedString, bool)> {
-    Some(match note.as_ref()? {
+fn note_line(note: Option<&Note>) -> Option<(SharedString, bool)> {
+    Some(match note? {
         Note::Busy(t) | Note::Done(t) => (t.clone(), false),
         Note::Problem(t) => (t.clone(), true),
     })
 }
 
+const CLOUDFLARE_TITLE: &str = "Sign in with Cloudflare";
+const CLOUDFLARE_ABOUT: &str = "pile makes an R2 bucket in your account, locks its history against removal, and keeps only a key for that bucket on this device.";
+const CLOUDFLARE_PHONE: &str =
+    "Sign in on your Mac (Settings → Sign in with Cloudflare), then join here with its link.";
+const JOIN_TITLE: &str = "Join your other device";
+const S3_TITLE: &str = "Use any S3-compatible bucket";
+
 impl SettingsPage {
+    /// The note under `part`, if the last one is about it.
+    fn note_at(&self, part: Part) -> Option<&Note> {
+        self.sync_note
+            .as_ref()
+            .filter(|(at, _)| *at == part)
+            .map(|(_, note)| note)
+    }
+
     /// The words on the page now, section by section (what a screen reader or a test reads).
     pub fn visible_text(&self, cx: &App) -> String {
         let mut out = vec!["Sync".to_owned()];
         let status = sync::status(cx);
+        let note = |part: Part, out: &mut Vec<String>| {
+            out.extend(note_line(self.note_at(part)).map(|n| n.0.to_string()));
+        };
         match &status.place {
             Some(place) => {
                 out.push(format!("Syncing through {place}."));
                 out.push(sync_line(&status).0);
+                note(Part::Connected, &mut out);
             }
-            None => out.extend([
-                "Join your other device".into(),
-                "Or start with a new bucket".into(),
-            ]),
+            None => {
+                out.push(CLOUDFLARE_TITLE.into());
+                if touch::enabled(cx) {
+                    out.push(CLOUDFLARE_PHONE.into());
+                } else {
+                    out.push(CLOUDFLARE_ABOUT.into());
+                }
+                if let Signing::Choosing(choice) = &self.signing {
+                    out.push("Signed in to Cloudflare.".into());
+                    if choice.accounts.len() > 1 {
+                        out.push(format!(
+                            "Account: {}",
+                            choice
+                                .accounts
+                                .iter()
+                                .map(|a| a.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                    }
+                    if let Some(buckets) = &choice.buckets {
+                        out.push(format!("Bucket: New bucket, {}", buckets.join(", ")));
+                    }
+                }
+                note(Part::Cloudflare, &mut out);
+                out.push(JOIN_TITLE.into());
+                note(Part::Link, &mut out);
+                out.push(S3_TITLE.into());
+                out.push(self.preset.hint().into());
+                note(Part::S3, &mut out);
+            }
         }
-        out.extend(note_line(&self.sync_note).map(|n| n.0.to_string()));
         out.push("Agent".into());
         out.extend(verdict_line(self.model.read(cx).value().trim(), cx).map(|v| v.0));
-        out.extend(note_line(&self.agent_note).map(|n| n.0.to_string()));
+        out.extend(note_line(self.agent_note.as_ref()).map(|n| n.0.to_string()));
         if !touch::enabled(cx) {
             out.extend(["Editor".into(), "Vim keys".into(), "Backup".into()]);
         }
@@ -556,6 +1152,14 @@ impl SettingsPage {
     /// What's typed in the key field (kept only until it's saved).
     pub fn key_field(&self, cx: &App) -> String {
         self.key.read(cx).value().to_string()
+    }
+
+    /// What's in the S3 section's fields: endpoint, region (for tests, and the snapshot).
+    pub fn s3_endpoint_and_region(&self, cx: &App) -> (String, String) {
+        (
+            self.endpoint.read(cx).value().to_string(),
+            self.region.read(cx).value().to_string(),
+        )
     }
 }
 
@@ -589,31 +1193,162 @@ impl SettingsPage {
                                 cx.listener(|this, _: &ClickEvent, _, cx| this.disconnect(cx)),
                             )),
                     )
-                    .child(hint(style, "Your other devices join with the link: copy it here, paste it there. It holds the key, so paste it only into your own devices."));
+                    .child(hint(style, "Your other devices join with the link: copy it here, paste it there. It holds the key, so paste it only into your own devices."))
+                    .children(note(self.note_at(Part::Connected), style));
             }
             None => {
                 section = section
-                    .child(label(style, "Join your other device"))
-                    .child(hint(style, "On a device that already syncs: Settings → Copy link. Paste it here."))
+                    .child(self.cloudflare_part(style, cx))
+                    .child(div().h(px(4.)))
+                    .child(label(style, JOIN_TITLE))
+                    .child(hint(
+                        style,
+                        "On a device that already syncs: Settings → Copy link. Paste it here.",
+                    ))
                     .child(field(&self.link, style))
-                    .child(row().child(button("sync-join", "Join", p.accent, style).on_click(
-                        cx.listener(|this, _: &ClickEvent, window, cx| this.join(window, cx)),
-                    )))
-                    .child(div().h(px(8.)))
-                    .child(label(style, "Or start with a new bucket"))
-                    .child(hint(style, "In Cloudflare: R2 → Create bucket. Then R2 → Manage API tokens → Create token, with Object Read & Write on that bucket. The account ID is on R2's overview."))
-                    .child(field(&self.account, style))
-                    .child(field(&self.bucket, style))
-                    .child(field(&self.key_id, style))
-                    .child(field(&self.secret, style))
-                    .child(row().child(button("sync-connect", "Connect", p.accent, style).on_click(
-                        cx.listener(|this, _: &ClickEvent, window, cx| this.set_up_bucket(window, cx)),
-                    )));
+                    .child(
+                        row().child(button("sync-join", "Join", p.accent, style).on_click(
+                            cx.listener(|this, _: &ClickEvent, window, cx| this.join(window, cx)),
+                        )),
+                    )
+                    .children(note(self.note_at(Part::Link), style))
+                    .child(div().h(px(4.)))
+                    .child(self.s3_part(style, cx));
             }
         }
-        section
-            .children(note(&self.sync_note, style))
-            .into_any_element()
+        section.into_any_element()
+    }
+
+    /// The default way in: Cloudflare signs in, pile makes the rest.
+    fn cloudflare_part(&self, style: &Style, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let p = style.palette;
+        let part = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(label(style, CLOUDFLARE_TITLE));
+        if touch::enabled(cx) {
+            // The browser takes the phone's screen and pile stops in the back, so nothing
+            // would answer the browser's return; the phone joins with the Mac's link.
+            return part.child(hint(style, CLOUDFLARE_PHONE));
+        }
+        let cancel = |id: &'static str| {
+            button(id, "Cancel", p.muted, style)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_sign_in(cx)))
+        };
+        let part = match &self.signing {
+            Signing::Idle => part.child(hint(style, CLOUDFLARE_ABOUT)).child(row().child(
+                button("cf-sign-in", CLOUDFLARE_TITLE, p.accent, style).on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.sign_in(window, cx)),
+                ),
+            )),
+            Signing::Waiting(_) => part
+                .child(hint(style, CLOUDFLARE_ABOUT))
+                .child(row().child(cancel("cf-cancel-wait"))),
+            Signing::Making => part.child(hint(style, CLOUDFLARE_ABOUT)),
+            Signing::Choosing(choice) => {
+                let mut part = part.child(div().child("Signed in to Cloudflare."));
+                if choice.accounts.len() > 1 {
+                    part = part.child(hint(style, "Account")).child(row().children(
+                        choice.accounts.iter().enumerate().map(|(i, account)| {
+                            choose(
+                                ("cf-account", i),
+                                account.name.clone(),
+                                i == choice.account,
+                                style,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _: &ClickEvent, _, cx| this.choose_account(i, cx),
+                            ))
+                        }),
+                    ));
+                }
+                part = part.child(hint(style, "Bucket"));
+                part = match &choice.buckets {
+                    None => part.child(hint(style, "Listing the account's buckets…")),
+                    Some(buckets) => part.child(
+                        row()
+                            .child(
+                                choose(
+                                    "cf-bucket-new",
+                                    "New bucket",
+                                    choice.bucket == Bucket::New,
+                                    style,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _: &ClickEvent, _, cx| {
+                                        this.choose_bucket(Bucket::New, cx)
+                                    },
+                                )),
+                            )
+                            .children(buckets.iter().enumerate().map(|(i, name)| {
+                                let picked = Bucket::Existing(name.clone());
+                                let selected = choice.bucket == picked;
+                                choose(("cf-bucket", i), name.clone(), selected, style).on_click(
+                                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.choose_bucket(picked.clone(), cx)
+                                    }),
+                                )
+                            })),
+                    ),
+                };
+                part.child(hint(
+                    style,
+                    match choice.bucket {
+                        Bucket::New => "A new bucket, named pile- and eight letters, made near you.",
+                        Bucket::Existing(_) => "A bucket that already syncs a pile takes that pile's link instead (Join, below).",
+                    },
+                ))
+                .child(
+                    row()
+                        .child(button("cf-connect", "Connect", p.accent, style).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.make_bucket(cx)),
+                        ))
+                        .child(cancel("cf-cancel")),
+                )
+            }
+        };
+        part.children(note(self.note_at(Part::Cloudflare), style))
+    }
+
+    /// Any S3-compatible bucket, made by hand: what one needs, tested before it's kept.
+    fn s3_part(&self, style: &Style, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let p = style.palette;
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(label(style, S3_TITLE))
+            .child(row().children(Preset::ALL.map(|preset| {
+                choose(preset.id(), preset.name(), preset == self.preset, style).on_click(
+                    cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.choose_preset(preset, window, cx)
+                    }),
+                )
+            })))
+            .child(hint(style, self.preset.hint()))
+            .when(self.preset == Preset::R2, |d| {
+                d.child(labelled(&self.account, "Account ID", style))
+            })
+            .child(labelled(&self.endpoint, "Endpoint", style))
+            .child(labelled(&self.region, "Region", style))
+            .child(labelled(&self.bucket, "Bucket", style))
+            .child(labelled(&self.key_id, "Access key ID", style))
+            .child(labelled(&self.secret, "Secret", style))
+            .child(
+                row()
+                    .child(
+                        button("s3-test", "Test connection", p.accent, style).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.test_bucket(cx)),
+                        ),
+                    )
+                    .child(
+                        button("s3-connect", "Connect", p.accent, style).on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| this.connect_bucket(window, cx),
+                        )),
+                    ),
+            )
+            .children(note(self.note_at(Part::S3), style))
     }
 
     fn agent_section(&self, style: &Style, cx: &mut Context<Self>) -> AnyElement {
@@ -640,7 +1375,7 @@ impl SettingsPage {
                         ))
                     }),
             )
-            .children(note(&self.agent_note, style))
+            .children(note(self.agent_note.as_ref(), style))
             .into_any_element()
     }
 
@@ -739,6 +1474,24 @@ fn row() -> gpui_kit::Div {
 /// A single-line input fills the height it's given, so each sits in a box of one line; on a
 /// phone, a finger's height.
 fn field(input: &Entity<InputState>, style: &Style) -> gpui_kit::Div {
+    field_box(style).child(Input::new(input))
+}
+
+/// A field with its name inside the box, before what's typed.
+fn labelled(input: &Entity<InputState>, name: &'static str, style: &Style) -> gpui_kit::Div {
+    field_box(style)
+        .child(
+            div()
+                .flex_none()
+                .w(px(104.))
+                .text_size(style.type_.small_size)
+                .text_color(style.palette.muted)
+                .child(name),
+        )
+        .child(div().flex_1().min_w_0().child(Input::new(input)))
+}
+
+fn field_box(style: &Style) -> gpui_kit::Div {
     div()
         .flex_none()
         .h(px(38.))
@@ -748,7 +1501,6 @@ fn field(input: &Entity<InputState>, style: &Style) -> gpui_kit::Div {
         .border_1()
         .border_color(style.palette.faint)
         .rounded_md()
-        .child(Input::new(input))
 }
 
 fn button(
@@ -775,6 +1527,39 @@ fn button(
         .child(text)
 }
 
+/// One of a few: a button that's filled while it's the one chosen.
+fn choose(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    selected: bool,
+    style: &Style,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let p = style.palette;
+    div()
+        .id(id)
+        .flex_none()
+        .min_h(px(30.))
+        .px(px(10.))
+        .flex()
+        .items_center()
+        .rounded_md()
+        .border_1()
+        .cursor_pointer()
+        .text_size(style.type_.small_size)
+        .map(|d| {
+            if selected {
+                d.bg(p.accent.opacity(0.14))
+                    .border_color(p.accent.opacity(0.7))
+                    .text_color(p.accent)
+            } else {
+                d.border_color(p.faint)
+                    .text_color(p.ink)
+                    .hover(|d| d.bg(p.faint.opacity(0.2)))
+            }
+        })
+        .child(text.into())
+}
+
 fn toggle(on: bool, style: &Style) -> gpui_kit::Div {
     let p = style.palette;
     div()
@@ -789,7 +1574,7 @@ fn toggle(on: bool, style: &Style) -> gpui_kit::Div {
         .child(div().size(px(18.)).rounded_full().bg(p.paper))
 }
 
-fn note(note: &Option<Note>, style: &Style) -> Option<gpui_kit::Div> {
+fn note(note: Option<&Note>, style: &Style) -> Option<gpui_kit::Div> {
     let p = style.palette;
     let (text, problem) = note_line(note)?;
     let color = if problem { p.danger } else { p.muted };
@@ -799,4 +1584,51 @@ fn note(note: &Option<Note>, style: &Style) -> Option<gpui_kit::Div> {
             .text_color(color)
             .child(text),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_test_says_what_worked_first() {
+        let failed = |capability| {
+            std::io::Error::other(CheckFailed {
+                capability,
+                detail: "no".into(),
+                left_behind: None,
+            })
+        };
+        assert_eq!(
+            test_failure(&failed(Capability::List)),
+            "Couldn't list the bucket: no"
+        );
+        assert_eq!(
+            test_failure(&failed(Capability::Write)),
+            "Listing works. Couldn't write to the bucket: no"
+        );
+        assert_eq!(
+            test_failure(&failed(Capability::Read)),
+            "Listing, writing and write-once (If-None-Match: *) work. Couldn't read back a test write: no"
+        );
+        assert_eq!(test_failure(&std::io::Error::other("plain")), "plain");
+    }
+
+    #[test]
+    fn every_preset_fills_an_endpoint_whose_region_it_knows() {
+        for preset in Preset::ALL {
+            let endpoint = preset.endpoint();
+            if !endpoint.is_empty() {
+                assert!(
+                    Connection::s3(endpoint, "", "pile", "k", "s").is_ok(),
+                    "{preset:?}"
+                );
+                assert_ne!(connection::region_for(endpoint), "auto", "{preset:?}");
+            }
+        }
+        // Each provider's hint says where it stands on write-once.
+        for preset in Preset::ALL {
+            assert!(preset.hint().contains("If-None-Match"), "{preset:?}");
+        }
+    }
 }

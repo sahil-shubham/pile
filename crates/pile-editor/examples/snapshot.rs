@@ -9,12 +9,15 @@
 //! (a selection across cells, painted cell-wise) and `table-wide.png` (the caret in the last column of a 30-column
 //! table, scrolled sideways into view); then, from `tests/fixtures/images.md` with pile's screenshot fixtures,
 //! `images.png` (image rows under their lines, side by side, a file name as the caption of an image with no alt
-//! text, missing and remote placeholders) and `images-revealed.png` (the caret in a reference, its source shown and
-//! the row unmoved); then the math shots; then `focus-light.png` and `focus-dark.png` (focus mode's veil over all
-//! but the list item the caret is in, on the light page and pile's dark one) and `typewriter.png` (typewriter mode,
-//! the caret's row in the middle of the view); then, from `tests/fixtures/caret.md` in pile's page style,
+//! text, missing and remote placeholders), `images-revealed.png` (the caret in a reference, its source shown and
+//! the row unmoved), `images-under-caret.png` (View → Image Previews → Under the Caret's Line: no rows, the caret's
+//! line's image in a card under it over the text) and `images-in-page.png` (the same caret back in the page's rows,
+//! its line where it was); then the math shots; then `focus-light.png` and `focus-dark.png` (focus mode's veil over
+//! all but the list item the caret is in, on the light page and pile's dark one) and `typewriter.png` (typewriter
+//! mode, the caret's row in the middle of the view); then, from `tests/fixtures/caret.md` in pile's page style,
 //! `caret-bar-<context>.png` and `caret-block-<context>.png`: the caret's surroundings in each context
-//! (`docs/research/editor-core/e7/caret.md`).
+//! (`docs/research/editor-core/e7/caret.md`); last, the image viewer over a Retina screenshot, `viewer-fit.png` as it
+//! opens and `viewer-zoomed.png` at 100 % around a point.
 //! `--joined` shows soft line breaks as spaces (CommonMark's rendering); by default each line break shows, as in
 //! Typora and Obsidian.
 
@@ -23,7 +26,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{AppContext, AssetSource, Entity, Focusable, HeadlessAppContext, SharedString, Window, px, size};
-use pile_editor::{CaretShape, CaretStyle, EditorStyle, ImageSource, MarkdownEditor};
+use pile_editor::{CaretShape, CaretStyle, EditorStyle, ImagePlacement, ImageSource, ImageViewer, MarkdownEditor, PageImage};
 use pile_markdown::{Assoc, Config, LineBreaks, SelRange, Selection, Text};
 
 #[path = "../benches/support/fixture_images.rs"]
@@ -85,15 +88,17 @@ fn main() {
     cx.update(|cx| editor.update(cx, |ed, cx| ed.set_image_source(Some(images), cx)));
 
     let doc = text.as_str();
-    // Line numbers in code cards for the shots after it's set; focus and typewriter mode, and a new style, likewise.
+    // Line numbers in code cards for the shots after it's set; focus and typewriter mode, where images show, and a new
+    // style, likewise.
     let numbers = std::cell::Cell::new(false);
     let modes = std::cell::Cell::new((false, false));
+    let placement = std::cell::Cell::new(ImagePlacement::InPage);
     let restyle: std::cell::RefCell<Option<EditorStyle>> = Default::default();
     let mut shot = |name: &str, text: Option<&str>, selection: Selection, scroll: bool| {
         cx.update_window(window, |_, window, cx| {
             editor.update(cx, |ed, cx| {
-                let ((focus, typewriter), line_numbers) = (modes.get(), numbers.get());
-                let config = pile_editor::ViewConfig { line_numbers, focus, typewriter, ..ed.view_config().clone() };
+                let ((focus, typewriter), line_numbers, images) = (modes.get(), numbers.get(), placement.get());
+                let config = pile_editor::ViewConfig { line_numbers, focus, typewriter, images, ..ed.view_config().clone() };
                 if &config != ed.view_config() {
                     ed.set_view_config(config, cx);
                 }
@@ -141,6 +146,13 @@ fn main() {
     shot("images.png", Some(page), Selection::cursor(0), true);
     let inside = page.find("screenshot-72.png)\n\nA").unwrap_or(0);
     shot("images-revealed.png", None, Selection::cursor(inside), false);
+    // Images under the caret's line instead (decided 2026-10-25): no rows, the references text, and the caret's line's
+    // image in a card under it, over the text.
+    placement.set(ImagePlacement::UnderCaretLine);
+    let board = page.find("9:30](").unwrap_or(0);
+    shot("images-under-caret.png", None, Selection::cursor(board), false);
+    placement.set(ImagePlacement::InPage);
+    shot("images-in-page.png", None, Selection::cursor(board), false);
 
     let math = include_str!("../tests/fixtures/math-subset.md");
     shot("math.png", Some(math), Selection::cursor(0), false);
@@ -242,6 +254,47 @@ fn main() {
             println!("{}: {}x{}", path.display(), crop.width(), crop.height());
         }
     }
+
+    // The image viewer (decided 2026-10-25) over a Retina-sized image (2880 × 1800 at 144 dpi; pile's fixtures are
+    // thumbnails): `viewer-fit.png` as it opens, then `viewer-zoomed.png` at 100 % (⌘0) around a point left of and
+    // above the centre.
+    cx.update(|cx| cx.bind_keys(pile_editor::viewer::key_bindings()));
+    let source: Arc<dyn ImageSource> = Arc::new(Board);
+    let images: Vec<PageImage> = ["![The board at 9:30](board-2880x1800@2x.png)", "![b](screenshot-72.png)"]
+        .iter()
+        .map(|r| PageImage { at: 0..r.len(), reference: (*r).into(), name: pile_editor::figure::file_name(r).unwrap_or_default() })
+        .collect();
+    let mut viewer = None;
+    let handle = cx
+        .open_window(size(px(900.), px(700.)), |_, cx| {
+            let v = cx.new(|cx| ImageViewer::new(source, images, 0, &EditorStyle::default(), None, cx));
+            viewer = Some(v.clone());
+            v
+        })
+        .expect("open the viewer's window");
+    let viewer = viewer.expect("the viewer was made");
+    let window = handle.into();
+    let mut shot = |name: &str, keys: &[&str]| {
+        cx.update_window(window, |_, window, cx| {
+            window.focus(&viewer.read(cx).focus_handle(cx), cx);
+            window.dispatch_event(gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position: gpui::point(px(330.), px(260.)), ..Default::default() }), cx);
+            for key in keys {
+                window.dispatch_keystroke(gpui::Keystroke::parse(key).expect("a key"), cx);
+            }
+            render(window, cx);
+        })
+        .expect("keys");
+        for _ in 0..5 {
+            cx.run_until_parked();
+            cx.update_window(window, |_, window, cx| render(window, cx)).expect("a frame");
+        }
+        let image = cx.capture_screenshot(window).expect("capture");
+        let path = out.join(name);
+        image.save(&path).expect("save the image");
+        println!("{}: {}x{}", path.display(), image.width(), image.height());
+    };
+    shot("viewer-fit.png", &[]);
+    shot("viewer-zoomed.png", &["cmd-0"]);
 }
 
 /// pile's dark page (`crates/pile/src/style.rs`'s dark palette, as `Style::markdown_editor` maps it), at this
@@ -272,5 +325,37 @@ fn dark() -> EditorStyle {
         table_border: faint,
         table_header_background: faint.opacity(0.12),
         ..EditorStyle::default()
+    }
+}
+
+/// A made-up Retina screenshot for the viewer's shots: 2880 × 1800 pixels at 144 dpi, a board of cards on a gradient,
+/// so fit and 100 % look different.
+struct Board;
+
+impl ImageSource for Board {
+    fn info(&self, _: &str) -> pile_editor::ImageInfo {
+        pile_editor::ImageInfo::Size(pile_editor::ImageSize::at_dpi(size(2880, 1800), size(144., 144.)))
+    }
+
+    fn load(&self, _: &str, max: gpui::Size<u32>, _private: bool) -> Result<Arc<gpui::RenderImage>, SharedString> {
+        let scale = (max.width as f32 / 2880.).min(max.height as f32 / 1800.).min(1.);
+        let (w, h) = (((2880. * scale) as u32).max(1), ((1800. * scale) as u32).max(1));
+        let rgba = image_frames::RgbaImage::from_fn(w, h, |x, y| {
+            // In the full image's pixels: columns of cards 360 wide, 200 tall, with 40 between.
+            let (fx, fy) = (x as f32 / scale, y as f32 / scale);
+            let (cx, cy) = (fx % 400., fy % 240.);
+            let card = cx > 40. && cy > 40.;
+            let line = card && cy > 80. && (cy - 80.) % 30. < 6. && cx < 40. + 360. * (0.4 + 0.5 * ((fx / 400.).floor() * 0.37 + (fy / 240.).floor() * 0.61).fract());
+            // BGRA, as GPUI paints.
+            let [r, g, b] = if line {
+                [90, 96, 110]
+            } else if card {
+                [250, 248, 244]
+            } else {
+                [(60. + 80. * fx / 2880.) as u8, (90. + 60. * fy / 1800.) as u8, 150]
+            };
+            image_frames::Rgba([b, g, r, 255])
+        });
+        Ok(Arc::new(gpui::RenderImage::new(vec![image_frames::Frame::new(rgba)])))
     }
 }

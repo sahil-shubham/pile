@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use gpui::{Hsla, SharedString, ShapedLine, TextAlign, TextRun, WindowTextSystem, WrappedLine, px};
 use pile_markdown::commands::table::{Align, delimiter_info, split_cells};
-use pile_markdown::decoration::{InlineDecorations, InlineWidget, LineInfo, LineKind, LineStyle, line_infos};
+use pile_markdown::decoration::{InlineDecorations, InlineWidget, LineInfo, LineKind, LineStyle, hidden_prefix, line_infos, line_marker};
 use pile_markdown::reveal::Reveal;
 use pile_markdown::syntax::{BlockId, BlockKind, MarkerKind, SpanKind, TopBlock};
 use pile_markdown::{Assoc, LineBreaks, Text, ViewMode};
@@ -263,6 +263,9 @@ pub struct UnitLayout {
     /// The colours the text was shaped with: (display range, colour) per run, in order (tests read them).
     #[cfg(test)]
     text_colours: Vec<(Range<usize>, Hsla)>,
+    /// The display ranges the text was shaped struck through, per run (tests read them).
+    #[cfg(test)]
+    text_struck: Vec<Range<usize>>,
 }
 
 /// A table row in the grid (`e6/tables.md` §4.1): one shaped unit per cell, placed at its column's x. Cells past
@@ -334,6 +337,12 @@ impl UnitLayout {
     #[cfg(test)]
     pub(crate) fn text_colours(&self) -> &[(Range<usize>, Hsla)] {
         &self.text_colours
+    }
+
+    /// The display ranges shaped struck through (see the field).
+    #[cfg(test)]
+    pub(crate) fn text_struck(&self) -> &[Range<usize>] {
+        &self.text_struck
     }
 
     pub fn rows(&self) -> usize {
@@ -2199,8 +2208,20 @@ fn decorate(doc: &Text, start: usize, block: &TopBlock, plan: &BlockPlan, i: usi
     let mode = if plan.source { ViewMode::Source } else { ViewMode::Page };
     let inline = InlineDecorations::for_lines(doc, start, block, reveal, lines, u.context, mode);
     let text = doc.slice_to_string(start + range.start..start + range.end);
-    let display = DisplayUnit::new(conceal::display_lines(&text, range.start, block, lines, &inline, &plan.joins[u.lines.clone()], plan.source, extra));
+    let shown = shown_prefixes(lines, start, block, reveal, plan.source);
+    let display = DisplayUnit::new(conceal::display_lines(&text, range.start, block, &shown, &inline, &plan.joins[u.lines.clone()], plan.source, extra));
     (display, text)
+}
+
+/// `lines` with each prefix cut to what hides under `reveal`: a line whose marker shows as its source (W10) hides
+/// only what comes before the marker, so the conceal map maps the marker's bytes to what shows. Borrowed when no
+/// line's marker shows, and always in source, where nothing hides.
+fn shown_prefixes<'a>(lines: &'a [LineInfo], start: usize, block: &TopBlock, reveal: &Reveal, source: bool) -> std::borrow::Cow<'a, [LineInfo]> {
+    let cut: SmallVec<[usize; 2]> = lines.iter().map(|l| if source { l.prefix } else { hidden_prefix(block, l, start, reveal) }).collect();
+    if lines.iter().zip(&cut).all(|(l, &c)| c == l.prefix) {
+        return std::borrow::Cow::Borrowed(lines);
+    }
+    std::borrow::Cow::Owned(lines.iter().zip(cut).map(|(l, prefix)| LineInfo { prefix, ..*l }).collect())
 }
 
 /// Table row `i` decorated and cut into `cells` (unit-relative contents).
@@ -2288,7 +2309,8 @@ fn lay_out_unit(
     let inline = InlineDecorations::for_lines(doc, start, block, reveal, lines, u.context, mode);
     let text = doc.slice_to_string(start + range.start..start + range.end);
     let joins = &plan.joins[u.lines.clone()];
-    let make = |extra: &Extra| DisplayUnit::new(conceal::display_lines(&text, range.start, block, lines, &inline, joins, plan.source, extra));
+    let shown = shown_prefixes(lines, start, block, reveal, plan.source);
+    let make = |extra: &Extra| DisplayUnit::new(conceal::display_lines(&text, range.start, block, &shown, &inline, joins, plan.source, extra));
 
     // Formulas: an inline one is an atom as wide as its render; a display one's source hides while its row shows it.
     let mut extra = Extra::default();
@@ -2348,8 +2370,21 @@ fn lay_out_unit(
     let at = u.src.start;
     let code: SmallVec<[(usize, usize, CodeClass); 4]> = key.code.iter().map(|&(a, b, c)| (a + at, b + at, c)).collect();
     let host: SmallVec<[HostText; 1]> = key.host.iter().map(|&(a, b, c)| (a + at, b + at, c)).collect();
+    // A ticked task's text is struck; its marker shown as source (`- [x] `, W10, or in source mode) is not, as in
+    // Obsidian.
+    let done = matches!(kind, LineKind::Item { task: Some(true), .. });
     let shape_display = |display: &DisplayUnit| {
         let placeholders: SmallVec<[Range<usize>; 2]> = display.atoms().map(|(d, _)| d).collect();
+        let markers: SmallVec<[Range<usize>; 1]> = if done {
+            lines
+                .iter()
+                .zip(shown.iter())
+                .filter(|(l, s)| s.prefix < l.prefix)
+                .map(|(l, s)| display.to_display(l.start + s.prefix, Bias::Right)..display.to_display(l.start + l.prefix, Bias::Left))
+                .collect()
+        } else {
+            SmallVec::new()
+        };
         let runs: Vec<TextRun> = conceal::flatten(&display.marks, display.text.len())
             .into_iter()
             .filter(|(r, _)| !r.is_empty())
@@ -2357,6 +2392,9 @@ fn lay_out_unit(
                 let mut run = style.text_run(u.style, &styles, r.len());
                 if placeholders.iter().any(|p| p.start <= r.start && r.end <= p.end) {
                     run.font = base_font.clone();
+                }
+                if markers.iter().any(|d| d.start <= r.start && r.end <= d.end) {
+                    run.strikethrough = None;
                 }
                 run
             })
@@ -2400,8 +2438,39 @@ fn lay_out_unit(
             .max()
             .unwrap_or(0)
     };
-    // Source draws no gutter: the bullet, the number and the task's box are text.
-    let gutter = (!u.collapsed && !plan.source).then(|| gutter(&display, block, &text, range.start, m)).flatten();
+    // A line's marker shown as its source widens its first row (W10): the unit keeps the rows its text takes with
+    // every marker in it shown, so the caret entering one never changes a height (I4); the text rewraps within them.
+    // One row with room left for the markers needs no second shaping.
+    let marker_rows = if collapsed || plan.source {
+        0
+    } else {
+        let hidden: SmallVec<[Range<usize>; 1]> =
+            lines.iter().filter_map(|l| line_marker(block, l)).map(|(r, _)| start + r.start..start + r.end).filter(|r| !reveal.shows(r)).collect();
+        let advance = |c: char| m.text_system.advance(font_id, size, c).map_or(f32::from(size) / 2.0, |s| f32::from(s.width));
+        let fits = |shaped: &WrappedLine| {
+            let wider: f32 = hidden.iter().flat_map(|r| doc.slice_to_string(r.clone()).chars().collect::<SmallVec<[char; 8]>>()).map(advance).sum();
+            f32::from(shaped.unwrapped_layout.width) + wider + space_width <= wrap
+        };
+        match &shaped_now {
+            _ if hidden.is_empty() => 0,
+            Some((shaped, rows, _)) if rows.len() == 1 && fits(shaped) => 1,
+            _ => {
+                let all = reveal.and_shown(hidden);
+                let inline = InlineDecorations::for_lines(doc, start, block, &all, lines, u.context, mode);
+                let shown = shown_prefixes(lines, start, block, &all, false);
+                let display = DisplayUnit::new(conceal::display_lines(&text, range.start, block, &shown, &inline, joins, false, &extra));
+                if display.collapsed() { 0 } else { shape_display(&display).1.len() }
+            }
+        }
+    };
+    let min_rows = min_rows.max(marker_rows);
+    // Source draws no gutter: the bullet, the number and the task's box are text; nor does an item whose own marker
+    // shows as its source (W10). A quote's `>` shown on an item's line (`- > q`) leaves the bullet drawn.
+    let marker_shown = lines
+        .first()
+        .zip(shown.first())
+        .is_some_and(|(l, s)| s.prefix < l.prefix && line_marker(block, l).is_some_and(|(_, kind)| kind == MarkerKind::ListBullet));
+    let gutter = (!u.collapsed && !plan.source && !marker_shown).then(|| gutter(&display, block, &text, range.start, m)).flatten();
     let placed: SmallVec<[PlacedAtom; 1]> = display
         .atoms()
         .filter_map(|(d, src)| Some(PlacedAtom { display: d, art: arts.iter().find(|(s, _)| *s == src)?.1.clone() }))
@@ -2449,6 +2518,8 @@ fn lay_out_unit(
         errors,
         #[cfg(test)]
         text_colours: colours_of(&_runs),
+        #[cfg(test)]
+        text_struck: struck_of(&_runs),
     }
 }
 
@@ -2557,6 +2628,8 @@ fn lay_out_row(
                     errors: SmallVec::new(),
                     #[cfg(test)]
                     text_colours: colours_of(&_runs),
+                    #[cfg(test)]
+                    text_struck: struck_of(&_runs),
                 });
                 cache.insert(cell_key, (unit.clone(), frame));
                 unit
@@ -2590,6 +2663,8 @@ fn lay_out_row(
         errors: SmallVec::new(),
         #[cfg(test)]
         text_colours: Vec::new(),
+        #[cfg(test)]
+        text_struck: Vec::new(),
     }
 }
 
@@ -2601,6 +2676,18 @@ fn colours_of(runs: &[TextRun]) -> Vec<(Range<usize>, Hsla)> {
         .map(|r| {
             at += r.len;
             (at - r.len..at, r.color)
+        })
+        .collect()
+}
+
+/// The display ranges of shaped `runs` that are struck through, per run, in order.
+#[cfg(test)]
+fn struck_of(runs: &[TextRun]) -> Vec<Range<usize>> {
+    let mut at = 0;
+    runs.iter()
+        .filter_map(|r| {
+            at += r.len;
+            r.strikethrough.is_some().then(|| at - r.len..at)
         })
         .collect()
 }

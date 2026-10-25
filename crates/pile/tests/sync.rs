@@ -53,10 +53,8 @@ fn launch(cx: &mut TestAppContext) -> App<'_> {
     secrets
         .save(&Connection {
             endpoint: format!("file://{}", dir.path().display()),
-            bucket: String::new(),
-            key_id: String::new(),
-            secret: String::new(),
             key: "05".repeat(32),
+            ..Connection::default()
         })
         .unwrap();
     let syncs = Syncs::default();
@@ -264,10 +262,8 @@ fn a_link_left_in_the_folder_is_gone_once_read_even_if_it_cant_be_used(cx: &mut 
 
     let link = Connection {
         endpoint: format!("file://{}", dir.path().display()),
-        bucket: String::new(),
-        key_id: String::new(),
-        secret: String::new(),
         key: "07".repeat(32),
+        ..Connection::default()
     }
     .link();
     std::fs::write(&file, &link).unwrap();

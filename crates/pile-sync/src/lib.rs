@@ -20,9 +20,12 @@
 //! `o/<keyed hash>` objects, `m/<keyed hash of the writer>/<seq>` manifests (each device lists
 //! the others'; it keeps its own last ten).
 
+pub mod cloudflare;
 pub mod connection;
 pub mod crypto;
 pub mod store;
+#[cfg(test)]
+mod test_http;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -36,7 +39,7 @@ use pile_core::log::{self, Record};
 use pile_core::{Doc, Page, PileDir};
 use serde::{Deserialize, Serialize};
 
-pub use connection::check_store;
+pub use connection::{Capability, CheckFailed, check_store};
 pub use crypto::Keys;
 pub use store::{FolderStore, S3Store, Store};
 

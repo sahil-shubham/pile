@@ -19,6 +19,8 @@
 //! title: what the writer is doing
 //! setups: line paragraph         (which configurations it runs under; `both` in a field means the two)
 //! start: "text already there"    (optional; the caret at its end)
+//! vim: normal                    (optional; the keys go to pile's Vim first, from Normal mode, as the pad
+//!                                 sends them: what it doesn't take is typed or pressed as usual)
 //! expect line: "bytes a writer expects"       (Rust string escapes)
 //! unsure line: why the expectation is open    (the bytes are reported, not checked)
 //! allow both: <violation signature> // why it is the design
@@ -47,6 +49,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{Keystroke, Modifiers, point, px};
 use pile_markdown::decoration::{LineKind, LineStyle};
@@ -164,6 +167,8 @@ struct Session {
     allow: Vec<Allow>,
     /// The keys under each setup.
     steps: Vec<(Setup, Vec<Step>)>,
+    /// The keys go to pile's Vim first, starting in Normal mode (`vim: normal`).
+    vim: bool,
 }
 
 fn sessions_dir() -> PathBuf {
@@ -256,6 +261,7 @@ fn load(name: &str) -> Session {
         expect: Vec::new(),
         allow: Vec::new(),
         steps: Vec::new(),
+        vim: false,
     };
     // A line `---` starts the keys for every setup, `--- line` the keys for one.
     let mut sections: Vec<(Option<Vec<Setup>>, String)> = Vec::new();
@@ -282,6 +288,10 @@ fn load(name: &str) -> Session {
             "title" => session.title = value.trim().to_string(),
             "setups" => session.setups = value.split_whitespace().flat_map(Setup::parse).collect(),
             "start" => session.start = unescape(value),
+            "vim" => {
+                assert_eq!(value.trim(), "normal", "{name}: `vim:` starts in Normal mode");
+                session.vim = true;
+            }
             "expect" => session.expect.extend(setups().into_iter().map(|s| (s, Expect::Bytes(unescape(value))))),
             "unsure" => session.expect.extend(setups().into_iter().map(|s| (s, Expect::Unsure(value.trim().to_string())))),
             "allow" | "known" => {
@@ -381,9 +391,6 @@ struct Shot {
     /// The line being typed when the page reads it differently from its bytes (I4′, `Syntax::provisional`): its
     /// start.
     provisional: Option<usize>,
-    /// The heading marker hung in the margin (W4): the `#`s and the spaces after them up to the text, and the
-    /// `#`s as drawn.
-    hanging: Option<(std::ops::Range<usize>, String)>,
 }
 
 impl Shot {
@@ -409,14 +416,7 @@ impl Shot {
             {
                 shown.insert(d.min(shown.len()), '‸');
             }
-            let mut gutter = row.gutter.clone();
-            if let Some((range, marker)) = &self.hanging
-                && row.start <= range.start
-                && range.start <= row.end
-            {
-                gutter = marker.clone();
-            }
-            let _ = writeln!(out, "{:<14} {:>4} {:>5.1} │{}{}", row.kind(), gutter, row.text, " ".repeat((row.inset / 4.0).round() as usize), shown);
+            let _ = writeln!(out, "{:<14} {:>4} {:>5.1} │{}{}", row.kind(), row.gutter, row.text, " ".repeat((row.inset / 4.0).round() as usize), shown);
         }
         out
     }
@@ -475,20 +475,12 @@ fn shot(h: &mut Harness) -> Shot {
             caret = rows.iter().rposition(|r| r.start <= head && head <= r.end).map(|r| (r, rows[r].shown.len()));
         }
         let provisional = ed.state().syntax().provisional();
-        let hanging = ed.hanging_marker().map(|m| {
-            let spaces = text[m.range.end..].bytes().take_while(|&b| b == b' ' || b == b'\t').count();
-            (m.range.start..m.range.end + spaces, m.text.to_string())
-        });
-        Shot { text, head, rows, caret, provisional, hanging }
+        Shot { text, head, rows, caret, provisional }
     })
 }
 
-/// Whether the `len` bytes at `pos` show as themselves: `Err` says how they don't. Bytes of the heading marker
-/// hung in the margin (`hanging`, W4) show there.
-fn shows(h: &mut Harness, pos: usize, len: usize, hanging: Option<&std::ops::Range<usize>>) -> Result<(), String> {
-    if hanging.is_some_and(|r| r.start <= pos && pos + len <= r.end) {
-        return Ok(());
-    }
+/// Whether the `len` bytes at `pos` show as themselves: `Err` says how they don't.
+fn shows(h: &mut Harness, pos: usize, len: usize) -> Result<(), String> {
     h.read(|ed| {
         let syntax = ed.state().syntax();
         let (i, start, _) = syntax.block_at(pos).ok_or("no block")?;
@@ -620,13 +612,24 @@ fn run(session: &Session, setup: Setup) -> Run {
 
     let mut violations = Vec::new();
     let mut trace = Vec::new();
+    let mut vim = session.vim.then(VimKeys::default);
     // The shot before the last typed character, for undo symmetry.
     let mut before_typed: Option<Shot> = None;
     for (n, step) in session.steps(setup).iter().enumerate() {
+        // The time between keys passes for the editor's timers too (the pointer freeze's tail ends before the next
+        // key, as it does for a writer), not only for the history's clock.
+        let ms = if *step == Step::Pause { PAUSE_MS } else { KEY_MS };
+        clock.advance(ms);
+        h.cx.advance_clock(Duration::from_millis(ms));
+        h.frame();
         let before = shot(&mut h);
         changes.borrow_mut().clear();
-        clock.advance(if *step == Step::Pause { PAUSE_MS } else { KEY_MS });
-        perform(&mut h, step);
+        // A key Vim takes is a command, not typing: no echo, no undo symmetry.
+        let took = vim.as_mut().is_some_and(|v| v.press(&mut h, step));
+        if !took {
+            perform(&mut h, step);
+        }
+        let typed = matches!(step, Step::Char(_)) && !took;
         let after = shot(&mut h);
         let sets: Vec<ChangeSet> = std::mem::take(&mut *changes.borrow_mut());
         let key = step.label();
@@ -636,20 +639,22 @@ fn run(session: &Session, setup: Setup) -> Run {
         };
 
         // Echo.
-        if let Step::Char(c) = step {
+        if let Step::Char(c) = step
+            && typed
+        {
             let len = c.len_utf8();
             let line = after.caret_line().1.to_string();
             let stepped_over = after.text == before.text && after.head == before.head + len && after.text[before.head..].starts_with(*c);
             if stepped_over {
                 // A typed closer steps over the one paired with its opener: it shows where it was.
-                if let Err(how) = shows(&mut h, before.head, len, after.hanging.as_ref().map(|(r, _)| r)) {
+                if let Err(how) = shows(&mut h, before.head, len) {
                     flag(Check::Echo, &line, format!("{c:?} {how}"));
                 }
             } else if after.text == before.text {
                 flag(Check::Echo, &line, "nothing was written".into());
             } else if after.head < len || !after.text[after.head - len..].starts_with(*c) {
                 flag(Check::Echo, &line, format!("the caret isn't after the {c:?} typed"));
-            } else if let Err(how) = shows(&mut h, after.head - len, len, after.hanging.as_ref().map(|(r, _)| r)) {
+            } else if let Err(how) = shows(&mut h, after.head - len, len) {
                 flag(Check::Echo, &line, format!("{c:?} {how}"));
             }
         }
@@ -720,7 +725,7 @@ fn run(session: &Session, setup: Setup) -> Run {
         }
 
         // Undo symmetry.
-        if matches!(step, Step::Key(k) if k == "backspace")
+        if matches!(step, Step::Key(k) if k == "backspace" && !took)
             && let Some(prior) = before_typed.take()
         {
             // Named by the line as it was before the Backspace: what the writer typed.
@@ -735,7 +740,7 @@ fn run(session: &Session, setup: Setup) -> Run {
             }
         }
         before_typed = match step {
-            Step::Char(_) if after.text != before.text => Some(before),
+            Step::Char(_) if typed && after.text != before.text => Some(before),
             _ => None,
         };
         trace.push((key, after.text.clone(), after.render()));
@@ -784,6 +789,99 @@ fn perform(h: &mut Harness, step: &Step) {
             });
             let center = center.expect("<click-box>: no checkbox on the caret's line");
             h.click(center, 1);
+        }
+    }
+}
+
+/// pile's Vim keys (`pile_vim`), fed as the pad feeds them and their effects applied as the pad applies them to
+/// the editor (`pile::pad::Pad::apply_vim`): edits as typing, carets and selections, Tab and ⇧Tab on list items,
+/// undo, the yank register. A session can't use what needs the window (leader keys, saving, links).
+#[derive(Default)]
+struct VimKeys {
+    vim: pile_vim::Vim,
+    clipboard: Option<String>,
+}
+
+impl VimKeys {
+    /// Gives `step` to Vim; whether it took it (else the editor gets it as usual: typing in Insert mode).
+    fn press(&mut self, h: &mut Harness, step: &Step) -> bool {
+        let key = match step {
+            Step::Char(c) => pile_vim::Key::char(*c),
+            Step::Key(k) => match k.strip_prefix("ctrl-") {
+                Some(c) if c.chars().count() == 1 => pile_vim::Key::ctrl(c.chars().next().unwrap()),
+                // ⌘ keys are pile's, never Vim's.
+                _ if k.starts_with("cmd-") => return false,
+                _ => pile_vim::Key::named(k),
+            },
+            _ => return false,
+        };
+        let state = h.read(|ed| ed.state().clone());
+        let text = state.doc().to_string();
+        let main = state.selection().main();
+        let clipboard = self.clipboard.clone();
+        let read = move || clipboard.clone();
+        let stops = |at: usize| {
+            let line = state.doc().line_at(at.min(state.doc().len()));
+            (pile_markdown::commands::marker_floor(&state, &line), pile_markdown::commands::caret_floor(&state, &line))
+        };
+        let cx = pile_vim::Ctx {
+            text: &text,
+            selection: main.from()..main.to(),
+            clipboard: &read,
+            page_lines: 30,
+            page_start: state.fold().map_or(0, |fold| fold.end),
+            page: (!state.config().shows_source()).then_some(&stops as &dyn Fn(usize) -> (usize, usize)),
+        };
+        let Some(effects) = self.vim.key(&key, &cx) else { return false };
+        for effect in effects {
+            self.apply(h, effect);
+        }
+        true
+    }
+
+    fn apply(&mut self, h: &mut Harness, effect: pile_vim::Effect) {
+        use pile_markdown::{Input, Selection, TransactionSpec, UserEvent};
+        use pile_vim::Effect;
+        match effect {
+            Effect::Edit { range, text } if range.is_empty() && text.is_empty() => {}
+            Effect::Edit { range, text } => {
+                let at = range.start + text.len();
+                let spec = TransactionSpec::edits([pile_markdown::Edit::replace(range, text)])
+                    .with_selection(Selection::cursor(at))
+                    .with_user_event(UserEvent::Input(Input::Type))
+                    .scrolled();
+                h.update(|ed, cx| {
+                    ed.dispatch(Some(spec), cx);
+                });
+            }
+            Effect::Cursor(at) => h.select(Selection::cursor(at)),
+            Effect::Nest { out, count } => {
+                h.update(|ed, cx| {
+                    let spec = pile_markdown::commands::structure::nest_list_items(ed.state(), out, count);
+                    ed.dispatch(spec, cx);
+                });
+                let at = h.main().from();
+                h.select(Selection::cursor(at));
+            }
+            Effect::Select { range, head } => {
+                let backward = head == range.start || head < range.end && head - range.start < range.end - head;
+                h.select(if backward { Selection::range(range.end, range.start) } else { Selection::range(range.start, range.end) });
+            }
+            Effect::Clipboard(text) => self.clipboard = Some(text),
+            Effect::Undo | Effect::Redo => {
+                h.update(|ed, cx| {
+                    if effect == Effect::Undo {
+                        ed.undo(cx);
+                    } else {
+                        ed.redo(cx);
+                    }
+                });
+                let at = h.main().from();
+                h.select(Selection::cursor(at));
+            }
+            Effect::RowDown => h.press("down"),
+            Effect::RowUp => h.press("up"),
+            other => panic!("{other:?} needs pile's window: a session can't replay it"),
         }
     }
 }
@@ -880,6 +978,13 @@ sessions! {
     backspace_empty_task => "42-backspace-empty-task";
     lone_markers_change_of_mind => "43-lone-markers-change-of-mind";
     shift_tab_empty_nested_task => "44-shift-tab-empty-nested-task";
+    tick_a_box_by_typing => "45-tick-a-box-by-typing";
+    heading_level_by_backspace => "46-heading-level-by-backspace";
+    renumber_by_typing => "47-renumber-by-typing";
+    cmd_left_on_an_item => "48-cmd-left-on-an-item";
+    vim_tab_in_normal_mode => "49-vim-tab-in-normal-mode";
+    vim_counted_shift_tab_over_a_selection => "50-vim-counted-shift-tab";
+    vim_line_motions_on_the_page => "51-vim-line-motions-on-the-page";
 }
 
 #[test]

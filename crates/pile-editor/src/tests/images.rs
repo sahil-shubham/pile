@@ -1,20 +1,22 @@
 //! Image rows (PLAN E6, `e6/code-images.md` §2.4, §2.5, §4): an image draws in a row under its line, side by side
 //! and wrapping; its height never depends on the caret (I4); ↑/↓ cross it in one step and a click on it puts the
-//! caret at the end of its reference; sizes replace estimates without moving the caret's line (D12); the source is
-//! only ever called off the UI thread; missing and remote images show a fixed-height line; private mode loads the
-//! mosaic (D25).
+//! caret at the end of its reference and opens it; sizes replace estimates without moving the caret's line (D12);
+//! the source is only ever called off the UI thread; missing and remote images show a fixed-height line; private
+//! mode loads the mosaic (D25). Images under the caret's line instead (decided 2026-10-25): the switch keeps the
+//! caret's line, the preview takes no room and a click on it opens the image. The image viewer, end to end.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
-use gpui::{RenderImage, SharedString, Size, point, px, size};
+use gpui::{Bounds, RenderImage, SharedString, Size, point, px, size};
 use pile_markdown::{Assoc, Selection};
 
 use super::{Harness, render};
-use crate::editor::MarkdownEditor;
-use crate::figure::{Figure, Shows};
+use crate::editor::{MarkdownEditor, ViewConfig};
+use crate::figure::{Figure, ImagePlacement, Shows};
 use crate::image::{ImageInfo, ImageSize, ImageSource};
 use crate::layout::BlockLayout;
 
@@ -344,12 +346,20 @@ fn without_a_source_no_rows_are_drawn() {
     assert!(figures(&mut h, 0).is_empty());
 }
 
-/// What the image rows of the laid-out blocks paint as text (notes and captions), the whole page on screen.
+/// What the image rows of the laid-out blocks, and the preview under the caret's line, paint as text (notes and
+/// captions), the whole page on screen and the editor focused.
 fn painted_texts(h: &mut Harness) -> Vec<SharedString> {
     h.with_window(|editor, window, cx| {
         let ed = editor.read(cx);
-        let blocks: Vec<(Rc<BlockLayout>, f32)> = ed.view.laid.iter().map(|(&i, l)| (l.clone(), ed.view.heights.top_of(i))).collect();
-        crate::figure::prepaint(ed, blocks.iter().map(|(l, y)| (&**l, *y)), 0.0, -1e6..1e6, window).texts()
+        let syntax = ed.state().syntax();
+        let blocks: Vec<(Rc<BlockLayout>, f32, Range<usize>)> = ed
+            .view
+            .laid
+            .iter()
+            .filter_map(|(&i, l)| syntax.block(i).map(|(start, b)| (l.clone(), ed.view.heights.top_of(i), start..start + b.len())))
+            .collect();
+        let bounds = Bounds::new(point(px(0.), px(-1e6)), size(px(1e6), px(2e6)));
+        crate::figure::prepaint(ed, blocks.iter().map(|(l, y, r)| (&**l, *y, r.clone())), 0.0, bounds, true, window).texts()
     })
 }
 
@@ -394,4 +404,414 @@ fn only_the_images_of_lines_laid_out_are_asked_about() {
     assert_eq!(asked(&fake), first);
     let layout = layout_at(&mut h, 0);
     assert!(layout.figures.len() < 150, "figures only for the units laid out: {}", layout.figures.len());
+}
+
+/// The images the editor asked its host to open: each reference's range and source.
+type Opened = Rc<RefCell<Vec<(Range<usize>, SharedString)>>>;
+
+/// The images the editor asks its host to open from now on, as they're asked.
+fn opened(h: &mut Harness) -> Opened {
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let sink = opened.clone();
+    let editor = h.editor.clone();
+    h.cx.update(|cx| {
+        cx.subscribe(&editor, move |_, e: &crate::EditorEvent, _| {
+            if let crate::EditorEvent::OpenImage { at, reference } = e {
+                sink.borrow_mut().push((at.clone(), reference.clone()));
+            }
+        })
+        .detach()
+    });
+    opened
+}
+
+fn place_images(h: &mut Harness, images: ImagePlacement) {
+    h.update(|ed, cx| ed.set_view_config(ViewConfig { images, ..ed.view_config().clone() }, cx));
+    settle(h);
+}
+
+#[test]
+fn a_click_on_an_image_asks_the_host_to_open_it_with_the_pages_images_to_step_through() {
+    let text = "Before\n![shot](a-400x300.png) tail\n\n<img src=\"c-50x50.png\">\n\n![](b/d%20e-200x100.png)\n";
+    let (mut h, _) = with_images(text, 700., 900.);
+    let opened = opened(&mut h);
+    let f = figures(&mut h, 0)[0].clone();
+    let (x, y, w, hh) = window_rect(&mut h, 0, &f);
+    h.click(point(px(x + w / 2.), px(y + hh / 2.)), 1);
+    let at = text.find("![shot]").unwrap()..text.find(" tail").unwrap();
+    assert_eq!(*opened.borrow(), vec![(at.clone(), SharedString::from("![shot](a-400x300.png)"))]);
+    assert_eq!(h.head(), at.end, "the caret goes to the reference's end, as before");
+    let page = h.read(|ed| ed.page_images());
+    assert_eq!(page.iter().map(|i| i.name.as_ref()).collect::<Vec<_>>(), ["a-400x300.png", "c-50x50.png", "d e-200x100.png"]);
+    assert_eq!(page[0].at, at);
+}
+
+#[test]
+fn switching_where_images_show_keeps_the_caret_and_its_line_where_they_are() {
+    let mut text = String::new();
+    for i in 0..6 {
+        for k in 0..5 {
+            text.push_str(&format!("Paragraph {i}.{k}\n\n"));
+        }
+        text.push_str(&format!("![](i{i}-400x200.png)\n\n"));
+    }
+    text.push_str("The caret's line\n\nAfter\n");
+    let (mut h, _) = with_images(&text, 700., 600.);
+    let caret = text.find("caret's").unwrap();
+    h.update(|ed, cx| ed.set_selection(Selection::cursor(caret), true, cx));
+    settle(&mut h);
+    let y = |h: &mut Harness| f32::from(h.caret(caret, Assoc::After).origin.y);
+    let before = y(&mut h);
+    assert!(h.read(|ed| !ed.laid_out_images().is_empty()), "rows in the page");
+
+    place_images(&mut h, ImagePlacement::UnderCaretLine);
+    assert!(h.read(|ed| ed.laid_out_images().is_empty()), "no rows under the caret's line");
+    assert_eq!(h.head(), caret);
+    let under = y(&mut h);
+    assert!((under - before).abs() < 0.5, "the caret's line stayed: {before} → {under}");
+
+    place_images(&mut h, ImagePlacement::InPage);
+    assert!(h.read(|ed| !ed.laid_out_images().is_empty()));
+    assert_eq!(h.head(), caret);
+    let back = y(&mut h);
+    assert!((back - before).abs() < 0.5, "and back: {before} → {back}");
+}
+
+#[test]
+fn switching_where_images_show_at_the_bottom_keeps_the_caret_line_too() {
+    let mut text = String::new();
+    for i in 0..6 {
+        for k in 0..5 {
+            text.push_str(&format!("Paragraph {i}.{k}\n\n"));
+        }
+        text.push_str(&format!("![](i{i}-400x200.png)\n\n"));
+    }
+    // An image under the caret's line too. Anchored to the bottom, rows appearing below the caret would push its
+    // line up; the switch keeps the caret's row instead. (Rows disappearing below it at the end of the page leave
+    // nothing to scroll to, so there the line comes down as far as the page's end lets it.)
+    text.push_str("The caret's line\n\n![](below-400x200.png)\n\nLast\n");
+    let (mut h, _) = with_images(&text, 700., 600.);
+    place_images(&mut h, ImagePlacement::UnderCaretLine);
+    let caret = text.find("caret's").unwrap();
+    h.update(|ed, cx| ed.set_selection(Selection::cursor(caret), false, cx));
+    // Scrolled to the end: the view is anchored to the bottom.
+    h.update(|ed, cx| {
+        ed.scroll_by(1e6, cx);
+    });
+    settle(&mut h);
+    assert!(h.read(|ed| ed.view.scroll == crate::viewport::ScrollState::Bottom), "anchored to the bottom");
+    let y = |h: &mut Harness| f32::from(h.caret(caret, Assoc::After).origin.y);
+    let before = y(&mut h);
+
+    place_images(&mut h, ImagePlacement::InPage);
+    assert!(h.read(|ed| !ed.laid_out_images().is_empty()), "rows in the page");
+    let after = y(&mut h);
+    assert!((after - before).abs() < 0.5, "the caret's line stayed: {before} → {after}");
+}
+
+#[test]
+fn under_the_caret_line_the_preview_lies_over_the_page_and_a_click_on_it_opens_the_image() {
+    let text = "Before\n\n![shot](a-400x300.png) and text\n\nAfter one\n\nAfter two\n\nAfter three\n\nAfter four\n";
+    let (mut h, _) = with_images(text, 700., 900.);
+    place_images(&mut h, ImagePlacement::UnderCaretLine);
+    let opened = opened(&mut h);
+    let tops = |h: &mut Harness| h.read(|ed| (0..6).map(|i| ed.view.heights.top_of(i)).collect::<Vec<_>>());
+    let away = text.find("After two").unwrap();
+    h.select(Selection::cursor(away));
+    settle(&mut h);
+    let without = tops(&mut h);
+    let on_image = text.find(" and text").unwrap();
+    h.select(Selection::cursor(on_image));
+    settle(&mut h);
+    assert_eq!(tops(&mut h), without, "the preview takes no room: no height depends on the caret (I4)");
+
+    // The card is under the caret's line, over "After one": a click on it opens the image, the caret staying.
+    let line = h.caret(on_image, Assoc::After);
+    let left = h.read(|ed| ed.view.placement.unwrap().column_left);
+    let on_card = point(px(left + 40.), line.bottom() + px(60.));
+    h.click(on_card, 1);
+    let at = text.find("![shot]").unwrap()..on_image;
+    assert_eq!(*opened.borrow(), vec![(at, SharedString::from("![shot](a-400x300.png)"))]);
+    assert_eq!(h.head(), on_image, "the caret stays on its line");
+
+    // With the caret elsewhere there's no card: the same click goes to the text under it.
+    h.select(Selection::cursor(away));
+    h.click(on_card, 1);
+    assert_eq!(opened.borrow().len(), 1);
+    assert_ne!(h.head(), away);
+}
+
+#[test]
+fn under_the_caret_line_an_image_that_cant_show_says_why_disguised_in_private_mode() {
+    let text = "Some ![](missing-Falcon.png) text\n";
+    let (mut h, _) = with_images(text, 700., 800.);
+    place_images(&mut h, ImagePlacement::UnderCaretLine);
+    h.select(Selection::cursor(2));
+    settle(&mut h);
+    assert_eq!(painted_texts(&mut h), ["Image not found: missing-Falcon.png"]);
+    let transform: crate::layout::DisplayTransform = Rc::new(|s: &str| s.chars().map(|c| if c.is_alphanumeric() { 'x' } else { c }).collect());
+    h.update(|ed, cx| ed.set_display_transform(Some(transform), cx));
+    settle(&mut h);
+    let texts = painted_texts(&mut h);
+    assert_eq!(texts.len(), 1);
+    assert!(texts.iter().all(|t| !t.contains("Falcon") && !t.contains("Image")), "{texts:?}");
+}
+
+/// The image viewer in a window of its own over the fake source, driven by keys and the pointer.
+mod viewer {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use gpui::{
+        AnyWindowHandle, AppContext, Bounds, Entity, Focusable, HeadlessAppContext, InputEvent, Keystroke, Modifiers, MouseButton,
+        MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, Size, point, px, size,
+    };
+
+    use super::{Fake, render};
+    use crate::figure::PageImage;
+    use crate::style::EditorStyle;
+    use crate::viewer::{ImageViewer, ViewerEvent, Zoom};
+
+    struct Viewer {
+        cx: HeadlessAppContext,
+        window: AnyWindowHandle,
+        viewer: Entity<ImageViewer>,
+        fake: Arc<Fake>,
+        events: Rc<RefCell<Vec<ViewerEvent>>>,
+    }
+
+    impl Viewer {
+        fn new(references: &[&str], transform: Option<crate::layout::DisplayTransform>) -> Viewer {
+            let mut cx = HeadlessAppContext::with_platform(Arc::new(gpui_apple::AppleTextSystem::new()), Arc::new(super::super::NoAssets), || Ok(None));
+            cx.update(|cx| cx.bind_keys(crate::viewer::key_bindings()));
+            let fake = Arc::new(Fake::default());
+            let source: Arc<dyn crate::image::ImageSource> = fake.clone();
+            let images: Vec<PageImage> = references
+                .iter()
+                .enumerate()
+                .map(|(i, r)| PageImage { at: i * 100..i * 100 + r.len(), reference: (*r).into(), name: crate::figure::file_name(r).unwrap() })
+                .collect();
+            let mut viewer = None;
+            let handle = cx
+                .open_window(size(px(1000.), px(800.)), |_, cx| {
+                    let v = cx.new(|cx| ImageViewer::new(source, images, 0, &EditorStyle::default(), transform, cx));
+                    viewer = Some(v.clone());
+                    v
+                })
+                .unwrap();
+            let viewer = viewer.unwrap();
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let sink = events.clone();
+            cx.update(|cx| cx.subscribe(&viewer, move |_, e: &ViewerEvent, _| sink.borrow_mut().push(e.clone())).detach());
+            let mut v = Viewer { cx, window: handle.into(), viewer, fake, events };
+            let entity = v.viewer.clone();
+            v.cx.update_window(v.window, |_, window, cx| window.focus(&entity.read(cx).focus_handle(cx), cx)).unwrap();
+            v.settle();
+            v
+        }
+
+        /// Frames, each running what the viewer sent to the executor, until it's quiet.
+        fn settle(&mut self) {
+            for _ in 0..6 {
+                self.cx.update_window(self.window, |_, window, cx| render(window, cx)).unwrap();
+                self.cx.run_until_parked();
+            }
+        }
+
+        fn zoom(&mut self) -> Zoom {
+            let viewer = self.viewer.clone();
+            self.cx.update(|cx| viewer.read(cx).zoom()).expect("laid out")
+        }
+
+        fn read<R>(&mut self, f: impl FnOnce(&ImageViewer) -> R) -> R {
+            let viewer = self.viewer.clone();
+            self.cx.update(|cx| f(viewer.read(cx)))
+        }
+
+        fn scale_factor(&mut self) -> f32 {
+            self.cx.update_window(self.window, |_, window, _| window.scale_factor()).unwrap()
+        }
+
+        /// The view's window bounds: the window less the bars above and below it.
+        fn view(&mut self) -> Bounds<Pixels> {
+            let z = self.zoom();
+            let window = self.cx.update_window(self.window, |_, window, _| window.viewport_size()).unwrap();
+            let top = (f32::from(window.height) - z.view.height) / 2.;
+            Bounds::new(point(px(0.), px(top)), size(px(z.view.width), px(z.view.height)))
+        }
+
+        fn press(&mut self, keys: &str) {
+            for key in keys.split(' ') {
+                self.cx.update_window(self.window, |_, window, cx| window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx)).unwrap();
+                self.settle();
+            }
+        }
+
+        fn event(&mut self, event: impl InputEvent) {
+            let input = event.to_platform_input();
+            self.cx.update_window(self.window, |_, window, cx| window.dispatch_event(input, cx)).unwrap();
+            self.settle();
+        }
+
+        fn click(&mut self, p: Point<Pixels>, count: usize) {
+            for n in 1..=count {
+                self.event(MouseMoveEvent { position: p, pressed_button: None, modifiers: Modifiers::default() });
+                self.event(MouseDownEvent { button: MouseButton::Left, position: p, modifiers: Modifiers::default(), click_count: n, first_mouse: false });
+                self.event(MouseUpEvent { button: MouseButton::Left, position: p, modifiers: Modifiers::default(), click_count: n });
+            }
+        }
+
+        /// The view point `p` in window coordinates.
+        fn at(&mut self, p: Point<f32>) -> Point<Pixels> {
+            let view = self.view();
+            view.origin + point(px(p.x), px(p.y))
+        }
+    }
+
+    fn device(v: f32, scale: f32) -> u32 {
+        (v * scale).ceil() as u32
+    }
+
+    #[test]
+    fn it_opens_at_fit_decoded_at_the_size_shown_and_decodes_whole_once_zoomed_past_it() {
+        let mut v = Viewer::new(&["![shot](shot-2880x1800@2x.png)", "![b](b-400x300.png)"], None);
+        let z = v.zoom();
+        assert!(z.is_fit());
+        assert_eq!(z.natural, size(1440., 900.), "100 % is the image at its own DPI");
+        let scale = v.scale_factor();
+        let shown = z.shown();
+        let fit_pixels = Size { width: device(shown.width, scale).min(2880), height: device(shown.height, scale).min(1800) };
+        assert_eq!(v.read(|v| v.decoded_at()), Some(fit_pixels), "decoded at the size shown, in device pixels");
+        assert_eq!(v.read(|v| v.caption()), format!("shot-2880x1800@2x.png  ·  2880 × 1800  ·  1 of 2  ·  {} %", z.percent()));
+
+        v.press("cmd-=");
+        assert!((v.zoom().scale - z.scale * crate::viewer::STEP).abs() < 1e-4, "⌘= zooms in a step");
+        assert_eq!(v.read(|v| v.decoded_at()), Some(Size { width: 2880, height: 1800 }), "past the decode: the whole image, once");
+        v.press("cmd-0");
+        assert_eq!(v.zoom().scale, 1.0, "⌘0: 100 %");
+        v.press("cmd--");
+        assert!((v.zoom().scale - 1.0 / crate::viewer::STEP).abs() < 1e-4);
+        v.press("cmd-9");
+        assert!(v.zoom().is_fit(), "⌘9: fit");
+    }
+
+    #[test]
+    fn the_pointer_zooms_around_itself_double_click_toggles_and_a_drag_pans() {
+        let mut v = Viewer::new(&["![shot](shot-2880x1800@2x.png)"], None);
+        let fit = v.zoom();
+        let p = point(400., 300.);
+        let image_point = |z: &Zoom| {
+            let (o, _) = z.bounds();
+            ((p.x - o.x) / z.scale, (p.y - o.y) / z.scale)
+        };
+        let before = image_point(&fit);
+        let at = v.at(p);
+        // Three notches: past the view on both axes, so neither is held centred.
+        v.event(ScrollWheelEvent { position: at, delta: ScrollDelta::Lines(point(0., 3.)), ..Default::default() });
+        let wheel = v.zoom();
+        assert!((wheel.scale - fit.scale * 1.2f32.powi(3)).abs() < 1e-4, "a wheel notch zooms in by 20 %");
+        let after = image_point(&wheel);
+        assert!((before.0 - after.0).abs() < 0.01 && (before.1 - after.1).abs() < 0.01, "around the pointer: {before:?} → {after:?}");
+        v.event(PinchEvent { position: at, delta: 0.5, ..Default::default() });
+        assert!((v.zoom().scale - wheel.scale * 1.5).abs() < 1e-4, "a pinch zooms by its delta");
+        v.press("cmd-9");
+
+        // Double-click: fit to 100 % around the pointer, and back.
+        v.click(at, 2);
+        let full = v.zoom();
+        assert_eq!(full.scale, 1.0);
+        let after = image_point(&full);
+        assert!((before.0 - after.0).abs() < 0.01 && (before.1 - after.1).abs() < 0.01, "{before:?} → {after:?}");
+
+        // A drag pans by what the pointer moved; it doesn't close the viewer.
+        let from = full.offset;
+        v.event(MouseMoveEvent { position: at, pressed_button: None, modifiers: Modifiers::default() });
+        v.event(MouseDownEvent { button: MouseButton::Left, position: at, modifiers: Modifiers::default(), click_count: 1, first_mouse: false });
+        let to = at + point(px(-60.), px(-30.));
+        v.event(MouseMoveEvent { position: to, pressed_button: Some(MouseButton::Left), modifiers: Modifiers::default() });
+        v.event(MouseUpEvent { button: MouseButton::Left, position: to, modifiers: Modifiers::default(), click_count: 1 });
+        let panned = v.zoom().offset;
+        assert!((panned.x - (from.x - 60.)).abs() < 0.01 && (panned.y - (from.y - 30.)).abs() < 0.01, "{from:?} → {panned:?}");
+        // A trackpad's (or a finger's) scroll pans too.
+        v.event(ScrollWheelEvent { position: at, delta: ScrollDelta::Pixels(point(px(20.), px(0.))), ..Default::default() });
+        assert!((v.zoom().offset.x - (panned.x + 20.)).abs() < 0.01);
+        assert!(v.events.borrow().is_empty());
+        v.click(at, 2);
+        assert!(v.zoom().is_fit(), "double-click from 100 %: fit");
+    }
+
+    #[test]
+    fn arrows_step_through_the_pages_images_and_esc_or_a_click_off_the_image_closes() {
+        let mut v = Viewer::new(&["![a](a-400x300.png)", "![b](b-200x100.png)"], None);
+        v.press("left");
+        assert_eq!(v.read(|v| v.index()), 0, "the first stays first");
+        v.press("right");
+        assert_eq!(v.read(|v| v.index()), 1);
+        assert_eq!(v.read(|v| v.caption()), "b-200x100.png  ·  200 × 100  ·  2 of 2  ·  100 %");
+        v.press("right");
+        assert_eq!(v.read(|v| v.index()), 1, "the last stays last");
+        // A click on the image does nothing; off it, closes.
+        let view = v.zoom().view;
+        let centre = v.at(point(view.width / 2., view.height / 2.));
+        v.click(centre, 1);
+        assert!(v.events.borrow().is_empty());
+        let off = v.at(point(10., 10.));
+        v.click(off, 1);
+        assert_eq!(*v.events.borrow(), [ViewerEvent::Closed]);
+
+        let mut v = Viewer::new(&["![a](a-400x300.png)"], None);
+        v.press("escape");
+        assert_eq!(*v.events.borrow(), [ViewerEvent::Closed]);
+    }
+
+    #[test]
+    fn private_mode_shows_the_mosaic_and_a_made_up_name() {
+        let transform: crate::layout::DisplayTransform = Rc::new(|s: &str| s.chars().map(|c| if c.is_alphabetic() { 'x' } else { c }).collect());
+        let mut v = Viewer::new(&["![a](Falcon-400x300.png)"], Some(transform));
+        let loads: Vec<Option<bool>> = v.fake.calls.lock().unwrap().iter().filter(|c| c.2.is_some()).map(|c| c.2).collect();
+        assert!(!loads.is_empty() && loads.iter().all(|l| *l == Some(true)), "only the mosaic is loaded: {loads:?}");
+        let caption = v.read(|v| v.caption());
+        assert!(!caption.contains("Falcon"), "{caption}");
+        v.press("cmd-=");
+        let loads = v.fake.calls.lock().unwrap().iter().filter(|c| c.2.is_some()).count();
+        assert_eq!(loads, 1, "zooming a mosaic decodes nothing more");
+    }
+
+    #[test]
+    fn private_mode_turned_on_while_open_shows_the_mosaic_and_a_made_up_name_at_once() {
+        let mut v = Viewer::new(&["![a](Falcon-2880x1800@2x.png)"], None);
+        v.press("cmd-=");
+        let zoom = v.zoom();
+        assert_eq!(v.read(|v| v.decoded_at()), Some(Size { width: 2880, height: 1800 }));
+        let viewer = v.viewer.clone();
+        let transform: crate::layout::DisplayTransform = Rc::new(|s: &str| s.chars().map(|c| if c.is_alphabetic() { 'x' } else { c }).collect());
+        v.cx.update(|cx| viewer.update(cx, |viewer, cx| viewer.set_display_transform(Some(transform), cx)));
+        assert_eq!(v.read(|v| v.decoded_at()), None, "the real image is dropped at once");
+        v.settle();
+        assert!(!v.read(|v| v.caption()).contains("Falcon"), "a made-up name");
+        assert_eq!(v.fake.calls.lock().unwrap().last().map(|c| c.2), Some(Some(true)), "the mosaic is loaded");
+        assert!(v.read(|v| v.decoded_at()).is_some());
+        assert_eq!(v.zoom(), zoom, "the zoom stays");
+
+        v.cx.update(|cx| viewer.update(cx, |viewer, cx| viewer.set_display_transform(None, cx)));
+        v.settle();
+        assert!(v.read(|v| v.caption()).contains("Falcon"));
+        assert_eq!(v.fake.calls.lock().unwrap().last().map(|c| c.2), Some(Some(false)), "the image again");
+    }
+
+    #[test]
+    fn a_denser_display_asks_for_pixels_at_its_scale() {
+        let mut v = Viewer::new(&["![shot](shot-2880x1800@2x.png)"], None);
+        let scale = v.scale_factor();
+        let shown = v.zoom().shown();
+        let at = |scale: f32| Size { width: device(shown.width, scale).min(2880), height: device(shown.height, scale).min(1800) };
+        assert_eq!(v.read(|v| v.decoded_at()), Some(at(scale)));
+        // The window moves to a display with twice the density; its size in points stays.
+        let viewer = v.viewer.clone();
+        let bounds = v.read(|v| v.view_bounds()).expect("laid out");
+        v.cx.update(|cx| viewer.update(cx, |viewer, cx| viewer.frame(bounds, scale * 2., cx)));
+        v.cx.run_until_parked();
+        assert_eq!(v.read(|v| v.decoded_at()), Some(at(scale * 2.)), "decoded again at the new scale");
+    }
 }

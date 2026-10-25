@@ -227,7 +227,9 @@ keeping it; **consistency** (one rule for all markers).
 | **(e) The old editor's raw look for the caret's line** | Every character shows on the caret's line; bullets and boxes flip to source on every arrow; doesn't fix B2/B3/B7 (other lines) | unchanged | inline only | uniform | **Reject**: the noise of (a) on every line kind, and it fixes the least |
 | **(f) Obsidian's fence auto-close at the third backtick** | Fixes B7 (nothing below changes); a closing fence appears that wasn't typed | writes the closing fence at once | none | a one-off | Fallback for B7 if the provisional parse (§4) proves too costly |
 | **(g) Caret-independent parse rules** (bare markers and 1–2-character underlines read as text everywhere) | Fixes B1 and the first two keys of B2; `---`/`===` still flip at the third key | bare markers: 2 lines in the notes read differently, and Typora and Obsidian's Live Preview already show a lone `#`, `-`, `1.` as text; the underline-length cut isn't CommonMark | none | arbitrary length cut-off for underlines | **Take the bare-marker half** (W2, no I4 cost); reject the underline half (the third key still flips) |
-| **(h) Heading markers hanging in the left margin** (iA Writer's look) | (a) for headings without the sideways shift | unchanged | none | — | **Sahil's call (Q1)**: needs ~50 px of margin at H3–H6 widths |
+| **(h) Heading markers hanging in the left margin** (iA Writer's look) | (a) for headings without the sideways shift | unchanged | none | — | **Sahil's call (Q1)**: needs ~50 px of margin at H3–H6 widths. Built, then replaced by (a) for headings (W4, Sahil 2026-10-25) |
+| **(i) Block markers as source once the caret steps into them** (Obsidian lets the caret into a list item's `- [ ] ` and shows it as typed; the Bullet plugin's "Keep cursor out of list markers" setting exists to stop it, [obsidian-bullet](https://github.com/kdnk/obsidian-bullet)) | A bullet, number, box or `>` stays drawn on the caret's line; ← from the text's start walks into its source, which is editable like text, and it is drawn again when the caret leaves: the writer sees the Markdown behind each thing without a mode | unchanged | inline only; a shown marker widens the first row and can rewrap the line: kept by reserving the rows the line takes with its markers shown (I4), one spare row when the drawn text only just fits | one rule for every block marker the caret can stand in; headings show on the whole line because a level has no drawing | **Take it** (W10, Sahil 2026-10-25) |
+| **(j) Block markers never shown (Typora's `expandSimpleBlock: false`)** | Nothing moves, but a box can't be ticked by typing and a list's Markdown is never seen on the page | unchanged | none | uniform | **Reject** for (i): pile is where writers learn the Markdown they write |
 
 ## 4. Recommendation
 
@@ -243,15 +245,15 @@ a marker) or, if it would reshape other lines, when you finish the line (Enter) 
   I4 cost; 2 of 10,649 lines in the notes read differently from CommonMark. (Fixes B1, S43's `1.`⌫ asymmetry,
   and `-⏎`/`1.⏎`/`>⏎` deleting what was typed: Enter on a bare marker is Enter on a text line.)
 - **W3 — A space commits a block marker**, at once: `- `, `* `, `+ `, `1. `, `1) `, `> `, `- [ ] `, `- [x] ` become
-  a bullet, number, bar, box; `# `…`###### ` a heading (with W4 its marker stays visible). On the provisional
+  a bullet, number, bar, box; `# `…`###### ` a heading (with W4 its marker stays visible in the line). On the provisional
   line, an empty `- `/`* `/`+ `/`1. `/`1) ` item directly under text is shown as an empty item, not as a setext
   underline or paragraph text, because typing its first letter makes it one in every reader (`text\n- a` is a
   list); `2. `…`9. ` under text are not (CommonMark keeps `2. a` as text) and stay text.
-- **W4 — Heading markers hang in the margin on the caret's line** (D1; Sahil's choice, §6 Q1): the heading's `#`s
-  are drawn muted to the left of the text column, in a gutter the editor keeps there whether or not a marker
-  shows, so the heading's text never moves when the caret arrives or leaves; `# ` shows its `#` there at once. In
-  the line itself the marker stays hidden; elsewhere it doesn't show at all. Bullets, numbers, boxes and quote bars
-  never reveal their source.
+- **W4 — Heading markers show in the line on the caret's line** (D1; Sahil's choice, §6 Q1, changed from the
+  margin to the line 2026-10-25): while a selection end is on an ATX heading's line, its `#`s and their space show,
+  muted, before the text, which moves right by their width; the row's height doesn't change (a heading's height is
+  its level's either way). `# ` shows its `#` at once. A setext underline and closing `#`s never show. Elsewhere the
+  marker doesn't show at all.
 - **W5 — Lines that reshape other lines wait.** On the provisional line a setext underline (`-`…, `=`…,
   including the nested `  - ` of B3), a thematic break (`---`, `***`, `___`, `- - -`), and an opening fence
   (```` ``` ````, `~~~`) are shown as typed text; the text above stays a paragraph and the lines below stay what
@@ -276,10 +278,35 @@ a marker) or, if it would reshape other lines, when you finish the line (Enter) 
   top-level item Shift-Tab does nothing. Elsewhere, unchanged (a tab in text, the indent unit in code).
 - **W9 — ↓ from a code block's last line leaves the block**, past the closing fence (B6); ↑ into a block from
   below lands on its last code line.
+- **W10 — A block marker shows as its source while the caret is in it** (Sahil 2026-10-25, option (i)): so a
+  writer learns the Markdown behind what the page draws.
+  - **What:** a list item's bullet or number with its task box (`- `, `1. `, `- [ ] `), or a quote line's innermost
+    `>`, on the item's first line; the heading's `#`s by W4. The source shows in the line, muted, where the drawn
+    marker was, while a selection end is inside it; the drawing (bullet, number, box, bar) isn't painted while its
+    source shows; a ticked task's `- [x] ` isn't struck through with its text (Obsidian's way). Indentation and
+    outer `>`s stay hidden. A selection that only covers a marker leaves it drawn.
+  - **Caret stops:** where the text starts belongs to the text, so a caret there leaves the marker drawn. ← from
+    there steps into the marker, one character at a time; ← from the marker's start goes to the line above.
+    Arriving from another line (↑, ↓, clicks on the text, a paragraph motion) lands where the text starts, never
+    in a marker. ⌘←, ⌘⇧← and ⌃A land where the text starts even from inside the marker; ⌥← inside it goes to its
+    start. A click on a shown source puts the caret there; a click on a drawn box still ticks it.
+  - **Keys:** typing, ⌫ and ⌦ edit the source a character at a time (`[ ]` → `[x]` ticks the box, `1.` → `2.`
+    renumbers, `##` → `#` a level up); Enter, ⇧Enter, Tab and ⇧Tab inside the marker do what they do where the text
+    starts, and so does ⌫ at the marker's start (W7, W8). Vim: `0` goes to the marker's start, `^` and `I` to the
+    text's, `h` stops at the marker's start; `j`, `k`, `+`, `-`, `gg`, `G` count columns from each line's text and
+    land in it; Normal and Visual mode Tab and ⇧Tab nest list items and move them out (a count repeats them over
+    the selection, in one step; text that isn't a list item doesn't change). A line's marker is its innermost
+    (`- > q` shows `> `); a selection's end at a line's start belongs to the line above and shows nothing there.
+  - **Heights (I4):** a marker shown in the line can make it wrap. A line with markers keeps the rows its text takes
+    with them shown, whether or not the caret is there (the same reserve as a display formula's source), so the
+    caret entering a marker never changes a height. The cost: a spare row under a line whose drawn text only just
+    fits its rows. A shown marker never shows on a page that isn't parsed (`Config::parse` off shows every line as
+    written) or in source mode (everything shows).
 
 ### What it costs (I4)
 
-W2 and W4 cost nothing against I4 (a parse-level reading; a marker painted in a gutter kept anyway). W1/W3/W5 change block kinds and
+W2, W4 and W10 cost nothing against I4 (a parse-level reading; a heading's row keeps its height with its `#`s in
+it; the rows a line takes with its markers shown are kept whether or not they show). W1/W3/W5 change block kinds and
 heights for the provisional line, the line above it (an underline) and the lines below it (an open fence), so I4
 needs one stated exception:
 
@@ -296,7 +323,7 @@ I9 oracle compares against a full parse of the same provisional reading, the hei
 and I5's freezes apply to the provisional state as to reveal. If the fence part proves too costly, (f) is the
 fallback for B7.
 
-### The behaviour table (pile, Line mode, with W1–W9)
+### The behaviour table (pile, Line mode, with W1–W10)
 
 "Shows" is while the caret is still on the line; "after" is once Enter is pressed or the caret leaves. Bytes are
 always exactly what was typed except where W6/W7 say. W2 holds on every line, so its "after" is the same.
@@ -304,8 +331,8 @@ always exactly what was typed except where W6/W7 say. W2 holds on every line, so
 | State | Shows | After | Bytes |
 |---|---|---|---|
 | `#`, `##` | `#`, `##` as text | text | `#` |
-| `# `, `## ` | an empty heading row, `#` muted in the margin (W3, W4) | the empty heading, marker hidden | `# ` |
-| `# T` | `#` muted in the margin + `T` heading | `T` heading | `# T` |
+| `# `, `## ` | an empty heading row, `# ` muted in the line (W3, W4) | the empty heading, marker hidden | `# ` |
+| `# T` | `# ` muted in the line + `T` heading | `T` heading | `# T` |
 | `#T` | text | text | `#T` |
 | `-`, `*`, `+` | as text | text | `-` |
 | `- `, `* `, `+ ` | a bullet | bullet | `- ` |
@@ -380,7 +407,7 @@ always exactly what was typed except where W6/W7 say. W2 holds on every line, so
 | **B5** leaving a quote in Line mode | W7: the blank line is written | S06 |
 | **B6** ↓ stops on the closing fence | W9 (Obsidian has the same bug; Typora goes to its language field) | S09 |
 | **B7** ```` ``` ```` above text turns the page to code | W5 (fence waits until Enter); fallback (f) | S36 |
-| **D1** marker hidden on the caret's line | W4: heading markers show on the caret's line; other block markers don't | `echo <sp>` allowances after `#␣` become "`#␣` shown muted" |
+| **D1** marker hidden on the caret's line | W4: heading markers show in the caret's line; other block markers show as source once the caret steps into them (W10) | `echo <sp>` allowances after `#␣` become "`#␣` shown muted" |
 | **D2** rule at the third dash | W5: dashes stay until Enter/leaving (Typora's timing) | S16 |
 | **D3** code card padding moves the line | the card appears on Enter (W5), with the closing fence; the move stays, now at Enter | S09 S36 |
 | **D4** `-␣⌫` removes the whole bullet | W7: only the space right after it was typed; `-` stays as text | S43 (final bytes unchanged: its second ⌫ removes the `-`) |
@@ -407,15 +434,15 @@ always exactly what was typed except where W6/W7 say. W2 holds on every line, so
    Strict line breaks. Keep Line Enter as is (Obsidian's default reads it as pile shows it), switch pile to
    paragraph Enter (Typora's; a blank line per thought), or accept the mismatch only for GitHub?
 
-**Answered (Sahil, 2026-10-25), and built:** (1) hanging in the left margin: the caret's heading line shows its
+**Answered (Sahil, 2026-10-25), and built:** (1) hanging in the left margin (changed to the line, below): the caret's heading line shows its
 `#`s muted to the left of the text column, nothing moves when the caret arrives, and `# ` shows its `#` there at
 once; (2) out one level; (3) the whole `- [ ] ` at once (a nested task moves out a level, a top-level one becomes a
 paragraph), ⌫ right after the committing space removing only that space; (4) a rule, pile writing the blank line;
 (5) leave the table; (6) **pile's Enter is now paragraph Enter** (Typora's; ⇧Enter a line break), so the B2 family
 and B5 can't arise from Enter in pile; W6 stays for `EnterMode::Line`, which other hosts can choose. I4 gained I4′ as
 worded in §4 (`docs/PLAN-editor.md`). The behaviour table above is Line mode; in pile's Paragraph mode the rows under
-"Typed on the line right under a text line" are reached only with ⇧Enter. Rules W1–W9 live in `pile-markdown`
-(provisional reading, bare markers, commands) and `pile-editor` (the hanging marker, the provisional reading laid
+"Typed on the line right under a text line" are reached only with ⇧Enter. Rules W1–W10 live in `pile-markdown`
+(provisional reading, bare markers, commands) and `pile-editor` (the caret's markers in the line, the provisional reading laid
 out and its commit absorbed by the scroll anchor); the writing-sessions suite checks them key by key under both
 Enter modes (`writing-sessions.md`, Status).
 
@@ -423,3 +450,10 @@ Enter modes (`writing-sessions.md`, Status).
 (`EnterMode::Line`; "I like the newline of the past gpui editor much more"). Lists still continue, ⇧Enter is a line
 break too, and the B2 family under text is handled by W1–W6 as in Line mode; Paragraph Enter stays Typora's and
 other hosts' option.
+
+**Changed (Sahil, 2026-10-25, later), and built:** (1) the heading's `#`s show in the line, not the margin (W4): the
+margin is gone, the text column, thread dots and author bars back where they were. W10 added: a list item's or
+quote's marker shows as its editable source once ← steps into it, drawn again when the caret leaves; Vim's Normal
+and Visual Tab and ⇧Tab nest and lift list items. Vim moved into its own crate, `crates/pile-vim` (no
+dependencies), so the writing-sessions harness can run the real Vim on a `vim:` session (S49) as pile does.
+Sessions S45–S49 check W10 key by key.

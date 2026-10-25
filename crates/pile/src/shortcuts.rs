@@ -7,12 +7,12 @@
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Action, AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable, IntoElement, KeyBinding,
-    MenuItem, Render, ScrollHandle, SharedString, TitlebarOptions, WeakEntity, Window,
-    WindowBounds, WindowOptions, div, px, size,
+    MenuItem, Render, ScrollHandle, SharedString, WeakEntity, Window, WindowBounds, WindowOptions,
+    div, px, size,
 };
+use pile_vim::{self as vim, Leader};
 
 use crate::style::Style;
-use crate::vim::{self, Leader};
 use crate::{SendQuestion, StopAnswer, quick_open};
 
 /// The window's key context.
@@ -51,10 +51,7 @@ pub fn open(cx: &mut App) {
     }
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::centered(size(px(520.), px(680.)), cx)),
-        titlebar: Some(TitlebarOptions {
-            title: Some("Keyboard Shortcuts".into()),
-            ..Default::default()
-        }),
+        titlebar: Some(crate::windows::titlebar_options("Keyboard Shortcuts", cx)),
         focus: true,
         ..Default::default()
     };
@@ -102,8 +99,14 @@ pub fn sections(cx: &App) -> Vec<Section> {
         })
     };
 
-    let mut sections: Vec<Section> =
-        crate::menus(false, false, false, false, crate::WritingModes::default())
+    let mut sections: Vec<Section> = crate::menus(
+        false,
+        false,
+        false,
+        false,
+        crate::WritingModes::default(),
+        crate::settings::ImagePreviews::default(),
+    )
         .into_iter()
         .filter_map(|menu| {
             let rows = menu
@@ -130,6 +133,18 @@ pub fn sections(cx: &App) -> Vec<Section> {
         vec![
             row("Send the note", &SendQuestion),
             row("Stop the answer", &StopAnswer),
+        ],
+    ));
+    sections.extend(section(
+        "Image viewer",
+        vec![
+            row("Zoom in", &pile_editor::viewer::ZoomIn),
+            row("Zoom out", &pile_editor::viewer::ZoomOut),
+            row("Actual size", &pile_editor::viewer::ActualSize),
+            row("Zoom to fit", &pile_editor::viewer::ZoomToFit),
+            row("Previous image", &pile_editor::viewer::Previous),
+            row("Next image", &pile_editor::viewer::Next),
+            row("Close", &pile_editor::viewer::Close),
         ],
     ));
     sections.extend(section(
@@ -279,6 +294,8 @@ impl Render for Shortcuts {
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .size_full()
+            .flex()
+            .flex_col()
             .bg(p.paper)
             .text_color(p.ink)
             .font_family(style.type_.body_family.clone())
@@ -286,11 +303,18 @@ impl Render for Shortcuts {
             .line_height(gpui_kit::relative(1.45))
             .on_action(cx.listener(|_, _: &CloseShortcuts, window, _| window.remove_window()))
             .on_action(cx.listener(|_, _: &crate::CloseWindow, window, _| window.remove_window()))
+            .child(crate::windows::titlebar(
+                &style,
+                "Keyboard Shortcuts",
+                None::<gpui_kit::Div>,
+            ))
             .child(
                 div()
                     .id("shortcuts-scroll")
                     .track_scroll(&self.scroll)
-                    .size_full()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
                     .overflow_y_scroll()
                     .child(
                         div()

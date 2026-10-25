@@ -375,13 +375,42 @@ CM6 enforces "selection-dependent decorations may not add block widgets or hide 
   selection merely covers do not.
 - **Highlights** reveal like any inline span: `==` or the `<mark …>` and `</mark>` tags show, muted, while the caret
   is in the highlight; otherwise only the colour shows. This is what makes `<mark style=…>` readable at all.
-- **Block markers** (`#`, list bullets and numbers, `>`, table pipes) are not shown in the line; structure is edited
-  with keys (Space, Enter, Backspace, Tab rules in D16). This is Typora's default (`expandSimpleBlock: false`,
-  `frame.pretty.js:32585`). One exception (W4, Sahil 2026-10-25): **the caret's heading line shows its `#`s, muted,
-  hanging in the left margin** beside the text (iA Writer's look), so a heading's level is visible and nothing on
-  the line moves when the caret arrives. The margin is `EditorStyle::marker_gutter`, a strip inside the editor's box
-  kept whether or not a marker shows (pile sizes it for `######` and draws thread dots and author bars left of it).
-  A bare marker with nothing after it (`#`, `-`, `1.`, `>`) is text on every line (W2), so what is typed always shows.
+- **Block markers** (`#`, list bullets and numbers, task boxes, `>`, table pipes) are drawn, not shown, and structure
+  is edited with keys (Space, Enter, Backspace, Tab rules in D16), as in Typora (`expandSimpleBlock: false`,
+  `frame.pretty.js:32585`), with two exceptions so a writer sees the Markdown behind the page (Sahil 2026-10-25;
+  `research/editor-core/writing-feel.md` W4, W10):
+  - **Headings (W4):** while a selection end is on an ATX heading's line, its `#`s and their space show in the
+    line, muted, before the text; the text moves right by their width, the row keeps its height. Setext underlines
+    and closing `#`s never show. (An earlier build hung them in a left margin, `EditorStyle::marker_gutter`; the
+    margin is gone and the text column, thread dots and author bars are back where they were.)
+  - **Items and quotes (W10):** a list item's bullet or number with its task box (`- `, `1. `, `- [ ] `), or a quote
+    line's `>`, on the item's first line, shows as its source, muted, where it was drawn, while a selection end is
+    inside it (`reveal::MarkerRegion`, from the marker's first byte to where the text starts); the drawing isn't
+    painted meanwhile, and a ticked task's `- [x] ` isn't struck through with its text (Obsidian's way). The line's
+    marker is its innermost one (`- > q`: the `>`, the bullet staying drawn; `> - q`: the `-`). Indentation and
+    outer markers stay hidden; a selection that only covers a marker leaves it drawn, and a selection's end at a
+    line's start (its association looking back) belongs to the line above.
+  - **Stops:** where the text starts is the text's (the marker stays drawn there). ← from it steps into the marker
+    a character at a time and ← from the marker's start goes to the line above (`commands::marker_floor`);
+    arriving from another line, paragraph motions and clicks on the text land where the text starts
+    (`caret_floor`). ⌘←, ⌘⇧← and ⌃A land where the text starts, from inside the marker too; ⌥← inside it goes to
+    its start. Coming back from source mode, a caret in a marker stays (`page_selection`); one in indentation
+    moves to the text.
+  - **Keys:** typing, ⌫ and ⌦ edit the source like text (`[ ]`→`[x]`, `1.`→`2.`, `##`→`#`). Enter, ⇧Enter, Tab
+    and ⇧Tab inside a marker act as at the text's start, and so does ⌫ at the marker's start
+    (`commands::caret_out_of_marker`). pile's Vim: `0` to the marker's start, `^`/`I` to the text's, `h` stops at
+    the marker's start; `j`, `k`, `+`, `-`, `gg` and `G` count columns from where each line's text starts and land
+    in the text, never in a marker or hidden indentation; Tab and ⇧Tab in Normal and Visual mode nest and lift
+    list items only (`structure::nest_list_items`; a count repeats over the selection each time leaves, one undo
+    step, Visual mode ends, `.` doesn't repeat them).
+  - **Clicks:** a click in a shown source puts the caret there; a click on a drawn box ticks it.
+  - **I4:** a line with markers keeps the rows its text takes with every marker in it shown, whether or not the
+    caret is there (`layout.rs`, the same reserve as a display formula's source), so a reveal never changes a
+    height. The cost: a spare row under a line whose drawn text only just fits.
+  - Not on an unparsed page (`Config::parse` off: no markers in its syntax, every line as written) nor in source
+    mode, which shows everything.
+  - **Bare markers:** a marker with nothing after it (`#`, `-`, `1.`, `>`) is text on every line (W2), so what is
+    typed always shows.
 - **Fences:** the whole fence (both fence lines) shows while the caret is inside the code block
   (atomic-editor `inline-preview.ts:439-452`). Diagram blocks go further: their source shows only while the caret
   is in them (D28).
@@ -521,7 +550,7 @@ AppKit doesn't do).
 
 Behaviour is specified by Typora's observed rules (`research/typora/hands.md` §2-3, `source.md` §4-5), checked
 against Muya's test names (`research/block-editor/muya.md` §4, §10), and settled for writing feel by the rule set
-W1–W9 of `research/editor-core/writing-feel.md` §4 (measured against Typora, Obsidian and pile's old editor; Sahil's
+W1–W10 of `research/editor-core/writing-feel.md` §4 (measured against Typora, Obsidian and pile's old editor; Sahil's
 decisions of 2026-10-25), replayed key by key in `research/editor-core/writing-sessions.md`.
 
 - **Enter in pile writes one line break** (`EnterMode::Line`): pile switched to Typora's new paragraph
@@ -535,7 +564,7 @@ decisions of 2026-10-25), replayed key by key in `research/editor-core/writing-s
   as typed, in paragraph style with the marker colour. Enter on it is Enter on a text line; Backspace takes one
   character.
 - **Convert on Space** (W3): `- `, `* `, `+ `, `1. `, `1) `, `> `, `- [ ] `, `- [x] ` become a bullet, number, bar,
-  box at once, `# `…`###### ` a heading (its `#`s hang in the margin on the caret's line, D10). On the provisional
+  box at once, `# `…`###### ` a heading (its `#`s show in the line on the caret's line, D10). On the provisional
   line an empty `- `/`* `/`+ `/`1. `/`1) ` straight under text shows as an empty item. **On Enter or leaving the
   line** (W5): a setext underline, `---`/`***`/`___`/`- - -` and an opening fence ```` ``` ````/`~~~` show as typed
   text while typed, nothing above or below changing; Enter converts (the fence closes with the caret inside, the
@@ -552,8 +581,14 @@ decisions of 2026-10-25), replayed key by key in `research/editor-core/writing-s
   Enter does; right after the space that committed a marker it removes only that space (`- ␣⌫` gives back `-`);
   at a heading's text start the heading becomes a paragraph; after a rule, the first press selects it.
 - **Tab / Shift-Tab** (W8) nest an item under its previous sibling and move it out one level, every item kind
-  including an empty task, with the list's existing indent unit; on a list's first item Tab does nothing and on a
-  top-level item Shift-Tab does nothing. Elsewhere a tab in text, the indent unit in code.
+  including an empty task, with the list's existing indent unit and everything in the item; on a list's first item
+  Tab does nothing and on a top-level item Shift-Tab does nothing. A selection moves every item it touches, the
+  first line's own item even when the selection starts in its indentation (Vim's Visual Line). Elsewhere a tab in
+  text, the indent unit in code. Inside a marker shown as its source (W10) these keys, Enter, ⇧Enter, and ⌫ at the
+  marker's start act as at the text's start.
+- **Vim in pile** lives in its own crate, `crates/pile-vim` (no dependencies, no GPUI), moved out of pile so the
+  writing-sessions harness runs the real Vim on a `vim:` session (S49) and applies its effects as the pad does;
+  headful replay (`session_replay`) refuses those sessions, since a scratch pile starts with Vim off.
 - **↓ from a code block's last line leaves the block** past its closing fence; ↑ into a block from below lands on
   its last code line (W9).
 - **Auto-pair:** brackets and quotes on, markdown symbols off by default (Typora's defaults); typing a closer steps
@@ -1281,7 +1316,7 @@ paragraph after a final code block (139). Rows 11, 98 and 113 (diagrams) wait wi
 - **Images:** a row under each line holding image references, sized at the file's DPI and capped to the column,
   several side by side; the file name faintly when there's no alt text; missing and web placeholders; decoded off
   the UI thread under a 50-megapixel cap and a shared memory budget (JPEGs at reduced scale), refreshed when the file
-  changes; pile's old preview under the caret's line is gone.
+  changes; pile's old preview under the caret's line is gone as the default, and came back as a setting (below).
 - **Math:** `$…$`, `$$…$$` and ```` ```math ```` (pulldown's math with Typora's digit rule) rendered by RaTeX off the
   UI thread; inline formulas are atoms of the render's width that reveal their source in place; a taller formula
   raises its line; display math is centred under source rows that keep their height either way; the last good
@@ -1302,6 +1337,41 @@ the last syntax change. Frame bench at load under 4, keystroke p99: 100-row tabl
 0.43 ms, 85 images 0.72 ms, the 228-formula page 1.6 ms, a 100 KB code block 1.19 ms (budgets 2–4 ms). The Mac
 release binary is 19.0 MB (15.7 at E5; syntect 0.6 MB, RaTeX with its fonts most of the rest), 1 MB under the 20 MB
 budget: the next large dependency needs that budget revisited.
+
+**Images, both ways, and a viewer** (decided with Sahil 2026-10-25: "Both, a setting"; built 2026-10-25):
+- **View → Image Previews: In Page / Under the Caret's Line** (`ViewConfig::images`, `figure::ImagePlacement`;
+  pile's `editor.image_previews`, in every window, remembered). In Page is E6's rows and the default. Under the
+  Caret's Line is pile's way before E6: no rows, the references stay text (alt text with hidden markers, the file
+  name faintly when there's none), and while the page has focus the image of the caret's line (the one the caret is
+  in, else the nearest, the one before it on a tie) shows in a card just under that line, or above it when there's
+  no room below, at its own size scaled down to the room right of the line's start and under 45 % of the view's
+  height; a missing, web or unreadable image shows why instead. **I4 holds without an exception:** the card is
+  painted over the page after the text, rows and focus veil, and takes no room, so no height depends on the caret in
+  either mode (an image row's height never did). Switching keeps the caret and its line where they are on screen
+  (the top row when the caret is out of view), the way the source-mode toggle keeps the top row.
+- **A click on an image opens it** (`EditorEvent::OpenImage`): on a row's image the caret also goes to the end of
+  its reference, as before; on the preview card, which lies over other text, the caret stays. A note saying why an
+  image can't show opens nothing.
+- **The viewer** (`pile_editor::viewer`, host-independent: it reads through the editor's `ImageSource`; pile shows it
+  over the whole window, a thread note's too): the image at fit (whole, with a margin, never above 100 %), where
+  100 % is the image at its own DPI, so a Retina screenshot is one of its pixels to one of the screen's. Zoom around
+  the pointer by pinch, mouse wheel, ⌘ with a trackpad scroll, ⌘+ and ⌘− (25 % steps), ⌘0 (100 %) and ⌘9 (fit), as
+  Preview's keys; double-click toggles fit and 100 % around the pointer; zoom runs from fit to 1,600 %. A drag or a
+  trackpad's scroll pans, never taking an edge inside the view; a smaller axis stays centred. Esc, a click off the
+  image or Done closes it; ← and → step through the page's images in order; the bar names the file and gives its
+  size in pixels, its place among the page's images and the zoom. Pixels are decoded off the UI thread at the size
+  shown times the window's scale, then once whole when zoomed past that. Private mode shows the mosaic and a
+  made-up name (D25). On the iPhone a tap opens it full screen; pinch arrives through a `UIPinchGestureRecognizer`
+  added to the vendored gpui-mobile (gpui's touch recognizer has none, `vendor/README.md`), pans as GPUI's touch
+  scrolls, double tap toggles.
+- Tests: `figure.rs` (the image a preview picks, file names), `viewer/tests.rs` (fit, zoom around the pointer, the
+  pan held inside the view, fit and 100 %, resizing), `tests/images.rs` (a click opens with the page's images; the
+  switch keeps the caret's line both ways; the preview takes no room and a click on it opens the image, the caret
+  staying; private-mode notes; the viewer end to end: decode sizes, keys, wheel, pinch, double-click, drag, arrows,
+  Esc and a click off the image, private mode), pile's `tests/image_viewer.rs` (the menu, the setting remembered, the
+  caret's line kept, a click opening the viewer over the window and Esc giving the page back). Snapshots
+  (`cargo run -p pile-editor --example snapshot`): `images-in-page.png`, `images-under-caret.png`, `viewer-fit.png`,
+  `viewer-zoomed.png`.
 
 ### E7 — View modes and find
 
@@ -1446,7 +1516,8 @@ Deferred work (math, diagrams, rich paste, spell check, multi-cursor UI) gets it
 7. ~~Parser panics with `panic = "abort"`?~~ **Decided 2026-10-10:** the parser never crashes the editor (D23).
 8. ~~Block-marker reveal.~~ **Decided 2026-10-23: Typora's.** `#`, bullets and `>` are never shown in the page
    (`research/typora/source.md` §1.4); a focused h3–h6 gets Typora's small level badge in the margin; source mode
-   (D18) shows every marker, as pile does today.
+   (D18) shows every marker, as pile does today. **Changed 2026-10-25 (Sahil):** the caret's heading line shows its
+   `#`s in the line, and a list item's or quote's marker shows as its source while the caret is in it (D10, W4, W10).
 9. ~~Where do table column widths live?~~ **Decided 2026-10-23:** in the delimiter row's dash counts, pandoc's rule;
    equal runs mean content sizing (D17). Not in an HTML comment, not beside the file (D24).
 10. ~~Tables before the switch?~~ **Decided 2026-10-23:** the switch first (E5), tables right after (E6).
