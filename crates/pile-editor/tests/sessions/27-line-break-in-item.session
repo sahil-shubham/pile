@@ -1,5 +1,5 @@
 title: ⇧Enter for a second line inside a list item, then the next item
-setups: pile line
+setups: line paragraph
 expect both: "- item one\n  continued here\n- item two"
 allow both: echo <sp> line="- " // W3: the space commits the bullet, which shows in its place
 ---

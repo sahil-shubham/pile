@@ -1,5 +1,5 @@
 title: A bullet typed on an empty page
-setups: pile line
+setups: line paragraph
 expect both: "- milk"
 allow both: echo <sp> line="- " // W3: the space commits the bullet, which shows in its place
 ---

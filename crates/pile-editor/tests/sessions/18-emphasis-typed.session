@@ -1,5 +1,5 @@
 title: Emphasis typed inline with asterisks
-setups: pile line
+setups: line paragraph
 expect both: "This is *really* important and **bold** too."
 ---
 This is *really* important and **bold** too.

@@ -29,7 +29,7 @@ pub use highlight::{CodeClass, CodeSpans, Highlighter, code_colours};
 pub use image::{ImageInfo, ImageSize, ImageSource, Images, Length};
 pub use math::{Formula, Formulas, MathRequest, MathShown, MathSlot};
 pub use layout::DisplayTransform;
-pub use style::{Blink, CaretShape, CaretStyle, EditorStyle};
+pub use style::{Blink, CaretShape, CaretStyle, EditorStyle, MIN_MARKER_CONTRAST, composite, contrast_ratio};
 pub use touch::{SelectionEdge, TouchMenu, TouchMenuItem, TouchSelectionSnapshot};
 pub use viewport::{Autoscroll, ScrollAnchor};
 

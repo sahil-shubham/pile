@@ -197,11 +197,11 @@ fn a_thread_about_a_passage_answers_into_its_note(cx: &mut TestAppContext) {
     let opening = "> apples\n\n".to_owned();
     assert_eq!(app.body(&note), opening);
 
-    // Writing in it is writing in a note: Enter is a new paragraph.
+    // Writing in it is writing in a note: Enter is a new line.
     app.type_text("what did I buy?\nonly fruit");
     app.keys("cmd-enter");
     app.settle_answer(&note);
-    let answered = format!("{opening}what did I buy?\n\nonly fruit\n\nYou bought **apples**.\n\n");
+    let answered = format!("{opening}what did I buy?\nonly fruit\n\nYou bought **apples**.\n\n");
     assert_eq!(app.body(&note), answered);
     assert_eq!(app.status(&note), Some(ThreadStatus::Idle));
     // The caret is at the end, where the next message goes.
@@ -219,7 +219,7 @@ fn a_thread_about_a_passage_answers_into_its_note(cx: &mut TestAppContext) {
     );
     assert!(
         sent.ends_with(&format!(
-            "<note>\n{opening}what did I buy?\n\nonly fruit\n</note>"
+            "<note>\n{opening}what did I buy?\nonly fruit\n</note>"
         )),
         "{sent}"
     );
@@ -746,8 +746,7 @@ fn a_thread_sits_on_its_text_and_opens_as_the_caret_comes_to_it(cx: &mut TestApp
         .unwrap();
     let rows = app.cx.update(|cx| sidebar.read(cx).rows());
     assert_eq!(rows.len(), 2, "{rows:?}");
-    // `Plan the week` was typed after an Enter, a paragraph under the first: line 3.
-    assert!(rows[0].starts_with("A spot on line 3 · "), "{rows:?}");
+    assert!(rows[0].starts_with("A spot on line 2 · "), "{rows:?}");
     assert!(
         rows[1].starts_with("appples · ") && rows[1].ends_with(" · text removed"),
         "{rows:?}"

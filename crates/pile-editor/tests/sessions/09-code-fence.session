@@ -1,6 +1,6 @@
 title: A code snippet in a fence, then a line of prose after it
-setups: pile line
-expect pile: "Run this:\n\n```\nlet x = 1;\nlet y = 2;\n```\nDone."
+setups: line paragraph
+expect paragraph: "Run this:\n\n```\nlet x = 1;\nlet y = 2;\n```\nDone."
 expect line: "Run this:\n```\nlet x = 1;\nlet y = 2;\n```\nDone."
 allow both: locality <down> line="``` [size]" // D10: the fences show while the caret is in the block and hide as it leaves; their rows keep their height (I4), only the empty hidden line measures a different caret size
 ---

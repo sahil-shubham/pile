@@ -18,7 +18,7 @@ use smallvec::SmallVec;
 use crate::atom::AtomArt;
 use crate::editor::{MarkdownEditor, Placement};
 use crate::keymap::CONTEXT;
-use crate::layout::{BlockLayout, CellGlyph, GridFrame, Gutter, Rect, UnitLayout};
+use crate::layout::{BlockLayout, BulletShape, CellGlyph, GridFrame, Gutter, Rect, UnitLayout};
 use crate::style::{CaretShape, EditorStyle};
 
 pub struct EditorElement {
@@ -689,12 +689,30 @@ fn paint_text(placed: &Placed, placement: &Placement, private: bool, style: &Edi
             let x = left + unit.inset - gap - f32::from(marker.width());
             marker.paint(point(px(x), origin.y), lh, TextAlign::Left, None, window, cx).ok();
         }
+        if let Some((shape, r)) = unit.bullet_box(style) {
+            let r = r.offset(left, placed.y + top);
+            paint_bullet(shape, Bounds::from_corners(point(px(r.left), px(r.top)), point(px(r.right), px(r.bottom))), style, window);
+        }
         if let Some(n) = unit.number {
             paint_number(n, left + unit.inset - f32::from(style.code_padding) / 2.0, origin.y, unit.line_height, style, window, cx);
         }
         paint_atoms(unit, left, placed.y + top, private, style, window, cx);
     }
     paint_math_rows(placed, placement, private, style, window, cx);
+}
+
+/// A bullet in its box: a disc, a ring of the same size, or a square (`BulletShape`), in the list marker's colour.
+fn paint_bullet(shape: BulletShape, b: Bounds<Pixels>, style: &EditorStyle, window: &mut Window) {
+    let color = style.list_marker;
+    let round = Corners::all(b.size.width / 2.0);
+    match shape {
+        BulletShape::Disc => window.paint_quad(quad(b, round, color, px(0.), color, BorderStyle::default())),
+        BulletShape::Circle => {
+            let ring = (b.size.width * 0.16).max(px(1.));
+            window.paint_quad(quad(b, round, gpui::transparent_black(), ring, color, BorderStyle::default()));
+        }
+        BulletShape::Square => window.paint_quad(fill(b, color)),
+    }
 }
 
 /// A code line's number, right-aligned to `right` (`e6/code-images.md` §1.2): the code font, muted.

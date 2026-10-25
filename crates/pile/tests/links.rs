@@ -53,11 +53,11 @@ fn launch<'a>(cx: &'a mut TestAppContext, dir: &Path) -> App<'a> {
 
 impl App<'_> {
     /// Types `text` key by key (the editor pairs brackets as it would for a person); a newline
-    /// is ⇧Enter, a line break (Enter starts a new paragraph).
+    /// is the Enter key.
     fn input(&mut self, text: &str) {
         for (i, line) in text.split('\n').enumerate() {
             if i > 0 {
-                self.cx.simulate_keystrokes(self.window, "shift-enter");
+                self.cx.simulate_keystrokes(self.window, "enter");
             }
             if !line.is_empty() {
                 self.cx.simulate_input(self.window, line);

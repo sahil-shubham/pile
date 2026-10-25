@@ -524,10 +524,11 @@ against Muya's test names (`research/block-editor/muya.md` §4, §10), and settl
 W1–W9 of `research/editor-core/writing-feel.md` §4 (measured against Typora, Obsidian and pile's old editor; Sahil's
 decisions of 2026-10-25), replayed key by key in `research/editor-core/writing-sessions.md`.
 
-- **Enter is a new paragraph** (`EnterMode::Paragraph`, Typora's), in pile too since 2026-10-25 (Sahil): what pile
-  shows as two paragraphs is two to GitHub and every other reader, and a marker typed on the next line can never
-  reshape the line above. ⇧Enter writes a line break. `EnterMode::Line` (one line break) stays for hosts that want
-  it; W6 below is its part of the rules.
+- **Enter in pile writes one line break** (`EnterMode::Line`): pile switched to Typora's new paragraph
+  (`EnterMode::Paragraph`) on 2026-10-25 and Sahil reverted it that evening after trying it; lists still continue
+  and ⇧Enter is a line break too. W6 below is Line mode's part of the rules. `EnterMode::Paragraph` (a blank line
+  between, ⇧Enter the line break; a marker typed on the next line can never reshape the line above) stays Typora's
+  and other hosts' option, and the editor's default.
 - **The line being typed is provisional** (W1, I4′) from its first edit until the selection leaves it, Enter is
   pressed, or undo/redo or an external change replaces it. Moving the caret over lines never changes anything.
 - **A bare marker is text, everywhere** (W2): a line that is only `#`…`######`, `-`, `*`, `+`, `>`, `1.`, `1)` shows
@@ -643,6 +644,12 @@ decisions of 2026-10-25), replayed key by key in `research/editor-core/writing-s
 - **`EditorStyle`** (fonts, sizes per block kind, line heights, colours for text, markers, URLs, selection, caret,
   code, table rules, focus-mode dim), supplied by the host. pile-editor depends on GPUI only, not gpui-kit, so any
   GPUI app can use it; pile maps its own `Style` into it.
+  Two rules from Sahil's first day on it (2026-10-25): **bullets are drawn**, not the font's `•` (Iosevka's is a
+  third of its x-height and read as a dot), a disc, ring and square by level at `EditorStyle::bullet_size` (0.32 em,
+  about 0.6 of the x-height, between Obsidian's half and Typora's two thirds), centred on the x-height; and **quiet
+  colours on a highlight** (revealed markers and tags, URLs, struck text) move toward the text's colour until they
+  reach 3 : 1 against the highlight as painted (a revealed `<mark style=…>` in the faint marker grey was about
+  1.2 : 1 on its own green wash on the dark page), keeping the highlight whole behind its source.
 - **Host API:** `MarkdownEditor::new(text, config, style, providers, cx)`; `text()`, `selection()`,
   `dispatch(command)`, `apply_external(changes, origin)` (for reloads and agent writes); events `Changed { changes,
   origin, version }` and `SelectionChanged`. **Providers:** `Highlighter`, `ImageSource` (async, returns size and
@@ -1192,7 +1199,8 @@ over 10 MB, text size, light and dark, private mode, the iPhone's touch and edit
 markdown.rs's highlighter and Enter handling are gone. Decided while building, for parity with today's pile (Sahil
 to confirm): Enter in a paragraph writes one line break (`EnterMode::Line`; Typora's new paragraph stays the
 default for other hosts), **reversed 2026-10-25** (Sahil, after writing in it; `research/editor-core/writing-feel.md`
-§2, §6 Q6): pile's Enter is Typora's new paragraph (D16) and ⇧Enter the line break; Home and End move the caret
+§2, §6 Q6): pile's Enter is Typora's new paragraph (D16) and ⇧Enter the line break, **reversed again the evening of
+2026-10-25** (Sahil, after trying it): pile's Enter writes one line break (`EnterMode::Line`); Home and End move the caret
 (D15's scroll-only keys stay pile-editor's default); a pasted URL with nothing selected becomes `[url](url)` (D16,
 as decided); source mode on ⌘/ (not remembered per page);
 headings at 2, 1.5 and 1.25 times the text size; undo depth 10,000. Two reviewers on the data path and parity,

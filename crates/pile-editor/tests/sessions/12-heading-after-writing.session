@@ -1,6 +1,6 @@
 title: Turning a line into a heading after writing it: `# ` typed at its start
-setups: pile line
-expect pile: "# Groceries\n\nEggs"
+setups: line paragraph
+expect paragraph: "# Groceries\n\nEggs"
 expect line: "# Groceries\nEggs"
 ---
 Groceries<cmd-left># <cmd-right><enter>Eggs

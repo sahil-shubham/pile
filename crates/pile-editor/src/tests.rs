@@ -39,6 +39,8 @@ mod modes;
 mod sessions;
 /// Writing feel: the heading marker in the margin, the line being typed and its commit (`writing-feel.md` §4).
 mod writing;
+/// How a list looks: wrapped rows hung at the text column, bullets at the style's size (Sahil, 2026-10-25).
+mod lists;
 
 struct NoAssets;
 

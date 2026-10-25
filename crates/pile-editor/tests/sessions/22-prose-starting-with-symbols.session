@@ -1,8 +1,8 @@
 title: Thoughts that start with a symbol but are prose (a tag, +1, emphasis, a decimal), a blank line between
-setups: pile line
+setups: line paragraph
 expect both: "#travel ideas\n\n+1 for Lisbon\n\n*not* by car\n\n1.5 hours by train"
 ---
---- pile
+--- paragraph
 #travel ideas<enter>+1 for Lisbon<enter>*not* by car<enter>1.5 hours by train
 --- line
 #travel ideas<enter><enter>+1 for Lisbon<enter><enter>*not* by car<enter><enter>1.5 hours by train

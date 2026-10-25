@@ -122,7 +122,7 @@ serves later for changes made outside pile while a page is open, and for proposa
   this one. The line each thread starts on has a dot left of it; text scrolled above the view has no dot.
 - **In a thread note:** a bar left of each line says who wrote it, from the edit log: the agent's in the accent colour,
   yours grey, pile's own (the quote) faint. The title bar of a note opened as a page says "Thread on
-  Wednesday, 14 October".
+  Wednesday, 14 October 2026".
 - **A new note** opens with the selection quoted, nothing else; what it's about lives in `.pile/`.
 
 - **Files:** `threads/2026-10-14 1502.md` in the pile (the day and time it started; no dots, which would make it a

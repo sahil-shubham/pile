@@ -1,7 +1,7 @@
 title: Adding a code snippet between two lines already written
-setups: pile line
+setups: line paragraph
 start: "Intro line.\n\nOutro line."
-expect pile: "Intro line.\n\n```\nx = 1\n```\n\nOutro line."
+expect paragraph: "Intro line.\n\n```\nx = 1\n```\n\nOutro line."
 expect line: "Intro line.\n```\nx = 1\n```\n\nOutro line."
 ---
 <click:Intro line.><enter>```<enter>x = 1<click:Outro line.>

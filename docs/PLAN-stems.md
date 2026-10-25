@@ -108,7 +108,7 @@ rename-everywhere) broke the trust that your files are yours. pile never rewrite
 
 ## Seeing the shape
 
-- **The title bar** of a stem names its parent: "Tuesday, 14 October › work". The parent part opens it; so does
+- **The title bar** of a stem names its parent: "Tuesday, 14 October 2026 › work". The parent part opens it; so does
   **`gp`** (Vim) / ⌃⌘↑ (⌘↑ already moves to the top of the page).
 - **`Space l`** (Vim) / **⌃⌘L** opens the picker on this note's connections, in one list, streamed:
   parent · stems · links out · links in. Links in are found by searching the folder for links to this file's name

@@ -10,9 +10,10 @@
 
 use pile_editor::keymap::{Copy, Cut, Paste, ResetColumnWidths};
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Context, InteractiveElement, IntoElement, KeystrokeEvent,
-    MouseButton, ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled,
-    Window, anchored, deferred, div, point, prelude::FluentBuilder, px,
+    AnyElement, App, ClipboardItem, Context, Hsla, InteractiveElement, IntoElement,
+    KeystrokeEvent, MouseButton, ParentElement, Pixels, Point, SharedString,
+    StatefulInteractiveElement, Styled, Window, anchored, deferred, div, point,
+    prelude::FluentBuilder, px,
 };
 
 use super::Pad;
@@ -20,7 +21,7 @@ use crate::context_menu::{Item, Menu};
 use crate::highlight::{self, Colour};
 use crate::links::{self, Target};
 use crate::markdown::{self, Role};
-use crate::style::Style;
+use crate::style::{Appearance, Style};
 
 impl Pad {
     /// The right-click menu for the caret and selection as they are now (a right-click first
@@ -224,7 +225,6 @@ impl Pad {
                 }
                 Item::Colours { label, remove } => {
                     let dot = |col: usize| {
-                        let picked = menu.selected == Some((row, col));
                         div()
                             .id(("context-colour", row * 16 + col))
                             .debug_selector(|| format!("context-colour-{row}-{col}"))
@@ -235,11 +235,17 @@ impl Pad {
                             .rounded_full()
                             .border_1()
                             .border_color(p.faint)
-                            .when(picked, |d| d.border_2().border_color(p.ink))
                     };
+                    let picked = |col: usize| menu.selected == Some((row, col));
                     let mut dots: Vec<AnyElement> = Vec::new();
                     for (col, colour) in Colour::OFFERED.into_iter().enumerate() {
-                        let swatch = dot(col).bg(style.highlight_tint(colour));
+                        let tint = style.highlight_tint(colour);
+                        let fill = if picked(col) {
+                            picked_swatch(tint, p.paper, style.appearance)
+                        } else {
+                            tint
+                        };
+                        let swatch = dot(col).bg(fill);
                         dots.push(self.pickable(swatch, row, col, cx).into_any_element());
                     }
                     if *remove {
@@ -247,6 +253,7 @@ impl Pad {
                         let removal = dot(col)
                             .text_size(style.type_.small_size)
                             .text_color(p.muted)
+                            .when(picked(col), |d| d.bg(p.selection))
                             .child("×");
                         dots.push(self.pickable(removal, row, col, cx).into_any_element());
                     }
@@ -335,5 +342,60 @@ impl Pad {
                 MouseButton::Right,
                 cx.listener(move |this, _, window, cx| this.choose(row, col, window, cx)),
             )
+    }
+}
+
+/// How far a picked colour swatch's lightness moves (HSL, 0 to 1): up on a dark page, down a
+/// little on a light one, where the pastels are already near white.
+const PICKED_LIGHTER: f32 = 0.12;
+const PICKED_DARKER: f32 = 0.10;
+
+/// The fill of a swatch the pointer or the arrow keys are on: `tint` as it shows on `paper`,
+/// lighter on a dark page and darker on a light one.
+fn picked_swatch(tint: Hsla, paper: Hsla, appearance: Appearance) -> Hsla {
+    let shown = paper.blend(tint);
+    let l = match appearance {
+        Appearance::Dark => (shown.l + PICKED_LIGHTER).min(1.),
+        Appearance::Light => (shown.l - PICKED_DARKER).max(0.),
+    };
+    Hsla { l, ..shown }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::style::ACTUAL_TEXT_SIZE;
+    use pile_editor::contrast_ratio;
+
+    /// Brighter means more contrast against black.
+    fn brightness(colour: Hsla) -> f32 {
+        contrast_ratio(colour, gpui_kit::black())
+    }
+
+    #[test]
+    fn a_picked_swatch_is_lighter_on_a_dark_page_and_darker_on_a_light_one() {
+        for appearance in [Appearance::Light, Appearance::Dark] {
+            let style = Style::for_appearance(
+                appearance,
+                "Menlo".into(),
+                px(ACTUAL_TEXT_SIZE * 0.5),
+                px(ACTUAL_TEXT_SIZE),
+            );
+            let paper = style.palette.paper;
+            for colour in Colour::OFFERED {
+                let tint = style.highlight_tint(colour);
+                let (plain, picked) = (paper.blend(tint), picked_swatch(tint, paper, appearance));
+                assert_eq!(picked.a, 1., "{colour:?}: opaque, as it shows on the menu");
+                match appearance {
+                    Appearance::Dark => assert!(brightness(picked) > brightness(plain), "{colour:?}"),
+                    Appearance::Light => assert!(brightness(picked) < brightness(plain), "{colour:?}"),
+                }
+                let ratio = contrast_ratio(plain, picked);
+                assert!(
+                    (1.05..2.).contains(&ratio),
+                    "{appearance:?} {colour:?}: contrast {ratio}, seen but not loud"
+                );
+            }
+        }
     }
 }

@@ -1,5 +1,5 @@
 title: A link pasted into a sentence, then one pasted over a word
-setups: pile line
+setups: line paragraph
 expect both: "Read this later: [https://example.com/essay](https://example.com/essay) — it's long. Also [this](https://example.com/b)."
 ---
 Read this later: <paste:https://example.com/essay> — it's long. Also this<alt-shift-left><paste:https://example.com/b><cmd-right>.

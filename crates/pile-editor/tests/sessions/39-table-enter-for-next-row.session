@@ -1,5 +1,5 @@
 title: Filling a table row by row with Enter, as in a spreadsheet: Enter in the last row leaves the table (D7, Typora's rule)
-setups: pile line
+setups: line paragraph
 expect both: "| a | b |\n|---|---|\n| 1  | 2  |\n\n3\t4"
 ---
 | a | b |<enter>1<tab>2<enter>3<tab>4

@@ -135,10 +135,37 @@ struct Row {
 /// What the gutter left of a list item's first line shows.
 #[derive(Clone, Debug)]
 pub enum Gutter {
-    /// A bullet or an ordered list's number, shaped.
+    /// An ordered list's number as written, shaped.
     Marker(Box<ShapedLine>),
+    /// A bullet, drawn at [`EditorStyle::bullet_size`] rather than as the font's glyph (whose size varies by font,
+    /// Iosevka's being a third of the x-height); `x_height` is the item's font's, which the bullet centres on.
+    Bullet { shape: BulletShape, x_height: f32 },
     /// A task's checkbox; `src` is its `[ ]` / `[x]`, unit-relative.
     Checkbox { checked: bool, src: Range<usize> },
+}
+
+/// A bullet's shape by nesting depth, as Typora's `•`, `◦`, `▪`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BulletShape {
+    Disc,
+    Circle,
+    Square,
+}
+
+impl BulletShape {
+    /// The shape at list depth `depth` (1 for a top-level item), cycling past the third level.
+    pub fn at_depth(depth: u8) -> BulletShape {
+        [BulletShape::Disc, BulletShape::Circle, BulletShape::Square][usize::from(depth.saturating_sub(1)) % 3]
+    }
+
+    /// The glyph the shape stands for, for tests and text dumps.
+    pub fn glyph(self) -> &'static str {
+        match self {
+            BulletShape::Disc => "•",
+            BulletShape::Circle => "◦",
+            BulletShape::Square => "▪",
+        }
+    }
 }
 
 /// What a unit's layout is cached by: its content (text, line styles and prefixes, the spans starting in it, all
@@ -624,6 +651,19 @@ impl UnitLayout {
         let top = ((self.line_height - size) / 2.0).round();
         let right = self.inset - (indent - size).max(0.0) / 2.0;
         Rect { left: right - size, top, right, bottom: top + size }
+    }
+
+    /// The bullet's box, unit-relative: [`EditorStyle::bullet_size`] across (a square a little smaller, so the three
+    /// shapes weigh the same), centred on the middle of the first row's x-height, with the number's gap of 0.4 em
+    /// before the text. `None` without a bullet.
+    pub fn bullet_box(&self, style: &EditorStyle) -> Option<(BulletShape, Rect)> {
+        let Some(Gutter::Bullet { shape, x_height }) = self.gutter else { return None };
+        let body = f32::from(style.body_size);
+        let full = body * style.bullet_size;
+        let size = if shape == BulletShape::Square { full * 0.85 } else { full };
+        let middle = self.baseline() - x_height / 2.0;
+        let right = self.inset - body * 0.4 - (full - size) / 2.0;
+        Some((shape, Rect { left: right - size, top: middle - size / 2.0, right, bottom: middle + size / 2.0 }))
     }
 
     /// The baseline's offset from a row's top, as GPUI paints the text.
@@ -2597,19 +2637,20 @@ fn gutter(display: &DisplayUnit, block: &TopBlock, text: &str, base: usize, m: &
         return Some(Gutter::Checkbox { checked, src });
     }
     let prefix_end = first.src.start + first.map.hidden().first().map_or(0, |r| r.end);
-    let label: String = if ordered {
-        let spans = block.spans();
-        let from = spans.partition_point(|s| s.range.start < first.src.start);
-        let bullet = spans[from..]
-            .iter()
-            .take_while(|s| s.range.start < prefix_end)
-            .filter(|s| s.kind == SpanKind::Marker(MarkerKind::ListBullet) && s.range.end <= prefix_end)
-            .last()?;
-        text.get(bullet.range.start - base..bullet.range.end - base)?.trim().to_string()
-    } else {
-        ["•", "◦", "▪"][usize::from(first.style.list_depth.saturating_sub(1)) % 3].to_string()
-    };
     let style = m.style;
-    let run = TextRun { len: label.len(), font: style.base_font(LineKind::Paragraph), color: style.list_marker, ..TextRun::default() };
+    let font = style.base_font(LineKind::Paragraph);
+    if !ordered {
+        let x_height = f32::from(m.text_system.x_height(m.text_system.resolve_font(&font), style.body_size));
+        return Some(Gutter::Bullet { shape: BulletShape::at_depth(first.style.list_depth), x_height });
+    }
+    let spans = block.spans();
+    let from = spans.partition_point(|s| s.range.start < first.src.start);
+    let bullet = spans[from..]
+        .iter()
+        .take_while(|s| s.range.start < prefix_end)
+        .filter(|s| s.kind == SpanKind::Marker(MarkerKind::ListBullet) && s.range.end <= prefix_end)
+        .last()?;
+    let label = text.get(bullet.range.start - base..bullet.range.end - base)?.trim().to_string();
+    let run = TextRun { len: label.len(), font, color: style.list_marker, ..TextRun::default() };
     Some(Gutter::Marker(Box::new(m.text_system.shape_line(label.into(), style.body_size, &[run], None))))
 }

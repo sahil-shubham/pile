@@ -1,5 +1,5 @@
 title: `---` as a separator between two parts, a blank line before it
-setups: pile line
+setups: line paragraph
 expect both: "First part.\n\n---\n\nSecond part."
 ---
 First part.<enter>

@@ -1,7 +1,7 @@
 //! Writing sessions (`docs/research/editor-core/writing-sessions.md`): a person writing a page, replayed key by key
-//! through the real keymap and text system, under pile's configuration (Enter starts a paragraph, Typora's) and
-//! the same page with `EnterMode::Line` (Enter writes one line break). After every key the run checks what a
-//! writer relies on without thinking about it:
+//! through the real keymap and text system, under pile's configuration (`EnterMode::Line`: Enter writes one line
+//! break) and the same page with `EnterMode::Paragraph` (Enter starts a paragraph, Typora's). After every key the
+//! run checks what a writer relies on without thinking about it:
 //!
 //! - **echo**: a printable character just typed shows, as itself, at the caret;
 //! - **locality**: a line the key didn't write in keeps its kind, size, indentation and gutter, unless changing it is
@@ -17,14 +17,14 @@
 //!
 //! ```text
 //! title: what the writer is doing
-//! setups: pile line              (which configurations it runs under; `both` in a field means the two)
+//! setups: line paragraph         (which configurations it runs under; `both` in a field means the two)
 //! start: "text already there"    (optional; the caret at its end)
-//! expect pile: "bytes a writer expects"       (Rust string escapes)
+//! expect line: "bytes a writer expects"       (Rust string escapes)
 //! unsure line: why the expectation is open    (the bytes are reported, not checked)
 //! allow both: <violation signature> // why it is the design
-//! known pile: <violation signature> // the clear bug, and the session whose ignored test tracks it
+//! known line: <violation signature> // the clear bug, and the session whose ignored test tracks it
 //! ---
-//! the keys, for every setup (`--- pile` or `--- line` starts keys for one setup only): text is typed as is,
+//! the keys, for every setup (`--- line` or `--- paragraph` starts keys for one setup only): text is typed as is,
 //! line breaks in the script are ignored, `//` lines are comments;
 //! <enter> <s-enter> <bs> <del> <tab> <s-tab> <left> <right> <up> <down> <sp> (a space) <lt> (a `<`),
 //! any keystroke such as <cmd-b> <cmd-left> <alt-bs> <ctrl-x>, <pause> (three seconds),
@@ -69,25 +69,26 @@ const PAUSE_MS: u64 = 3000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Setup {
-    /// pile's page (`pile::pad::page_config`): Enter starts a new paragraph (Typora's), history kept deep.
-    Pile,
-    /// pile's page with `EnterMode::Line` (Enter writes one line break), the other Enter a host can choose.
+    /// pile's page (`pile::pad::page_config`): Enter writes one line break, history kept deep.
     Line,
+    /// pile's page with `EnterMode::Paragraph` (Enter starts a new paragraph, Typora's), the other Enter a host
+    /// can choose.
+    Paragraph,
 }
 
 impl Setup {
     fn name(self) -> &'static str {
         match self {
-            Setup::Pile => "pile",
             Setup::Line => "line",
+            Setup::Paragraph => "paragraph",
         }
     }
 
     fn parse(s: &str) -> Vec<Setup> {
         match s {
-            "pile" => vec![Setup::Pile],
             "line" => vec![Setup::Line],
-            "both" => vec![Setup::Pile, Setup::Line],
+            "paragraph" => vec![Setup::Paragraph],
+            "both" => vec![Setup::Line, Setup::Paragraph],
             _ => panic!("unknown setup {s:?}"),
         }
     }
@@ -96,8 +97,8 @@ impl Setup {
         Config {
             clock,
             enter: match self {
-                Setup::Pile => EnterMode::Paragraph,
                 Setup::Line => EnterMode::Line,
+                Setup::Paragraph => EnterMode::Paragraph,
             },
             history: HistoryConfig { min_depth: 10_000, ..HistoryConfig::default() },
             ..Config::default()
@@ -261,7 +262,7 @@ fn load(name: &str) -> Session {
     for line in keys.lines() {
         let header = match line {
             "---" => Some(None),
-            _ => line.strip_prefix("--- ").filter(|s| matches!(*s, "pile" | "line" | "both")).map(|s| Some(Setup::parse(s))),
+            _ => line.strip_prefix("--- ").filter(|s| matches!(*s, "line" | "paragraph" | "both")).map(|s| Some(Setup::parse(s))),
         };
         match header {
             Some(setups) => sections.push((setups, String::new())),
@@ -445,6 +446,7 @@ fn shot(h: &mut Harness) -> Shot {
                 };
                 let gutter = match &unit.gutter {
                     Some(Gutter::Marker(line)) => line.text.to_string(),
+                    Some(Gutter::Bullet { shape, .. }) => shape.glyph().to_string(),
                     Some(Gutter::Checkbox { checked, .. }) => (if *checked { "[x]" } else { "[ ]" }).to_string(),
                     None => String::new(),
                 };

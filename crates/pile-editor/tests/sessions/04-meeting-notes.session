@@ -1,6 +1,6 @@
 title: Meeting notes: `##` sections with bullets under each
-setups: pile line
-expect pile: "## Agenda\n\n- budget\n- hiring\n\n## Decisions\n\n- hire two engineers\n\n## Next steps\n\n- Sam drafts the job post"
+setups: line paragraph
+expect paragraph: "## Agenda\n\n- budget\n- hiring\n\n## Decisions\n\n- hire two engineers\n\n## Next steps\n\n- Sam drafts the job post"
 expect line: "## Agenda\n- budget\n- hiring\n\n## Decisions\n- hire two engineers\n\n## Next steps\n- Sam drafts the job post"
 allow both: echo <sp> line="- " // W3: the space commits the bullet, which shows in its place
 ---

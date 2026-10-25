@@ -2546,8 +2546,9 @@ impl PaintProbe {
     }
 }
 
+/// A day page's title, as the title bar shows it: "Sunday, 25 October 2026".
 fn day_title(date: Date) -> String {
-    date.strftime("%A, %-d %B").to_string()
+    date.strftime("%A, %-d %B %Y").to_string()
 }
 
 fn file_name(path: &Path) -> String {
@@ -2575,10 +2576,9 @@ fn page_config(read_only: bool, parse: bool, cx: &App) -> Arc<Config> {
         parse,
         mode: crate::view_mode(cx),
         own_frontmatter: Some(Arc::new(pile_core::page::is_own_frontmatter)),
-        // Enter starts a new paragraph, a blank line between (Typora's; PLAN-editor D16): what pile
-        // shows as two lines is two paragraphs to every other reader, and a marker typed on the
-        // next line can't reshape the line above (writing-feel.md §2). ⇧Enter breaks the line.
-        enter: pile_markdown::EnterMode::Paragraph,
+        // Enter writes one line break: pages are written a thought a line (lists still continue;
+        // PLAN-editor D16). ⇧Enter is a line break too.
+        enter: pile_markdown::EnterMode::Line,
         // A morning's writing stays undoable step by step (the editor's own default keeps 100).
         history: pile_markdown::HistoryConfig {
             min_depth: 10_000,
@@ -3170,5 +3170,11 @@ mod tests {
         let (a, b) = (fault_name("w", at), fault_name("w", at));
         assert_ne!(a, b);
         assert!(a.starts_with("w-20251009T") && a.ends_with(".md"), "{a}");
+    }
+
+    #[test]
+    fn a_day_is_titled_with_its_year() {
+        let date = jiff::civil::date(2026, 10, 25);
+        assert_eq!(day_title(date), "Sunday, 25 October 2026");
     }
 }

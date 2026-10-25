@@ -6,8 +6,9 @@ pile's configuration and Typora's, with what a writer relies on checked after **
 on 4497655, after Sahil found the new editor finicky to write in ("test it like a user using it").
 
 **Status (2026-10-25, after W1–W9 of [`writing-feel.md`](writing-feel.md) §4 and Sahil's answers there).** B1–B7
-fixed; pile's Enter is now paragraph Enter. The suite runs every session under `pile` (Paragraph Enter, as shipped)
-and `line` (`EnterMode::Line`); all 44 pass un-ignored, the only `allow`s left are W3's (a space commits a bullet,
+fixed; pile's Enter was paragraph Enter for an afternoon and is one line again (`EnterMode::Line`, Sahil reverted
+it the evening of 2026-10-25 after trying it). The suite runs every session under `line` (pile's Enter, as shipped)
+and `paragraph` (`EnterMode::Paragraph`); all 44 pass un-ignored, the only `allow`s left are W3's (a space commits a bullet,
 number, box or bar and shows as it) and D10's fence hide on ↓ (S09). Locality exempts the one-step commit of a line
 the page read differently while it was typed (I4′: the line above, its block, below an opening fence). What changed
 for the writer: every lone marker shows as typed (`#`, `-`, `*`, `+`, `>`, `1.`, `2024.`: S01–S06, S14–S16, S21–S27,
@@ -32,7 +33,7 @@ keys to a window it had just launched (blank frames, no `page.md`): 43's headful
 - Suite: `crates/pile-editor/src/tests/sessions.rs`, one `#[test]` per session (in-crate, because the checks read
   the laid-out units: kinds, insets, gutters, hidden runs). As written on 4497655: 35 sessions passed and the 9 that
   showed a clear bug were `#[ignore]`d. **Since W1–W9 (see Status below): all 44 pass, none ignored**, under the
-  setups `pile` (Paragraph Enter, as pile now ships) and `line` (the same page with `EnterMode::Line`).
+  setups `line` (`EnterMode::Line`, as pile ships) and `paragraph` (the same page with `EnterMode::Paragraph`).
 - Report: `cargo test -p pile-editor --lib writing_sessions_report -- --ignored` writes every violation with the
   page before and after to `target/sessions/report.md` / `report.json` (`SESSION=quote` filters).
 - Headful: `cargo run -p pile --release --example session_replay -- <session>…` plays a session into a real pile
@@ -44,9 +45,10 @@ keys to a window it had just launched (blank frames, no `page.md`): 43's headful
 
 ## Method (current)
 
-**Setups.** *pile*: `pile::pad::page_config` as shipped since 2026-10-25: `EnterMode::Paragraph` (Enter starts a
-new paragraph, ⇧Enter writes one `\n`), `LineBreaks::Shown`, `link_pasted_urls` on, history depth 10 000. *line*:
-the same with `EnterMode::Line` (Enter writes one `\n`), the Enter other hosts can choose and W6's mode. Both page
+**Setups.** *line*: `pile::pad::page_config` as shipped: `EnterMode::Line` (Enter writes one `\n`; W6's mode),
+`LineBreaks::Shown`, `link_pasted_urls` on, history depth 10 000. *paragraph*: the same with `EnterMode::Paragraph`
+(Enter starts a new paragraph, ⇧Enter writes one `\n`), Typora's Enter, which pile shipped for an afternoon of
+2026-10-25 and other hosts can choose. Both page
 mode, `EditorStyle::default()` without a max width, a 700 × 3000 window (the whole page laid out, never scrolled), a
 manual clock advanced 150 ms per key and 3 s per `<pause>`. Typed characters go as keystrokes with their
 `key_char` through the real keymap and the real Apple text system; `<s-tab>` goes as its action, because the

@@ -1,5 +1,5 @@
 title: `---` typed on the line straight under a paragraph, then Enter: a separator (W6 writes the blank line above it in Line mode)
-setups: pile line
+setups: line paragraph
 expect both: "First part.\n\n---\n\nSecond part."
 ---
 First part.<enter>---<enter>Second part.

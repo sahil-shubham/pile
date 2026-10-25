@@ -118,7 +118,7 @@ current folder opening in their own window (`research/notes-corpus.md` §B 3.8).
   the main window doesn't quit; ⌘Q does, and the Dock icon brings it back on today.
 - **No system title bar.** pile draws its own *(Built)*:
   - 40 px tall and the page's colour, with the window buttons inset at (16, 14).
-  - The day ("Friday, 9 October", or the file name) in the centre, in the small muted size.
+  - The day ("Friday, 9 October 2026", or the file name) in the centre, in the small muted size.
   - The save state on the right (§5).
   - Dragging it moves the window; double-clicking zooms, as the system title bar would.
 

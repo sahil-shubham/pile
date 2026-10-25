@@ -1,5 +1,5 @@
 title: A short list, then a paragraph after it
-setups: pile line
+setups: line paragraph
 expect both: "- apples\n- pears\n\nThat should do."
 allow both: echo <sp> line="- " // W3: the space commits the bullet, which shows in its place
 ---

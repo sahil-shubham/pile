@@ -353,6 +353,9 @@ impl Style {
             highlights: pile_markdown::Colour::ALL.map(|colour| self.tint(colour.rgb())),
             done_task: p.muted,
             list_marker: p.faint,
+            // Drawn at the editor's size, not Iosevka's `•` (a third of the x-height, "very small", Sahil
+            // 2026-10-25).
+            bullet_size: EditorStyle::default().bullet_size,
             rule: p.faint,
             selection: p.selection,
             // The paper at 70 %: ink over it comes out near `faint` in both appearances
@@ -586,6 +589,30 @@ mod tests {
         assert_ne!(light.highlights, dark.highlights);
         // A dark page's highlights are a quieter wash.
         assert!(dark.highlights.iter().all(|h| h.a < light.highlights[0].a));
+    }
+
+    #[test]
+    fn revealed_markers_read_on_every_highlight_in_both_appearances() {
+        // Sahil, 2026-10-25: a revealed `<mark style=…>` drawn in the faint marker colour on its own
+        // green highlight was all but invisible on the dark page.
+        use pile_markdown::decoration::{InlineStyle, LineKind, LineStyle};
+        let line = LineStyle { kind: LineKind::Paragraph, quote_depth: 0, list_depth: 0 };
+        for appearance in [Appearance::Light, Appearance::Dark] {
+            for mode in [ViewMode::Page, ViewMode::Source] {
+                let e = style(appearance, ACTUAL_TEXT_SIZE).markdown_editor(mode);
+                for (i, colour) in pile_markdown::Colour::ALL.into_iter().enumerate() {
+                    let behind = pile_editor::composite(e.highlights[i], e.background);
+                    for quiet in [InlineStyle::Marker, InlineStyle::Html, InlineStyle::Url] {
+                        let run = e.text_run(line, &[InlineStyle::Highlight(colour), quiet], 1);
+                        let ratio = pile_editor::contrast_ratio(pile_editor::composite(run.color, behind), behind);
+                        assert!(
+                            ratio >= pile_editor::MIN_MARKER_CONTRAST,
+                            "{appearance:?} {quiet:?} on {colour:?}: {ratio:.2} : 1"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

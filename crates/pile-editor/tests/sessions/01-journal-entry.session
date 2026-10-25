@@ -1,12 +1,12 @@
 title: A journal entry: a heading, then two paragraphs
-setups: pile line
-expect pile: "# Saturday\n\nWoke up late and made coffee.\n\nWalked to the market."
+setups: line paragraph
+expect paragraph: "# Saturday\n\nWoke up late and made coffee.\n\nWalked to the market."
 expect line: "# Saturday\nWoke up late and made coffee.\n\nWalked to the market."
 ---
 # Saturday<enter>
 Woke up late and made coffee.<enter>
 --- line
-// A blank line between paragraphs is a second Enter with Line Enter; pile's Enter made one already.
+// A blank line between paragraphs is a second Enter with Line Enter; paragraph Enter made one already.
 <enter>
 ---
 Walked to the market.

@@ -84,6 +84,10 @@ pub struct EditorStyle {
     pub done_task: Hsla,
     /// Bullets, list numbers and the checkbox's outline.
     pub list_marker: Hsla,
+    /// A bullet's width as a fraction of the text size (em). It is drawn, not the font's glyph, so it reads the same
+    /// in every font: 0.32 em is about 0.6 of a text face's x-height, between Obsidian's (about half the x-height)
+    /// and Typora's (about two thirds), where Iosevka's `•` is a third of it and reads as a dot (Sahil, 2026-10-25).
+    pub bullet_size: f32,
     pub rule: Hsla,
 
     /// Painted behind selected text. Selections hug the text, with a space-wide stub for a selected line break
@@ -150,6 +154,7 @@ impl Default for EditorStyle {
             highlights: Colour::ALL.map(|c| hex(c.rgb()).opacity(0.65)),
             done_task: muted,
             list_marker: muted,
+            bullet_size: 0.32,
             rule: faint,
             selection: accent.opacity(0.18),
             focus_veil: hex(0xFBFAF7).opacity(0.7),
@@ -211,6 +216,7 @@ impl EditorStyle {
 
     /// The run for `len` bytes of a line styled `line` under the inline `styles` (outermost first).
     pub fn text_run(&self, line: LineStyle, styles: &[InlineStyle], len: usize) -> TextRun {
+        let mut highlight = None;
         let mut run = TextRun { len, font: self.base_font(line.kind), color: self.text, ..TextRun::default() };
         match line.kind {
             LineKind::Heading(_) => run.color = self.heading,
@@ -234,6 +240,7 @@ impl EditorStyle {
                 InlineStyle::Highlight(colour) => {
                     let i = Colour::ALL.iter().position(|c| c == colour).unwrap_or(0);
                     run.background_color = Some(self.highlights[i]);
+                    highlight = Some(self.highlights[i]);
                 }
                 InlineStyle::Code => {
                     run.font.family = self.code_font_family.clone();
@@ -257,7 +264,34 @@ impl EditorStyle {
                 InlineStyle::Sub | InlineStyle::Sup => {}
             }
         }
+        // On a highlight, quiet colours (a revealed marker or tag, a URL, struck text) would sink into it: pile's
+        // faint marker grey on its dark green wash is about 1.2 : 1 (Sahil's screenshot, 2026-10-25). They move
+        // toward the text's colour just far enough to read, as markers still.
+        if let Some(behind) = highlight
+            && run.background_color == Some(behind)
+        {
+            run.color = self.legible_on(run.color, composite(behind, self.background));
+        }
         run
+    }
+
+    /// `color` as it reads on the opaque `behind`: itself if its contrast there is at least
+    /// [`MIN_MARKER_CONTRAST`], else mixed toward [`text`](Self::text) by the least tenth that reaches it (the text's
+    /// colour itself if nothing does).
+    pub fn legible_on(&self, color: Hsla, behind: Hsla) -> Hsla {
+        let from = composite(color, behind).to_rgb();
+        if contrast_ratio(Hsla::from(from), behind) >= MIN_MARKER_CONTRAST {
+            return color;
+        }
+        let to = composite(self.text, behind).to_rgb();
+        let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        (1..=10)
+            .map(|step| {
+                let t = step as f32 / 10.0;
+                Hsla::from(gpui::Rgba { r: mix(from.r, to.r, t), g: mix(from.g, to.g, t), b: mix(from.b, to.b, t), a: 1.0 })
+            })
+            .find(|c| contrast_ratio(*c, behind) >= MIN_MARKER_CONTRAST)
+            .unwrap_or(Hsla::from(to))
     }
 
     /// The run for `len` bytes of a table cell in the grid (D17, `e6/tables.md` §4.8): the body font and the text's
@@ -275,6 +309,28 @@ impl EditorStyle {
     pub fn cell_line_height(&self) -> Pixels {
         self.line_height(LineKind::Paragraph)
     }
+}
+
+/// The least contrast a quiet colour keeps against a highlight behind it: WCAG's for large text and for parts of
+/// the interface, enough to read a marker or a tag without it standing out like the text.
+pub const MIN_MARKER_CONTRAST: f32 = 3.0;
+
+/// `top` painted over the opaque `under`, as one opaque colour.
+pub fn composite(top: Hsla, under: Hsla) -> Hsla {
+    let (t, u) = (top.to_rgb(), under.to_rgb());
+    let mix = |a: f32, b: f32| a * t.a + b * (1.0 - t.a);
+    Hsla::from(gpui::Rgba { r: mix(t.r, u.r), g: mix(t.g, u.g), b: mix(t.b, u.b), a: 1.0 })
+}
+
+/// WCAG 2's contrast ratio between two opaque colours, from 1 (the same) to 21 (black on white).
+pub fn contrast_ratio(a: Hsla, b: Hsla) -> f32 {
+    let luminance = |c: Hsla| {
+        let c = c.to_rgb();
+        let lin = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+    };
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
 /// `runs` (covering a unit's display text in order) with the host's text colours over display ranges `colours`
@@ -330,6 +386,40 @@ mod tests {
         assert_eq!(inline.background_color, Some(style.code_background));
         let block = style.text_run(line(LineKind::Code { fenced: true }), &[InlineStyle::Code], 1);
         assert_eq!(block.background_color, None);
+    }
+
+    #[test]
+    fn quiet_colours_on_a_highlight_keep_a_readable_contrast() {
+        // pile's dark page, its highlights washed at 30 %: the faint marker grey sinks into them.
+        let hex = |value: u32| -> Hsla { rgb(value).into() };
+        let dark = EditorStyle {
+            text: hex(0xE8E5DF),
+            background: hex(0x1B1A18),
+            marker: hex(0x5E5A54),
+            muted: hex(0x9A958C),
+            url: hex(0x5E5A54),
+            highlights: Colour::ALL.map(|c| hex(c.rgb()).opacity(0.30)),
+            ..EditorStyle::default()
+        };
+        // Sahil's screenshot: the marker grey on the green wash, as it was painted.
+        let green = Colour::ALL.iter().position(|c| *c == Colour::Green).unwrap();
+        let behind = composite(dark.highlights[green], dark.background);
+        assert!(contrast_ratio(dark.marker, behind) < 1.5, "the case this is for");
+        for style in [EditorStyle::default(), dark] {
+            for (i, colour) in Colour::ALL.into_iter().enumerate() {
+                let behind = composite(style.highlights[i], style.background);
+                for quiet in [InlineStyle::Marker, InlineStyle::Html, InlineStyle::Url, InlineStyle::Strike] {
+                    let run = style.text_run(line(LineKind::Paragraph), &[InlineStyle::Highlight(colour), quiet], 1);
+                    let ratio = contrast_ratio(composite(run.color, behind), behind);
+                    assert!(ratio >= MIN_MARKER_CONTRAST, "{quiet:?} on {colour:?}: {ratio:.2}");
+                    assert_ne!(run.color, style.text, "{quiet:?} on {colour:?} still reads as a marker, not text");
+                }
+                // The text itself is left alone.
+                assert_eq!(style.text_run(line(LineKind::Paragraph), &[InlineStyle::Highlight(colour)], 1).color, style.text);
+            }
+            // Off a highlight a marker keeps its colour.
+            assert_eq!(style.text_run(line(LineKind::Paragraph), &[InlineStyle::Marker], 1).color, style.marker);
+        }
     }
 
     #[test]

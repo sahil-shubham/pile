@@ -284,7 +284,7 @@ mod mac {
         let mut pile = false;
         for line in head.lines() {
             match line.split_once(':') {
-                Some(("setups", v)) => pile = v.split_whitespace().any(|s| s == "pile"),
+                Some(("setups", v)) => pile = v.split_whitespace().any(|s| s == "line"),
                 Some(("start", v)) => start = unescape(v.trim().trim_matches('"')),
                 _ => {}
             }
@@ -296,8 +296,8 @@ mod mac {
         let mut on = false;
         for line in keys.lines() {
             match line {
-                "---" | "--- pile" | "--- both" => on = true,
-                "--- line" => on = false,
+                "---" | "--- line" | "--- both" => on = true,
+                "--- paragraph" => on = false,
                 _ if on && !line.trim_start().starts_with("//") => script.push_str(line),
                 _ => {}
             }
