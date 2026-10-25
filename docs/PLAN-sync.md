@@ -412,8 +412,11 @@ tripwire.
   connection can also be a folder (`file://…`), which the tests use.
 - **The connect screen** (2026-10-25): three ways in, in this order. (1) **Sign in with Cloudflare**
   (`pile_sync::cloudflare`): OAuth Authorization Code with PKCE (S256), the system browser, a loopback redirect to
-  `http://127.0.0.1:<free port>/oauth/callback` (RFC 8252 §7.3), the state checked; then the account (chosen if
-  there are several), a new bucket `pile-<8 letters>` or one that's there; an account API token for that bucket
+  exactly `http://127.0.0.1:47321/pile/oauth/callback` (RFC 8252 §7.3; one fixed URL, as Cloudflare matches
+  redirects exactly; `PILE_CLOUDFLARE_PORT` changes the port, never to a random one; a busy port fails naming it;
+  one `GET` on that path is taken, anything else gets 404, then the listener closes; why loopback, and the
+  alternatives: `docs/research/sync-release.md` §2.5), the state checked; then the account (chosen if there are
+  several), a new bucket `pile-<8 letters>` or one that's there; an account API token for that bucket
   only (*Workers R2 Storage Bucket Item Write*, named `pile · <device> · <date>`; S3 key = its id, secret = SHA-256
   of its value); the whole bucket listed with it (a bucket that was there must be empty: manifests mean another
   pile, which joins with its link; anything else is refused too, as pile's locks are for good); then, last, a lock

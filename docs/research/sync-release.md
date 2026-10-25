@@ -59,7 +59,7 @@ Numbers marked *measured* come from a throwaway probe (`/tmp/pile-sync-probe`, o
 | Scopes are API-token permission names; scopes can be marked optional; `GET /oauth/scopes` lists them (needs a token) | same page |
 | Endpoints: `https://dash.cloudflare.com/oauth2/auth`, `/oauth2/token`, `/oauth2/revoke`; users revoke apps in the dashboard | [Integrate](https://developers.cloudflare.com/fundamentals/oauth/integrate-with-cloudflare/), blog |
 | Reusing a refresh token invalidated the whole token chain on their Hydra 1.x; 2.x has a grace period | blog |
-| Wrangler's own client redirects to `http://localhost:8877/oauth/callback`; Cloudflare's `cf` client registers `workers-r2.write`, `workers-r2-bucket-item.write` and `account_api_tokens:create` among its scopes | [`workers-auth/src/cf/constants.ts`](https://github.com/cloudflare/workers-sdk/blob/main/packages/workers-auth/src/cf/constants.ts), [`cf/scopes.ts`](https://github.com/cloudflare/workers-sdk/blob/main/packages/workers-auth/src/cf/scopes.ts) |
+| Redirects are fixed per client and matched exactly: the `cf` CLI's client uses `http://localhost:8877/oauth/callback`; Wrangler's "will always redirect to a callback server at `localhost:8976`". The `cf` client registers `workers-r2.write`, `workers-r2-bucket-item.write` and `account_api_tokens:create` among its scopes | [`workers-auth/src/cf/constants.ts`](https://github.com/cloudflare/workers-sdk/blob/main/packages/workers-auth/src/cf/constants.ts), [`cf/scopes.ts`](https://github.com/cloudflare/workers-sdk/blob/main/packages/workers-auth/src/cf/scopes.ts), [Wrangler commands](https://developers.cloudflare.com/workers/wrangler/commands/general/) |
 | R2's S3 API takes S3 credentials, not OAuth tokens. From an API token: access key id = the token's id, secret = SHA-256 of its value. Bucket-scoped permission groups: *Workers R2 Storage Bucket Item Write/Read*; "You must purchase R2 before you can generate an API token" | [R2 authentication](https://developers.cloudflare.com/r2/api/tokens/) |
 | Creating a bucket needs *Workers R2 Storage Write*; minting an account token needs *Account API Tokens Write* | [buckets.create](https://developers.cloudflare.com/api/resources/r2/subresources/buckets/methods/create/), [accounts.tokens.create](https://developers.cloudflare.com/api/resources/accounts/subresources/tokens/methods/create/) |
 | Temporary credentials: from a parent R2 token, one bucket, a preset (`object-read-write`, …), optional prefixes/objects, at most 7 days; or signed locally as a JWT, which alone can list exact S3 actions (e.g. no `DeleteObject`). Revoking the parent kills them all | [Temporary credentials](https://developers.cloudflare.com/r2/api/s3/temporary-credentials/), [API](https://developers.cloudflare.com/api/resources/r2/subresources/temporary_credentials/methods/create/) |
@@ -144,13 +144,16 @@ says this build has no Cloudflare sign-in and points to the S3 section.
    Administrator or OAuth Client Write on the account.
 2. Client name `pile`. Response type **code**. Grant type **authorization_code**. Token authentication method
    **none** (a public client: PKCE `S256`, no secret; pile never holds one).
-3. Redirect URL: **`http://127.0.0.1/oauth/callback`**. pile listens on a free port each time and sends
-   `http://127.0.0.1:<port>/oauth/callback`; RFC 8252 §7.3 says the server must accept any port for a loopback IP,
-   and Cloudflare's OAuth runs on Ory Hydra 2.x ([blog](https://blog.cloudflare.com/oauth-for-all/)), whose fosite
-   matches `127.0.0.1`/`[::1]` redirects port-agnostically (`isMatchingAsLoopback`; `localhost` isn't, so don't use
-   it) `[INFERENCE: not tried against Cloudflare yet]`. If the form wants a port, or the consent page says the
-   redirect doesn't match: register `http://127.0.0.1:8976/oauth/callback` and set `PILE_CLOUDFLARE_PORT=8976`
-   beside the client id.
+3. Redirect URL, exactly: **`http://127.0.0.1:47321/pile/oauth/callback`**. pile listens on that port and path only
+   (`cloudflare::REDIRECT`, `PORT`, `CALLBACK`), takes one `GET` on the path (anything else gets 404), then closes.
+   Cloudflare matches a client's redirect exactly, port included: its own Wrangler client "will always redirect
+   to a callback server at `localhost:8976`" ([Wrangler docs](https://developers.cloudflare.com/workers/wrangler/commands/general/)),
+   so pile never falls back to another port; if 47321 is taken, sign-in says so, naming it. 47321 is unassigned at
+   IANA (the 47101–47556 block, checked 2026-10-25), isn't Wrangler's 8976, and is below macOS's ephemeral range
+   (49152–65535, `sysctl net.inet.ip.portrange`), so no outgoing connection is handed it. Should something on the Mac
+   hold it for good: register `http://127.0.0.1:<other>/pile/oauth/callback` instead and set
+   `PILE_CLOUDFLARE_PORT=<other>` beside the client id. `127.0.0.1`, not `localhost` (which can resolve to `::1`
+   where nothing listens).
 4. Scopes, all **required**: `account:read` (pick the account), `workers-r2.write` (make the bucket, set its lock),
    `account_api_tokens:create` (the bucket's token). No `offline_access`: pile keeps nothing after the sign-in. If
    `account_api_tokens:create` isn't offered to a self-managed client, create the client without it and tell me:
@@ -161,13 +164,32 @@ says this build has no Cloudflare sign-in and points to the S3 section.
    curl -X POST "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/oauth_clients" \
      -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" \
      -d '{"client_name":"pile","grant_types":["authorization_code"],"response_types":["code"],
-          "token_endpoint_auth_method":"none","redirect_uris":["http://127.0.0.1/oauth/callback"],
+          "token_endpoint_auth_method":"none","redirect_uris":["http://127.0.0.1:47321/pile/oauth/callback"],
           "scopes":["account:read","workers-r2.write","account_api_tokens:create"]}'
    ```
 6. R2 must be on in the account (R2 → Overview, once; the free tier needs a card). pile says so if it isn't.
 7. `export PILE_CLOUDFLARE_CLIENT_ID=<the id>` where the build runs (the git hook's `scripts/install-latest.sh`
    inherits your shell's environment `[INFERENCE]`), rebuild, then Settings → **Sign in with Cloudflare**. Cargo
    rebuilds when the variable changes. The iPhone doesn't need it: it joins with the Mac's link.
+
+**Why a loopback redirect.** RFC 8252 §7.3 (OAuth for native apps) names the loopback redirect for desktop apps:
+the system browser shows Cloudflare's own page (pile never sees the password), and the browser hands the code to
+`127.0.0.1`, which never leaves the Mac. The client is private: only members of Sahil's account can authorize it.
+A code another local process catches (one that grabbed the port first, or reads the request) is useless without
+the PKCE verifier, which stays in pile's memory, and the `state` check refuses a callback from any sign-in pile
+didn't start. Alternatives, judged:
+- **A claimed `https` redirect on `pile.quest`** through `ASWebAuthenticationSession` (`https` callbacks need macOS
+  14.4+ / iOS 17.4+ and Associated Domains whose AASA file is served from `pile.quest`): only pile can receive it,
+  and it would give the iPhone a sign-in of its own. It needs the domain set up, the entitlement in both apps, an
+  Objective-C bridge for the session, and the iPhone's minimum raised from 17.0. **The later step**, when the
+  iPhone should sign in itself.
+- **A custom scheme (`pile://oauth/callback`)**: any app can claim a scheme, so it proves no more than the
+  loopback; PKCE still protects the code. On the Mac no better than loopback, and whether Cloudflare accepts a
+  non-`https`, non-loopback redirect is unverified. Not taken.
+- **The device flow** (a code typed on a Cloudflare page; Wrangler has it since 2026-08-04): Cloudflare doesn't offer
+  it to self-managed clients ("does not support … Device Authorization … for third-party clients",
+  [Create your OAuth client](https://developers.cloudflare.com/fundamentals/oauth/create-an-oauth-client/)). Not
+  available.
 
 What pile then does, verified against Cloudflare's API reference (2026-10-25) and a stand-in in the tests:
 `GET /accounts`; `GET`/`POST /accounts/{id}/r2/buckets` (`{"name":"pile-<8>"}`); `GET

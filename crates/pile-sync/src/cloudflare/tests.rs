@@ -210,7 +210,7 @@ fn signing_in_makes_a_locked_bucket_and_a_key_for_it_alone() {
         "account:read workers-r2.write account_api_tokens:create"
     );
     assert!(asked("redirect_uri").starts_with("http://127.0.0.1:"));
-    assert!(asked("redirect_uri").ends_with("/oauth/callback"));
+    assert!(asked("redirect_uri").ends_with("/pile/oauth/callback"));
     // The code was traded with the verifier the challenge came from.
     let traded = server
         .requests()
@@ -754,4 +754,81 @@ fn pkce_and_forms_encode_as_the_rfcs_say() {
     );
     let name = new_bucket_name().unwrap();
     assert!(name.starts_with("pile-") && name.len() == 13, "{name}");
+}
+
+#[test]
+fn the_redirect_is_piles_own_and_fixed() {
+    assert_eq!(REDIRECT, format!("http://127.0.0.1:{PORT}{CALLBACK}"));
+    assert_eq!(REDIRECT, "http://127.0.0.1:47321/pile/oauth/callback");
+    assert_ne!(PORT, 8976, "not Wrangler's");
+    assert_eq!(Cloudflare::new("pile-client").port, PORT);
+    assert_eq!(port_setting(None), PORT);
+    assert_eq!(port_setting(Some(" 47400 ".into())), 47400);
+    for never in ["0", "", "junk", "70000"] {
+        assert_eq!(port_setting(Some(never.into())), PORT, "{never:?}");
+    }
+}
+
+#[test]
+fn a_busy_port_fails_naming_it_and_no_other_is_tried() {
+    let held = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = held.local_addr().unwrap().port();
+    let (mut cloudflare, _server) = stand_in(Fake::default());
+    cloudflare.port = port;
+    let Err(failure) = SignIn::start(&cloudflare) else {
+        panic!("signed in on another port");
+    };
+    assert_eq!(failure, Failure::PortBusy(port));
+    assert!(failure.to_string().contains(&port.to_string()), "{failure}");
+}
+
+/// One raw request to the loopback listener: its status line.
+fn send(host: &str, request_line: &str) -> String {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect(host).unwrap();
+    write!(stream, "{request_line} HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+    let mut answer = String::new();
+    let _ = stream.read_to_string(&mut answer);
+    answer.lines().next().unwrap_or("").to_owned()
+}
+
+#[test]
+fn only_a_get_on_piles_path_is_taken_and_then_nothing_listens() {
+    let (cloudflare, _server) = stand_in(Fake::default());
+    let (sign_in, url) = SignIn::start(&cloudflare).unwrap();
+    let redirect = sign_in.redirect().to_owned();
+    assert!(redirect.ends_with(CALLBACK), "{redirect}");
+    let host = redirect
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap()
+        .to_owned();
+    let state = parse_form(url.split_once('?').unwrap().1)
+        .into_iter()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1;
+    let state = encode(&state);
+    let asking = std::thread::spawn(move || {
+        let wrong = [
+            send(&host, &format!("GET /oauth/callback?code=c&state={state}")),
+            send(&host, &format!("POST {CALLBACK}?code=c&state={state}")),
+            send(&host, &format!("GET {CALLBACK}/x?code=c&state={state}")),
+        ];
+        let right = send(&host, &format!("GET {CALLBACK}?code=c&state={state}"));
+        (wrong, right, host)
+    });
+    sign_in
+        .finish(&AtomicBool::new(false), Duration::from_secs(10))
+        .unwrap();
+    let (wrong, right, host) = asking.join().unwrap();
+    for status in &wrong {
+        assert!(status.contains(" 404 "), "{status}");
+    }
+    assert!(right.contains(" 200 "), "{right}");
+    assert!(
+        std::net::TcpStream::connect(host).is_err(),
+        "closed once it's back"
+    );
 }

@@ -1,6 +1,7 @@
 //! Signing in with Cloudflare to make this device's bucket (`docs/research/sync-release.md` §2.2):
-//! OAuth's Authorization Code flow with PKCE, the browser coming back to a loopback address on
-//! a free port (RFC 8252 §7.3), then a few calls on the account the person picks:
+//! OAuth's Authorization Code flow with PKCE, the browser coming back to a loopback address
+//! (RFC 8252 §7.3) on pile's own port and path, `REDIRECT`, then a few calls on the account the
+//! person picks:
 //!
 //! 1. the bucket: a new one (`pile-<8 letters>`), or one that's there and empty;
 //! 2. an account API token for that bucket only (*Workers R2 Storage Bucket Item Write*), named
@@ -34,8 +35,16 @@ pub const SCOPES: [&str; 3] = [
     "account_api_tokens:create",
 ];
 
-/// The path the browser comes back to on the loopback address.
-pub const CALLBACK: &str = "/oauth/callback";
+/// The port the browser comes back to: one, fixed, as Cloudflare matches a client's redirect
+/// exactly. Unassigned at IANA (47101–47556, checked 2026-10-25), not Wrangler's 8976, and
+/// below macOS's ephemeral ports (49152–65535), so no outgoing connection holds it.
+pub const PORT: u16 = 47321;
+
+/// The path the browser comes back to on the loopback address: pile's, not a generic one.
+pub const CALLBACK: &str = "/pile/oauth/callback";
+
+/// The redirect URL to register on pile's OAuth client.
+pub const REDIRECT: &str = "http://127.0.0.1:47321/pile/oauth/callback";
 
 /// The permission group a device's token gets, on its bucket only.
 const BUCKET_ITEM_WRITE: &str = "Workers R2 Storage Bucket Item Write";
@@ -50,7 +59,8 @@ pub struct Cloudflare {
     pub revoke: String,
     /// The REST API's base, `…/client/v4`.
     pub api: String,
-    /// The loopback port the browser comes back to; 0 for any free one.
+    /// The loopback port the browser comes back to (`PORT`); a test's stand-in uses 0, any
+    /// free one.
     pub port: u16,
     /// The S3 endpoint of an account's buckets, when not R2's: a test's stand-in (a plain-http
     /// fake S3, or a `file://` folder).
@@ -65,27 +75,25 @@ impl Cloudflare {
             token: "https://dash.cloudflare.com/oauth2/token".into(),
             revoke: "https://dash.cloudflare.com/oauth2/revoke".into(),
             api: "https://api.cloudflare.com/client/v4".into(),
-            port: 0,
+            port: PORT,
             s3_endpoint: None,
         }
     }
 
     /// pile's OAuth client, if this build has one: `PILE_CLOUDFLARE_CLIENT_ID` in the
-    /// environment, else as it was when pile was built. `PILE_CLOUDFLARE_PORT` pins the
-    /// loopback port, should Cloudflare want the registered one exactly.
+    /// environment, else as it was when pile was built. `PILE_CLOUDFLARE_PORT` changes the
+    /// port, should 47321 be taken for good on this Mac (the client's redirect must name it).
     pub fn configured() -> Option<Cloudflare> {
         let id = std::env::var("PILE_CLOUDFLARE_CLIENT_ID")
             .ok()
             .or_else(|| option_env!("PILE_CLOUDFLARE_CLIENT_ID").map(str::to_owned))
             .filter(|id| !id.trim().is_empty())?;
         let mut cloudflare = Cloudflare::new(id.trim());
-        if let Some(port) = std::env::var("PILE_CLOUDFLARE_PORT")
-            .ok()
-            .or_else(|| option_env!("PILE_CLOUDFLARE_PORT").map(str::to_owned))
-            .and_then(|p| p.trim().parse().ok())
-        {
-            cloudflare.port = port;
-        }
+        cloudflare.port = port_setting(
+            std::env::var("PILE_CLOUDFLARE_PORT")
+                .ok()
+                .or_else(|| option_env!("PILE_CLOUDFLARE_PORT").map(str::to_owned)),
+        );
         Some(cloudflare)
     }
 }
@@ -108,6 +116,9 @@ pub enum Failure {
     /// The bucket picked holds something else: pile locks what it writes against removal, so
     /// it takes only an empty bucket.
     BucketNotEmpty(String),
+    /// Another program (or another pile signing in) holds the port Cloudflare comes back to;
+    /// no other will do, as the client's redirect names this one.
+    PortBusy(u16),
     Network(String),
     Api(String),
 }
@@ -130,6 +141,12 @@ impl std::fmt::Display for Failure {
             Failure::StateMismatch => write!(
                 f,
                 "The browser came back from a different sign-in, so pile ignored it. Sign in again."
+            ),
+            Failure::PortBusy(port) => write!(
+                f,
+                "Something else on this Mac is using port {port} (another pile signing in, or \
+                 another app), where Cloudflare sends you back to pile. Close it and sign in \
+                 again."
             ),
             Failure::Denied(why) => write!(f, "Cloudflare didn't give pile access ({why})."),
             Failure::MissingScopes(scopes) => write!(
@@ -181,8 +198,16 @@ pub struct SignIn {
 impl SignIn {
     /// Listens on the loopback address and gives the page to open in the browser.
     pub fn start(cloudflare: &Cloudflare) -> Result<(SignIn, String), Failure> {
-        let listener = TcpListener::bind(("127.0.0.1", cloudflare.port))
-            .map_err(|e| Failure::Network(format!("can't listen on 127.0.0.1: {e}")))?;
+        let listener = TcpListener::bind(("127.0.0.1", cloudflare.port)).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AddrInUse {
+                Failure::PortBusy(cloudflare.port)
+            } else {
+                Failure::Network(format!(
+                    "can't listen on 127.0.0.1:{}: {e}",
+                    cloudflare.port
+                ))
+            }
+        })?;
         let port = listener
             .local_addr()
             .map_err(|e| Failure::Network(e.to_string()))?
@@ -306,12 +331,12 @@ impl SignIn {
                 }
                 Err(e) => return Err(Failure::Network(e.to_string())),
             };
-            let Some(target) = request_target(&mut stream) else {
+            let Some((method, target)) = request_target(&mut stream) else {
                 continue;
             };
             let (path, query) = target.split_once('?').unwrap_or((&target, ""));
-            if path != CALLBACK {
-                // A favicon, or anything else the browser asks for on the way.
+            if method != "GET" || path != CALLBACK {
+                // A favicon, or anything else the browser (or anything local) asks for.
                 reply(&mut stream, 404, "Not here.");
                 continue;
             }
@@ -923,8 +948,9 @@ fn parse_form(query: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The target of the request on `stream` (`/oauth/callback?code=…`), from its first line.
-fn request_target(stream: &mut TcpStream) -> Option<String> {
+/// The method and target of the request on `stream` (`GET`, `/pile/oauth/callback?code=…`),
+/// from its first line.
+fn request_target(stream: &mut TcpStream) -> Option<(String, String)> {
     stream.set_nonblocking(false).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
     let mut head = Vec::new();
@@ -938,8 +964,16 @@ fn request_target(stream: &mut TcpStream) -> Option<String> {
     }
     let head = String::from_utf8_lossy(&head);
     let mut parts = head.lines().next()?.split_whitespace();
-    (parts.next()? == "GET").then_some(())?;
-    parts.next().map(str::to_owned)
+    Some((parts.next()?.to_owned(), parts.next()?.to_owned()))
+}
+
+/// The port `PILE_CLOUDFLARE_PORT` names, if it's one (not 0: the redirect must be fixed);
+/// else `PORT`.
+fn port_setting(value: Option<String>) -> u16 {
+    value
+        .and_then(|p| p.trim().parse::<u16>().ok())
+        .filter(|p| *p != 0)
+        .unwrap_or(PORT)
 }
 
 fn reply(stream: &mut TcpStream, status: u16, text: &str) {

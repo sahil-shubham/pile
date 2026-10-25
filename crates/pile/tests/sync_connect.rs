@@ -218,7 +218,7 @@ fn browser_allows(page: &str) {
         let mut stream = TcpStream::connect(&host).unwrap();
         write!(
             stream,
-            "GET /oauth/callback?code=the-code&state={state} HTTP/1.1\r\nHost: {host}\r\n\r\n"
+            "GET /pile/oauth/callback?code=the-code&state={state} HTTP/1.1\r\nHost: {host}\r\n\r\n"
         )
         .unwrap();
         let mut answer = String::new();
