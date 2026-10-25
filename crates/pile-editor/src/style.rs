@@ -98,8 +98,12 @@ pub struct EditorStyle {
     pub focus_veil: Hsla,
     pub caret: CaretStyle,
 
-    /// Space left and right of the text column, and above the first line.
+    /// Space left and right of the text column, and above the first line unless
+    /// [`padding_top`](Self::padding_top) says otherwise.
     pub padding: Pixels,
+    /// The room above the first line, when it isn't [`padding`](Self::padding): a host whose view reaches up to
+    /// its chrome keeps the first line clear of it, while scrolled text runs up to the view's top.
+    pub padding_top: Option<Pixels>,
     /// The text column's widest; centred in wider views.
     pub max_width: Option<Pixels>,
     /// The inset per level of quote or list nesting.
@@ -155,6 +159,7 @@ impl Default for EditorStyle {
             focus_veil: hex(0xFBFAF7).opacity(0.7),
             caret: CaretStyle { color: accent, width: px(2.), width_scales: false, shape: CaretShape::Bar, blink: None },
             padding: px(32.),
+            padding_top: None,
             max_width: Some(px(760.)),
             indent: px(28.),
             code_padding: px(12.),
@@ -206,6 +211,12 @@ impl EditorStyle {
         let levels = f32::from(line.quote_depth) + f32::from(line.list_depth);
         let code = if matches!(line.kind, LineKind::Code { .. }) { self.code_padding } else { px(0.) };
         self.indent * levels + code
+    }
+
+    /// The room above the document's first line, outside typewriter mode: [`padding_top`](Self::padding_top), else
+    /// [`padding`](Self::padding).
+    pub fn room_above(&self) -> Pixels {
+        self.padding_top.unwrap_or(self.padding)
     }
 
     /// The run for `len` bytes of a line styled `line` under the inline `styles` (outermost first).

@@ -76,11 +76,13 @@ impl MarkdownEditor {
         }
     }
 
-    /// The room above the document's first line and below its last: the style's padding and the overscroll, or
-    /// in typewriter mode at least half the view less a body row, so the first and last rows can sit at its
+    /// The room above the document's first line and below its last: the style's [`room_above`] and the overscroll,
+    /// or in typewriter mode at least half the view less a body row, so the first and last rows can sit at its
     /// middle (§2.4). Neither is layout: heights, units and wrap widths are untouched.
+    ///
+    /// [`room_above`]: crate::EditorStyle::room_above
     pub(crate) fn rooms(&self, view_height: f32) -> (f32, f32) {
-        let (pad, over) = (f32::from(self.style.padding), f32::from(self.view_config().overscroll));
+        let (pad, over) = (f32::from(self.style.room_above()), f32::from(self.view_config().overscroll));
         if !self.view_config().typewriter {
             return (pad, over);
         }

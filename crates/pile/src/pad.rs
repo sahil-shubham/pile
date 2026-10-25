@@ -2254,13 +2254,19 @@ impl Pad {
         });
     }
 
-    /// The page's look now: the style's for the view mode, with Vim's Normal mode caret a block.
+    /// The page's look now: the style's for the view mode, with Vim's Normal mode caret a block. A
+    /// window's page reaches up to the title bar, so the space above its first line is the
+    /// editor's room above it, which scrolled text runs up through (a card's page has its own).
     fn editor_style(&self, cx: &App) -> pile_editor::EditorStyle {
-        let mut style = Style::get(cx).markdown_editor(crate::view_mode(cx));
-        if self.vim_mode() == Some(Mode::Normal) {
-            style.caret.shape = CaretShape::Block;
+        let style = Style::get(cx);
+        let mut editor = style.markdown_editor(crate::view_mode(cx));
+        if !self.embedded {
+            editor.padding_top = Some(style.space.top);
         }
-        style
+        if self.vim_mode() == Some(Mode::Normal) {
+            editor.caret.shape = CaretShape::Block;
+        }
+        editor
     }
 
     /// A part of the page pile-markdown couldn't parse (it shows as plain text until an edit
@@ -3132,7 +3138,6 @@ impl Render for Pad {
                                 .flex()
                                 .justify_center()
                                 .px(style.space.side)
-                                .pt(style.space.top)
                                 .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                                     this.drop_files(paths.paths(), window, cx)
                                 }))
@@ -3163,6 +3168,23 @@ impl Render for Pad {
                                 .children(context_menu.into_iter().flatten())
                                 .children(self.paint_thread_dots(&style))
                                 .children(self.paint_authors(&style, cx))
+                                // Text scrolled up to the title bar fades into the paper over
+                                // the top half of the room above the first line, rather than
+                                // being cut off right under the title. At the top the first
+                                // line stays clear of it.
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .right_0()
+                                        .h(style.space.top / 2.)
+                                        .bg(gpui_kit::linear_gradient(
+                                            180.,
+                                            gpui_kit::linear_color_stop(p.paper, 0.),
+                                            gpui_kit::linear_color_stop(p.paper.opacity(0.), 1.),
+                                        )),
+                                )
                                 .children(thread_card)
                                 .children(footer.map(|footer| {
                                     div()

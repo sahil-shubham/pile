@@ -58,6 +58,7 @@ pub fn titlebar<E: IntoElement>(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     gpui_kit::div()
         .id("titlebar")
+        .debug_selector(|| "titlebar".to_owned())
         .relative()
         .flex_none()
         .h(style.space.titlebar)

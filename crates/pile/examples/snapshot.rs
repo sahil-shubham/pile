@@ -5,16 +5,17 @@
 //!
 //! Uses a throwaway pile folder unless PILE_DIR is set. `PILE_SNAPSHOT_ASK="question"` also starts a
 //! thread (⌘L, type, ⌘↩) with a fake model and shows its card. `PILE_SNAPSHOT_KEYS="cmd-p g u i"`
-//! presses keys (space-separated, gpui syntax) before the screenshot. `PILE_SNAPSHOT_MENU=12`
-//! opens the right-click menu on the page's 12th byte, after the keys.
+//! presses keys (space-separated, gpui syntax) before the screenshot. `PILE_SNAPSHOT_SCROLL=130`
+//! then scrolls the page down that many points with the wheel. `PILE_SNAPSHOT_MENU=12` opens the
+//! right-click menu on the page's 12th byte, after the keys.
 
 use std::borrow::Cow;
 use std::sync::Arc;
 
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
-    AppContext, AssetSource, HeadlessAppContext, Result, SharedString, WindowBounds, WindowOptions,
-    px, size,
+    AppContext, AssetSource, HeadlessAppContext, InputEvent, Result, SharedString, WindowBounds,
+    WindowOptions, px, size,
 };
 use pile::pad::Pad;
 use pile_core::PileDir;
@@ -153,6 +154,22 @@ fn main() {
             cx.run_until_parked();
         }
     }
+    if let Some(dy) = std::env::var("PILE_SNAPSHOT_SCROLL")
+        .ok()
+        .and_then(|d| d.parse::<f32>().ok())
+    {
+        let at = cx.update(|cx| pad.read(cx).view_bounds(cx).center());
+        cx.update_window(handle, |_, window, cx| {
+            let wheel = gpui_kit::ScrollWheelEvent {
+                position: at,
+                delta: gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-dy))),
+                ..Default::default()
+            };
+            window.dispatch_event(wheel.to_platform_input(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
     if let Some(offset) = std::env::var("PILE_SNAPSHOT_MENU")
         .ok()
         .and_then(|o| o.parse::<usize>().ok())
@@ -233,6 +250,8 @@ fn main() {
     println!("save state: {state}");
     cx.update_window(handle, |_, window, cx| window.render_frame(cx))
         .unwrap();
+    let top = cx.update(|cx| pad.read(cx).scroll_top(cx));
+    println!("scroll top: {top:?}");
     let image = cx.capture_screenshot(handle).unwrap();
     image.save(&out).unwrap();
     println!("{out}: {}x{}", image.width(), image.height());

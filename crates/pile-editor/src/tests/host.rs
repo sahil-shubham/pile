@@ -283,6 +283,27 @@ fn the_caret_can_stand_before_a_bullet_in_source_mode() {
 }
 
 #[test]
+fn the_room_above_the_first_line_can_differ_from_the_side_padding() {
+    // pile's page: no side padding (pile places the column), the space under its title bar as the room above, so
+    // the view reaches up to the title bar and scrolled text runs up to it.
+    let doc = (0..40).map(|i| format!("Paragraph {i}.")).collect::<Vec<_>>().join("\n\n");
+    let host = EditorStyle { padding: px(0.), padding_top: Some(px(28.)), ..style() };
+    let mut h = Harness::build(&doc, 500., 400., host, Config::default());
+    let view = h.read(|ed| ed.bounds().unwrap());
+    let first = h.caret(0, Assoc::After);
+    assert_eq!(first.origin.y, view.origin.y + px(28.), "the first line under the room above");
+    assert!((f32::from(first.origin.x - view.origin.x)).abs() < 1.0, "no side padding");
+    h.wheel(-28.);
+    assert_eq!(h.read(|ed| ed.scroll_top()), 28.0);
+    assert_eq!(h.caret(0, Assoc::After).origin.y, view.origin.y, "scrolled by it, at the view's top");
+    // Without it, the side padding is the room above too.
+    let mut h = Harness::build(&doc, 500., 400., EditorStyle { padding: px(20.), ..style() }, Config::default());
+    let view = h.read(|ed| ed.bounds().unwrap());
+    assert_eq!(h.read(|ed| ed.style().room_above()), px(20.));
+    assert_eq!(h.caret(0, Assoc::After).origin.y, view.origin.y + px(20.));
+}
+
+#[test]
 fn source_mode_twice_returns_the_same_selection() {
     // Typora row 12.
     let doc = "# Heading\n\nsome **bold** text\n\n- item one\n- item two\n\n| a | b |\n|---|---|\n| c | d |\n\n```rs\ncode\n```\n";

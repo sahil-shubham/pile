@@ -318,7 +318,8 @@ impl Style {
     /// 1.5, 1.25 em, then the text's size) from pile's text size; source (`ViewMode::Source`) is
     /// what the page looked like before: one size for everything, headings bold and accent, quiet
     /// markers. A steady thin caret either way. The column's width and place stay
-    /// `Pad::column`'s, so the editor fills its box: no padding, no maximum width.
+    /// `Pad::column`'s, so the editor fills its box: no padding, no maximum width (a window's
+    /// page gives itself room above its first line, `Pad::editor_style`).
     pub fn markdown_editor(&self, mode: ViewMode) -> EditorStyle {
         let p = &self.palette;
         let family = self.type_.body_family.clone();
@@ -368,6 +369,7 @@ impl Style {
                 blink: self.caret.blink.then(Blink::default),
             },
             padding: px(0.),
+            padding_top: None,
             max_width: None,
             // A nesting level holds the marker drawn before an item's text in page mode: up to `10.` (three
             // characters) and the editor's gap of 0.4 em, or a task's box. Two characters clipped `1.` at the
@@ -557,6 +559,7 @@ mod tests {
             );
             // Pile places the column; the editor fills its box.
             assert_eq!(e.padding, px(0.));
+            assert_eq!(e.padding_top, None);
             assert_eq!(e.max_width, None);
             assert_eq!(e.indent, s.space.cell * 4.);
             assert_eq!(e.code_padding, s.space.cell);
