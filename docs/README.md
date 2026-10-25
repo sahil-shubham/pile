@@ -47,3 +47,5 @@ Research (dated snapshots with sources; plans cite them by section):
 | `research/mexit-sputlit.md` | Sputlit bar and Mexit editor, from the code |
 | `research/quick-capture.md` | macOS capture mechanisms (feature removed; kept as facts) |
 | `research/benchmarking.md` | How other projects measure launch and input latency, and what pile copies |
+| `research/ui-placement.md` | Markdown in the right-click menu (marker rows by context, a Format menu, the iPhone's bar above the keyboard), a sidebar button in the title bar, an optional Recent + Folders tree; Sahil's pile measured by names and mtimes (for discussion) |
+| `research/theming.md` | A look the agent can change: Typora, Obsidian (Style Settings), iA, Bear, Zed, VS Code and Arc compared; every element pile draws and what styles it; theme formats measured (CSS variables, a CSS subset, TOML), the agent's preview loop run end to end, an Arc-like pane; the bullets measured (for discussion) |
