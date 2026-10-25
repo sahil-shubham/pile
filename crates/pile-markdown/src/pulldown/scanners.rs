@@ -683,6 +683,24 @@ pub(crate) fn scan_atx_heading(data: &[u8]) -> Option<HeadingLevel> {
     }
 }
 
+/// pile (VENDOR.md, change 11): a block marker that is all its line holds, not even a space after it: `#` to
+/// `######`, `-`, `*`, `+`, `>`, or an ordered marker (`1.`, `1)`, up to nine digits). Returns its length.
+pub(crate) fn scan_bare_marker(data: &[u8]) -> Option<usize> {
+    let n = match *data.first()? {
+        b'#' => Some(scan_ch_repeat(data, b'#')).filter(|&n| n <= 6)?,
+        b'-' | b'*' | b'+' | b'>' => 1,
+        b'0'..=b'9' => {
+            let digits = scan_while(data, |c| c.is_ascii_digit());
+            match data.get(digits) {
+                Some(b'.' | b')') if digits <= 9 => digits + 1,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    matches!(data.get(n), None | Some(b'\n' | b'\r')).then_some(n)
+}
+
 /// Scan a setext heading underline.
 ///
 /// Returns number of bytes in line (including trailing newline) and level.

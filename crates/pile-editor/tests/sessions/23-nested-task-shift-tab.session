@@ -1,0 +1,7 @@
+title: Sahil's report: an empty nested task, ⇧Tab to come back out
+setups: pile line
+expect both: "- [ ] pack\n  - [ ] passport\n- [ ] tickets"
+allow both: echo <sp> line="- " // W3: the space commits the bullet, which shows in its place
+allow both: echo <sp> line="- [ ] " // W3: the space commits the box, which shows in its place
+---
+- [ ] pack<enter><tab>passport<enter><s-tab>tickets

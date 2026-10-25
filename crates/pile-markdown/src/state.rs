@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
-use crate::change::{ChangeSet, Edit};
+use crate::change::{Assoc, ChangeSet, Edit};
 use crate::commands::words::{Uax29, WordBreaker};
 use crate::decoration::{LineBreaks, ViewMode};
 use crate::history::{History, HistoryConfig};
@@ -14,7 +14,8 @@ use crate::selection::{SelRange, Selection};
 use crate::syntax::{SYNC_PARSE_LIMIT, Syntax};
 use crate::text::Text;
 use crate::transaction::{
-    self, ChangeFilter, Changes, Effect, InvertEffects, Transaction, TransactionFilter, TransactionSpec, map_effects,
+    self, ChangeFilter, Changes, Effect, Input, InvertEffects, Transaction, TransactionFilter, TransactionSpec, UserEvent,
+    map_effects,
 };
 
 /// Milliseconds for transaction times, injected so tests control undo grouping (D4).
@@ -223,6 +224,20 @@ impl Front {
     }
 }
 
+/// The line being typed (W1, `research/editor-core/writing-feel.md` §4): provisional from the first edit on it
+/// until the selection leaves it, Enter is pressed, or undo, redo or a change from elsewhere replaces it. The
+/// syntax reads its markup that would reshape other lines as typed ([`Syntax`], I4′); leaving it commits it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Provisional {
+    /// The line's start, in document bytes.
+    pub line: usize,
+    /// The document version the first edit on the line made.
+    pub since: u64,
+    /// Just after a space the last transaction typed, nothing done since: ⌫ there takes only the space, even
+    /// when the space completed a block marker (W7).
+    pub space: Option<usize>,
+}
+
 /// The editor's state: document, version, selection, history, syntax and configuration. Clone is O(1).
 #[derive(Clone)]
 pub struct EditorState {
@@ -234,6 +249,7 @@ pub struct EditorState {
     syntax: Arc<Syntax>,
     config: Arc<Config>,
     front: Option<Front>,
+    provisional: Option<Provisional>,
 }
 
 impl fmt::Debug for EditorState {
@@ -264,7 +280,16 @@ impl EditorState {
         let selection = if config.multiple_selections { selection } else { selection.as_single() };
         let syntax = config.initial_syntax(&doc);
         let front = Front::of(&doc, &syntax, &config, None);
-        EditorState { doc, version: 0, selection, history: Arc::new(History::default()), syntax: Arc::new(syntax), config, front }
+        EditorState {
+            doc,
+            version: 0,
+            selection,
+            history: Arc::new(History::default()),
+            syntax: Arc::new(syntax),
+            config,
+            front,
+            provisional: None,
+        }
     }
 
     pub fn doc(&self) -> &Text {
@@ -287,9 +312,30 @@ impl EditorState {
         &self.history
     }
 
-    /// The parsed document (D7, D8).
+    /// The parsed document (D7, D8), the provisional line's markup read as typed (I4′).
     pub fn syntax(&self) -> &Arc<Syntax> {
         &self.syntax
+    }
+
+    /// The line being typed, if any (W1).
+    pub fn provisional(&self) -> Option<Provisional> {
+        self.provisional
+    }
+
+    /// This state with the line being typed committed: no line provisional, the syntax the bytes' own reading.
+    /// What Enter reads a line it ends by (W5: the fence closes, the rule gets its paragraph).
+    pub fn committed(&self) -> EditorState {
+        if self.provisional.is_none() {
+            return self.clone();
+        }
+        let syntax = match self.syntax.provisional() {
+            Some(_) if self.config.parse => {
+                let none = ChangeSet::empty(self.doc.len());
+                Arc::new(self.syntax.update_with_limit(&self.doc, &self.doc, &none, self.config.sync_parse_limit, None))
+            }
+            _ => self.syntax.clone(),
+        };
+        EditorState { syntax, provisional: None, ..self.clone() }
     }
 
     /// Where the page starts: past the frontmatter's closing line and at most one empty line after it, or 0 without
@@ -338,19 +384,24 @@ impl EditorState {
         let selection = tr.new_selection();
         let selection = if self.config.multiple_selections { selection } else { selection.as_single() };
         let history = Arc::new(self.history.apply(tr, &self.config));
-        let mut syntax = if !tr.doc_changed() {
-            self.syntax.clone()
-        } else if self.config.parse {
-            Arc::new(self.syntax.update_with_limit(&self.doc, &doc, tr.changes(), self.config.sync_parse_limit))
+        let provisional = self.next_provisional(tr, &doc, &selection, version);
+        let line = provisional.map(|p| p.line);
+        let limit = self.config.sync_parse_limit;
+        // The syntax is read again when the document changes, and when the line read as typed is left (the
+        // commit, I4′): only that line's blocks.
+        let mut syntax = if !self.config.parse {
+            if tr.doc_changed() { Arc::new(self.syntax.update_plain(&self.doc, &doc, tr.changes())) } else { self.syntax.clone() }
+        } else if tr.doc_changed() || self.syntax.provisional().is_some_and(|q| Some(q) != line) {
+            Arc::new(self.syntax.update_with_limit(&self.doc, &doc, tr.changes(), limit, line))
         } else {
-            Arc::new(self.syntax.update_plain(&self.doc, &doc, tr.changes()))
+            self.syntax.clone()
         };
         for effect in tr.effects() {
             if let Effect::SyntaxParsed { doc: parsed_from, syntax: parsed } = effect
                 && parsed_from.ptr_eq(&doc)
                 && self.config.parse
             {
-                syntax = Arc::new(syntax.adopt(parsed));
+                syntax = Arc::new(syntax.adopt_provisional(parsed, &doc, line, limit));
             }
         }
         let front = if Arc::ptr_eq(&syntax, &self.syntax) {
@@ -358,15 +409,68 @@ impl EditorState {
         } else {
             Front::of(&doc, &syntax, &self.config, self.front.map(|front| (front, tr.changes())))
         };
-        EditorState { doc, version, selection, history, syntax, config: self.config.clone(), front }
+        EditorState { doc, version, selection, history, syntax, config: self.config.clone(), front, provisional }
+    }
+
+    /// The line being typed after `tr` (W1): the main caret's line when `tr` is the writer's edit on that line
+    /// alone; the line before, while the main selection stays on it; nothing after Enter (every transaction
+    /// [`crate::commands::structure::enter`] makes is one), undo, redo or a change from elsewhere. A transaction that
+    /// changes neither the document nor the selection (a background parse landing) leaves it as it was, `space`
+    /// included.
+    fn next_provisional(&self, tr: &Transaction, doc: &Text, selection: &Selection, version: u64) -> Option<Provisional> {
+        let origin = tr.origin();
+        let ended = matches!(
+            origin.user_event,
+            Some(UserEvent::Undo | UserEvent::Redo | UserEvent::External | UserEvent::Agent | UserEvent::Structure("enter"))
+        );
+        if origin.remote || ended {
+            return None;
+        }
+        if !tr.doc_changed() && *selection == self.selection {
+            return self.provisional;
+        }
+        let main = selection.main();
+        let line = doc.line_at(main.head());
+        let on_line = |pos: usize| line.from <= pos && pos <= line.to;
+        if !on_line(main.anchor()) {
+            return None;
+        }
+        let changes = tr.changes().desc();
+        let kept = self.provisional.filter(|p| doc.line_at(changes.map_pos(p.line, Assoc::Before)).from == line.from);
+        let ranges = changes.changed_ranges(false);
+        let typed = tr.doc_changed()
+            && matches!(origin.user_event, Some(UserEvent::Input(_) | UserEvent::Delete(_) | UserEvent::Structure(_)))
+            && ranges.iter().all(|&(_, _, from_b, to_b)| on_line(from_b) && on_line(to_b));
+        if !typed {
+            return kept.map(|p| Provisional { line: line.from, space: None, ..p });
+        }
+        let space = match ranges.as_slice() {
+            [(from_a, to_a, from_b, to_b)]
+                if origin.user_event == Some(UserEvent::Input(Input::Type))
+                    && from_a == to_a
+                    && to_b - from_b == 1
+                    && doc.byte(*from_b) == b' '
+                    && main.is_empty()
+                    && main.head() == *to_b =>
+            {
+                Some(*to_b)
+            }
+            _ => None,
+        };
+        Some(Provisional { line: line.from, since: kept.map_or(version, |p| p.since), space })
     }
 
     /// A state with a different configuration; document, selection and history are kept. Turning
-    /// [`Config::parse`] on or off starts the syntax over as [`EditorState::with_selection`] would.
+    /// [`Config::parse`] on or off starts the syntax over as [`EditorState::with_selection`] would, with no line
+    /// provisional.
     pub fn reconfigure(&self, config: Arc<Config>) -> EditorState {
-        let syntax = if config.parse == self.config.parse { self.syntax.clone() } else { Arc::new(config.initial_syntax(&self.doc)) };
+        let (syntax, provisional) = if config.parse == self.config.parse {
+            (self.syntax.clone(), self.provisional)
+        } else {
+            (Arc::new(config.initial_syntax(&self.doc)), None)
+        };
         let front = Front::of(&self.doc, &syntax, &config, None);
-        EditorState { config, front, syntax, ..self.clone() }
+        EditorState { config, front, syntax, provisional, ..self.clone() }
     }
 
     /// The text of `from..to`.

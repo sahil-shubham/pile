@@ -11,7 +11,37 @@ use std::ops::Range;
 
 use crate::change::{Assoc, ChangeDesc};
 use crate::selection::Selection;
-use crate::syntax::{BlockId, NodeKind, SpanKind, Syntax};
+use crate::state::EditorState;
+use crate::syntax::{BlockId, MarkerKind, NodeKind, SpanKind, Syntax};
+
+/// A heading's `#`s, shown beside the caret's line (W4, `research/editor-core/writing-feel.md` §4): the editor
+/// draws them muted in the margin left of the heading's text, so its level shows and nothing in the text moves.
+/// They stay hidden in the text as every block marker is (D10).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HangingMarker {
+    /// The `#`s in the document, without the space after them.
+    pub range: Range<usize>,
+    pub level: u8,
+}
+
+/// The heading marker to hang beside the main selection head's line: `Some` on the page when that line is an
+/// ATX heading's (empty or not), `None` elsewhere, for a setext heading and in source, where markers show.
+pub fn hanging_marker(state: &EditorState) -> Option<HangingMarker> {
+    if state.config().shows_source() {
+        return None;
+    }
+    let doc = state.doc();
+    let line = doc.line_at(state.selection().main().head());
+    let (_, start, block) = state.syntax().block_at(line.from)?;
+    let (at, end) = (line.from - start, line.to - start);
+    let (heading, level) = block.nodes().iter().find_map(|n| match n.kind {
+        NodeKind::Heading { level, setext: false } if at <= n.range.start && n.range.start <= end => Some((n.range.start, level)),
+        _ => None,
+    })?;
+    let marker = block.spans().iter().find(|s| s.kind == SpanKind::Marker(MarkerKind::Heading) && s.range.start == heading)?;
+    let hashes = doc.slice_to_string(start + marker.range.start..start + marker.range.end).bytes().take_while(|&b| b == b'#').count();
+    (hashes > 0).then(|| HangingMarker { range: start + marker.range.start..start + marker.range.start + hashes, level })
+}
 
 /// Why the reveal is frozen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

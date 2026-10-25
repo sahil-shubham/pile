@@ -57,6 +57,17 @@ impl App<'_> {
         }
     }
 
+    /// Types `text` with ⇧Enter for each line break: lines straight under each other, no blank
+    /// line between (Enter starts a new paragraph, D16).
+    fn type_lines(&mut self, text: &str) {
+        for (i, line) in text.split('\n').enumerate() {
+            if i > 0 {
+                self.keys("shift-enter");
+            }
+            self.type_text(line);
+        }
+    }
+
     fn keys(&mut self, keys: &str) {
         self.cx.simulate_keystrokes(self.window, keys);
         self.wait(90);
@@ -324,19 +335,19 @@ fn quitting_and_coming_back_restores_the_page_exactly(
 ) {
     let disk = Disk::new();
     let mut app = launch(cx, &disk.pile);
-    app.type_text("First thought of the day.\nSecond line");
+    app.type_text("First thought of the day.\nSecond paragraph");
     // Quit the instant the last key lands: no tick, no autosave has seen it.
     app.cx.simulate_input(app.window, ".");
     app.quit();
     let before = disk.bytes().unwrap();
     assert_eq!(
         disk.page().body(),
-        "First thought of the day.\nSecond line.",
+        "First thought of the day.\n\nSecond paragraph.",
         "quitting saves everything typed, including the last keystroke"
     );
 
     let mut app = launch(cx2, &disk.pile);
-    assert_eq!(app.body(), "First thought of the day.\nSecond line.");
+    assert_eq!(app.body(), "First thought of the day.\n\nSecond paragraph.");
     assert_eq!(
         app.caret(),
         app.body().len(),
@@ -354,7 +365,7 @@ fn quitting_and_coming_back_restores_the_page_exactly(
     app.pause();
     assert!(
         app.body()
-            .ends_with("Second line.\nAnd a third, after lunch.")
+            .ends_with("Second paragraph.\n\nAnd a third, after lunch.")
     );
     disk.assert_consistent(&app.body());
 }
@@ -533,7 +544,7 @@ fn vim_keys_edit_the_page_through_the_log(cx: &mut TestAppContext) {
 fn vim_slash_searches_and_enter_runs_it(cx: &mut TestAppContext) {
     let disk = Disk::new();
     let mut app = launch(cx, &disk.pile);
-    app.type_text("alpha\nbeta pear\ngamma\npear again");
+    app.type_lines("alpha\nbeta pear\ngamma\npear again");
     app.pause();
     app.cx.dispatch_action(app.window, pile::ToggleVim);
     app.wait(16);
@@ -587,7 +598,7 @@ fn highlighting_a_selection_in_colours_and_taking_it_away(cx: &mut TestAppContex
 fn vim_undo_takes_back_one_change_at_a_time(cx: &mut TestAppContext) {
     let disk = Disk::new();
     let mut app = launch(cx, &disk.pile);
-    app.type_text("one two\nthree\nfour");
+    app.type_lines("one two\nthree\nfour");
     app.pause();
     app.cx.dispatch_action(app.window, pile::ToggleVim);
     app.wait(16);
@@ -694,8 +705,9 @@ fn lists_continue_and_end_themselves(cx: &mut TestAppContext) {
 
     assert_eq!(
         app.body(),
-        "Today:\n- coffee\n- call the bank\n\nBack to prose.\n1. first\n2. second\n\n- [x] milk\n- [ ] bread",
-        "items continue (numbers count up, new tasks start open) and an empty item ends the list"
+        "Today:\n\n- coffee\n- call the bank\n\nBack to prose.\n\n1. first\n2. second\n\n- [x] milk\n- [ ] bread",
+        "items continue (numbers count up, new tasks start open), an empty item ends the list, and \
+         Enter after a line of prose starts a new paragraph"
     );
     disk.assert_consistent(&app.body());
     assert!(disk.sources().contains(&Src::Aid));
@@ -722,7 +734,7 @@ fn space_slash_finds_a_line_and_opens_the_page_at_it(cx: &mut TestAppContext) {
     use pile::quick_open::Mode;
     let disk = Disk::new();
     let mut app = launch(cx, &disk.pile);
-    app.type_text("first\nsecond needle\nthird");
+    app.type_lines("first\nsecond needle\nthird");
     app.pause();
     app.cx.dispatch_action(app.window, pile::ToggleVim);
     app.wait(16);
@@ -769,7 +781,7 @@ fn the_block_caret_shows_on_scrolled_pages_and_after_switching_notes(cx: &mut Te
     app.cx
         .update_window(app.window, |_, window, _| window.activate_window())
         .unwrap();
-    app.type_text(&long.join("\n"));
+    app.type_lines(&long.join("\n"));
     app.pause();
     app.cx.dispatch_action(app.window, pile::ToggleVim);
     app.wait(16);
@@ -828,7 +840,7 @@ fn visual_mode_keeps_the_end_that_moves_in_view(cx: &mut TestAppContext) {
     let disk = Disk::new();
     let lines: Vec<String> = (1..=120).map(|i| format!("line {i}")).collect();
     let mut app = launch(cx, &disk.pile);
-    app.type_text(&lines.join("\n"));
+    app.type_lines(&lines.join("\n"));
     app.pause();
     app.cx.dispatch_action(app.window, pile::ToggleVim);
     app.wait(16);

@@ -966,3 +966,5 @@ impl KillRing {
 pub(crate) mod tests;
 #[cfg(test)]
 mod fold_tests;
+#[cfg(test)]
+mod writing_tests;

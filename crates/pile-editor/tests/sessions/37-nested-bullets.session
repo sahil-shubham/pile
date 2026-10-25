@@ -1,0 +1,6 @@
+title: Bullets with a nested level: Tab right after Enter, ⇧Tab to come back
+setups: pile line
+expect both: "- fruit\n  - apple\n  - pear\n- veg"
+allow both: echo <sp> line="- " // W3: the space commits the bullet, which shows in its place
+---
+- fruit<enter><tab>apple<enter>pear<enter><s-tab>veg

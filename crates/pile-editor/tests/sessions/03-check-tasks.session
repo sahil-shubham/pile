@@ -1,0 +1,7 @@
+title: Ticking tasks off: a click on one box, ⌃X on another
+setups: pile line
+start: "- [ ] buy milk\n- [ ] call mum\n- [ ] book flights"
+expect both: "- [x] buy milk\n- [x] call mum\n- [ ] book flights"
+---
+<click:buy milk><click-box>
+<click:call mum><ctrl-x>

@@ -1,0 +1,6 @@
+title: Deleting a bullet to turn an item back into text
+setups: pile line
+start: "- first thought\n- second thought"
+expect both: "- first thought\n\nsecond thought"
+---
+<click:first thought\n- ><bs>

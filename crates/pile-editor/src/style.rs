@@ -98,6 +98,11 @@ pub struct EditorStyle {
     pub padding: Pixels,
     /// The text column's widest; centred in wider views.
     pub max_width: Option<Pixels>,
+    /// A strip kept left of the text column, inside the editor's box, whether or not a heading marker hangs in it:
+    /// the caret's heading line hangs its `#`s there (W4, `writing-feel.md` §4), so nothing outside the box is drawn
+    /// over and the text never moves. Wide enough for the widest marker, `######` at its heading's size and its gap
+    /// of 0.3 em; a wider marker is clipped to the box. 0 leaves the markers to the padding.
+    pub marker_gutter: Pixels,
     /// The inset per level of quote or list nesting.
     pub indent: Pixels,
     /// Inside a code block's card, around its text.
@@ -151,6 +156,7 @@ impl Default for EditorStyle {
             caret: CaretStyle { color: accent, width: px(2.), width_scales: false, shape: CaretShape::Bar, blink: None },
             padding: px(32.),
             max_width: Some(px(760.)),
+            marker_gutter: px(0.),
             indent: px(28.),
             code_padding: px(12.),
             table_border: faint.opacity(0.7),

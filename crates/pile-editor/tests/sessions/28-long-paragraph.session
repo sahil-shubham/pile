@@ -1,0 +1,5 @@
+title: A long paragraph that wraps, with accents and an emoji
+setups: pile line
+expect both: "Café at nine ☕ — the naïve plan was to write for an hour before anyone else woke up, and it mostly worked until the neighbour's dog decided otherwise."
+---
+Café at nine ☕ — the naïve plan was to write for an hour before anyone else woke up, and it mostly worked until the neighbour's dog decided otherwise.

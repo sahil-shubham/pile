@@ -222,6 +222,23 @@ const DRAG_ZONE: f32 = 16.0;
 /// Where under the scroll top the anchor is taken, as `ScrollAnchor` does (CM6 `scrollAnchorAt`).
 const ANCHOR_PROBE: f32 = 8.0;
 
+/// The heading marker hung left of the caret's heading line ([`MarkdownEditor::hanging_marker`]).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct HangingMarker {
+    /// The `#`s as written, and their document range.
+    pub text: SharedString,
+    pub range: Range<usize>,
+    /// The heading's line kind: the marker is drawn in its font and size, in the marker colour.
+    pub kind: LineKind,
+    pub size: Pixels,
+    /// Where the marker's right edge stands, column-relative (a gap left of the heading's text).
+    pub right: f32,
+    /// The top of the heading's first row in document coordinates, and the row's height: the marker shares the
+    /// text's baseline.
+    pub top: f32,
+    pub line_height: f32,
+}
+
 /// The view: layout, heights, viewport and scroll.
 pub(crate) struct View {
     pub cache: LayoutCache,
@@ -527,6 +544,30 @@ impl MarkdownEditor {
                 Some(CaretBox { rect, size: size.into(), cell, glyphs: Default::default(), baseline })
             }
         }
+    }
+
+    /// W4 (`writing-feel.md` §4, Sahil 2026-10-25): the caret's heading line shows its marker, muted, hung in the
+    /// margin left of the text column, so nothing on the line moves when the caret arrives (iA Writer's look). The
+    /// marker stays hidden in the line itself. `None` off an ATX heading's line, in source mode, or when the line
+    /// isn't laid out.
+    pub(crate) fn hanging_marker(&self) -> Option<HangingMarker> {
+        let marker = pile_markdown::reveal::hanging_marker(&self.state)?;
+        let (i, start, _) = self.state.syntax().block_at(marker.range.start)?;
+        let layout = self.view.laid.get(&i)?;
+        let k = layout.plan.unit_at(marker.range.start - start);
+        let (slot, unit) = (&layout.slots[k], layout.slots[k].unit.as_ref()?);
+        let kind = LineKind::Heading(marker.level);
+        let size = self.style.font_size(kind);
+        Some(HangingMarker {
+            text: self.state.doc().slice_to_string(marker.range.clone()).into(),
+            range: marker.range,
+            kind,
+            size,
+            // A third of the heading's size between the marker and the text: the space it stands for.
+            right: unit.inset - f32::from(size) * 0.3,
+            top: self.view.heights.top_of(i) + slot.top,
+            line_height: unit.line_height,
+        })
     }
 
     /// Document rectangles of `from..to` over what is laid out (a caret-wide one for an empty range).
@@ -996,10 +1037,12 @@ impl MarkdownEditor {
             return;
         }
         let doc = self.state.doc().clone();
+        // The same reading the state shows (I4′): the line being typed read as typed text.
+        let provisional = self.state.provisional().map(|p| p.line);
         let background = cx.background_executor().clone();
         self.parse_task = Some(cx.spawn(async move |this, cx| {
             let parsed_doc = doc.clone();
-            let syntax = background.spawn(async move { Syntax::parse(&parsed_doc) }).await;
+            let syntax = background.spawn(async move { Syntax::parse_provisional(&parsed_doc, provisional) }).await;
             this.update(cx, |ed, cx| {
                 let spec = TransactionSpec::effects([Effect::SyntaxParsed { doc, syntax: Arc::new(syntax) }]).with_history(HistoryPolicy::Skip);
                 ed.parse_task = None;
@@ -1203,8 +1246,11 @@ impl MarkdownEditor {
         let style = &self.style;
         let width = f32::from(bounds.size.width);
         let side = f32::from(style.padding);
-        let column_width = style.max_width.map_or(width - 2.0 * side, |m| f32::from(m).min(width - 2.0 * side)).max(f32::from(style.body_size));
-        let column_left = f32::from(bounds.origin.x) + (width - column_width) / 2.0;
+        // The marker gutter (W4) is the box's left edge; the column is placed in what's right of it.
+        let gutter = f32::from(style.marker_gutter).min(width);
+        let room = width - gutter - 2.0 * side;
+        let column_width = style.max_width.map_or(room, |m| f32::from(m).min(room)).max(f32::from(style.body_size));
+        let column_left = f32::from(bounds.origin.x) + gutter + (width - gutter - column_width) / 2.0;
         let view_height = f32::from(bounds.size.height);
         let (pad, _) = self.rooms(view_height);
         // The room above changing (typewriter mode turned on or off, the view resized in it) would move the page by

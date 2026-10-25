@@ -1,0 +1,5 @@
+title: A link typed by hand
+setups: pile line
+expect both: "See [the docs](https://example.com) for more."
+---
+See [the docs](https://example.com) for more.

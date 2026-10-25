@@ -1,0 +1,5 @@
+title: Inline code typed with backticks
+setups: pile line
+expect both: "Run `cargo test` first."
+---
+Run `cargo test` first.

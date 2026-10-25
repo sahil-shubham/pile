@@ -439,7 +439,6 @@ pub(crate) mod corpus {
     use super::marked;
     use crate::commands::{inline, structure, table};
     use crate::state::Config;
-    use crate::syntax::Syntax;
 
     /// pile's own docs, and the CommonMark and GFM spec examples.
     pub(crate) static DOCS: LazyLock<Vec<String>> = LazyLock::new(|| {
@@ -608,8 +607,7 @@ pub(crate) mod corpus {
                 let tr = state.update(spec);
                 let next = tr.state();
                 next.selection().check(next.doc());
-                let shape = |s: &Syntax| s.blocks().map(|(st, b)| (st, b.len(), b.data().clone())).collect::<Vec<_>>();
-                prop_assert_eq!(shape(next.syntax()), shape(&Syntax::parse(next.doc())), "{} on {:?}", name, state.doc().to_string());
+                prop_assert_eq!(crate::syntax_shape(next.syntax()), crate::syntax_shape(&crate::full_parse(&next)), "{} on {:?}", name, state.doc().to_string());
                 // Near the caret: inside the blocks from the one before the selection to the one after it.
                 let syntax = state.syntax();
                 let first = syntax.block_at(state.selection().main().from()).map_or(0, |(i, _, _)| i.saturating_sub(1));
@@ -646,8 +644,7 @@ pub(crate) mod corpus {
             let Some(spec) = inline::paste(&state, PASTES[paste], plain) else { return Ok(()) };
             let next = state.update(spec).state();
             next.selection().check(next.doc());
-            let shape = |s: &Syntax| s.blocks().map(|(st, b)| (st, b.len(), b.data().clone())).collect::<Vec<_>>();
-            prop_assert_eq!(shape(next.syntax()), shape(&Syntax::parse(next.doc())));
+            prop_assert_eq!(crate::syntax_shape(next.syntax()), crate::syntax_shape(&crate::full_parse(&next)));
             // A selection holding only a table's pipes or delimiter row keeps them, and the text goes into the
             // nearest cell, which can be outside it: `deletions_keep_table_pipes` covers those.
             let (from, to) = (anchor.min(head), anchor.max(head));

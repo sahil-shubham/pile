@@ -170,6 +170,9 @@ pub enum SpanKind {
     InlineMath,
     /// `$$…$$`, on one line or several with no blank line between.
     DisplayMath,
+    /// A block marker with nothing after it on its line (`#`…`######`, `-`, `*`, `+`, `>`, `1.`, `1)`): paragraph
+    /// text, not a block (W2, `research/editor-core/writing-feel.md` §4). Shown in the marker colour, never hidden.
+    BareMarker,
 }
 
 /// Which syntax a marker is.
@@ -407,7 +410,10 @@ pub(crate) fn parser_options() -> crate::pulldown::Options {
 /// Documents above this size widen to a full parse on a background task instead of in the keystroke (D7, I10).
 pub const SYNC_PARSE_LIMIT: usize = 2 * 1024 * 1024;
 
-/// The parsed document.
+/// The parsed document: its bytes as CommonMark (and pile's extensions) reads them, except the provisional line
+/// (W1, I4′), whose markup that would reshape other lines reads as typed: a setext underline, a thematic break or
+/// an opening fence on it is paragraph text, and an empty `-`/`*`/`+`/`1.`/`1)` item on it is an empty item even
+/// straight under text (W3, W5; `research/editor-core/writing-feel.md` §4).
 #[derive(Clone)]
 pub struct Syntax {
     blocks: SumTree<TopBlock>,
@@ -417,6 +423,8 @@ pub struct Syntax {
     stale: bool,
     fault: Option<ParserFault>,
     reparse: Option<Reparse>,
+    /// The start of the provisional line when reading it as typed made the parse differ from the bytes' reading.
+    provisional: Option<usize>,
 }
 
 impl fmt::Debug for Syntax {
@@ -450,24 +458,26 @@ fn hash_text(doc: &Text, range: Range<usize>) -> u64 {
 
 /// Parses a window, containing a panic as plain paragraphs and a fault (D23). Only in a host built with
 /// `panic = "unwind"`: under `abort` a panic ends the process before this runs (pile switches at E5).
-/// `at_start` says the window starts the document.
+/// `at_start` says the window starts the document; `provisional` is the provisional line's start in the window.
 fn parse_window(
     text: &str,
     at_start: bool,
     outside: &dyn Fn(&UniCase<String>) -> bool,
     earlier: &dyn Fn(&UniCase<String>) -> bool,
+    provisional: Option<usize>,
 ) -> (Parsed, Option<ParserFault>) {
+    let provisional = provisional.filter(|&at| at <= text.len());
     // pulldown drops a byte order mark that starts its input, as not part of the document; later in the
     // document it is text. So a window starting with one there reads it after a blank line, taken off again.
     if !at_start && text.starts_with('\u{feff}') {
-        let (mut parsed, fault) = parse_window(&format!("\n{text}"), true, outside, earlier);
+        let (mut parsed, fault) = parse_window(&format!("\n{text}"), true, outside, earlier, provisional.map(|at| at + 1));
         parsed.lead = parsed.lead.saturating_sub(1);
         for (start, _) in &mut parsed.blocks {
             *start = start.saturating_sub(1);
         }
         return (parsed, fault.map(|f| ParserFault { text: text.to_string(), message: f.message }));
     }
-    match catch_unwind(AssertUnwindSafe(|| ingest::parse(text, outside, earlier))) {
+    match catch_unwind(AssertUnwindSafe(|| ingest::parse(text, outside, earlier, provisional))) {
         Ok(parsed) => (parsed, None),
         Err(payload) => {
             let message = payload
@@ -558,16 +568,20 @@ fn assign_ids(old: &[TopBlock], new: &[BlockData], next_id: &mut u64) -> Vec<Blo
 impl Syntax {
     /// A full parse of `doc`.
     pub fn parse(doc: &Text) -> Syntax {
-        let mut syntax = Syntax {
-            blocks: SumTree::new(()),
-            frontmatter: None,
-            next_id: 0,
-            stale: false,
-            fault: None,
-            reparse: None,
-        };
-        syntax.reparse_all(doc, &[]);
+        Syntax::parse_provisional(doc, None)
+    }
+
+    /// A full parse of `doc` with the line starting at `provisional` read as typed (W1, I4′): what
+    /// [`EditorState::syntax`](crate::EditorState::syntax) holds while that line is
+    /// [`EditorState::provisional`](crate::EditorState::provisional), and so what a background parse runs.
+    pub fn parse_provisional(doc: &Text, provisional: Option<usize>) -> Syntax {
+        let mut syntax = Syntax::empty();
+        syntax.reparse_all(doc, &[], provisional);
         syntax
+    }
+
+    fn empty() -> Syntax {
+        Syntax { blocks: SumTree::new(()), frontmatter: None, next_id: 0, stale: false, fault: None, reparse: None, provisional: None }
     }
 
     /// The document as plain paragraphs, for a document too large to parse in the keystroke: stale until a
@@ -580,7 +594,7 @@ impl Syntax {
     /// too large to style (`Config::parse` off). [`Syntax::update_plain`] keeps it so.
     pub fn plain(doc: &Text) -> Syntax {
         let parsed = ingest::plain(&doc.to_string());
-        let mut syntax = Syntax { blocks: SumTree::new(()), frontmatter: None, next_id: 0, stale: false, fault: None, reparse: None };
+        let mut syntax = Syntax::empty();
         let mut items = Vec::new();
         if parsed.lead > 0 {
             syntax.next_id += 1;
@@ -651,12 +665,15 @@ impl Syntax {
         next
     }
 
-    /// Replaces every block with a full parse, keeping ids where blocks match `old`.
-    fn reparse_all(&mut self, doc: &Text, old: &[TopBlock]) {
+    /// Replaces every block with a full parse, keeping ids where blocks match `old`, the line starting at
+    /// `provisional` read as typed.
+    fn reparse_all(&mut self, doc: &Text, old: &[TopBlock], provisional: Option<usize>) {
         self.frontmatter = frontmatter::scan(doc);
         let base = self.frontmatter.as_ref().map_or(0, Frontmatter::end);
         let body = doc.slice_to_string(base..doc.len());
-        let (parsed, fault) = parse_window(&body, base == 0, &|_| false, &|_| false);
+        let at = provisional.and_then(|p| p.checked_sub(base));
+        let (parsed, fault) = parse_window(&body, base == 0, &|_| false, &|_| false, at);
+        self.provisional = provisional.filter(|_| at.is_some() && parsed.provisional);
         let mut starts = Vec::new();
         let mut datas = Vec::new();
         let first_end = base + parsed.lead;
@@ -758,7 +775,28 @@ impl Syntax {
             stale: false,
             fault: parsed.fault.clone(),
             reparse: Some(Reparse { old_blocks: 0..old.len(), new_blocks: 0..parsed.len_blocks(), window: 0..parsed.len(), full: true }),
+            provisional: parsed.provisional,
         }
+    }
+
+    /// [`Syntax::adopt`], then the line starting at `provisional` read as typed and any other line the background
+    /// parse read so read as its bytes say: the parse may have been started with another provisional line. Reported
+    /// as the full reparse it is.
+    pub(crate) fn adopt_provisional(&self, parsed: &Syntax, doc: &Text, provisional: Option<usize>, limit: usize) -> Syntax {
+        let adopted = self.adopt(parsed);
+        if provisional.is_none() && adopted.provisional.is_none() {
+            return adopted;
+        }
+        let mut read = adopted.update_with_limit(doc, doc, &ChangeSet::empty(doc.len()), limit, provisional);
+        read.reparse = adopted.reparse.map(|full| Reparse { new_blocks: 0..read.len_blocks(), ..full });
+        read
+    }
+
+    /// The start of the provisional line, when reading it as typed made this parse differ from the bytes' own
+    /// reading (W3, W5): leaving that line re-reads it. `None` when there is no provisional line or reading it
+    /// as typed changed nothing.
+    pub fn provisional(&self) -> Option<usize> {
+        self.provisional
     }
 
     /// The blocks that define reference labels, with their indices, in order. Only a label's first definition
@@ -776,15 +814,46 @@ impl Syntax {
 
     /// The syntax after `changes` took `old` to `new`: a window reparse of whole top-level blocks (D7).
     pub fn update(&self, old: &Text, new: &Text, changes: &ChangeSet) -> Syntax {
-        self.update_with_limit(old, new, changes, SYNC_PARSE_LIMIT)
+        self.update_with_limit(old, new, changes, SYNC_PARSE_LIMIT, None)
     }
 
-    pub(crate) fn update_with_limit(&self, old: &Text, new: &Text, changes: &ChangeSet, limit: usize) -> Syntax {
+    /// [`Syntax::update`] with the line starting at `provisional` (in `new`) read as typed; the line this syntax
+    /// read as typed, if any, is re-read as its bytes say. Either may be the only change: with no document change,
+    /// only those lines' blocks are reparsed (the commit when the caret leaves the line, I4′).
+    pub fn update_provisional(&self, old: &Text, new: &Text, changes: &ChangeSet, provisional: Option<usize>) -> Syntax {
+        self.update_with_limit(old, new, changes, SYNC_PARSE_LIMIT, provisional)
+    }
+
+    pub(crate) fn update_with_limit(&self, old: &Text, new: &Text, changes: &ChangeSet, limit: usize, provisional: Option<usize>) -> Syntax {
         let mut next = self.clone();
         next.fault = None;
         next.reparse = None;
+        next.provisional = None;
+        let provisional = provisional.filter(|&p| p <= new.len()).map(|p| new.line_at(p).from);
         let ranges = changes.desc().changed_ranges(false);
-        let (Some(&(from_a, _, _, _)), Some(&(_, to_a, _, to_b))) = (ranges.first(), ranges.last()) else {
+        // The region to read again, in old positions `from_a..to_a`, `from_a..to_b` in new ones: the change, and
+        // the lines read as typed before and now, which a change elsewhere or none at all can turn back.
+        let mut dirty = match (ranges.first(), ranges.last()) {
+            (Some(&(from_a, _, _, _)), Some(&(_, to_a, _, to_b))) => Some((from_a, to_a, to_b)),
+            _ => None,
+        };
+        if let Some(q) = self.provisional.filter(|&q| q <= old.len()) {
+            let line = old.line_at(q);
+            dirty = Some(widen(dirty, line.from, line.to));
+        }
+        if let Some(p) = provisional {
+            let line = new.line_at(p);
+            // In old positions: unchanged before the change, shifted after it; an end inside the change stands
+            // for the change's own end on that side.
+            let old_pos = |pos: usize, start: bool| match dirty {
+                Some((from_a, _, _)) if pos < from_a => pos,
+                Some((_, to_a, to_b)) if pos >= to_b => pos - to_b + to_a,
+                Some((from_a, to_a, _)) => if start { from_a } else { to_a },
+                None => pos,
+            };
+            dirty = Some(widen(dirty, old_pos(line.from, true), old_pos(line.to, false)));
+        }
+        let Some((from_a, to_a, to_b)) = dirty else {
             return next;
         };
         let old_blocks = || self.blocks.iter().cloned().collect::<Vec<_>>();
@@ -803,7 +872,7 @@ impl Syntax {
             _ => false,
         };
         if !fm_same {
-            return self.full_or_stale(next, new, &old_blocks(), limit);
+            return self.full_or_stale(next, new, &old_blocks(), limit, provisional);
         }
         next.frontmatter = new_fm.clone();
         let body0 = usize::from(new_fm.is_some());
@@ -913,7 +982,8 @@ impl Syntax {
             let before_window = labels_in(0..i);
             let outside: HashSet<&UniCase<String>> = before_window.union(&labels_in(covered..count)).copied().collect();
             let window_text = new.slice_to_string(s..e_new);
-            let (parsed, fault) = parse_window(&window_text, s == 0, &|label| outside.contains(label), &|label| before_window.contains(label));
+            let at = provisional.and_then(|p| p.checked_sub(s));
+            let (parsed, fault) = parse_window(&window_text, s == 0, &|label| outside.contains(label), &|label| before_window.contains(label), at);
 
             // Text before the window's first block (reference definitions) belongs to the block before the window,
             // whose text then changes: start one block earlier.
@@ -944,7 +1014,7 @@ impl Syntax {
                     next.stale = true;
                     let (index, end) = candidates.last().map_or((count, new.len()), |&(index, start, _)| (index, map(start)));
                     let (parsed, fault) =
-                        parse_window(&new.slice_to_string(s..end), s == 0, &|label| outside.contains(label), &|label| before_window.contains(label));
+                        parse_window(&new.slice_to_string(s..end), s == 0, &|label| outside.contains(label), &|label| before_window.contains(label), at);
                     (index, end, parsed, fault)
                 }
                 None => {
@@ -953,6 +1023,7 @@ impl Syntax {
                 }
             };
             let lead = parsed.lead;
+            let read = parsed.provisional;
             let taken: Vec<(usize, BlockData)> = parsed.blocks.into_iter().filter(|(start, _)| s + start < end).collect();
 
             // If the set of defined labels changed, references anywhere may change: parse everything. So too when
@@ -964,7 +1035,7 @@ impl Syntax {
             let all_after: HashSet<&UniCase<String>> =
                 before_window.iter().chain(&window_labels).chain(&after_window).copied().collect();
             if all_before != all_after || !window_labels.is_disjoint(&after_window) {
-                return self.full_or_stale(next, new, &old_blocks(), limit);
+                return self.full_or_stale(next, new, &old_blocks(), limit, provisional);
             }
 
             // The new tiling from the re-emitted block before the window to the end of the replaced run.
@@ -1008,6 +1079,7 @@ impl Syntax {
             tree.append(suffix, ());
             next.blocks = tree;
             next.fault = fault;
+            next.provisional = provisional.filter(|_| read);
             next.reparse = Some(Reparse {
                 old_blocks: first_replaced..j,
                 new_blocks: first_replaced..first_replaced + new_count,
@@ -1018,7 +1090,7 @@ impl Syntax {
         }
     }
 
-    fn full_or_stale(&self, mut next: Syntax, new: &Text, old: &[TopBlock], limit: usize) -> Syntax {
+    fn full_or_stale(&self, mut next: Syntax, new: &Text, old: &[TopBlock], limit: usize, provisional: Option<usize>) -> Syntax {
         if new.len() > limit {
             let mut stale = Syntax::unparsed(new);
             stale.next_id = self.next_id;
@@ -1027,7 +1099,7 @@ impl Syntax {
             stale.blocks = SumTree::from_iter(stale.blocks.iter().zip(ids).map(|(b, id)| TopBlock { id, ..b.clone() }), ());
             return stale;
         }
-        next.reparse_all(new, old);
+        next.reparse_all(new, old, provisional);
         next
     }
 }
@@ -1039,4 +1111,14 @@ fn build(items: Vec<(usize, BlockId, BlockData)>, end: usize) -> SumTree<TopBloc
         items.into_iter().zip(ends).map(|((start, id, data), end)| TopBlock { len: end.saturating_sub(start), id, data: Arc::new(data) }),
         (),
     )
+}
+
+/// The region `from_a..to_a` (old positions; `from_a..to_b` new) widened to hold the old range `from..to`, which
+/// lies before the change or after it, or overlaps it.
+fn widen(dirty: Option<(usize, usize, usize)>, from: usize, to: usize) -> (usize, usize, usize) {
+    match dirty {
+        None => (from, to, to),
+        Some((from_a, to_a, to_b)) if to > to_a => (from_a.min(from), to, to_b + (to - to_a)),
+        Some((from_a, to_a, to_b)) => (from_a.min(from), to_a, to_b),
+    }
 }

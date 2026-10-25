@@ -1,0 +1,5 @@
+title: Backspace at a heading's start turns it back into text
+setups: pile line
+expect both: "Title"
+---
+# Title<cmd-left><bs>

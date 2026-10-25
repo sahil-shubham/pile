@@ -1,0 +1,6 @@
+title: Backspace on the empty bullet Enter made, then plain text
+setups: pile line
+expect both: "- one\n\ntwo"
+allow both: echo <sp> line="- " // W3: the space commits the bullet, which shows in its place
+---
+- one<enter><bs>two

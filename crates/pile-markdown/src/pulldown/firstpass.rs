@@ -24,11 +24,18 @@ use crate::pulldown::{
 
 /// Runs the first pass, which resolves the block structure of the document,
 /// and returns the resulting tree.
-pub(crate) fn run_first_pass(text: &str, options: Options) -> (Tree<Item>, Allocations<'_>) {
+pub(crate) fn run_first_pass(text: &str, options: Options, provisional: Option<usize>) -> (Tree<Item>, Allocations<'_>) {
     // This is a very naive heuristic for the number of nodes
     // we'll need.
     let start_capacity = max(128, text.len() / 32);
     let lookup_table = &create_lut(&options);
+    // pile (VENDOR.md, change 11): the provisional line, from its start to its end before the line break.
+    let provisional = provisional.filter(|&at| at <= text.len()).map(|at| at..at + scan_nextline(&text.as_bytes()[at..]));
+    let provisional = provisional.map(|line| {
+        let bytes = &text.as_bytes()[line.clone()];
+        let trail = bytes.iter().rev().take_while(|&&b| b == b'\n' || b == b'\r').count();
+        line.start..line.end - trail
+    });
     let first_pass = FirstPass {
         text,
         tree: Tree::with_capacity(start_capacity),
@@ -39,6 +46,8 @@ pub(crate) fn run_first_pass(text: &str, options: Options) -> (Tree<Item>, Alloc
         lookup_table,
         brace_context_next: 0,
         brace_context_stack: Vec::new(),
+        provisional,
+        provisional_read: Cell::new(false),
     };
     first_pass.run()
 }
@@ -66,6 +75,10 @@ struct FirstPass<'a, 'b> {
     /// Math environment brace nesting.
     brace_context_stack: Vec<u8>,
     brace_context_next: usize,
+    /// pile (VENDOR.md, change 11): the provisional line, without its line break.
+    provisional: Option<Range<usize>>,
+    /// pile: whether a rule of the provisional line changed what the parse found.
+    provisional_read: Cell<bool>,
 }
 
 impl<'a, 'b> FirstPass<'a, 'b> {
@@ -82,7 +95,33 @@ impl<'a, 'b> FirstPass<'a, 'b> {
         while self.tree.spine_len() > 0 {
             self.pop(ix);
         }
+        self.allocs.provisional_read = self.provisional_read.get();
         (self.tree, self.allocs)
+    }
+
+    /// pile (VENDOR.md, change 11): whether bare markers are text.
+    fn bare_markers_as_text(&self) -> bool {
+        self.options.contains(Options::ENABLE_BARE_MARKERS_AS_TEXT)
+    }
+
+    /// pile: whether `ix` is on the provisional line.
+    fn on_provisional(&self, ix: usize) -> bool {
+        self.provisional.as_ref().is_some_and(|line| line.start <= ix && ix <= line.end)
+    }
+
+    /// pile: whether markup found at `ix` that would reshape other lines (a thematic break, an opening code
+    /// fence) is read as typed text instead, because `ix` is on the provisional line. Says so when it is.
+    fn read_as_typed(&self, ix: usize) -> bool {
+        let on = self.on_provisional(ix);
+        if on {
+            self.provisional_read.set(true);
+        }
+        on
+    }
+
+    /// Whether a setext underline is at `ix` (a suffix of the text): never on the provisional line (pile).
+    fn setext_at(&self, ix: usize) -> bool {
+        scan_setext_heading(&self.text.as_bytes()[ix..]).is_some() && !self.read_as_typed(ix)
     }
 
     /// Returns offset after block.
@@ -133,6 +172,14 @@ impl<'a, 'b> FirstPass<'a, 'b> {
                 }
             }
             let container_start = start_ix + line_start.bytes_scanned();
+            // pile (VENDOR.md, change 11): a bare marker opens nothing; its line is a paragraph's.
+            if self.bare_markers_as_text() {
+                if let Some(n) = scan_bare_marker(&bytes[container_start..]) {
+                    self.allocs.bare_markers.push(container_start..container_start + n);
+                    line_start = save;
+                    break;
+                }
+            }
             if let Some((ch, index, indent)) = line_start.scan_list_marker_with_indent(outer_indent)
             {
                 let after_marker_index = start_ix + line_start.bytes_scanned();
@@ -151,12 +198,22 @@ impl<'a, 'b> FirstPass<'a, 'b> {
                     return after_marker_index + n;
                 }
                 if self.options.contains(Options::ENABLE_TASKLISTS) {
+                    let before_task = line_start.clone();
                     let task_list_marker =
                         line_start.scan_task_list_marker().map(|is_checked| Item {
                             start: after_marker_index,
                             end: start_ix + line_start.bytes_scanned(),
                             body: ItemBody::TaskListMarker(is_checked),
                         });
+                    // pile (VENDOR.md, change 11): on the provisional line a box needs the space after it, as
+                    // every marker does there; `- [ ]` ending its line is the item's text until then.
+                    let task_list_marker = task_list_marker.filter(|marker| {
+                        let unspaced = scan_eol(&bytes[marker.end..]).is_some() && self.read_as_typed(marker.end);
+                        if unspaced {
+                            line_start = before_task.clone();
+                        }
+                        !unspaced
+                    });
                     if let Some(task_list_marker) = task_list_marker {
                         if let Some(n) = scan_blank_line(&bytes[task_list_marker.end..]) {
                             let end = task_list_marker.end;
@@ -454,18 +511,25 @@ impl<'a, 'b> FirstPass<'a, 'b> {
         }
 
         if let Ok(n) = scan_hrule(&bytes[ix..]) {
-            self.finish_list(start_ix);
-            return self.parse_hrule(n, ix);
+            if !self.read_as_typed(ix) {
+                self.finish_list(start_ix);
+                return self.parse_hrule(n, ix);
+            }
         }
 
         if let Some(atx_size) = scan_atx_heading(&bytes[ix..]) {
-            self.finish_list(start_ix);
-            return self.parse_atx_heading(ix, atx_size);
+            // A bare `#` was read as text above (pile).
+            if !(self.bare_markers_as_text() && scan_bare_marker(&bytes[ix..]).is_some()) {
+                self.finish_list(start_ix);
+                return self.parse_atx_heading(ix, atx_size);
+            }
         }
 
         if let Some((n, fence_ch)) = scan_code_fence(&bytes[ix..]) {
-            self.finish_list(start_ix);
-            return self.parse_fenced_code_block(ix, indent, fence_ch, n);
+            if !self.read_as_typed(ix) {
+                self.finish_list(start_ix);
+                return self.parse_fenced_code_block(ix, indent, fence_ch, n);
+            }
         }
 
         // parse refdef
@@ -673,6 +737,9 @@ impl<'a, 'b> FirstPass<'a, 'b> {
             self.options.contains(Options::ENABLE_CONTAINER_EXTENSIONS),
             &self.tree,
             tree_position,
+            // pile: a bare marker or the provisional line's markup ends a table as CommonMark says; the line
+            // is then read as text where it starts a block.
+            LineRules::default(),
         ) {
             return None;
         }
@@ -760,7 +827,7 @@ impl<'a, 'b> FirstPass<'a, 'b> {
             };
             if !line_start.scan_space(4) {
                 let ix_new = ix + line_start.bytes_scanned();
-                if current_container {
+                if current_container && self.setext_at(ix_new) {
                     if let Some(ix_setext) =
                         self.parse_setext_heading(ix_new, node_ix, trailing_backslash_pos.is_some())
                     {
@@ -781,6 +848,12 @@ impl<'a, 'b> FirstPass<'a, 'b> {
                         self.tree.append_text(pos, pos + 1, false);
                     }
                     break;
+                }
+                // pile (VENDOR.md, change 11): a bare marker continuing the paragraph is its text.
+                if self.bare_markers_as_text() {
+                    if let Some(n) = scan_bare_marker(&bytes[ix_new..]) {
+                        self.allocs.bare_markers.push(ix_new..ix_new + n);
+                    }
                 }
                 if self.options.contains(Options::ENABLE_CONTAINER_EXTENSIONS) && !current_container
                 {
@@ -2029,7 +2102,7 @@ impl<'a, 'b> FirstPass<'a, 'b> {
                 let off = self.text.len() - bytes.len() + bytes_scanned;
                 let suffix = &self.text[off..];
                 if self.scan_paragraph_interrupt(suffix, current_container, tree_position)
-                    || (current_container && scan_setext_heading(suffix.as_bytes()).is_some())
+                    || (current_container && self.setext_at(self.text.len() - suffix.len()))
                 {
                     None
                 } else {
@@ -2077,7 +2150,7 @@ impl<'a, 'b> FirstPass<'a, 'b> {
             if !line_start.scan_space(4) {
                 let suffix = &self.text[i + line_start.bytes_scanned()..];
                 if self.scan_paragraph_interrupt(suffix, current_container, tree_position)
-                    || scan_setext_heading(suffix.as_bytes()).is_some()
+                    || self.setext_at(self.text.len() - suffix.len())
                 {
                     return None;
                 }
@@ -2137,7 +2210,7 @@ impl<'a, 'b> FirstPass<'a, 'b> {
                     if !line_start.scan_space(4) {
                         let suffix = &text[bytecount + line_start.bytes_scanned()..];
                         if self.scan_paragraph_interrupt(suffix, current_container, tree_position)
-                            || scan_setext_heading(suffix.as_bytes()).is_some()
+                            || self.setext_at(self.text.len() - suffix.len())
                         {
                             return None;
                         }
@@ -2236,6 +2309,14 @@ impl<'a, 'b> FirstPass<'a, 'b> {
         }
     }
 
+    /// pile (VENDOR.md, change 11): the rules for the line holding `ix`, for the interrupt checks.
+    fn line_rules(&self, ix: usize) -> LineRules<'_> {
+        LineRules {
+            bare_markers_as_text: self.bare_markers_as_text(),
+            provisional: self.on_provisional(ix).then_some(&self.provisional_read),
+        }
+    }
+
     /// Checks whether we should break a paragraph on the given input.
     fn scan_paragraph_interrupt(
         &self,
@@ -2252,6 +2333,7 @@ impl<'a, 'b> FirstPass<'a, 'b> {
             self.options.contains(Options::ENABLE_CONTAINER_EXTENSIONS),
             &self.tree,
             tree_position,
+            self.line_rules(self.text.len() - text.len()),
         ) {
             return true;
         }
@@ -2397,6 +2479,16 @@ fn count_header_cols(
     }
 }
 
+/// pile (VENDOR.md, change 11): how a line reads when checking whether it interrupts a paragraph.
+#[derive(Clone, Copy, Default)]
+struct LineRules<'c> {
+    /// A bare marker ([`scan_bare_marker`]) interrupts nothing.
+    bare_markers_as_text: bool,
+    /// The line is the provisional one: a thematic break or a code fence on it interrupts nothing, an empty
+    /// item does; the cell is set when that changes the answer.
+    provisional: Option<&'c Cell<bool>>,
+}
+
 /// Checks whether we should break a paragraph on the given input.
 ///
 /// Use `FirstPass::scan_paragraph_interrupt` in any context that allows
@@ -2409,8 +2501,18 @@ fn scan_paragraph_interrupt_no_table(
     container_extensions: bool,
     tree: &Tree<Item>,
     tree_position: usize,
+    rules: LineRules<'_>,
 ) -> bool {
     let bytes = text.as_bytes();
+    if rules.bare_markers_as_text && scan_bare_marker(bytes).is_some() {
+        return false;
+    }
+    if let Some(read) = rules.provisional {
+        if scan_hrule(bytes).is_ok() || scan_code_fence(bytes).is_some() {
+            read.set(true);
+            return false;
+        }
+    }
     scan_eol(bytes).is_some()
         || scan_hrule(bytes).is_ok()
         || scan_atx_heading(bytes).is_some()
@@ -2423,7 +2525,12 @@ fn scan_paragraph_interrupt_no_table(
             // we don't allow interruption by either empty lists or
             // numbered lists starting at an index other than 1
             (delim == b'*' || delim == b'-' || delim == b'+' || index == 1)
-                && (scan_blank_line(&bytes[ix..]).is_none())
+                && (scan_blank_line(&bytes[ix..]).is_none()
+                    // pile: on the provisional line an empty item does, as it will once typed in.
+                    || rules.provisional.is_some_and(|read| {
+                        read.set(true);
+                        true
+                    }))
         })
         || bytes.starts_with(b"<")
             && (get_html_end_tag(&bytes[1..]).is_some() || starts_html_block_type_6(&bytes[1..]))

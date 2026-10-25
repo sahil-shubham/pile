@@ -12,7 +12,7 @@ use crate::colour::Colour;
 use crate::pulldown::{BrokenLink, CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag};
 
 /// pile's parser options, in one place. YAML metadata is structurally absent: frontmatter is pile's own scan
-/// at byte 0 (D7).
+/// at byte 0 (D7). A bare marker is paragraph text (W2, `research/editor-core/writing-feel.md` §4).
 pub(crate) fn options() -> Options {
     Options::ENABLE_TABLES
         | Options::ENABLE_TASKLISTS
@@ -21,6 +21,7 @@ pub(crate) fn options() -> Options {
         | Options::ENABLE_WIKILINKS
         | Options::ENABLE_GFM_AUTOLINKS
         | Options::ENABLE_MATH
+        | Options::ENABLE_BARE_MARKERS_AS_TEXT
 }
 
 /// A window, parsed: blank bytes before its first block, then blocks tiling the rest.
@@ -31,6 +32,8 @@ pub(crate) struct Parsed {
     /// `(start, data)` relative to the window, in order; each runs to the next one's start (the last to the
     /// window's end).
     pub blocks: Vec<(usize, BlockData)>,
+    /// Whether the provisional line given to [`parse`] read differently from its markup (W3, W5).
+    pub provisional: bool,
 }
 
 fn sub(text: &str, range: Range<usize>) -> &str {
@@ -145,21 +148,30 @@ struct Top {
 
 /// Parses `text` (a window starting at a fresh line). `outside` says which reference labels are defined elsewhere
 /// in the document, `earlier` which of them before the window: a definition here of one of those is a duplicate,
-/// which the full document's parser reports nowhere, so it gets no span and no label.
-pub(crate) fn parse(text: &str, outside: &dyn Fn(&UniCase<String>) -> bool, earlier: &dyn Fn(&UniCase<String>) -> bool) -> Parsed {
+/// which the full document's parser reports nowhere, so it gets no span and no label. `provisional` is the start
+/// of the line being typed, if it is in the window: its markup that would reshape other lines reads as typed
+/// (W3, W5).
+pub(crate) fn parse(
+    text: &str,
+    outside: &dyn Fn(&UniCase<String>) -> bool,
+    earlier: &dyn Fn(&UniCase<String>) -> bool,
+    provisional: Option<usize>,
+) -> Parsed {
     #[cfg(any(test, feature = "fault-injection"))]
     super::fault_injection::maybe_fault(text);
 
     let callback = |link: BrokenLink<'_>| -> Option<(CowStr<'_>, CowStr<'_>)> {
         outside(&UniCase::new(link.reference.to_string())).then(|| (CowStr::from(""), CowStr::from("")))
     };
-    let iter = Parser::new_with_broken_link_callback(text, options(), Some(callback)).into_offset_iter();
+    let iter = Parser::new_with_broken_link_callback_provisional(text, options(), Some(callback), provisional).into_offset_iter();
     // The first pass has read every definition before the first event. The parser keeps them in a hash map: in
     // document order, so results are deterministic.
     let mut refdefs: Vec<(UniCase<String>, Range<usize>)> =
         iter.reference_definitions().iter().map(|(label, def)| (UniCase::new(label.to_string()), def.span.clone())).collect();
     refdefs.sort_by_key(|(_, span)| (span.start, span.end));
     refdefs.retain(|(label, _)| !earlier(label));
+    let bare = iter.bare_markers().to_vec();
+    let provisional_read = iter.provisional_read();
 
     let src = Src::new(text);
     let text = &src;
@@ -273,7 +285,7 @@ pub(crate) fn parse(text: &str, outside: &dyn Fn(&UniCase<String>) -> bool, earl
     if find_emails {
         emails(text, &mut tops, &texts);
     }
-    tile(text, tops, refdefs)
+    Parsed { provisional: provisional_read, ..tile(text, tops, refdefs, bare) }
 }
 
 /// Block containers: their ranges aren't evidence of where their text ends.
@@ -894,7 +906,7 @@ fn first_non_blank(text: &str, from: usize, to: usize) -> Option<usize> {
 /// boundary is always a real one: whatever lies between two blocks (blank lines, reference definitions, which
 /// pulldown reports without events) joins the block before. Text before the first block is a `Definitions`
 /// block from its first non-blank line when it holds anything, and the window's leading blanks otherwise.
-fn tile(text: &Src<'_>, tops: Vec<Top>, refdefs: Vec<(UniCase<String>, Range<usize>)>) -> Parsed {
+fn tile(text: &Src<'_>, tops: Vec<Top>, refdefs: Vec<(UniCase<String>, Range<usize>)>, mut bare: Vec<Range<usize>>) -> Parsed {
     let mut pieces: Vec<Top> = Vec::new();
     let first_start = tops.first().map_or(text.len(), |t| text.line_start(t.start));
     let lead = match first_non_blank(text, 0, first_start) {
@@ -927,6 +939,19 @@ fn tile(text: &Src<'_>, tops: Vec<Top>, refdefs: Vec<(UniCase<String>, Range<usi
         }
     }
 
+    // Bare markers read as text (W2): a span each, in the block holding it.
+    bare.sort_by_key(|r| (r.start, r.end));
+    bare.dedup();
+    for range in bare {
+        if range.start >= range.end || range.end > text.len() {
+            continue;
+        }
+        let Some(index) = pieces.partition_point(|p| p.start <= range.start).checked_sub(1) else { continue };
+        if let Some(piece) = pieces.get_mut(index) {
+            span(piece, SpanKind::BareMarker, range);
+        }
+    }
+
     let ends: Vec<usize> = pieces.iter().skip(1).map(|p| p.start).chain(std::iter::once(text.len())).collect();
     let blocks = pieces
         .into_iter()
@@ -934,7 +959,7 @@ fn tile(text: &Src<'_>, tops: Vec<Top>, refdefs: Vec<(UniCase<String>, Range<usi
         .zip(labels)
         .map(|((piece, end), labels)| (piece.start, finish(text, piece, end, labels)))
         .collect();
-    Parsed { lead: lead.min(text.len()), blocks }
+    Parsed { lead: lead.min(text.len()), blocks, provisional: false }
 }
 
 fn refdef_spans(text: &str, top: &mut Top, range: &Range<usize>) {
@@ -1161,5 +1186,5 @@ pub(crate) fn plain(text: &str) -> Parsed {
         data.content_len = body.len();
         data.nodes.push(Node { kind: NodeKind::Paragraph, range: 0..body.len(), depth: 0 });
     }
-    Parsed { lead: lead.unwrap_or(text.len()), blocks }
+    Parsed { lead: lead.unwrap_or(text.len()), blocks, provisional: false }
 }

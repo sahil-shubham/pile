@@ -1,0 +1,6 @@
+title: Adding an item in the middle of a numbered list
+setups: pile line
+start: "1. flour\n2. eggs\n3. milk"
+expect both: "1. flour\n2. sugar\n3. eggs\n4. milk"
+---
+<click:flour><enter>sugar

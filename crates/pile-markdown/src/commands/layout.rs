@@ -9,6 +9,7 @@ use super::{caret, caret_floor, char_after, char_before, delete_by, doc_start, f
 use crate::change::Assoc;
 use crate::selection::{Px, SelRange};
 use crate::state::EditorState;
+use crate::syntax::{MarkerKind, NodeKind, SpanKind};
 use crate::transaction::{Select, TransactionSpec, UserEvent};
 
 /// A point in document layout coordinates, in pixels: x from the content column's left edge, y from the
@@ -138,7 +139,9 @@ fn hard_line_neighbour(state: &EditorState, head: usize, forward: bool) -> (SelR
 /// ↑/↓ (and page motion with `distance = Some(view height)`): each caret moves a row by CM6's y-scan, keeping
 /// `goal_x`. A non-empty range first collapses to its end in the motion's direction and moves from there (AppKit's
 /// moveUp:/moveDown:). At the document's first row (up) / last row (down) the caret goes to the document start/end
-/// and the goal is cleared (CM6 "clears goal column when hitting the end of doc").
+/// and the goal is cleared (CM6 "clears goal column when hitting the end of doc"). A fenced code block's closing
+/// fence is passed over: ↓ from its last code line leaves the block, ↑ from below lands on that line (W9,
+/// `research/editor-core/writing-feel.md` §4), so typing never lands on the fence.
 pub fn move_vertically(state: &EditorState, layout: &dyn Layout, forward: bool, distance: Option<f32>) -> Option<TransactionSpec> {
     let opened = Cell::new(false);
     let spec = select(state, |r| {
@@ -149,9 +152,33 @@ pub fn move_vertically(state: &EditorState, layout: &dyn Layout, forward: bool, 
             // The goal is the head's x; moving from the anchor end starts afresh.
             caret(end, forward).with_goal_x(r.goal_x().filter(|_| end == r.head()))
         };
-        vertical(state, layout, start, forward, distance, true, &opened)
+        let moved = vertical(state, layout, start, forward, distance, true, &opened);
+        if distance.is_none() && crosses_onto_closing_fence(state, start.head(), moved.head(), forward) {
+            return vertical(state, layout, moved, forward, None, true, &opened);
+        }
+        moved
     })?;
     Some(if opened.get() { spec.with_user_event(UserEvent::Select(Select::Unfold)) } else { spec })
+}
+
+/// Whether a row's motion from `from` to `to` lands on a fenced code block's closing fence line, coming from
+/// inside the block going down or from below it going up.
+fn crosses_onto_closing_fence(state: &EditorState, from: usize, to: usize, forward: bool) -> bool {
+    let doc = state.doc();
+    let (from_line, to_line) = (doc.line_at(from), doc.line_at(to));
+    let Some((_, start, block)) = state.syntax().block_at(to_line.from) else { return false };
+    let fences: Vec<usize> = block
+        .spans()
+        .iter()
+        .filter(|s| s.kind == SpanKind::Marker(MarkerKind::Fence))
+        .map(|s| doc.line_at(start + s.range.start).number)
+        .collect();
+    block.nodes().iter().filter(|n| n.kind == NodeKind::Code { fenced: true }).any(|code| {
+        let open = doc.line_at(start + code.range.start).number;
+        let last = doc.line_at((start + code.range.end).saturating_sub(1).max(start + code.range.start)).number;
+        let closed = last > open && last == to_line.number && fences.contains(&last);
+        closed && if forward { open <= from_line.number && from_line.number < last } else { from_line.number > last }
+    })
 }
 
 /// ⇧↑/⇧↓, page-select: the head moves as above; the anchor stays. The head keeps the side the scan found, so a

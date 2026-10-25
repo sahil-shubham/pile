@@ -9,3 +9,5 @@ cc ef61117d1a3f2b2a00071548c3dfb43f4aedfc16fa5dfe28676f1c08d2107df8 # shrinks to
 cc d63b36da9d65b98656d48ac88235a3740627ca7747afc4a6a5ecf981078b04cd # shrinks to doc = 7448, command = 9, inside = false, at = 0.22711578372224459, len = 43, backward = false, joined = false
 cc bf591d4d9669b2fb4703f1c61eb8d26c7dc398b3a176299f832ddd84aa90b44c # shrinks to doc = 2218, at = 0.5640840785541306, len = 1, paste = 0, plain = false
 cc 53b85d59eddd81e24526523a5a5653d0d5b7621081059e72f9c16e4c5a6aff70 # shrinks to doc = 425, command = 12, inside = false, at = 0.08818123430198933, len = 1, backward = true, joined = false
+cc 6eb6397c01d04a8bbd54585ec8cab755be4083379de8471f49549f568c8ac22a # shrinks to doc = 9193, steps = [(2, 0.6730987391582494, 2)], modes = 0
+cc e2bf91268fc7b1c69bb1830ee12f63f89639be39eecabd22fb5b5b1be9df5d23 # shrinks to doc = 9643, at = 0.45330335120667675, len = 3, paste = 2, plain = false

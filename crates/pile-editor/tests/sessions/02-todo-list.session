@@ -1,0 +1,13 @@
+title: A todo list built by typing: a task, more tasks, one nested, back out, a paragraph after
+setups: pile line
+expect both: "- [ ] buy milk\n- [ ] call mum\n  - [ ] find her new number\n- [ ] book flights\n\nThat's it for today."
+allow both: echo <sp> line="- " // W3: the space commits the bullet, which shows in its place
+allow both: echo <sp> line="- [ ] " // W3: the space commits the box, which shows in its place
+---
+- [ ] buy milk<enter>
+call mum<enter>
+<tab>find her new number<enter>
+<s-tab>book flights<enter>
+// Enter on the empty task leaves the list.
+<enter>
+That's it for today.

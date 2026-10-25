@@ -308,7 +308,14 @@ impl<'input, CB: ParserCallbacks<'input>> Parser<'input, CB> {
     ///
     /// See the [`ParserCallbacks`] trait for a list of callbacks that can be overridden.
     pub fn new_with_callbacks(text: &'input str, options: Options, callbacks: CB) -> Self {
-        let (mut tree, allocs) = run_first_pass(text, options);
+        Self::new_provisional(text, options, callbacks, None)
+    }
+
+    /// pile (VENDOR.md, change 11): [`Parser::new_with_callbacks`], with the line starting at `provisional` (a
+    /// line start in `text`) read as typed: a setext underline, thematic break or opening code fence on it is
+    /// paragraph text, and an empty `-`/`*`/`+`/`1.`/`1)` item on it interrupts a paragraph.
+    pub fn new_provisional(text: &'input str, options: Options, callbacks: CB, provisional: Option<usize>) -> Self {
+        let (mut tree, allocs) = run_first_pass(text, options, provisional);
         tree.reset();
         let inline_stack = Default::default();
         let link_stack = Default::default();
@@ -366,6 +373,20 @@ impl<'input, F> Parser<'input, BrokenLinkCallback<F>> {
         F: FnMut(BrokenLink<'input>) -> Option<(CowStr<'input>, CowStr<'input>)>,
     {
         Self::new_with_callbacks(text, options, BrokenLinkCallback(broken_link_callback))
+    }
+
+    /// pile (VENDOR.md, change 11): [`Parser::new_with_broken_link_callback`] with a provisional line
+    /// ([`Parser::new_provisional`]).
+    pub fn new_with_broken_link_callback_provisional(
+        text: &'input str,
+        options: Options,
+        broken_link_callback: Option<F>,
+        provisional: Option<usize>,
+    ) -> Self
+    where
+        F: FnMut(BrokenLink<'input>) -> Option<(CowStr<'input>, CowStr<'input>)>,
+    {
+        Self::new_provisional(text, options, BrokenLinkCallback(broken_link_callback), provisional)
     }
 }
 
@@ -2316,6 +2337,10 @@ pub(crate) struct Allocations<'a> {
     cows: Vec<CowStr<'a>>,
     alignments: Vec<Vec<Alignment>>,
     headings: Vec<HeadingAttributes<'a>>,
+    /// pile (VENDOR.md, change 11): bare markers read as paragraph text, by their source range.
+    pub bare_markers: Vec<Range<usize>>,
+    /// pile (VENDOR.md, change 11): whether reading the provisional line as typed changed the parse.
+    pub provisional_read: bool,
 }
 
 /// Used by the heading attributes extension.
@@ -2373,6 +2398,8 @@ impl<'a> Allocations<'a> {
             cows: Vec::new(),
             alignments: Vec::new(),
             headings: Vec::new(),
+            bare_markers: Vec::new(),
+            provisional_read: false,
         }
     }
 
@@ -2538,6 +2565,18 @@ impl<'a, CB: ParserCallbacks<'a>> OffsetIter<'a, CB> {
     /// Returns a reference to the internal reference definition tracker.
     pub fn reference_definitions(&self) -> &RefDefs<'a> {
         self.parser.reference_definitions()
+    }
+
+    /// pile (VENDOR.md, change 11): the bare markers the first pass read as paragraph text
+    /// ([`Options::ENABLE_BARE_MARKERS_AS_TEXT`]), in source order.
+    pub fn bare_markers(&self) -> &[Range<usize>] {
+        &self.parser.inner.allocs.bare_markers
+    }
+
+    /// pile (VENDOR.md, change 11): whether the provisional line given to [`Parser::new_provisional`] was read
+    /// differently from its markup.
+    pub fn provisional_read(&self) -> bool {
+        self.parser.inner.allocs.provisional_read
     }
 }
 

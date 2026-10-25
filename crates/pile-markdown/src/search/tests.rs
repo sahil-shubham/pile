@@ -357,7 +357,6 @@ mod corpus {
 
     use super::*;
     use crate::commands::tests::corpus::DOCS;
-    use crate::syntax::Syntax;
 
     fn config(modes: u8) -> Config {
         Config {
@@ -465,8 +464,7 @@ mod corpus {
             for (from, to, _, _) in tr.changes().desc().changed_ranges(true) {
                 prop_assert!(union.iter().any(|e| e.start <= from && to <= e.end), "changed {}..{} outside {:?}", from, to, extended);
             }
-            let shape = |s: &Syntax| s.blocks().map(|(st, b)| (st, b.len(), b.data().clone())).collect::<Vec<_>>();
-            prop_assert_eq!(shape(next.syntax()), shape(&Syntax::parse(next.doc())));
+            prop_assert_eq!(crate::syntax_shape(next.syntax()), crate::syntax_shape(&crate::full_parse(&next)));
             let undone = crate::history::undo(&next).unwrap().state();
             prop_assert_eq!(undone.doc().to_string(), state.doc().to_string());
             // Markers far from any replacement: a span whose bytes and neighbours no change touched is still there.

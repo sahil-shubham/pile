@@ -787,6 +787,10 @@ bitflags::bitflags! {
         /// become [`LinkType::Autolink`] links, by cmark-gfm's rules (`extensions/autolink.c`). Emails are not
         /// included. pile's local change (VENDOR.md, change 10).
         const ENABLE_GFM_AUTOLINKS = 1 << 19;
+        /// A line holding only a block marker, nothing after it (`#`…`######`, `-`, `*`, `+`, `>`, `1.`, `1)`),
+        /// starts no block and interrupts no paragraph: it is paragraph text. pile's local change (VENDOR.md,
+        /// change 11).
+        const ENABLE_BARE_MARKERS_AS_TEXT = 1 << 20;
     }
 }
 

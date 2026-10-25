@@ -57,11 +57,11 @@ impl App<'_> {
         self.wait(16);
     }
 
-    /// Types `text` key by key; a newline is the Enter key.
+    /// Types `text` key by key; a newline is ⇧Enter, a line break (Enter starts a new paragraph).
     fn input(&mut self, text: &str) {
         for (i, line) in text.split('\n').enumerate() {
             if i > 0 {
-                self.cx.simulate_keystrokes(self.window, "enter");
+                self.cx.simulate_keystrokes(self.window, "shift-enter");
             }
             if !line.is_empty() {
                 self.cx.simulate_input(self.window, line);

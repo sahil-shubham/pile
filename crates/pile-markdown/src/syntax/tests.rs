@@ -628,6 +628,7 @@ fn golden(kind: SpanKind) -> (&'static str, &'static str) {
         SpanKind::HardBreak => ("a\\\nb", "\\\n"),
         SpanKind::InlineMath => ("a $x^2$ b", "$x^2$"),
         SpanKind::DisplayMath => ("$$\na \\\\ b\n$$", "$$\na \\\\ b\n$$"),
+        SpanKind::BareMarker => ("a\n>\n", ">"),
         SpanKind::Marker(marker) => match marker {
             MarkerKind::Heading => ("## h ##", "## "),
             MarkerKind::Quote => ("> q", "> "),
@@ -677,6 +678,7 @@ const ALL_KINDS: &[SpanKind] = &[
     SpanKind::HardBreak,
     SpanKind::InlineMath,
     SpanKind::DisplayMath,
+    SpanKind::BareMarker,
     SpanKind::Marker(MarkerKind::Heading),
     SpanKind::Marker(MarkerKind::Quote),
     SpanKind::Marker(MarkerKind::ListBullet),
@@ -1098,6 +1100,8 @@ fn token() -> impl Strategy<Value = &'static str> {
     prop_oneof![
         proptest::sample::select(HAZARDS),
         proptest::sample::select(&["a", "b c", "é", "😀", " ", "**b**", "[x](y)", "# ", "\n- [ ] ", "<!-- c -->", "\u{feff}", "$x$", "$\\frac{a}{b}$", "$$\nx\n$$", "1"][..]),
+        // What a writer types at a line's start (W2, W3, W5).
+        proptest::sample::select(&["-", "- ", "=", "===", "\n-", "\n- ", "\n---", "  - ", "1.", "1. ", "2. ", "#", "\n#", ">", "- [ ]", "- - -", "***", "```js"][..]),
         proptest::sample::select(&["<sub>", "</sub>", "<sup>", "</sup>", "<u>", "</u>", "</mark>", "<br>", "<br/>", "<img src=a.png>", "<SUB a=\"b\">", "\n<img src=b>\n"][..]),
     ]
 }
@@ -1125,6 +1129,170 @@ proptest! {
     }
 }
 
+// --- The provisional line (W3, W5, I4′): read as typed, incrementally as fully. ---
+
+/// [`edit`] with the line starting at `provisional` (in the new text) read as typed: the window reparse equals a
+/// full parse of the same reading, and says which line it read differently (I9 with I4′).
+fn edit_provisional(doc: &Text, syntax: &Syntax, from: usize, to: usize, insert: &str, provisional: Option<usize>) -> (Text, Syntax) {
+    let changes = ChangeSet::of([Edit::replace(from..to, insert)], doc.len());
+    let new = changes.apply(doc);
+    let provisional = provisional.map(|p| new.line_at(p.min(new.len())).from);
+    let inc = syntax.update_provisional(doc, &new, &changes, provisional);
+    let full = Syntax::parse_provisional(&new, provisional);
+    assert_eq!(
+        (shape(&inc), inc.provisional()),
+        (shape(&full), full.provisional()),
+        "incremental ≠ full after replacing {from}..{to} of {:?} with {insert:?}, {provisional:?} read as typed (was {:?})\nnew: {:?}",
+        doc.to_string(),
+        syntax.provisional(),
+        new.to_string()
+    );
+    assert_tiles(&inc, &new);
+    (new, inc)
+}
+
+/// What a document's blocks are with the line starting at `at` read as typed: kinds, and whether it read
+/// differently.
+fn read_as_typed(doc: &str, at: usize) -> (Vec<BlockKind>, Option<usize>) {
+    let syntax = Syntax::parse_provisional(&Text::from_str(doc), Some(at));
+    (syntax.blocks().map(|(_, b)| b.kind()).collect(), syntax.provisional())
+}
+
+#[test]
+fn a_bare_marker_is_paragraph_text() {
+    let kinds = |doc: &str| parse(doc).blocks().map(|(_, b)| b.kind()).collect::<Vec<_>>();
+    for bare in ["#", "######", "-", "*", "+", ">", "1.", "1)", "123456789."] {
+        assert_eq!(kinds(bare), [BlockKind::Paragraph], "{bare:?}");
+        assert_eq!(kinds(&format!("{bare}\nmore")), [BlockKind::Paragraph], "{bare:?} then text");
+        assert_eq!(kinds(&format!("text\n{bare}")).len(), 1, "{bare:?} under text continues it");
+    }
+    // A space after it, or anything else, is the marker; ten digits never were one.
+    assert_eq!(kinds("# "), [BlockKind::Heading { level: 1, setext: false }]);
+    assert_eq!(kinds("- "), [BlockKind::List { ordered: false, tight: true }]);
+    assert_eq!(kinds("> "), [BlockKind::Quote]);
+    assert_eq!(kinds("1234567890."), [BlockKind::Paragraph]);
+    // The quote's own blank lines, a setext underline and a rule are not bare markers.
+    assert_eq!(kinds("> a\n>\n> b"), [BlockKind::Quote]);
+    assert_eq!(kinds("a\n-"), [BlockKind::Heading { level: 2, setext: true }]);
+    assert_eq!(kinds("---"), [BlockKind::Rule]);
+    // Its span: the marker, in the block holding it.
+    let syntax = parse("- a\n-\n\n>");
+    let spans: Vec<(usize, Range<usize>)> = syntax
+        .blocks()
+        .flat_map(|(start, b)| b.spans().iter().filter(|s| s.kind == SpanKind::BareMarker).map(move |s| (start, s.range.clone())))
+        .collect();
+    assert_eq!(spans, [(0, 4..5), (7, 0..1)]);
+}
+
+#[test]
+fn the_provisional_line_reads_as_typed() {
+    let p = BlockKind::Paragraph;
+    let h2 = BlockKind::Heading { level: 2, setext: true };
+    let list = BlockKind::List { ordered: false, tight: true };
+    let ordered = BlockKind::List { ordered: true, tight: true };
+    // A setext underline is text, the line above stays a paragraph.
+    for underline in ["-", "--", "---", "=", "===", "  ---  "] {
+        assert_eq!(read_as_typed(&format!("something\n{underline}"), 10), (vec![p], Some(10)), "{underline:?}");
+    }
+    assert_eq!(parse("something\n---").blocks().next().map(|(_, b)| b.kind()), Some(h2));
+    // A thematic break is text.
+    for rule in ["---", "***", "___", "- - -", "* * *"] {
+        assert_eq!(read_as_typed(&format!("a\n\n{rule}\n\nb"), 3), (vec![p, p, p], Some(3)), "{rule:?}");
+    }
+    // An opening fence is text: nothing below changes.
+    for fence in ["```", "```js", "~~~", "````"] {
+        assert_eq!(read_as_typed(&format!("Intro\n\n{fence}\n\nOutro"), 7), (vec![p, p, p], Some(7)), "{fence:?}");
+    }
+    // An empty item under text is an item: `-`, `*`, `+`, `1.`, `1)`; not `2.`.
+    for (item, kind) in [("- ", list), ("* ", list), ("+ ", list), ("1. ", ordered), ("1) ", ordered)] {
+        assert_eq!(read_as_typed(&format!("something\n{item}"), 10), (vec![p, kind], Some(10)), "{item:?}");
+    }
+    assert_eq!(read_as_typed("something\n2. ", 10), (vec![p], None));
+    // A box needs its space; ending its line, `- [ ]` is an item's text, followed by its line break too.
+    let item_text = |doc: &str| Syntax::parse_provisional(&Text::from_str(doc), Some(0)).blocks().next().map(|(_, b)| b.nodes().to_vec());
+    assert!(item_text("- [ ]\n").is_some_and(|nodes| nodes.iter().any(|n| n.kind == NodeKind::Item { task: None })));
+    assert!(parse("- [ ]\n").blocks().next().is_some_and(|(_, b)| b.nodes().iter().any(|n| n.kind == NodeKind::Item { task: Some(false) })));
+    // In containers: a quote, an item (B3).
+    assert_eq!(read_as_typed("> something\n> ---", 12), (vec![BlockKind::Quote], Some(12)));
+    let nested = Syntax::parse_provisional(&Text::from_str("- fruit\n  - "), Some(8));
+    let items = nested.blocks().map(|(_, b)| b.nodes().iter().filter(|n| matches!(n.kind, NodeKind::Item { .. })).count()).collect::<Vec<_>>();
+    assert_eq!((items, nested.provisional()), (vec![2], Some(8)));
+    // A line with nothing to hold reads as its bytes: no line is reported.
+    assert_eq!(read_as_typed("something\nplain", 10), (vec![p], None));
+    assert_eq!(read_as_typed("# Title", 0), (vec![BlockKind::Heading { level: 1, setext: false }], None));
+}
+
+#[test]
+fn moving_the_provisional_line_reads_only_its_blocks() {
+    let doc = Text::from_str(&format!("{}something\n---\n\n{}", "para\n\n".repeat(50), "tail\n\n".repeat(50)));
+    let at = doc.to_string().find("---").unwrap();
+    let none = ChangeSet::empty(doc.len());
+    let committed = Syntax::parse(&doc);
+    let typing = committed.update_provisional(&doc, &doc, &none, Some(at));
+    assert_eq!((shape(&typing), typing.provisional()), (shape(&Syntax::parse_provisional(&doc, Some(at))), Some(at)));
+    let reparse = typing.last_reparse().unwrap();
+    assert!(!reparse.full && reparse.new_blocks.len() <= 3, "{reparse:?}");
+    let left = typing.update_provisional(&doc, &doc, &none, None);
+    assert_eq!((shape(&left), left.provisional()), (shape(&committed), None));
+    // An edit elsewhere keeps the line read as typed.
+    let (_, kept) = edit_provisional(&doc, &typing, 0, 0, "x", Some(at + 1));
+    assert_eq!(kept.provisional(), Some(at + 1));
+}
+
+/// Every CommonMark and GFM example with each of its lines read as typed, committed again, and typed on.
+fn provisional_sweep(tokens: &[&str]) {
+    for doc in &all_examples() {
+        let text = Text::from_str(doc);
+        let syntax = Syntax::parse(&text);
+        for n in 0..text.line_count() {
+            let line = text.line(n);
+            let (_, typing) = edit_provisional(&text, &syntax, 0, 0, "", Some(line.from));
+            let (_, committed) = edit_provisional(&text, &typing, 0, 0, "", None);
+            assert_eq!(shape(&committed), shape(&syntax));
+            for token in tokens {
+                edit_provisional(&text, &typing, line.to, line.to, token, Some(line.from));
+            }
+        }
+    }
+}
+
+#[test]
+fn spec_examples_with_a_provisional_line_match_a_full_parse() {
+    provisional_sweep(&["-", " ", "```", "=", "\n"]);
+}
+
+/// Every example, every line, every hazard. `cargo test -p pile-markdown --release -- --ignored
+/// spec_provisional_sweep_full`.
+#[test]
+#[ignore = "minutes; run in release"]
+fn spec_provisional_sweep_full() {
+    provisional_sweep(HAZARDS);
+}
+
+proptest! {
+    #![proptest_config(crate::proptest_config(300))]
+
+    #[test]
+    fn random_edit_scripts_with_a_provisional_line_match_a_full_parse(
+        doc in doc_strategy(),
+        steps in proptest::collection::vec(
+            (0.0..=1.0f64, 0usize..6, proptest::collection::vec(token(), 0..3), proptest::option::of(0.0..=1.0f64)),
+            1..12,
+        ),
+    ) {
+        let mut text = Text::from_str(&doc);
+        let mut syntax = Syntax::parse(&text);
+        for (at, del, insert, provisional) in steps {
+            let from = text.floor_char_boundary((at * text.len() as f64) as usize);
+            let to = text.ceil_char_boundary((from + del).min(text.len()));
+            let insert = insert.concat();
+            let new_len = text.len() - (to - from) + insert.len();
+            let provisional = provisional.map(|p| (p * new_len as f64) as usize);
+            (text, syntax) = edit_provisional(&text, &syntax, from, to, &insert, provisional);
+        }
+    }
+}
+
 // --- Large documents (D7, I10): a widening parse past the limit runs in the background. ---
 
 #[test]
@@ -1134,7 +1302,7 @@ fn an_unclosed_fence_in_a_large_document_goes_stale_until_a_background_parse() {
     let syntax = Syntax::parse(&text);
     let changes = ChangeSet::of([Edit::insert(0, "```\n")], text.len());
     let new = changes.apply(&text);
-    let after = syntax.update_with_limit(&text, &new, &changes, 100);
+    let after = syntax.update_with_limit(&text, &new, &changes, 100, None);
     assert!(after.is_stale());
     assert_tiles(&after, &new);
     let adopted = after.adopt(&Syntax::parse(&new));
@@ -1150,10 +1318,10 @@ mod state {
     use super::*;
     use crate::history::{redo, undo};
     use crate::state::{Config, EditorState};
-    use crate::transaction::{Effect, Origin, TransactionSpec};
+    use crate::transaction::{Effect, Input, Origin, TransactionSpec, UserEvent};
 
     fn matches_full(state: &EditorState) {
-        assert_eq!(shape(state.syntax()), shape(&Syntax::parse(state.doc())), "doc {:?}", state.doc().to_string());
+        assert_eq!(crate::syntax_shape(state.syntax()), crate::syntax_shape(&crate::full_parse(state)), "doc {:?}", state.doc().to_string());
     }
 
     #[test]
@@ -1223,28 +1391,61 @@ mod state {
         assert!(b.update(TransactionSpec::effects([for_a])).state().syntax().is_stale());
     }
 
+    #[test]
+    fn a_background_parse_lands_as_the_reading_of_the_line_being_typed() {
+        let config = Arc::new(Config { sync_parse_limit: 2000, ..Config::default() });
+        let doc: String = (0..400).map(|i| format!("para *{i}*\n\n")).collect();
+        let state = EditorState::new(Text::from_str(&doc), config);
+        assert!(state.syntax().is_stale());
+        // `---` typed under the first paragraph, before any parse landed.
+        let at = "para *0*".len();
+        let opened = state.update(TransactionSpec::edits([Edit::insert(at, "\n")])).state();
+        let typed = opened
+            .update(
+                TransactionSpec::edits([Edit::insert(at + 1, "---")])
+                    .with_selection(crate::Selection::cursor(at + 4))
+                    .with_user_event(UserEvent::Input(Input::Type)),
+            )
+            .state();
+        assert_eq!(typed.provisional().map(|p| p.line), Some(at + 1));
+        // A parse started before the line was typed on, or with it, lands as the reading of the line being typed.
+        for line in [None, Some(at + 1)] {
+            let parsed = Arc::new(Syntax::parse_provisional(typed.doc(), line));
+            let landed = typed.update(TransactionSpec::effects([Effect::SyntaxParsed { doc: typed.doc().clone(), syntax: parsed }])).state();
+            matches_full(&landed);
+            assert!(landed.syntax().last_reparse().is_some_and(|r| r.full && r.new_blocks.len() == landed.syntax().len_blocks()));
+            assert_eq!(landed.syntax().provisional(), Some(at + 1));
+        }
+    }
+
     proptest! {
         #![proptest_config(crate::proptest_config(100))]
 
+        /// Typing (the line becomes provisional), moving, undo, redo and outside edits.
         #[test]
         fn edits_undo_and_redo_keep_the_syntax_exact(
             doc in doc_strategy(),
-            steps in proptest::collection::vec((0u8..4, 0.0..=1.0f64, 0usize..5, proptest::collection::vec(token(), 0..3)), 1..15),
+            steps in proptest::collection::vec((0u8..5, 0.0..=1.0f64, 0usize..5, proptest::collection::vec(token(), 0..3)), 1..15),
         ) {
             let mut config = Config::default();
             config.history.grouping = crate::history::Grouping::Off;
             let mut state = EditorState::new(Text::from_str(&doc), Arc::new(config));
             for (op, at, del, insert) in steps {
+                let text = state.doc();
+                let from = text.floor_char_boundary((at * text.len() as f64) as usize);
+                let to = text.ceil_char_boundary((from + del).min(text.len()));
+                let insert = insert.concat();
                 state = match op {
                     0 => undo(&state).map_or(state.clone(), |tr| tr.state()),
                     1 => redo(&state).map_or(state.clone(), |tr| tr.state()),
-                    _ => {
-                        let text = state.doc();
-                        let from = text.floor_char_boundary((at * text.len() as f64) as usize);
-                        let to = text.ceil_char_boundary((from + del).min(text.len()));
-                        let origin = if op == 3 { Origin::external() } else { Origin::default() };
-                        state.update(TransactionSpec::edits([Edit::replace(from..to, insert.concat().as_str())]).with_origin(origin)).state()
+                    2 => {
+                        let typed = TransactionSpec::edits([Edit::replace(from..to, insert.as_str())])
+                            .with_selection(crate::Selection::cursor(from + insert.len()))
+                            .with_user_event(UserEvent::Input(Input::Type));
+                        state.update(typed).state()
                     }
+                    3 => state.update(TransactionSpec::edits([Edit::replace(from..to, insert.as_str())]).with_origin(Origin::external())).state(),
+                    _ => state.update(TransactionSpec::select(crate::Selection::cursor(from))).state(),
                 };
                 matches_full(&state);
             }

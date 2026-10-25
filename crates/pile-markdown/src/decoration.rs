@@ -227,6 +227,8 @@ impl InlineDecorations {
                 SpanKind::RefDef => mark(&mut entries, range, InlineStyle::Definition),
                 SpanKind::HtmlInline => mark(&mut entries, range, InlineStyle::Html),
                 SpanKind::InlineMath | SpanKind::DisplayMath => mark(&mut entries, range, InlineStyle::Math),
+                // Typed markup that is text (W2): seen as the writer typed it, in the marker colour.
+                SpanKind::BareMarker => mark(&mut entries, range, InlineStyle::Marker),
                 // The backslash is a marker; the escaped character is plain text.
                 SpanKind::Escape | SpanKind::HardBreak => {}
             }

@@ -34,7 +34,7 @@ pub use colour::Colour;
 pub use decoration::{LineBreaks, ViewMode};
 pub use history::{Grouping, HistoryConfig, JoinFn, redo, redo_selection, undo, undo_selection};
 pub use selection::{Px, SelRange, Selection};
-pub use state::{Clock, Config, EditorState, EnterMode, ManualClock, OwnFrontmatter, RangeChange, SystemClock};
+pub use state::{Clock, Config, EditorState, EnterMode, ManualClock, OwnFrontmatter, Provisional, RangeChange, SystemClock};
 pub use text::{Line, Text};
 pub use transaction::{
     ChangeFilter, ChangeVerdict, Changes, Delete, Effect, HistoryPolicy, HostEffect, Input, InvertEffects, Isolate,
@@ -46,4 +46,16 @@ pub use transaction::{
 pub(crate) fn proptest_config(default: u32) -> proptest::prelude::ProptestConfig {
     let cases = std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(default);
     proptest::prelude::ProptestConfig::with_cases(cases)
+}
+
+/// The full parse a state's syntax must equal (I9): its document, its provisional line read as typed (I4′).
+#[cfg(test)]
+pub(crate) fn full_parse(state: &EditorState) -> syntax::Syntax {
+    syntax::Syntax::parse_provisional(state.doc(), state.provisional().map(|p| p.line))
+}
+
+/// A syntax as the oracle compares it: every block but its id, and the line read as typed.
+#[cfg(test)]
+pub(crate) fn syntax_shape(syntax: &syntax::Syntax) -> (Vec<(usize, usize, syntax::BlockData)>, Option<usize>) {
+    (syntax.blocks().map(|(start, b)| (start, b.len(), b.data().clone())).collect(), syntax.provisional())
 }

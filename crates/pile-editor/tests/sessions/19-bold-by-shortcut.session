@@ -1,0 +1,6 @@
+title: Bold with ⌘B around a word as it is typed
+setups: pile line
+expect both: "This is **bold** text."
+unsure both: ⌘B pressed again after the bold word takes the bold off it (Typora's toggle); a word processor's writer expects it to end bold for what follows and keep the word bold (D5, not measured)
+---
+This is <cmd-b>bold<cmd-b> text.

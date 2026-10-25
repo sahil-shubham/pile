@@ -146,8 +146,9 @@ impl AgesState {
     }
 }
 
-/// The writing column in the page: its text width, the editor box that holds it (as wide: the
-/// editor keeps no margins of its own), and the margin left of that box.
+/// The writing column in the page: its text width, the editor box that holds it (the text and,
+/// left of it, the editor's marker gutter for the caret's heading marker), and the margin left of
+/// that box.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Column {
     pub text: Pixels,
@@ -1164,19 +1165,23 @@ impl Pad {
 
     /// Where the writing column sits in a window `width` wide: wider in wider windows
     /// (`Space::column`), narrowed to what the page leaves beside the sidebar, always a whole
-    /// number of characters. The editor keeps nothing around its text, so its box is the column.
+    /// number of characters. The editor's box is the column and the marker gutter left of it
+    /// (`Style::marker_gutter`), so the hanging heading marker never reaches the thread dots and
+    /// author bars drawn left of the box.
     pub fn column(&self, width: Pixels, cx: &App) -> Column {
-        let space = Style::get(cx).space;
+        let style = Style::get(cx);
+        let space = style.space;
+        let gutter = style.marker_gutter();
         let layout = self.layout(width, cx);
         let mut page = width - space.side * 2.;
         if layout.sidebar {
             page -= space.sidebar;
         }
-        let text = space.cells(space.column(width).min(page)).max(px(0.));
+        let text = space.cells(space.column(width).min(page - gutter)).max(px(0.));
         Column {
             text,
             margin: px(0.),
-            editor: text,
+            editor: text + gutter,
         }
     }
 
@@ -2570,8 +2575,10 @@ fn page_config(read_only: bool, parse: bool, cx: &App) -> Arc<Config> {
         parse,
         mode: crate::view_mode(cx),
         own_frontmatter: Some(Arc::new(pile_core::page::is_own_frontmatter)),
-        // Enter writes one line break: pages are written a thought a line (lists still continue).
-        enter: pile_markdown::EnterMode::Line,
+        // Enter starts a new paragraph, a blank line between (Typora's; PLAN-editor D16): what pile
+        // shows as two lines is two paragraphs to every other reader, and a marker typed on the
+        // next line can't reshape the line above (writing-feel.md §2). ⇧Enter breaks the line.
+        enter: pile_markdown::EnterMode::Paragraph,
         // A morning's writing stays undoable step by step (the editor's own default keeps 100).
         history: pile_markdown::HistoryConfig {
             min_depth: 10_000,

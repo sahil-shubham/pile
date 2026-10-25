@@ -1,0 +1,5 @@
+title: Two sentences with a pause between, then ⌘Z
+setups: pile line
+expect both: "First sentence."
+---
+First sentence.<pause> Second one.<pause><cmd-z>

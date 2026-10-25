@@ -1,0 +1,7 @@
+title: Sahil's report: a line, Enter, then a bulleted line under it
+setups: pile line
+expect pile: "something\n\n- a thing"
+expect line: "something\n- a thing"
+allow both: echo <sp> line="- " // W3: the space commits the bullet, which shows in its place
+---
+something<enter>- a thing

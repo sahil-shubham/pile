@@ -1,0 +1,7 @@
+title: A task typed, then nested with Tab from its text's start
+setups: pile line
+expect both: "- [ ] pack\n  - [ ] passport"
+allow both: echo <sp> line="- " // W3: the space commits the bullet, which shows in its place
+allow both: echo <sp> line="- [ ] " // W3: the space commits the box, which shows in its place
+---
+- [ ] pack<enter>passport<cmd-left><tab>

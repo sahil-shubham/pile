@@ -1,0 +1,9 @@
+title: `---` as a separator between two parts, a blank line before it
+setups: pile line
+expect both: "First part.\n\n---\n\nSecond part."
+---
+First part.<enter>
+--- line
+<enter>
+---
+---<enter>Second part.

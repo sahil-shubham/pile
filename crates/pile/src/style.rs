@@ -318,7 +318,8 @@ impl Style {
     /// 1.5, 1.25 em, then the text's size) from pile's text size; source (`ViewMode::Source`) is
     /// what the page looked like before: one size for everything, headings bold and accent, quiet
     /// markers. A steady thin caret either way. The column's width and place stay
-    /// `Pad::column`'s, so the editor fills its box: no padding, no maximum width.
+    /// `Pad::column`'s, so the editor fills its box: no padding, no maximum width, and the
+    /// marker gutter (`Style::marker_gutter`) as the box's left edge.
     pub fn markdown_editor(&self, mode: ViewMode) -> EditorStyle {
         let p = &self.palette;
         let family = self.type_.body_family.clone();
@@ -366,6 +367,7 @@ impl Style {
             },
             padding: px(0.),
             max_width: None,
+            marker_gutter: self.marker_gutter(),
             // A nesting level holds the marker drawn before an item's text in page mode: up to `10.` (three
             // characters) and the editor's gap of 0.4 em, or a task's box. Two characters clipped `1.` at the
             // column's edge (found headful, 2026-10-24).
@@ -375,6 +377,21 @@ impl Style {
             table_header_background: p.faint.opacity(0.12),
             table_cell_padding: (self.space.cell * 0.75, self.space.cell * 0.3),
         }
+    }
+
+    /// The strip the editor keeps left of the page's text for the caret's heading marker (W4,
+    /// `writing-feel.md` §4): the widest one on the page's heading scale (2, 1.5, 1.25 em, then
+    /// the text's size), `#` times the level and the editor's gap of 0.3 em, in whole
+    /// characters. The same in source mode, so the text keeps its place across the switch.
+    pub fn marker_gutter(&self) -> Pixels {
+        let cell = self.space.cell;
+        let size = self.type_.body_size;
+        let widest = [2., 1.5, 1.25, 1., 1., 1.]
+            .iter()
+            .enumerate()
+            .map(|(i, scale)| (cell * (i + 1) as f32 + size * 0.3) * *scale)
+            .fold(px(0.), Pixels::max);
+        cell * (widest / cell).ceil()
     }
 
     fn project(&self, cx: &mut App) {

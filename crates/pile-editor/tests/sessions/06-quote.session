@@ -1,0 +1,11 @@
+title: A quote with its source, then a paragraph after it
+setups: pile line
+expect pile: "> The best way out is always through.\n>\n> — Robert Frost\n\nI keep coming back to this."
+expect line: "> The best way out is always through.\n> — Robert Frost\n\nI keep coming back to this."
+allow both: echo <sp> line="> " // W3: the space commits the quote bar, which shows in its place
+---
+> The best way out is always through.<enter>
+— Robert Frost<enter>
+// Enter on the empty quote line leaves the quote (W7: with a blank line in Line mode too).
+<enter>
+I keep coming back to this.

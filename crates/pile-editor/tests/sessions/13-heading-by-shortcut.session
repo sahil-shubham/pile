@@ -1,0 +1,5 @@
+title: Turning a line into a heading with ⌘2, then back to text with ⌘0
+setups: pile line
+expect both: "Plans\nTrip"
+---
+Plans<cmd-2><cmd-0><cmd-right><s-enter>Trip

@@ -1,0 +1,7 @@
+title: Enter after a ticked task: the next one starts open
+setups: pile line
+expect both: "- [x] done\n- [ ] next"
+allow both: echo <sp> line="- " // W3: the space commits the bullet, which shows in its place
+allow both: echo <sp> line="- [x] " // W3: the space commits the box, which shows in its place
+---
+- [x] done<enter>next

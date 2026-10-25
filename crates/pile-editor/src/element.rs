@@ -8,8 +8,8 @@ use std::rc::Rc;
 use gpui::{
     App, BorderStyle, Bounds, ContentMask, Corners, CursorStyle, DispatchPhase, Element, ElementId, ElementInputHandler,
     Entity, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, IntoElement, KeyContext, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, ScrollWheelEvent, SharedString,
-    Style, TextAlign, TextRun, Window, accesskit, fill, point, px, quad, relative, size,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, ScrollWheelEvent, ShapedLine,
+    SharedString, Style, TextAlign, TextRun, Window, accesskit, fill, point, px, quad, relative, size,
 };
 use pile_markdown::Assoc;
 use pile_markdown::decoration::LineKind;
@@ -92,6 +92,8 @@ pub struct Frame {
     private: bool,
     /// Focus mode's veil (D25): the element less the focus bands, painted before the caret.
     veil: Vec<Bounds<Pixels>>,
+    /// The caret's heading marker in the margin (W4): shaped, its origin and row height.
+    hanging: Option<(ShapedLine, Point<Pixels>, Pixels)>,
 }
 
 /// The caret as paint draws it: its box, and on a block the grapheme under it, each glyph at its window origin (x
@@ -286,8 +288,31 @@ impl Element for EditorElement {
             Some(ranges) if ed.focus_veiled() => focus_veil(bounds, &blocks, ranges, syntax),
             _ => Vec::new(),
         };
-        let frame =
-            Frame { placement, style: ed.style.clone(), blocks, marks, selections, underlines, caret, checkboxes, borders, hitbox, focused, touch, figures, private, veil };
+        // Shown with the caret: an unfocused card keeps its margin clear.
+        let hanging = focused.then(|| ed.hanging_marker()).flatten().map(|m| {
+            let run = TextRun { len: m.text.len(), font: ed.style.base_font(m.kind), color: ed.style.marker, ..TextRun::default() };
+            let line = window.text_system().shape_line(m.text, m.size, &[run], None);
+            let origin = point(px(placement.column_left + m.right) - line.width, px(origin_y + m.top));
+            (line, origin, px(m.line_height))
+        });
+        let frame = Frame {
+            placement,
+            style: ed.style.clone(),
+            blocks,
+            marks,
+            selections,
+            underlines,
+            caret,
+            checkboxes,
+            borders,
+            hitbox,
+            focused,
+            touch,
+            figures,
+            private,
+            veil,
+            hanging,
+        };
         // Paint asked for pixels: send for them now, and free on the GPU what the image cache let go.
         self.editor.update(cx, |ed, cx| {
             ed.request_images(cx);
@@ -321,6 +346,10 @@ impl Element for EditorElement {
             }
             for placed in &frame.blocks {
                 paint_text(placed, &frame.placement, frame.private, style, window, cx);
+            }
+            // The caret's heading marker, in the marker gutter or the padding left of the column (W4), inside the box.
+            if let Some((line, origin, lh)) = &frame.hanging {
+                line.paint(*origin, *lh, TextAlign::Left, None, window, cx).ok();
             }
             crate::figure::paint(&frame.figures, style, window, cx);
             for placed in &frame.blocks {

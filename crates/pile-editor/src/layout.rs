@@ -822,10 +822,14 @@ fn code_numbers(block: &TopBlock, units: &[UnitPlan]) -> Vec<(Option<u32>, u8)> 
 /// at the document's end) is a closed fenced code block or a table, which a line typed right under it would join
 /// (`e6/code-images.md` §1.5, row 139): after a fence with no final line break, `"\n"`; after a table, a blank
 /// line, `"\n"` when it ends in a line break and `"\n\n"` when not. `None` when the text after it is already a
-/// paragraph (a fence ending in a line break) or the block is neither.
+/// paragraph (a fence ending in a line break, a table with a blank line after it, as Enter in its last row leaves
+/// it) or the block is neither.
 pub fn trailing_separator(block: &TopBlock, text: &str) -> Option<&'static str> {
     let ends = text.ends_with('\n');
+    // The last line break's line, its `\r` aside, is itself empty: a blank line after the block.
+    let blank_after = ends && text[..text.len() - 1].trim_end_matches('\r').ends_with('\n');
     match block.kind() {
+        BlockKind::Table if blank_after => None,
         BlockKind::Table => Some(if ends { "\n" } else { "\n\n" }),
         // Closed by its own fence as the parse found it: a shorter or other fence on the last line is code.
         BlockKind::Code { fenced: true } if !ends => block.closed().then_some("\n"),

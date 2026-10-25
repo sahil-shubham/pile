@@ -69,7 +69,7 @@ depends on the caret is allowed, by type, to change vertical structure.
 | I1 | **The document is the file's bytes.** No normalisation of line endings, trailing newline, table padding, list markers or emphasis characters. Bytes outside an edit's range never change. | `Text` stores raw bytes (D2). The only mutation is `ChangeSet::apply` (D3). Commands produce minimal edits (D16, D17). A property test asserts it for every command (D20). |
 | I2 | **State changes only through transactions.** Typing, IME, commands, undo, parse results, external reloads and agent writes are all transactions. | `EditorState` has no `&mut` API; `apply(&Transaction) -> EditorState` (D4). |
 | I3 | **Positions are UTF-8 byte offsets on char boundaries.** UTF-16 (IME, AccessKit), display offsets (hidden markers) and pixels are separate types, converted at named boundaries. | Newtypes; `Transaction::new` and `Selection::new` assert boundaries (D3, D5, D11). |
-| I4 | **Structure comes from the document, appearance from the caret.** Block kinds, block heights and block widgets come from the parse. The caret can only hide or show markers inside a line. A block's line height never depends on reveal state. | Two decoration types; reveal can only produce `InlineDecorations` (D9). |
+| I4 | **Structure comes from the document, appearance from the caret.** Block kinds, block heights and block widgets come from the parse. The caret can only hide or show markers inside a line. A block's line height never depends on reveal state. **I4′** (Sahil, 2026-10-25, `research/editor-core/writing-feel.md` §4): block kinds and heights come from the document, read with the provisional line's markup taken as typed text (W5) or as an empty item (W3). Moving the caret over lines it hasn't edited never changes a height; leaving the provisional line commits it in one step. | Two decoration types; reveal can only produce `InlineDecorations` (D9). The provisional line (`EditorState::provisional`) is part of the state, so the installed `Syntax` is the parse of that reading and the commit is one reparse the height tree and scroll anchor absorb. |
 | I5 | **Reveal freezes during IME composition and pointer drags; position mapping never freezes.** | `RevealInput` carries the freeze; decorations are always mapped through changes (D10). |
 | I6 | **Undo restores bytes and selection exactly, and grouping is explicit.** | Inverted `ChangeSet` + selections per event; isolate barriers for structural commands (D6). |
 | I7 | **IME composition is document text inside one undo group.** Input rules, auto-pair and reveal are suspended while text is marked. | D13. |
@@ -375,9 +375,13 @@ CM6 enforces "selection-dependent decorations may not add block widgets or hide 
   selection merely covers do not.
 - **Highlights** reveal like any inline span: `==` or the `<mark …>` and `</mark>` tags show, muted, while the caret
   is in the highlight; otherwise only the colour shows. This is what makes `<mark style=…>` readable at all.
-- **Block markers** (`#`, list bullets and numbers, `>`, table pipes) are not shown; structure is edited with keys
-  (Space, Enter, Backspace, Tab rules in D16). This is Typora's default (`expandSimpleBlock: false`,
-  `frame.pretty.js:32585`); showing the focused block's markers is a `Config` option, as in Typora.
+- **Block markers** (`#`, list bullets and numbers, `>`, table pipes) are not shown in the line; structure is edited
+  with keys (Space, Enter, Backspace, Tab rules in D16). This is Typora's default (`expandSimpleBlock: false`,
+  `frame.pretty.js:32585`). One exception (W4, Sahil 2026-10-25): **the caret's heading line shows its `#`s, muted,
+  hanging in the left margin** beside the text (iA Writer's look), so a heading's level is visible and nothing on
+  the line moves when the caret arrives. The margin is `EditorStyle::marker_gutter`, a strip inside the editor's box
+  kept whether or not a marker shows (pile sizes it for `######` and draws thread dots and author bars left of it).
+  A bare marker with nothing after it (`#`, `-`, `1.`, `>`) is text on every line (W2), so what is typed always shows.
 - **Fences:** the whole fence (both fence lines) shows while the caret is inside the code block
   (atomic-editor `inline-preview.ts:439-452`). Diagram blocks go further: their source shows only while the caret
   is in them (D28).
@@ -515,17 +519,42 @@ AppKit doesn't do).
 
 ### D16 — Structure editing, input rules and auto-pair
 
-Behaviour is specified by Typora's observed rules (`research/typora/hands.md` §2-3, `source.md` §4-5) and checked
-against Muya's test names (`research/block-editor/muya.md` §4, §10).
+Behaviour is specified by Typora's observed rules (`research/typora/hands.md` §2-3, `source.md` §4-5), checked
+against Muya's test names (`research/block-editor/muya.md` §4, §10), and settled for writing feel by the rule set
+W1–W9 of `research/editor-core/writing-feel.md` §4 (measured against Typora, Obsidian and pile's old editor; Sahil's
+decisions of 2026-10-25), replayed key by key in `research/editor-core/writing-sessions.md`.
 
-- **Convert on Space:** `- `, `* `, `+ `, `1. `, `1) `, `> `, `- [ ] `. **On leaving the line or Enter:** `# `…`###### `.
-  **On Enter:** ```` ``` ````+lang, `~~~`, `|a|b|`, `---`, `***`. Conversion is a source edit only when the source
-  must change (it usually doesn't: `- ` already is a list).
+- **Enter is a new paragraph** (`EnterMode::Paragraph`, Typora's), in pile too since 2026-10-25 (Sahil): what pile
+  shows as two paragraphs is two to GitHub and every other reader, and a marker typed on the next line can never
+  reshape the line above. ⇧Enter writes a line break. `EnterMode::Line` (one line break) stays for hosts that want
+  it; W6 below is its part of the rules.
+- **The line being typed is provisional** (W1, I4′) from its first edit until the selection leaves it, Enter is
+  pressed, or undo/redo or an external change replaces it. Moving the caret over lines never changes anything.
+- **A bare marker is text, everywhere** (W2): a line that is only `#`…`######`, `-`, `*`, `+`, `>`, `1.`, `1)` shows
+  as typed, in paragraph style with the marker colour. Enter on it is Enter on a text line; Backspace takes one
+  character.
+- **Convert on Space** (W3): `- `, `* `, `+ `, `1. `, `1) `, `> `, `- [ ] `, `- [x] ` become a bullet, number, bar,
+  box at once, `# `…`###### ` a heading (its `#`s hang in the margin on the caret's line, D10). On the provisional
+  line an empty `- `/`* `/`+ `/`1. `/`1) ` straight under text shows as an empty item. **On Enter or leaving the
+  line** (W5): a setext underline, `---`/`***`/`___`/`- - -` and an opening fence ```` ``` ````/`~~~` show as typed
+  text while typed, nothing above or below changing; Enter converts (the fence closes with the caret inside, the
+  rule gets a line after it), leaving the line lets them read as CommonMark reads them. `|a|b|` converts on Enter.
+  Conversion is a source edit only when the source must change (it usually doesn't: `- ` already is a list).
+- **Enter on an underline straight under text writes a blank line above it** (W6, Line Enter): `text⏎---⏎` is a
+  rule (`text\n\n---\n\n`), `-` and `===` stay text. pile never makes a setext heading out of typing.
 - **Enter** continues lists and tasks (copying the sibling's marker style, `*   ` stays `*   `,
-  `hands.md` §9), leaves an empty item or quote line one level, splits inline formatting balanced (Typora
-  `smartSplit`, `source.md` §5.2). **Backspace at a block start** removes exactly one level per press: task →
-  item → outdent → paragraph → merge; heading → paragraph; after a rule, the first press selects it.
-  **Tab / Shift-Tab** nest and un-nest items with the list's existing indent unit.
+  `hands.md` §9; a ticked task's next one starts open), leaves an empty item one level (out one level when nested,
+  the list ending with a blank line at the top level), leaves an empty quote line with a blank line (W7), splits
+  inline formatting balanced (Typora `smartSplit`, `source.md` §5.2). Enter in a table's last row leaves the table.
+- **Backspace** (W7): at an item's text start the whole marker goes at once, box and bullet together (a nested
+  item moves out one level, a top-level one becomes a paragraph after the list); on an empty item it does what
+  Enter does; right after the space that committed a marker it removes only that space (`- ␣⌫` gives back `-`);
+  at a heading's text start the heading becomes a paragraph; after a rule, the first press selects it.
+- **Tab / Shift-Tab** (W8) nest an item under its previous sibling and move it out one level, every item kind
+  including an empty task, with the list's existing indent unit; on a list's first item Tab does nothing and on a
+  top-level item Shift-Tab does nothing. Elsewhere a tab in text, the indent unit in code.
+- **↓ from a code block's last line leaves the block** past its closing fence; ↑ into a block from below lands on
+  its last code line (W9).
 - **Auto-pair:** brackets and quotes on, markdown symbols off by default (Typora's defaults); typing a closer steps
   over it; Backspace after an opener deletes both; a selection is wrapped. Each pairing is its own undo step.
   Off while marked text exists (D13).
@@ -1162,8 +1191,10 @@ bars), line ages, thread dots, the `[[` list, image preview, highlights, the rig
 over 10 MB, text size, light and dark, private mode, the iPhone's touch and edit menu all run on the new editor;
 markdown.rs's highlighter and Enter handling are gone. Decided while building, for parity with today's pile (Sahil
 to confirm): Enter in a paragraph writes one line break (`EnterMode::Line`; Typora's new paragraph stays the
-default for other hosts); Home and End move the caret (D15's scroll-only keys stay pile-editor's default); a pasted
-URL with nothing selected becomes `[url](url)` (D16, as decided); source mode on ⌘/ (not remembered per page);
+default for other hosts), **reversed 2026-10-25** (Sahil, after writing in it; `research/editor-core/writing-feel.md`
+§2, §6 Q6): pile's Enter is Typora's new paragraph (D16) and ⇧Enter the line break; Home and End move the caret
+(D15's scroll-only keys stay pile-editor's default); a pasted URL with nothing selected becomes `[url](url)` (D16,
+as decided); source mode on ⌘/ (not remembered per page);
 headings at 2, 1.5 and 1.25 times the text size; undo depth 10,000. Two reviewers on the data path and parity,
 findings fixed with tests (a failed batch never resent, a missing page's first edit, remembered carets as file
 offsets, Vim's `k` into the fold, the touch menu in thread cards and its paste). Gate: pile's whole flow suite and

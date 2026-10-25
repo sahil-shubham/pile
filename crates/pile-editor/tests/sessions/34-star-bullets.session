@@ -1,0 +1,6 @@
+title: A list with `*` bullets
+setups: pile line
+expect both: "* one\n* two"
+allow both: echo <sp> line="* " // W3: the space commits the bullet, which shows in its place
+---
+* one<enter>two

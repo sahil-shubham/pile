@@ -1,0 +1,6 @@
+title: Writing directly under a heading, a line per thought
+setups: pile line
+expect pile: "# Plans\n\nGo running\n\nCall the bank\n\nBuy a lamp"
+expect line: "# Plans\nGo running\nCall the bank\nBuy a lamp"
+---
+# Plans<enter>Go running<enter>Call the bank<enter>Buy a lamp

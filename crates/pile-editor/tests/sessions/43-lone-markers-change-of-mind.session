@@ -1,0 +1,6 @@
+title: Starting a line with a marker, changing one's mind with Backspace, writing plain text
+setups: pile line
+expect both: "Plain text"
+allow both: echo <sp> line="- " // W3: the space commits the bullet, which shows in its place
+---
+#<bs>-<bs>><bs>*<bs>+<bs>1.<bs><bs>- <bs><bs>Plain text

@@ -1,0 +1,9 @@
+title: A quick three-column table: the header typed, Enter, cells with Tab (Tab from the last cell adds a row), Enter to leave
+setups: pile line
+unsure both: the writer cares about the cells, not the padding the editor writes between pipes
+expect both: "| Day | Food | Cost |\n|---|---|---|\n| Mon | Pasta | 12 |\n| Tue | Soup | 8 |\n\nCheap week."
+---
+| Day | Food | Cost |<enter>
+Mon<tab>Pasta<tab>12<tab>
+Tue<tab>Soup<tab>8<enter>
+Cheap week.

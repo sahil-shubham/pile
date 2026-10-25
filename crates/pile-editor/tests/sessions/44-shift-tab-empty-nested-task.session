@@ -1,0 +1,6 @@
+title: Sahil's report: Enter under a nested task, then ⇧Tab on the empty task to come back out
+setups: pile line
+start: "- [ ] pack\n  - [ ] passport"
+expect both: "- [ ] pack\n  - [ ] passport\n- [ ] tickets"
+---
+<enter><s-tab>tickets

@@ -1,0 +1,6 @@
+title: A numbered list that grows past nine
+setups: pile line
+expect both: "1. one\n2. two\n3. three\n4. four\n5. five\n6. six\n7. seven\n8. eight\n9. nine\n10. ten\n11. eleven"
+allow both: echo <sp> line="1. " // W3: the space commits the number, which shows in its place
+---
+1. one<enter>two<enter>three<enter>four<enter>five<enter>six<enter>seven<enter>eight<enter>nine<enter>ten<enter>eleven

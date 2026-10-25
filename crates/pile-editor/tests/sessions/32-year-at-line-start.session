@@ -1,0 +1,6 @@
+title: A line that starts with a year and a full stop: a list numbered 2024, as every other app reads it (D11)
+setups: pile line
+expect both: "2024. What a year."
+allow both: echo <sp> line="2024. " // W3: the space commits the number, which shows in its place
+---
+2024. What a year.

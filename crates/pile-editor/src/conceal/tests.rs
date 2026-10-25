@@ -326,10 +326,11 @@ fn reveal_dependent_hides_and_an_empty_heading_never_collapse() {
     }
     let code = &layout("```\ncode\n```", None)[0];
     assert_eq!(texts(code), ["", "code", ""]);
-    for doc in ["#", "# "] {
-        let heading = &layout(doc, None)[0];
-        assert_eq!((heading[0].text.as_str(), heading[0].collapsed), ("", false), "{doc:?}");
-    }
+    // `# ` is an empty heading, its row kept; a bare `#` is text (W2, `writing-feel.md` §4).
+    let heading = &layout("# ", None)[0];
+    assert_eq!((heading[0].text.as_str(), heading[0].collapsed), ("", false));
+    let bare = &layout("#", None)[0];
+    assert_eq!((bare[0].text.as_str(), bare[0].collapsed, bare[0].style.kind), ("#", false, LineKind::Paragraph));
 }
 
 #[test]

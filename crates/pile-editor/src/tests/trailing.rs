@@ -48,6 +48,19 @@ fn down_from_a_final_code_block_lands_on_an_empty_line_that_writes_nothing_until
 }
 
 #[test]
+fn typing_after_enter_leaves_a_final_table_writes_no_second_blank_line() {
+    // Enter in the last row leaves the table with a blank line (D7); the line the caret is on is real, a paragraph.
+    let text = "| a | b |\n| - | - |\n| 1 | 2 |";
+    let mut h = Harness::new(text, 600., 400.);
+    h.select(Selection::cursor(text.len()));
+    h.press("enter");
+    let left = h.text();
+    assert!(left.ends_with("|\n\n"), "{left:?}");
+    h.input("z");
+    assert_eq!(h.text(), format!("{left}z"));
+}
+
+#[test]
 fn a_fence_its_last_line_doesnt_close_gets_no_virtual_line() {
     // A shorter fence, or the other character, doesn't close: the last line is code, and typing under it would be
     // too.

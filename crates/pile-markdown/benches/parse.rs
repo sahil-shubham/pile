@@ -1,6 +1,7 @@
 //! What parsing costs (D21): a keystroke's window reparse in a paragraph, heading or table of a 1 MB document,
-//! one inside a long list, and a full parse of 1 MB. The document is pile's own docs, concatenated. Prints one
-//! JSON line per measure, gated by `bench/budgets.json`: `cargo bench -p pile-markdown --bench parse`.
+//! one on a provisional markup line (I4′: the line being typed, read as typed) and the commit when the caret
+//! leaves it, one inside a long list, and a full parse of 1 MB. The document is pile's own docs, concatenated.
+//! Prints one JSON line per measure, gated by `bench/budgets.json`: `cargo bench -p pile-markdown --bench parse`.
 
 use std::time::Instant;
 
@@ -92,6 +93,30 @@ fn main() {
     let times = keystrokes(&doc, &syntax, &positions);
     report("parse_keystroke_p50", quantile(times.clone(), 0.5), "us", None);
     report("parse_keystroke_p99", quantile(times, 0.99), "us", budgets.get("parse_keystroke_p99_us"));
+
+    // The line being typed under a paragraph, its markup read as typed (W3, W5): the keystroke that would make
+    // it a setext underline (`--` + `-`), an opening fence (`` + `` ` ``) or an empty item (`-` + ` `) is the window
+    // reparse with that line read as typed; leaving the line commits it, re-reading it as the bytes say (an open
+    // fence then runs to the page's end, as typing it did before W5).
+    for (name, markup, key) in [("setext", "--", "-"), ("fence", "``", "`"), ("item", "-", " ")] {
+        let (mut typed, mut left) = (Vec::new(), Vec::new());
+        for &at in positions.iter().step_by(10).take(150) {
+            let end = text[at..].find('\n').map_or(text.len(), |n| at + n);
+            let with_line = format!("{}\n{markup}{}", &text[..end], &text[end..]);
+            let doc = Text::from_str(&with_line);
+            let line = end + 1;
+            let syntax = Syntax::parse_provisional(&doc, Some(line));
+            let changes = ChangeSet::of([Edit::insert(line + markup.len(), key)], doc.len());
+            let new = changes.apply(&doc);
+            typed.push(best_of_three(|| syntax.update_provisional(&doc, &new, &changes, Some(line))) * 1e6);
+            let after = syntax.update_provisional(&doc, &new, &changes, Some(line));
+            let none = ChangeSet::empty(new.len());
+            left.push(best_of_three(|| after.update_provisional(&new, &new, &none, None)) * 1e6);
+        }
+        report(&format!("parse_provisional_{name}_keystroke_p50"), quantile(typed.clone(), 0.5), "us", None);
+        report(&format!("parse_provisional_{name}_keystroke_p99"), quantile(typed, 0.99), "us", budgets.get("parse_keystroke_p99_us"));
+        report(&format!("parse_provisional_{name}_commit_p99"), quantile(left, 0.99), "us", None);
+    }
 
     // A 150 KB list, a link and bold on every item, in the middle of the document: the whole list is the window.
     let list: String = (0..2500).map(|i| format!("- item {i} with **some** text and a [link](https://x.y/{i})\n")).collect();

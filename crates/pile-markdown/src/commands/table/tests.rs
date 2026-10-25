@@ -5,7 +5,7 @@ use proptest::prelude::*;
 use super::*;
 use crate::commands::tests::{marked, state_in, state_of};
 use crate::decoration::ViewMode;
-use crate::syntax::{BlockKind, Syntax};
+use crate::syntax::BlockKind;
 
 /// Runs in both view modes: the table keys make the same bytes and selection in source as on the page
 /// (`typora-bugs.md` row 14).
@@ -461,9 +461,8 @@ proptest! {
         let tr = state.update(spec);
         let next = tr.state();
         // The parse stays exact (I9) and the table stays a table.
-        let full = Syntax::parse(next.doc());
-        let shape = |s: &Syntax| s.blocks().map(|(st, b)| (st, b.len(), b.data().clone())).collect::<Vec<_>>();
-        prop_assert_eq!(shape(next.syntax()), shape(&full));
+        let full = crate::full_parse(&next);
+        prop_assert_eq!(crate::syntax_shape(next.syntax()), crate::syntax_shape(&full));
         let first = full.blocks().next().unwrap().1.kind();
         prop_assert!(matches!(first, BlockKind::Table | BlockKind::Quote), "{:?} in {:?}", first, next.doc().to_string());
         let header_start = crate::commands::content_start(&next, &next.doc().line(0));

@@ -172,9 +172,11 @@ fn shift_enter_is_a_soft_break() {
 
 #[test]
 fn backspace_at_a_block_start_removes_one_level() {
-    // Typora's chain (`e2/structure.md` §3) and CM6's `deleteMarkupBackward` where they agree.
-    check("- [ ] ‸text", backspace, "- ‸text");
-    check("1. [x] ‸x", backspace, "1. ‸x");
+    // Typora's chain (`e2/structure.md` §3) and CM6's `deleteMarkupBackward` where they agree; a task's box and
+    // bullet go together (W7, `writing-feel.md` §4: real Typora; Sahil's call, 2026-10-25).
+    check("- [ ] ‸text", backspace, "‸text");
+    check("1. [x] ‸x", backspace, "‸x");
+    check("- [ ] a\n  - [x] ‸b", backspace, "- [ ] a\n- [x] ‸b");
     check("- ‸item one\n- item two", backspace, "‸item one\n\n- item two");
     check("> x\n\n1. ‸first\n2. second", backspace, "> x\n\n‸first\n\n1. second");
     check("- a\n- ‸b\n- c", backspace, "- a\n\n‸b\n\n- c");

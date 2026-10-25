@@ -1,0 +1,3024 @@
+{
+ "keys": "steps typed into an empty document; strings typed character by character, [key, mods] pressed",
+ "apps": {
+  "typora": "Typora 1.14.10, default rules (Enter = paragraph), strict_mode on, inline math off",
+  "obsidian": "Obsidian 1.14.4 Live Preview, default settings (strictLineBreaks off); reading-view runs on 1.14.4 (default) and 1.14.5 (strict on)",
+  "pile": "target/release/pile at 4497655 (EnterMode::Line), page mode, body after pile's own frontmatter",
+  "oldpile": "pile at 47a4603 (raw styled source editor), body after frontmatter"
+ },
+ "states": {
+  "h:#": {
+   "steps": [
+    "#"
+   ],
+   "typora": "#",
+   "obsidian": "#",
+   "pile": "#",
+   "oldpile": "#"
+  },
+  "h:# ": {
+   "steps": [
+    "# "
+   ],
+   "typora": "# ",
+   "obsidian": "# ",
+   "pile": "# ",
+   "oldpile": "# "
+  },
+  "h:# T": {
+   "steps": [
+    "# T"
+   ],
+   "typora": "# T",
+   "obsidian": "# T",
+   "pile": "# T",
+   "oldpile": "# T"
+  },
+  "h:##": {
+   "steps": [
+    "##"
+   ],
+   "typora": "##",
+   "obsidian": "##",
+   "pile": "##",
+   "oldpile": "##"
+  },
+  "h:## ": {
+   "steps": [
+    "## "
+   ],
+   "typora": "## ",
+   "obsidian": "## ",
+   "pile": "## ",
+   "oldpile": "## "
+  },
+  "h:## T": {
+   "steps": [
+    "## T"
+   ],
+   "typora": "## T",
+   "obsidian": "## T",
+   "pile": "## T",
+   "oldpile": "## T"
+  },
+  "h:#T": {
+   "steps": [
+    "#T"
+   ],
+   "typora": "#T",
+   "obsidian": "#T",
+   "pile": "#T",
+   "oldpile": "#T"
+  },
+  "l:-": {
+   "steps": [
+    "-"
+   ],
+   "typora": "-",
+   "obsidian": "-",
+   "pile": "-",
+   "oldpile": "-"
+  },
+  "l:- ": {
+   "steps": [
+    "- "
+   ],
+   "typora": "- ",
+   "obsidian": "- ",
+   "pile": "- ",
+   "oldpile": "- "
+  },
+  "l:- x": {
+   "steps": [
+    "- x"
+   ],
+   "typora": "- x",
+   "obsidian": "- x",
+   "pile": "- x",
+   "oldpile": "- x"
+  },
+  "l:- [": {
+   "steps": [
+    "- ["
+   ],
+   "typora": "- []",
+   "obsidian": "- []",
+   "pile": "- []",
+   "oldpile": "- []"
+  },
+  "l:- [ ": {
+   "steps": [
+    "- [ "
+   ],
+   "typora": "- [ ]",
+   "obsidian": "- [ ]",
+   "pile": "- [ ]",
+   "oldpile": "- [ ]"
+  },
+  "l:- [ ]": {
+   "steps": [
+    "- [ ]"
+   ],
+   "typora": "- [ ]",
+   "obsidian": "- [ ]",
+   "pile": "- [ ]",
+   "oldpile": "- [ ]"
+  },
+  "l:- [ ] ": {
+   "steps": [
+    "- [ ] "
+   ],
+   "typora": "- [ ] ",
+   "obsidian": "- [ ] ",
+   "pile": "- [ ] ",
+   "oldpile": "- [ ] "
+  },
+  "l:- [ ] x": {
+   "steps": [
+    "- [ ] x"
+   ],
+   "typora": "- [ ] x",
+   "obsidian": "- [ ] x",
+   "pile": "- [ ] x",
+   "oldpile": "- [ ] x",
+   "typora_note": "typed as '- [ ] ' then 'x' after 0.25 s; typed in one burst Typora wrote '- [x] x' (synthetic events, 3 of 3 runs)"
+  },
+  "l:- [x": {
+   "steps": [
+    "- [x"
+   ],
+   "typora": "- [x]",
+   "obsidian": "- [x]",
+   "pile": "- [x]",
+   "oldpile": "- [x]"
+  },
+  "l:- [x]": {
+   "steps": [
+    "- [x]"
+   ],
+   "typora": "- [x]",
+   "obsidian": "- [x]",
+   "pile": "- [x]",
+   "oldpile": "- [x]"
+  },
+  "l:- [x] ": {
+   "steps": [
+    "- [x] "
+   ],
+   "typora": "- [x] ",
+   "obsidian": "- [x] ",
+   "pile": "- [x] ",
+   "oldpile": "- [x] "
+  },
+  "l:- [x] x": {
+   "steps": [
+    "- [x] x"
+   ],
+   "typora": "- [x] x",
+   "obsidian": "- [x] x",
+   "pile": "- [x] x",
+   "oldpile": "- [x] x"
+  },
+  "l:[ ] ": {
+   "steps": [
+    "[ ] "
+   ],
+   "typora": "[ ] ",
+   "obsidian": "[ ] ",
+   "pile": "[ ] ",
+   "oldpile": "[ ] "
+  },
+  "l:[ ] x": {
+   "steps": [
+    "[ ] x"
+   ],
+   "typora": "[ ] x",
+   "obsidian": "[ ] x",
+   "pile": "[ ] x",
+   "oldpile": "[ ] x"
+  },
+  "l:*": {
+   "steps": [
+    "*"
+   ],
+   "typora": "*",
+   "obsidian": "**",
+   "pile": "*",
+   "oldpile": "*"
+  },
+  "l:* ": {
+   "steps": [
+    "* "
+   ],
+   "typora": "* ",
+   "obsidian": "* *",
+   "pile": "* ",
+   "oldpile": "* "
+  },
+  "l:* x": {
+   "steps": [
+    "* x"
+   ],
+   "typora": "* x",
+   "obsidian": "* x*",
+   "pile": "* x",
+   "oldpile": "* x"
+  },
+  "l:+": {
+   "steps": [
+    "+"
+   ],
+   "typora": "+",
+   "obsidian": "+",
+   "pile": "+",
+   "oldpile": "+"
+  },
+  "l:+ ": {
+   "steps": [
+    "+ "
+   ],
+   "typora": "+ ",
+   "obsidian": "+ ",
+   "pile": "+ ",
+   "oldpile": "+ "
+  },
+  "l:+ x": {
+   "steps": [
+    "+ x"
+   ],
+   "typora": "+ x",
+   "obsidian": "+ x",
+   "pile": "+ x",
+   "oldpile": "+ x"
+  },
+  "l:1": {
+   "steps": [
+    "1"
+   ],
+   "typora": "1",
+   "obsidian": "1",
+   "pile": "1",
+   "oldpile": "1"
+  },
+  "l:1.": {
+   "steps": [
+    "1."
+   ],
+   "typora": "1.",
+   "obsidian": "1.",
+   "pile": "1.",
+   "oldpile": "1."
+  },
+  "l:1. ": {
+   "steps": [
+    "1. "
+   ],
+   "typora": "1. ",
+   "obsidian": "1. ",
+   "pile": "1. ",
+   "oldpile": "1. "
+  },
+  "l:1. x": {
+   "steps": [
+    "1. x"
+   ],
+   "typora": "1. x",
+   "obsidian": "1. x",
+   "pile": "1. x",
+   "oldpile": "1. x"
+  },
+  "l:1)": {
+   "steps": [
+    "1)"
+   ],
+   "typora": "1)",
+   "obsidian": "1)",
+   "pile": "1)",
+   "oldpile": "1)"
+  },
+  "l:1) ": {
+   "steps": [
+    "1) "
+   ],
+   "typora": "1) ",
+   "obsidian": "1) ",
+   "pile": "1) ",
+   "oldpile": "1) "
+  },
+  "q:>": {
+   "steps": [
+    ">"
+   ],
+   "typora": ">",
+   "obsidian": ">",
+   "pile": ">",
+   "oldpile": ">"
+  },
+  "q:> ": {
+   "steps": [
+    "> "
+   ],
+   "typora": "> ",
+   "obsidian": "> ",
+   "pile": "> ",
+   "oldpile": "> "
+  },
+  "q:> x": {
+   "steps": [
+    "> x"
+   ],
+   "typora": "> x",
+   "obsidian": "> x",
+   "pile": "> x",
+   "oldpile": "> x"
+  },
+  "f:`": {
+   "steps": [
+    "`"
+   ],
+   "typora": "`",
+   "obsidian": "``",
+   "pile": "`",
+   "oldpile": "`"
+  },
+  "f:``": {
+   "steps": [
+    "``"
+   ],
+   "typora": "``",
+   "obsidian": "``",
+   "pile": "``",
+   "oldpile": "``"
+  },
+  "f:```": {
+   "steps": [
+    "```"
+   ],
+   "typora": "```",
+   "obsidian": "```\n```",
+   "pile": "```",
+   "oldpile": "```"
+  },
+  "f:```js": {
+   "steps": [
+    "```js"
+   ],
+   "typora": "```js",
+   "obsidian": "```js\n```",
+   "pile": "```js",
+   "oldpile": "```js"
+  },
+  "f:~~~": {
+   "steps": [
+    "~~~"
+   ],
+   "typora": "~~~",
+   "obsidian": "~~~",
+   "pile": "~~~",
+   "oldpile": "~~~"
+  },
+  "r:--": {
+   "steps": [
+    "--"
+   ],
+   "typora": "--",
+   "obsidian": "--",
+   "pile": "--",
+   "oldpile": "--"
+  },
+  "r:---": {
+   "steps": [
+    "---"
+   ],
+   "typora": "---",
+   "obsidian": "---\n\n---\n",
+   "pile": "---",
+   "oldpile": "---"
+  },
+  "r:***": {
+   "steps": [
+    "***"
+   ],
+   "typora": "***",
+   "obsidian": "***",
+   "pile": "***",
+   "oldpile": "***"
+  },
+  "r:**": {
+   "steps": [
+    "**"
+   ],
+   "typora": "**",
+   "obsidian": "**",
+   "pile": "**",
+   "oldpile": "**"
+  },
+  "r:_": {
+   "steps": [
+    "_"
+   ],
+   "typora": "_",
+   "obsidian": "__",
+   "pile": "_",
+   "oldpile": "_"
+  },
+  "r:__": {
+   "steps": [
+    "__"
+   ],
+   "typora": "__",
+   "obsidian": "__",
+   "pile": "__",
+   "oldpile": "__"
+  },
+  "r:___": {
+   "steps": [
+    "___"
+   ],
+   "typora": "___",
+   "obsidian": "___",
+   "pile": "___",
+   "oldpile": "___"
+  },
+  "r:- -": {
+   "steps": [
+    "- -"
+   ],
+   "typora": "- -",
+   "obsidian": "- -",
+   "pile": "- -",
+   "oldpile": "- -"
+  },
+  "r:- - -": {
+   "steps": [
+    "- - -"
+   ],
+   "typora": "- - -",
+   "obsidian": "- - -",
+   "pile": "- - -",
+   "oldpile": "- - -"
+  },
+  "u:-": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "-"
+   ],
+   "typora": "something\n\n-",
+   "obsidian": "something\n-",
+   "pile": "something\n-",
+   "oldpile": "something\n-",
+   "obsidian_reading_default_bytes": "something\n-",
+   "obsidian_reading_strict_bytes": "something\n-"
+  },
+  "u:- ": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "- "
+   ],
+   "typora": "something\n\n- ",
+   "obsidian": "something\n- ",
+   "pile": "something\n- ",
+   "oldpile": "something\n- ",
+   "obsidian_reading_default_bytes": "something\n- ",
+   "obsidian_reading_strict_bytes": "something\n- "
+  },
+  "u:- a": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "- a"
+   ],
+   "typora": "something\n\n- a",
+   "obsidian": "something\n- a",
+   "pile": "something\n- a",
+   "oldpile": "something\n- a",
+   "obsidian_reading_default_bytes": "something\n- a",
+   "obsidian_reading_strict_bytes": "something\n- a"
+  },
+  "u:--": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "--"
+   ],
+   "typora": "something\n\n--",
+   "obsidian": "something\n--",
+   "pile": "something\n--",
+   "oldpile": "something\n--",
+   "obsidian_reading_default_bytes": "something\n--",
+   "obsidian_reading_strict_bytes": "something\n--"
+  },
+  "u:---": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "---"
+   ],
+   "typora": "something\n\n---",
+   "obsidian": "something\n---",
+   "pile": "something\n---",
+   "oldpile": "something\n---",
+   "obsidian_reading_default_bytes": "something\n---",
+   "obsidian_reading_strict_bytes": "something\n---"
+  },
+  "u:=": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "="
+   ],
+   "typora": "something\n\n=",
+   "obsidian": "something\n=",
+   "pile": "something\n=",
+   "oldpile": "something\n=",
+   "obsidian_reading_default_bytes": "something\n=",
+   "obsidian_reading_strict_bytes": "something\n="
+  },
+  "u:==": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "=="
+   ],
+   "typora": "something\n\n==",
+   "obsidian": "something\n==",
+   "pile": "something\n==",
+   "oldpile": "something\n==",
+   "obsidian_reading_default_bytes": "something\n==",
+   "obsidian_reading_strict_bytes": "something\n=="
+  },
+  "u:===": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "==="
+   ],
+   "typora": "something\n\n===",
+   "obsidian": "something\n===",
+   "pile": "something\n===",
+   "oldpile": "something\n===",
+   "obsidian_reading_default_bytes": "something\n===",
+   "obsidian_reading_strict_bytes": "something\n==="
+  },
+  "u:= x": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "= x"
+   ],
+   "typora": "something\n\n= x",
+   "obsidian": "something\n= x",
+   "pile": "something\n= x",
+   "oldpile": "something\n= x",
+   "obsidian_reading_default_bytes": "something\n= x",
+   "obsidian_reading_strict_bytes": "something\n= x"
+  },
+  "u:*": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "*"
+   ],
+   "typora": "something\n\n*",
+   "obsidian": "something\n**",
+   "pile": "something\n*",
+   "oldpile": "something\n*",
+   "obsidian_reading_default_bytes": "something\n**",
+   "obsidian_reading_strict_bytes": "something\n**"
+  },
+  "u:* ": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "* "
+   ],
+   "typora": "something\n\n* ",
+   "obsidian": "something\n* *",
+   "pile": "something\n* ",
+   "oldpile": "something\n* ",
+   "obsidian_reading_default_bytes": "something\n* *",
+   "obsidian_reading_strict_bytes": "something\n* *"
+  },
+  "u:* a": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "* a"
+   ],
+   "typora": "something\n\n* a",
+   "obsidian": "something\n* a*",
+   "pile": "something\n* a",
+   "oldpile": "something\n* a",
+   "obsidian_reading_default_bytes": "something\n* a*",
+   "obsidian_reading_strict_bytes": "something\n* a*"
+  },
+  "u:***": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "***"
+   ],
+   "typora": "something\n\n***",
+   "obsidian": "something\n***",
+   "pile": "something\n***",
+   "oldpile": "something\n***",
+   "obsidian_reading_default_bytes": "something\n***",
+   "obsidian_reading_strict_bytes": "something\n***"
+  },
+  "u:#": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "#"
+   ],
+   "typora": "something\n\n#",
+   "obsidian": "something\n#",
+   "pile": "something\n#",
+   "oldpile": "something\n#",
+   "obsidian_reading_default_bytes": "something\n#",
+   "obsidian_reading_strict_bytes": "something\n#"
+  },
+  "u:# ": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "# "
+   ],
+   "typora": "something\n\n# ",
+   "obsidian": "something\n# ",
+   "pile": "something\n# ",
+   "oldpile": "something\n# ",
+   "obsidian_reading_default_bytes": "something\n# ",
+   "obsidian_reading_strict_bytes": "something\n# "
+  },
+  "u:# a": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "# a"
+   ],
+   "typora": "something\n\n# a",
+   "obsidian": "something\n# a",
+   "pile": "something\n# a",
+   "oldpile": "something\n# a",
+   "obsidian_reading_default_bytes": "something\n# a",
+   "obsidian_reading_strict_bytes": "something\n# a"
+  },
+  "u:>": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    ">"
+   ],
+   "typora": "something\n\n>",
+   "obsidian": "something\n>",
+   "pile": "something\n>",
+   "oldpile": "something\n>",
+   "obsidian_reading_default_bytes": "something\n>",
+   "obsidian_reading_strict_bytes": "something\n>"
+  },
+  "u:> a": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "> a"
+   ],
+   "typora": "something\n\n> a",
+   "obsidian": "something\n> a",
+   "pile": "something\n> a",
+   "oldpile": "something\n> a",
+   "obsidian_reading_default_bytes": "something\n> a",
+   "obsidian_reading_strict_bytes": "something\n> a"
+  },
+  "u:1.": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "1."
+   ],
+   "typora": "something\n\n1.",
+   "obsidian": "something\n1.",
+   "pile": "something\n1.",
+   "oldpile": "something\n1.",
+   "obsidian_reading_default_bytes": "something\n1.",
+   "obsidian_reading_strict_bytes": "something\n1."
+  },
+  "u:1. ": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "1. "
+   ],
+   "typora": "something\n\n1. ",
+   "obsidian": "something\n1. ",
+   "pile": "something\n1. ",
+   "oldpile": "something\n1. ",
+   "obsidian_reading_default_bytes": "something\n1. ",
+   "obsidian_reading_strict_bytes": "something\n1. "
+  },
+  "u:1. a": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "1. a"
+   ],
+   "typora": "something\n\n1. a",
+   "obsidian": "something\n1. a",
+   "pile": "something\n1. a",
+   "oldpile": "something\n1. a",
+   "obsidian_reading_default_bytes": "something\n1. a",
+   "obsidian_reading_strict_bytes": "something\n1. a"
+  },
+  "u:2. a": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "2. a"
+   ],
+   "typora": "something\n\n2. a",
+   "obsidian": "something\n2. a",
+   "pile": "something\n2. a",
+   "oldpile": "something\n2. a",
+   "obsidian_reading_default_bytes": "something\n2. a",
+   "obsidian_reading_strict_bytes": "something\n2. a"
+  },
+  "u:|": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "|"
+   ],
+   "typora": "something\n\n|",
+   "obsidian": "something\n|",
+   "pile": "something\n|",
+   "oldpile": "something\n|",
+   "obsidian_reading_default_bytes": "something\n|",
+   "obsidian_reading_strict_bytes": "something\n|"
+  },
+  "u:```": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "```"
+   ],
+   "typora": "something\n\n```",
+   "obsidian": "something\n```\n```",
+   "pile": "something\n```",
+   "oldpile": "something\n```",
+   "obsidian_reading_default_bytes": "something\n```\n```",
+   "obsidian_reading_strict_bytes": "something\n```\n```"
+  },
+  "us:-": {
+   "steps": [
+    "something",
+    [
+     "return",
+     "shift"
+    ],
+    "-"
+   ],
+   "typora": "something\n-",
+   "obsidian": "something\n-",
+   "pile": "something\n-",
+   "oldpile": "something\n-",
+   "obsidian_reading_default_bytes": "something\n-",
+   "obsidian_reading_strict_bytes": "something\n-"
+  },
+  "us:- ": {
+   "steps": [
+    "something",
+    [
+     "return",
+     "shift"
+    ],
+    "- "
+   ],
+   "typora": "something\n\n- ",
+   "obsidian": "something\n- ",
+   "pile": "something\n- ",
+   "oldpile": "something\n- ",
+   "obsidian_reading_default_bytes": "something\n- ",
+   "obsidian_reading_strict_bytes": "something\n- "
+  },
+  "us:- a": {
+   "steps": [
+    "something",
+    [
+     "return",
+     "shift"
+    ],
+    "- a"
+   ],
+   "typora": "something\n\n- a",
+   "obsidian": "something\n- a",
+   "pile": "something\n- a",
+   "oldpile": "something\n- a",
+   "obsidian_reading_default_bytes": "something\n- a",
+   "obsidian_reading_strict_bytes": "something\n- a"
+  },
+  "us:---": {
+   "steps": [
+    "something",
+    [
+     "return",
+     "shift"
+    ],
+    "---"
+   ],
+   "typora": "something\n---",
+   "obsidian": "something\n---",
+   "pile": "something\n---",
+   "oldpile": "something\n---",
+   "obsidian_reading_default_bytes": "something\n---",
+   "obsidian_reading_strict_bytes": "something\n---"
+  },
+  "us:===": {
+   "steps": [
+    "something",
+    [
+     "return",
+     "shift"
+    ],
+    "==="
+   ],
+   "typora": "something\n===",
+   "obsidian": "something\n===",
+   "pile": "something\n===",
+   "oldpile": "something\n===",
+   "obsidian_reading_default_bytes": "something\n===",
+   "obsidian_reading_strict_bytes": "something\n==="
+  },
+  "u:else": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "else"
+   ],
+   "typora": "something\n\nelse",
+   "obsidian": "something\nelse",
+   "pile": "something\nelse",
+   "oldpile": "something\nelse",
+   "obsidian_reading_default_bytes": "something\nelse",
+   "obsidian_reading_strict_bytes": "something\nelse"
+  },
+  "t:|": {
+   "steps": [
+    "|"
+   ],
+   "typora": "|",
+   "obsidian": "|",
+   "pile": "|",
+   "oldpile": "|"
+  },
+  "t:| a": {
+   "steps": [
+    "| a"
+   ],
+   "typora": "| a",
+   "obsidian": "| a",
+   "pile": "| a",
+   "oldpile": "| a"
+  },
+  "t:| a |": {
+   "steps": [
+    "| a |"
+   ],
+   "typora": "| a |",
+   "obsidian": "| a |",
+   "pile": "| a |",
+   "oldpile": "| a |"
+  },
+  "t:| a | b |": {
+   "steps": [
+    "| a | b |"
+   ],
+   "typora": "| a | b |",
+   "obsidian": "| a | b |",
+   "pile": "| a | b |",
+   "oldpile": "| a | b |"
+  },
+  "i:**": {
+   "steps": [
+    "a **"
+   ],
+   "typora": "a **",
+   "obsidian": "a **",
+   "pile": "a **",
+   "oldpile": "a **"
+  },
+  "i:**b": {
+   "steps": [
+    "a **b"
+   ],
+   "typora": "a **b",
+   "obsidian": "a **b",
+   "pile": "a **b",
+   "oldpile": "a **b"
+  },
+  "i:**b*": {
+   "steps": [
+    "a **b*"
+   ],
+   "typora": "a **b*",
+   "obsidian": "a **b*",
+   "pile": "a **b*",
+   "oldpile": "a **b*"
+  },
+  "i:**b**": {
+   "steps": [
+    "a **b**"
+   ],
+   "typora": "a **b**",
+   "obsidian": "a **b**",
+   "pile": "a **b**",
+   "oldpile": "a **b**"
+  },
+  "i:*i": {
+   "steps": [
+    "a *i"
+   ],
+   "typora": "a *i",
+   "obsidian": "a *i*",
+   "pile": "a *i",
+   "oldpile": "a *i"
+  },
+  "i:*i*": {
+   "steps": [
+    "a *i*"
+   ],
+   "typora": "a *i*",
+   "obsidian": "a *i*",
+   "pile": "a *i*",
+   "oldpile": "a *i*"
+  },
+  "i:_": {
+   "steps": [
+    "a _"
+   ],
+   "typora": "a _",
+   "obsidian": "a __",
+   "pile": "a _",
+   "oldpile": "a _"
+  },
+  "i:_i": {
+   "steps": [
+    "a _i"
+   ],
+   "typora": "a _i",
+   "obsidian": "a _i_",
+   "pile": "a _i",
+   "oldpile": "a _i"
+  },
+  "i:_i_": {
+   "steps": [
+    "a _i_"
+   ],
+   "typora": "a _i_",
+   "obsidian": "a _i_",
+   "pile": "a _i_",
+   "oldpile": "a _i_"
+  },
+  "i:~~": {
+   "steps": [
+    "a ~~"
+   ],
+   "typora": "a ~~",
+   "obsidian": "a ~~",
+   "pile": "a ~~",
+   "oldpile": "a ~~"
+  },
+  "i:~~s": {
+   "steps": [
+    "a ~~s"
+   ],
+   "typora": "a ~~s",
+   "obsidian": "a ~~s",
+   "pile": "a ~~s",
+   "oldpile": "a ~~s"
+  },
+  "i:~~s~~": {
+   "steps": [
+    "a ~~s~~"
+   ],
+   "typora": "a ~~s~~",
+   "obsidian": "a ~~s~~",
+   "pile": "a ~~s~~",
+   "oldpile": "a ~~s~~"
+  },
+  "i:==": {
+   "steps": [
+    "a =="
+   ],
+   "typora": "a ==",
+   "obsidian": "a ==",
+   "pile": "a ==",
+   "oldpile": "a =="
+  },
+  "i:==h": {
+   "steps": [
+    "a ==h"
+   ],
+   "typora": "a ==h",
+   "obsidian": "a ==h",
+   "pile": "a ==h",
+   "oldpile": "a ==h"
+  },
+  "i:==h==": {
+   "steps": [
+    "a ==h=="
+   ],
+   "typora": "a ==h==",
+   "obsidian": "a ==h==",
+   "pile": "a ==h==",
+   "oldpile": "a ==h=="
+  },
+  "i:`c": {
+   "steps": [
+    "a `c"
+   ],
+   "typora": "a `c",
+   "obsidian": "a `c`",
+   "pile": "a `c",
+   "oldpile": "a `c"
+  },
+  "i:`c`": {
+   "steps": [
+    "a `c`"
+   ],
+   "typora": "a `c`",
+   "obsidian": "a `c`",
+   "pile": "a `c`",
+   "oldpile": "a `c`"
+  },
+  "i:[": {
+   "steps": [
+    "a ["
+   ],
+   "typora": "a []",
+   "obsidian": "a []",
+   "pile": "a []",
+   "oldpile": "a []"
+  },
+  "i:[l": {
+   "steps": [
+    "a [l"
+   ],
+   "typora": "a [l]",
+   "obsidian": "a [l]",
+   "pile": "a [l]",
+   "oldpile": "a [l]"
+  },
+  "i:[l]": {
+   "steps": [
+    "a [l]"
+   ],
+   "typora": "a [l]",
+   "obsidian": "a [l]",
+   "pile": "a [l]",
+   "oldpile": "a [l]"
+  },
+  "i:[l](": {
+   "steps": [
+    "a [l]("
+   ],
+   "typora": "a [l]()",
+   "obsidian": "a [l]()",
+   "pile": "a [l]()",
+   "oldpile": "a [l]()"
+  },
+  "i:[l](u": {
+   "steps": [
+    "a [l](u"
+   ],
+   "typora": "a [l](u)",
+   "obsidian": "a [l](u)",
+   "pile": "a [l](u)",
+   "oldpile": "a [l](u)"
+  },
+  "i:[l](u)": {
+   "steps": [
+    "a [l](u)"
+   ],
+   "typora": "a [l](u)",
+   "obsidian": "a [l](u)",
+   "pile": "a [l](u)",
+   "oldpile": "a [l](u)"
+  },
+  "i:![": {
+   "steps": [
+    "a !["
+   ],
+   "typora": "a ![]",
+   "obsidian": "a ![]",
+   "pile": "a ![]",
+   "oldpile": "a ![]"
+  },
+  "i:![a]": {
+   "steps": [
+    "a ![a]"
+   ],
+   "typora": "a ![a]",
+   "obsidian": "a ![a]",
+   "pile": "a ![a]",
+   "oldpile": "a ![a]"
+  },
+  "i:![a](": {
+   "steps": [
+    "a ![a]("
+   ],
+   "typora": "a ![a]()",
+   "obsidian": "a ![a]()",
+   "pile": "a ![a]()",
+   "oldpile": "a ![a]()"
+  },
+  "i:![a](u)": {
+   "steps": [
+    "a ![a](u)"
+   ],
+   "typora": "a ![a](u)",
+   "obsidian": "a ![a](u)",
+   "pile": "a ![a](u)",
+   "oldpile": "a ![a](u)"
+  },
+  "i:$": {
+   "steps": [
+    "a $"
+   ],
+   "typora": "a $",
+   "obsidian": "a $",
+   "pile": "a $",
+   "oldpile": "a $"
+  },
+  "i:$x": {
+   "steps": [
+    "a $x"
+   ],
+   "typora": "a $x",
+   "obsidian": "a $x",
+   "pile": "a $x",
+   "oldpile": "a $x"
+  },
+  "i:$x$": {
+   "steps": [
+    "a $x$"
+   ],
+   "typora": "a $x$",
+   "obsidian": "a $x$",
+   "pile": "a $x$",
+   "oldpile": "a $x$"
+  },
+  "i:$$": {
+   "steps": [
+    "a $$"
+   ],
+   "typora": "a $$",
+   "obsidian": "a $$",
+   "pile": "a $$",
+   "oldpile": "a $$"
+  },
+  "i0:**": {
+   "steps": [
+    "**"
+   ],
+   "typora": "**",
+   "obsidian": "**",
+   "pile": "**",
+   "oldpile": "**"
+  },
+  "i0:**b": {
+   "steps": [
+    "**b"
+   ],
+   "typora": "**b",
+   "obsidian": "**b",
+   "pile": "**b",
+   "oldpile": "**b"
+  },
+  "i0:~~": {
+   "steps": [
+    "~~"
+   ],
+   "typora": "~~",
+   "obsidian": "~~",
+   "pile": "~~",
+   "oldpile": "~~"
+  },
+  "i0:==": {
+   "steps": [
+    "=="
+   ],
+   "typora": "==",
+   "obsidian": "==",
+   "pile": "==",
+   "oldpile": "=="
+  },
+  "i0:_i": {
+   "steps": [
+    "_i"
+   ],
+   "typora": "_i",
+   "obsidian": "_i_",
+   "pile": "_i",
+   "oldpile": "_i"
+  },
+  "k:#|Enter": {
+   "steps": [
+    "#",
+    [
+     "return"
+    ]
+   ],
+   "typora": "#\n\n",
+   "obsidian": "#\n",
+   "pile": "#\n",
+   "oldpile": "#\n"
+  },
+  "k:#|Bksp": {
+   "steps": [
+    "#",
+    [
+     "delete"
+    ]
+   ],
+   "typora": "",
+   "obsidian": "",
+   "pile": "",
+   "oldpile": ""
+  },
+  "k:#|Tab": {
+   "steps": [
+    "#",
+    [
+     "tab"
+    ]
+   ],
+   "typora": "#\t",
+   "obsidian": "\t#",
+   "pile": "#\t",
+   "oldpile": "#  "
+  },
+  "k:#|STab": {
+   "steps": [
+    "#",
+    [
+     "tab",
+     "shift"
+    ]
+   ],
+   "typora": "#",
+   "obsidian": "#",
+   "pile": "#",
+   "oldpile": "#"
+  },
+  "k:# |Enter": {
+   "steps": [
+    "# ",
+    [
+     "return"
+    ]
+   ],
+   "typora": "# \n\n",
+   "obsidian": "# \n",
+   "pile": "# \n",
+   "oldpile": "# \n"
+  },
+  "k:# |Bksp": {
+   "steps": [
+    "# ",
+    [
+     "delete"
+    ]
+   ],
+   "typora": "#",
+   "obsidian": "#",
+   "pile": "",
+   "oldpile": "#"
+  },
+  "k:# |Tab": {
+   "steps": [
+    "# ",
+    [
+     "tab"
+    ]
+   ],
+   "typora": "# \t",
+   "obsidian": "\t# ",
+   "pile": "# \t",
+   "oldpile": "#   "
+  },
+  "k:# |STab": {
+   "steps": [
+    "# ",
+    [
+     "tab",
+     "shift"
+    ]
+   ],
+   "typora": "# ",
+   "obsidian": "# ",
+   "pile": "# ",
+   "oldpile": "# "
+  },
+  "k:# T|Enter": {
+   "steps": [
+    "# T",
+    [
+     "return"
+    ]
+   ],
+   "typora": "# T\n\n",
+   "obsidian": "# T\n",
+   "pile": "# T\n",
+   "oldpile": "# T\n"
+  },
+  "k:# T|Bksp": {
+   "steps": [
+    "# T",
+    [
+     "delete"
+    ]
+   ],
+   "typora": "# ",
+   "obsidian": "# ",
+   "pile": "# ",
+   "oldpile": "# "
+  },
+  "k:# T|Tab": {
+   "steps": [
+    "# T",
+    [
+     "tab"
+    ]
+   ],
+   "typora": "# T\t",
+   "obsidian": "\t# T",
+   "pile": "# T\t",
+   "oldpile": "# T  "
+  },
+  "k:# T|STab": {
+   "steps": [
+    "# T",
+    [
+     "tab",
+     "shift"
+    ]
+   ],
+   "typora": "# T",
+   "obsidian": "# T",
+   "pile": "# T",
+   "oldpile": "# T"
+  },
+  "k:-|Enter": {
+   "steps": [
+    "-",
+    [
+     "return"
+    ]
+   ],
+   "typora": "-\n\n",
+   "obsidian": "-\n",
+   "pile": "",
+   "oldpile": "\n"
+  },
+  "k:-|Bksp": {
+   "steps": [
+    "-",
+    [
+     "delete"
+    ]
+   ],
+   "typora": "",
+   "obsidian": "",
+   "pile": "",
+   "oldpile": ""
+  },
+  "k:-|Tab": {
+   "steps": [
+    "-",
+    [
+     "tab"
+    ]
+   ],
+   "typora": "- ",
+   "obsidian": "\t-",
+   "pile": "-",
+   "oldpile": "  -"
+  },
+  "k:-|STab": {
+   "steps": [
+    "-",
+    [
+     "tab",
+     "shift"
+    ]
+   ],
+   "typora": "-",
+   "obsidian": "-",
+   "pile": "-",
+   "oldpile": "-"
+  },
+  "k:- |Enter": {
+   "steps": [
+    "- ",
+    [
+     "return"
+    ]
+   ],
+   "typora": "- \n- ",
+   "obsidian": "",
+   "pile": "",
+   "oldpile": "\n"
+  },
+  "k:- |Bksp": {
+   "steps": [
+    "- ",
+    [
+     "delete"
+    ]
+   ],
+   "typora": "",
+   "obsidian": "-",
+   "pile": "",
+   "oldpile": "-"
+  },
+  "k:- |Tab": {
+   "steps": [
+    "- ",
+    [
+     "tab"
+    ]
+   ],
+   "typora": "- ​\t",
+   "obsidian": "\t- ",
+   "pile": "- ",
+   "oldpile": "  - "
+  },
+  "k:- |STab": {
+   "steps": [
+    "- ",
+    [
+     "tab",
+     "shift"
+    ]
+   ],
+   "typora": "",
+   "obsidian": "- ",
+   "pile": "- ",
+   "oldpile": "- "
+  },
+  "k:- x|Enter": {
+   "steps": [
+    "- x",
+    [
+     "return"
+    ]
+   ],
+   "typora": "- x\n- ",
+   "obsidian": "- x\n- ",
+   "pile": "- x\n- ",
+   "oldpile": "- x\n- "
+  },
+  "k:- x|Bksp": {
+   "steps": [
+    "- x",
+    [
+     "delete"
+    ]
+   ],
+   "typora": "- ",
+   "obsidian": "- ",
+   "pile": "- ",
+   "oldpile": "- "
+  },
+  "k:- x|Tab": {
+   "steps": [
+    "- x",
+    [
+     "tab"
+    ]
+   ],
+   "typora": "- x\t",
+   "obsidian": "\t- x",
+   "pile": "- x",
+   "oldpile": "  - x"
+  },
+  "k:- x|STab": {
+   "steps": [
+    "- x",
+    [
+     "tab",
+     "shift"
+    ]
+   ],
+   "typora": "x",
+   "obsidian": "- x",
+   "pile": "- x",
+   "oldpile": "- x"
+  },
+  "k:- [ ]|Enter": {
+   "steps": [
+    "- [ ]",
+    [
+     "return"
+    ]
+   ],
+   "typora": "- [ ]\n- ",
+   "obsidian": "- [ ]\n- ",
+   "pile": "",
+   "oldpile": "\n"
+  },
+  "k:- [ ]|Bksp": {
+   "steps": [
+    "- [ ]",
+    [
+     "delete"
+    ]
+   ],
+   "typora": "- [ ",
+   "obsidian": "- [ ",
+   "pile": "- [ ",
+   "oldpile": "- [ "
+  },
+  "k:- [ ]|Tab": {
+   "steps": [
+    "- [ ]",
+    [
+     "tab"
+    ]
+   ],
+   "typora": "- [ ]\t",
+   "obsidian": "\t- [ ]",
+   "pile": "- [ ]",
+   "oldpile": "  - [ ]"
+  },
+  "k:- [ ]|STab": {
+   "steps": [
+    "- [ ]",
+    [
+     "tab",
+     "shift"
+    ]
+   ],
+   "typora": "[ ]",
+   "obsidian": "- [ ]",
+   "pile": "- [ ]",
+   "oldpile": "- [ ]"
+  },
+  "k:- [ ] |Enter": {
+   "steps": [
+    "- [ ] ",
+    [
+     "return"
+    ]
+   ],
+   "typora": "- [ ] \n- [ ] ",
+   "obsidian": "",
+   "pile": "",
+   "oldpile": "\n"
+  },
+  "k:- [ ] |Bksp": {
+   "steps": [
+    "- [ ] ",
+    [
+     "delete"
+    ]
+   ],
+   "typora": "",
+   "obsidian": "- [ ]",
+   "pile": "- ",
+   "oldpile": "- [ ]"
+  },
+  "k:- [ ] |Tab": {
+   "steps": [
+    "- [ ] ",
+    [
+     "tab"
+    ]
+   ],
+   "typora": "- [ ] ​\t",
+   "obsidian": "\t- [ ] ",
+   "pile": "- [ ] \t",
+   "oldpile": "  - [ ] "
+  },
+  "k:- [ ] |STab": {
+   "steps": [
+    "- [ ] ",
+    [
+     "tab",
+     "shift"
+    ]
+   ],
+   "typora": "",
+   "obsidian": "- [ ] ",
+   "pile": "- [ ] ",
+   "oldpile": "- [ ] "
+  },
+  "k:- [ ] x|Enter": {
+   "steps": [
+    "- [ ] x",
+    [
+     "return"
+    ]
+   ],
+   "typora": "- [ ] x\n- [ ] ",
+   "obsidian": "- [ ] x\n- [ ] ",
+   "pile": "- [ ] x\n- [ ] ",
+   "oldpile": "- [ ] x\n- [ ] "
+  },
+  "k:- [ ] x|Bksp": {
+   "steps": [
+    "- [ ] x",
+    [
+     "delete"
+    ]
+   ],
+   "typora": "- [ ] ",
+   "obsidian": "- [ ] ",
+   "pile": "- [ ] ",
+   "oldpile": "- [ ] "
+  },
+  "k:- [ ] x|Tab": {
+   "steps": [
+    "- [ ] x",
+    [
+     "tab"
+    ]
+   ],
+   "typora": "- [ ] x\t",
+   "obsidian": "\t- [ ] x",
+   "pile": "- [ ] x",
+   "oldpile": "  - [ ] x"
+  },
+  "k:- [ ] x|STab": {
+   "steps": [
+    "- [ ] x",
+    [
+     "tab",
+     "shift"
+    ]
+   ],
+   "typora": "x",
+   "obsidian": "- [ ] x",
+   "pile": "- [ ] x",
+   "oldpile": "- [ ] x"
+  },
+  "k:1.|Enter": {
+   "steps": [
+    "1.",
+    [
+     "return"
+    ]
+   ],
+   "typora": "1.\n\n",
+   "obsidian": "1.\n",
+   "pile": "",
+   "oldpile": "\n"
+  },
+  "k:1.|Bksp": {
+   "steps": [
+    "1.",
+    [
+     "delete"
+    ]
+   ],
+   "typora": "1",
+   "obsidian": "1",
+   "pile": "",
+   "oldpile": "1"
+  },
+  "k:1.|Tab": {
+   "steps": [
+    "1.",
+    [
+     "tab"
+    ]
+   ],
+   "typora": "1. ",
+   "obsidian": "\t1.",
+   "pile": "1.",
+   "oldpile": "  1."
+  },
+  "k:1.|STab": {
+   "steps": [
+    "1.",
+    [
+     "tab",
+     "shift"
+    ]
+   ],
+   "typora": "1.",
+   "obsidian": "1.",
+   "pile": "1.",
+   "oldpile": "1."
+  },
+  "k:1. |Enter": {
+   "steps": [
+    "1. ",
+    [
+     "return"
+    ]
+   ],
+   "typora": "1. \n2. ",
+   "obsidian": "",
+   "pile": "",
+   "oldpile": "\n"
+  },
+  "k:1. |Bksp": {
+   "steps": [
+    "1. ",
+    [
+     "delete"
+    ]
+   ],
+   "typora": "",
+   "obsidian": "1.",
+   "pile": "",
+   "oldpile": "1."
+  },
+  "k:1. |Tab": {
+   "steps": [
+    "1. ",
+    [
+     "tab"
+    ]
+   ],
+   "typora": "1. ​\t",
+   "obsidian": "\t1. ",
+   "pile": "1. ",
+   "oldpile": "  1. "
+  },
+  "k:1. |STab": {
+   "steps": [
+    "1. ",
+    [
+     "tab",
+     "shift"
+    ]
+   ],
+   "typora": "",
+   "obsidian": "1. ",
+   "pile": "1. ",
+   "oldpile": "1. "
+  },
+  "k:1. x|Enter": {
+   "steps": [
+    "1. x",
+    [
+     "return"
+    ]
+   ],
+   "typora": "1. x\n2. ",
+   "obsidian": "1. x\n2. ",
+   "pile": "1. x\n2. ",
+   "oldpile": "1. x\n2. "
+  },
+  "k:1. x|Bksp": {
+   "steps": [
+    "1. x",
+    [
+     "delete"
+    ]
+   ],
+   "typora": "1. ",
+   "obsidian": "1. ",
+   "pile": "1. ",
+   "oldpile": "1. "
+  },
+  "k:1. x|Tab": {
+   "steps": [
+    "1. x",
+    [
+     "tab"
+    ]
+   ],
+   "typora": "1. x\t",
+   "obsidian": "\t1. x",
+   "pile": "1. x",
+   "oldpile": "  1. x"
+  },
+  "k:1. x|STab": {
+   "steps": [
+    "1. x",
+    [
+     "tab",
+     "shift"
+    ]
+   ],
+   "typora": "x",
+   "obsidian": "1. x",
+   "pile": "1. x",
+   "oldpile": "1. x"
+  },
+  "k:>|Enter": {
+   "steps": [
+    ">",
+    [
+     "return"
+    ]
+   ],
+   "typora": ">\n>\n>",
+   "obsidian": "\n",
+   "pile": "",
+   "oldpile": "\n"
+  },
+  "k:>|Bksp": {
+   "steps": [
+    ">",
+    [
+     "delete"
+    ]
+   ],
+   "typora": "",
+   "obsidian": "",
+   "pile": "",
+   "oldpile": ""
+  },
+  "k:>|Tab": {
+   "steps": [
+    ">",
+    [
+     "tab"
+    ]
+   ],
+   "typora": "> ​\t",
+   "obsidian": ">\t",
+   "pile": ">\t",
+   "oldpile": ">  "
+  },
+  "k:>|STab": {
+   "steps": [
+    ">",
+    [
+     "tab",
+     "shift"
+    ]
+   ],
+   "typora": ">",
+   "obsidian": ">",
+   "pile": ">",
+   "oldpile": ">"
+  },
+  "k:> |Enter": {
+   "steps": [
+    "> ",
+    [
+     "return"
+    ]
+   ],
+   "typora": "",
+   "obsidian": "\n",
+   "pile": "",
+   "oldpile": "\n"
+  },
+  "k:> |Bksp": {
+   "steps": [
+    "> ",
+    [
+     "delete"
+    ]
+   ],
+   "typora": "",
+   "obsidian": ">",
+   "pile": "",
+   "oldpile": ">"
+  },
+  "k:> |Tab": {
+   "steps": [
+    "> ",
+    [
+     "tab"
+    ]
+   ],
+   "typora": "> ​\t",
+   "obsidian": "> \t",
+   "pile": "> \t",
+   "oldpile": ">   "
+  },
+  "k:> |STab": {
+   "steps": [
+    "> ",
+    [
+     "tab",
+     "shift"
+    ]
+   ],
+   "typora": "",
+   "obsidian": "> ",
+   "pile": "> ",
+   "oldpile": "> "
+  },
+  "k:> x|Enter": {
+   "steps": [
+    "> x",
+    [
+     "return"
+    ]
+   ],
+   "typora": "> x\n>\n> ",
+   "obsidian": "> x\n> ",
+   "pile": "> x\n> ",
+   "oldpile": "> x\n> "
+  },
+  "k:> x|Bksp": {
+   "steps": [
+    "> x",
+    [
+     "delete"
+    ]
+   ],
+   "typora": "> ",
+   "obsidian": "> ",
+   "pile": "> ",
+   "oldpile": "> "
+  },
+  "k:> x|Tab": {
+   "steps": [
+    "> x",
+    [
+     "tab"
+    ]
+   ],
+   "typora": "> x\t",
+   "obsidian": "> \tx",
+   "pile": "> x\t",
+   "oldpile": "> x  "
+  },
+  "k:> x|STab": {
+   "steps": [
+    "> x",
+    [
+     "tab",
+     "shift"
+    ]
+   ],
+   "typora": "x",
+   "obsidian": "> x",
+   "pile": "> x",
+   "oldpile": "> x"
+  },
+  "k:```|Enter": {
+   "steps": [
+    "```",
+    [
+     "return"
+    ]
+   ],
+   "typora": "```\n```\n\n",
+   "obsidian": "```\n\n```",
+   "pile": "```\n\n```\n",
+   "oldpile": "```\n"
+  },
+  "k:```|Bksp": {
+   "steps": [
+    "```",
+    [
+     "delete"
+    ]
+   ],
+   "typora": "``",
+   "obsidian": "``\n```",
+   "pile": "``",
+   "oldpile": "``"
+  },
+  "k:```|Tab": {
+   "steps": [
+    "```",
+    [
+     "tab"
+    ]
+   ],
+   "typora": "```\t",
+   "obsidian": "\t```\n```",
+   "pile": "```    ",
+   "oldpile": "```  "
+  },
+  "k:```|STab": {
+   "steps": [
+    "```",
+    [
+     "tab",
+     "shift"
+    ]
+   ],
+   "typora": "```",
+   "obsidian": "```\n```",
+   "pile": "```",
+   "oldpile": "```"
+  },
+  "k:---|Enter": {
+   "steps": [
+    "---",
+    [
+     "return"
+    ]
+   ],
+   "typora": "---\n\n---\n\n",
+   "obsidian": "---\naliases:\n---\n",
+   "pile": "---\n\n",
+   "oldpile": "---\n"
+  },
+  "k:---|Bksp": {
+   "steps": [
+    "---",
+    [
+     "delete"
+    ]
+   ],
+   "typora": "--",
+   "obsidian": "---\n\n---\n",
+   "pile": "--",
+   "oldpile": "--"
+  },
+  "k:---|Tab": {
+   "steps": [
+    "---",
+    [
+     "tab"
+    ]
+   ],
+   "typora": "---\t",
+   "obsidian": "---\n\n---\n",
+   "pile": "---\t",
+   "oldpile": "---  "
+  },
+  "k:---|STab": {
+   "steps": [
+    "---",
+    [
+     "tab",
+     "shift"
+    ]
+   ],
+   "typora": "---",
+   "obsidian": "---\n\n---\n",
+   "pile": "---",
+   "oldpile": "---"
+  },
+  "k:| a | b ||Enter": {
+   "steps": [
+    "| a | b |",
+    [
+     "return"
+    ]
+   ],
+   "typora": "| a    | b    |\n| ---- | ---- |\n|      |      |\n\n",
+   "obsidian": "| a | b |\n",
+   "pile": "| a | b |\n|---|---|\n|   |   |",
+   "oldpile": "| a | b |\n"
+  },
+  "k:| a | b ||Bksp": {
+   "steps": [
+    "| a | b |",
+    [
+     "delete"
+    ]
+   ],
+   "typora": "| a | b ",
+   "obsidian": "| a | b ",
+   "pile": "| a | b ",
+   "oldpile": "| a | b "
+  },
+  "k:| a | b ||Tab": {
+   "steps": [
+    "| a | b |",
+    [
+     "tab"
+    ]
+   ],
+   "typora": "| a | b |\t",
+   "obsidian": "\t| a | b |",
+   "pile": "| a | b |\t",
+   "oldpile": "| a | b |  "
+  },
+  "k:| a | b ||STab": {
+   "steps": [
+    "| a | b |",
+    [
+     "tab",
+     "shift"
+    ]
+   ],
+   "typora": "| a | b |",
+   "obsidian": "| a | b |",
+   "pile": "| a | b |",
+   "oldpile": "| a | b |"
+  },
+  "c:empty|Enter": {
+   "steps": [
+    "- [ ] a",
+    [
+     "return"
+    ],
+    [
+     "return"
+    ]
+   ],
+   "typora": "- [ ] a\n\n",
+   "obsidian": "- [ ] a\n",
+   "pile": "- [ ] a\n\n",
+   "oldpile": "- [ ] a\n\n"
+  },
+  "c:empty|Bksp": {
+   "steps": [
+    "- [ ] a",
+    [
+     "return"
+    ],
+    [
+     "delete"
+    ]
+   ],
+   "typora": "- [ ] a\n\n  ",
+   "obsidian": "- [ ] a\n- [ ]",
+   "pile": "- [ ] a\n- ",
+   "oldpile": "- [ ] a\n- [ ]"
+  },
+  "c:empty|Tab": {
+   "steps": [
+    "- [ ] a",
+    [
+     "return"
+    ],
+    [
+     "tab"
+    ]
+   ],
+   "typora": "- [ ] a\n  - [ ] ",
+   "obsidian": "- [ ] a\n\t- [ ] ",
+   "pile": "- [ ] a\n- [ ] \t",
+   "oldpile": "- [ ] a\n  - [ ] "
+  },
+  "c:empty|STab": {
+   "steps": [
+    "- [ ] a",
+    [
+     "return"
+    ],
+    [
+     "tab",
+     "shift"
+    ]
+   ],
+   "typora": "- [ ] a\n\n",
+   "obsidian": "- [ ] a\n- [ ] ",
+   "pile": "- [ ] a\n- [ ] ",
+   "oldpile": "- [ ] a\n- [ ] "
+  },
+  "c:nested-empty": {
+   "steps": [
+    "- [ ] a",
+    [
+     "return"
+    ],
+    [
+     "tab"
+    ]
+   ],
+   "typora": "- [ ] a\n  - [ ] ",
+   "obsidian": "- [ ] a\n\t- [ ] ",
+   "pile": "- [ ] a\n- [ ] \t",
+   "oldpile": "- [ ] a\n  - [ ] "
+  },
+  "c:nested-empty|Enter": {
+   "steps": [
+    "- [ ] a",
+    [
+     "return"
+    ],
+    [
+     "tab"
+    ],
+    [
+     "return"
+    ]
+   ],
+   "typora": "- [ ] a\n\n  ",
+   "obsidian": "- [ ] a\n- [ ] ",
+   "pile": "- [ ] a\n\n",
+   "oldpile": "- [ ] a\n\n"
+  },
+  "c:nested-empty|Enter2": {
+   "steps": [
+    "- [ ] a",
+    [
+     "return"
+    ],
+    [
+     "tab"
+    ],
+    [
+     "return"
+    ],
+    [
+     "return"
+    ]
+   ],
+   "typora": "- [ ] a\n- [ ] ",
+   "obsidian": "- [ ] a\n",
+   "pile": "- [ ] a\n\n\n",
+   "oldpile": "- [ ] a\n\n\n"
+  },
+  "c:nested-empty|STab": {
+   "steps": [
+    "- [ ] a",
+    [
+     "return"
+    ],
+    [
+     "tab"
+    ],
+    [
+     "tab",
+     "shift"
+    ]
+   ],
+   "typora": "- [ ] a\n- [ ] ",
+   "obsidian": "- [ ] a\n- [ ] ",
+   "pile": "- [ ] a\n- [ ] \t",
+   "oldpile": "- [ ] a\n- [ ] "
+  },
+  "c:nested-empty|Bksp": {
+   "steps": [
+    "- [ ] a",
+    [
+     "return"
+    ],
+    [
+     "tab"
+    ],
+    [
+     "delete"
+    ]
+   ],
+   "typora": "- [ ] a\n\n  ",
+   "obsidian": "- [ ] a\n\t- [ ]",
+   "pile": "- [ ] a",
+   "oldpile": "- [ ] a\n  - [ ]"
+  },
+  "c:nested-text|STab": {
+   "steps": [
+    "- [ ] a",
+    [
+     "return"
+    ],
+    [
+     "tab"
+    ],
+    "b",
+    [
+     "tab",
+     "shift"
+    ]
+   ],
+   "typora": "- [ ] a\n- [ ] b",
+   "obsidian": "- [ ] a\n- [ ] b",
+   "pile": "- [ ] a\n- [ ] \tb",
+   "oldpile": "- [ ] a\n- [ ] b"
+  },
+  "c:nested-text|Enter": {
+   "steps": [
+    "- [ ] a",
+    [
+     "return"
+    ],
+    [
+     "tab"
+    ],
+    "b",
+    [
+     "return"
+    ]
+   ],
+   "typora": "- [ ] a\n  - [ ] b\n  - [ ] ",
+   "obsidian": "- [ ] a\n\t- [ ] b\n\t- [ ] ",
+   "pile": "- [ ] a\n- [ ] \tb\n- [ ] ",
+   "oldpile": "- [ ] a\n  - [ ] b\n  - [ ] "
+  },
+  "c:text|Enter": {
+   "steps": [
+    "- [ ] a",
+    [
+     "return"
+    ],
+    "b",
+    [
+     "return"
+    ]
+   ],
+   "typora": "- [ ] a\n- [ ] b\n- [ ] ",
+   "obsidian": "- [ ] a\n- [ ] b\n- [ ] ",
+   "pile": "- [ ] a\n- [ ] b\n- [ ] ",
+   "oldpile": "- [ ] a\n- [ ] b\n- [ ] "
+  },
+  "c:text|Tab": {
+   "steps": [
+    "- [ ] a",
+    [
+     "return"
+    ],
+    "b",
+    [
+     "tab"
+    ]
+   ],
+   "typora": "- [ ] a\n  - [ ] b",
+   "obsidian": "- [ ] a\n\t- [ ] b",
+   "pile": "- [ ] a\n  - [ ] b",
+   "oldpile": "- [ ] a\n  - [ ] b"
+  },
+  "c:start|Bksp": {
+   "steps": [
+    "- [ ] a",
+    [
+     "return"
+    ],
+    "b",
+    [
+     "left",
+     "cmd"
+    ],
+    [
+     "delete"
+    ]
+   ],
+   "typora": "- [ ] a\n\n  b",
+   "obsidian": "- [ ] a\n- [ ]b",
+   "pile": "- [ ] a\n- b",
+   "oldpile": "- [ ] a- [ ] b"
+  },
+  "c:start|Bksp2": {
+   "steps": [
+    "- [ ] a",
+    [
+     "return"
+    ],
+    "b",
+    [
+     "left",
+     "cmd"
+    ],
+    [
+     "delete"
+    ],
+    [
+     "delete"
+    ]
+   ],
+   "typora": "- [ ] ab",
+   "obsidian": "- [ ] a\n- [ b",
+   "pile": "- [ ] a\n\nb",
+   "oldpile": "- [ ] - [ ] b"
+  },
+  "c:start|Bksp3": {
+   "steps": [
+    "- [ ] a",
+    [
+     "return"
+    ],
+    "b",
+    [
+     "left",
+     "cmd"
+    ],
+    [
+     "delete"
+    ],
+    [
+     "delete"
+    ],
+    [
+     "delete"
+    ]
+   ],
+   "typora": "- [ ] b",
+   "obsidian": "- [ ] a\n- [b",
+   "pile": "- [ ] ab",
+   "oldpile": "- [ ]- [ ] b"
+  },
+  "b:empty|Enter": {
+   "steps": [
+    "- a",
+    [
+     "return"
+    ],
+    [
+     "return"
+    ]
+   ],
+   "typora": "- a\n\n",
+   "obsidian": "- a\n",
+   "pile": "- a\n\n",
+   "oldpile": "- a\n\n"
+  },
+  "b:empty|Bksp": {
+   "steps": [
+    "- a",
+    [
+     "return"
+    ],
+    [
+     "delete"
+    ]
+   ],
+   "typora": "- a\n\n  ",
+   "obsidian": "- a\n-",
+   "pile": "- a\n\n",
+   "oldpile": "- a\n-"
+  },
+  "b:empty|Tab": {
+   "steps": [
+    "- a",
+    [
+     "return"
+    ],
+    [
+     "tab"
+    ]
+   ],
+   "typora": "- a\n  - ",
+   "obsidian": "- a\n\t- ",
+   "pile": "- a\n  - ",
+   "oldpile": "- a\n  - "
+  },
+  "b:empty|STab": {
+   "steps": [
+    "- a",
+    [
+     "return"
+    ],
+    [
+     "tab",
+     "shift"
+    ]
+   ],
+   "typora": "- a\n\n",
+   "obsidian": "- a\n- ",
+   "pile": "- a\n- ",
+   "oldpile": "- a\n- "
+  },
+  "b:nested-empty": {
+   "steps": [
+    "- a",
+    [
+     "return"
+    ],
+    [
+     "tab"
+    ]
+   ],
+   "typora": "- a\n  - ",
+   "obsidian": "- a\n\t- ",
+   "pile": "- a\n  - ",
+   "oldpile": "- a\n  - "
+  },
+  "b:nested-empty|Enter": {
+   "steps": [
+    "- a",
+    [
+     "return"
+    ],
+    [
+     "tab"
+    ],
+    [
+     "return"
+    ]
+   ],
+   "typora": "- a\n\n  ",
+   "obsidian": "- a\n- ",
+   "pile": "- a\n  - \n",
+   "oldpile": "- a\n\n"
+  },
+  "b:nested-empty|Enter2": {
+   "steps": [
+    "- a",
+    [
+     "return"
+    ],
+    [
+     "tab"
+    ],
+    [
+     "return"
+    ],
+    [
+     "return"
+    ]
+   ],
+   "typora": "- a\n- ",
+   "obsidian": "- a\n",
+   "pile": "- a\n  - \n\n",
+   "oldpile": "- a\n\n\n"
+  },
+  "b:nested-empty|STab": {
+   "steps": [
+    "- a",
+    [
+     "return"
+    ],
+    [
+     "tab"
+    ],
+    [
+     "tab",
+     "shift"
+    ]
+   ],
+   "typora": "- a\n- ",
+   "obsidian": "- a\n- ",
+   "pile": "- a\n  - ",
+   "oldpile": "- a\n- "
+  },
+  "b:nested-empty|Bksp": {
+   "steps": [
+    "- a",
+    [
+     "return"
+    ],
+    [
+     "tab"
+    ],
+    [
+     "delete"
+    ]
+   ],
+   "typora": "- a\n\n  ",
+   "obsidian": "- a\n\t-",
+   "pile": "- a",
+   "oldpile": "- a\n  -"
+  },
+  "b:nested-text|STab": {
+   "steps": [
+    "- a",
+    [
+     "return"
+    ],
+    [
+     "tab"
+    ],
+    "b",
+    [
+     "tab",
+     "shift"
+    ]
+   ],
+   "typora": "- a\n- b",
+   "obsidian": "- a\n- b",
+   "pile": "- a\n- b",
+   "oldpile": "- a\n- b"
+  },
+  "b:nested-text|Enter": {
+   "steps": [
+    "- a",
+    [
+     "return"
+    ],
+    [
+     "tab"
+    ],
+    "b",
+    [
+     "return"
+    ]
+   ],
+   "typora": "- a\n  - b\n  - ",
+   "obsidian": "- a\n\t- b\n\t- ",
+   "pile": "- a\n  - b\n  - ",
+   "oldpile": "- a\n  - b\n  - "
+  },
+  "b:text|Enter": {
+   "steps": [
+    "- a",
+    [
+     "return"
+    ],
+    "b",
+    [
+     "return"
+    ]
+   ],
+   "typora": "- a\n- b\n- ",
+   "obsidian": "- a\n- b\n- ",
+   "pile": "- a\n- b\n- ",
+   "oldpile": "- a\n- b\n- "
+  },
+  "b:text|Tab": {
+   "steps": [
+    "- a",
+    [
+     "return"
+    ],
+    "b",
+    [
+     "tab"
+    ]
+   ],
+   "typora": "- a\n  - b",
+   "obsidian": "- a\n\t- b",
+   "pile": "- a\n  - b",
+   "oldpile": "- a\n  - b"
+  },
+  "b:start|Bksp": {
+   "steps": [
+    "- a",
+    [
+     "return"
+    ],
+    "b",
+    [
+     "left",
+     "cmd"
+    ],
+    [
+     "delete"
+    ]
+   ],
+   "typora": "- a\n\n  b",
+   "obsidian": "- a\n-b",
+   "pile": "- a\n\nb",
+   "oldpile": "- a- b"
+  },
+  "b:start|Bksp2": {
+   "steps": [
+    "- a",
+    [
+     "return"
+    ],
+    "b",
+    [
+     "left",
+     "cmd"
+    ],
+    [
+     "delete"
+    ],
+    [
+     "delete"
+    ]
+   ],
+   "typora": "- ab",
+   "obsidian": "- a\nb",
+   "pile": "- ab",
+   "oldpile": "- - b"
+  },
+  "b:start|Bksp3": {
+   "steps": [
+    "- a",
+    [
+     "return"
+    ],
+    "b",
+    [
+     "left",
+     "cmd"
+    ],
+    [
+     "delete"
+    ],
+    [
+     "delete"
+    ],
+    [
+     "delete"
+    ]
+   ],
+   "typora": "- b",
+   "obsidian": "- ab",
+   "pile": "- b",
+   "oldpile": "-- b"
+  },
+  "c:checked|Enter": {
+   "steps": [
+    "- [x] done",
+    [
+     "return"
+    ]
+   ],
+   "typora": "- [x] done\n- [ ] ",
+   "obsidian": "- [x] done\n- [ ] ",
+   "pile": "- [x] done\n- [ ] ",
+   "oldpile": "- [x] done\n- [ ] "
+  },
+  "c:checked|Enter2": {
+   "steps": [
+    "- [x] done",
+    [
+     "return"
+    ],
+    [
+     "return"
+    ]
+   ],
+   "typora": "- [x] done\n\n",
+   "obsidian": "- [x] done\n",
+   "pile": "- [x] done\n\n",
+   "oldpile": "- [x] done\n\n"
+  },
+  "c:para-then-task": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "- [ ] a"
+   ],
+   "typora": "something\n\n- [ ] a",
+   "obsidian": "something\n- [ ] a",
+   "pile": "something\n- [ ] a",
+   "oldpile": "something\n- [ ] a",
+   "obsidian_reading_default_bytes": "something\n- [ ] a",
+   "obsidian_reading_strict_bytes": "something\n- [ ] a"
+  },
+  "x:table-last-Enter": {
+   "steps": [
+    "| a | b |",
+    [
+     "return"
+    ],
+    "1",
+    [
+     "tab"
+    ],
+    "2",
+    [
+     "return"
+    ],
+    "z"
+   ],
+   "typora": "| a    | b    |\n| ---- | ---- |\n| 1    | 2    |\n\nz",
+   "obsidian": "| a | b |\n\t12\n\tz",
+   "pile": "| a | b |\n|---|---|\n| 1  | 2  |\n\n\nz",
+   "oldpile": "| a | b |\n1  2\nz"
+  },
+  "x:quote-leave": {
+   "steps": [
+    "> q",
+    [
+     "return"
+    ],
+    [
+     "return"
+    ],
+    "after"
+   ],
+   "typora": "> q\n\nafter",
+   "obsidian": "> q\n\nafter",
+   "pile": "> q\nafter",
+   "oldpile": "> q\n\nafter"
+  },
+  "x:fence-down": {
+   "steps": [
+    "```",
+    [
+     "return"
+    ],
+    "code",
+    [
+     "down"
+    ],
+    "Done"
+   ],
+   "typora": "```Done\ncode\n```\n\n",
+   "obsidian": "```\ncode\n```Done",
+   "pile": "```\ncode\n```Done\n",
+   "oldpile": "```\ncodeDone"
+  },
+  "x:fence-above": {
+   "steps": [
+    "top",
+    [
+     "return"
+    ],
+    "bottom",
+    [
+     "up"
+    ],
+    [
+     "right",
+     "cmd"
+    ],
+    [
+     "return"
+    ],
+    "```"
+   ],
+   "typora": "top\n\n```\n\nbottom",
+   "obsidian": "top\n```\n```\nbottom",
+   "pile": "top\n```\nbottom",
+   "oldpile": "top\n```\nbottom"
+  },
+  "x:2024": {
+   "steps": [
+    "2024. x"
+   ],
+   "typora": "2024. x",
+   "obsidian": "2024. x",
+   "pile": "2024. x",
+   "oldpile": "2024. x"
+  },
+  "x:rule-under-text-leave": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "---",
+    [
+     "return"
+    ],
+    "after"
+   ],
+   "typora": "something\n\n---\n\nafter",
+   "obsidian": "something\n---\nafter",
+   "pile": "something\n---\nafter",
+   "oldpile": "something\n---\nafter"
+  },
+  "x:dash-leave": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "- ",
+    [
+     "up"
+    ]
+   ],
+   "typora": "something\n\n- ",
+   "obsidian": "something\n- ",
+   "pile": "something\n- ",
+   "oldpile": "something\n- "
+  },
+  "x:dash-a-leave": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "- a",
+    [
+     "up"
+    ]
+   ],
+   "typora": "something\n\n- a",
+   "obsidian": "something\n- a",
+   "pile": "something\n- a",
+   "oldpile": "something\n- a"
+  },
+  "x:eq-leave": {
+   "steps": [
+    "something",
+    [
+     "return"
+    ],
+    "===",
+    [
+     "up"
+    ]
+   ],
+   "typora": "something\n\n===",
+   "obsidian": "something\n===",
+   "pile": "something\n===",
+   "oldpile": "something\n==="
+  },
+  "x:hash-leave": {
+   "steps": [
+    "a",
+    [
+     "return"
+    ],
+    "#",
+    [
+     "up"
+    ]
+   ],
+   "typora": "a\n\n#",
+   "obsidian": "a\n#",
+   "pile": "a\n#",
+   "oldpile": "a\n#"
+  },
+  "x:hashsp-leave": {
+   "steps": [
+    "a",
+    [
+     "return"
+    ],
+    "# ",
+    [
+     "up"
+    ]
+   ],
+   "typora": "a\n\n# ",
+   "obsidian": "a\n# ",
+   "pile": "a\n# ",
+   "oldpile": "a\n# "
+  },
+  "x:bksp-dash-space": {
+   "steps": [
+    "- ",
+    [
+     "delete"
+    ]
+   ],
+   "typora": "",
+   "obsidian": "-",
+   "pile": "",
+   "oldpile": "-"
+  },
+  "x:bksp-1.": {
+   "steps": [
+    "1.",
+    [
+     "delete"
+    ]
+   ],
+   "typora": "1",
+   "obsidian": "1",
+   "pile": "",
+   "oldpile": "1"
+  },
+  "x:tab-empty-bullet": {
+   "steps": [
+    "- fruit",
+    [
+     "return"
+    ],
+    [
+     "tab"
+    ]
+   ],
+   "typora": "- fruit\n  - ",
+   "obsidian": "- fruit\n\t- ",
+   "pile": "- fruit\n  - ",
+   "oldpile": "- fruit\n  - "
+  },
+  "x:task-tab-text": {
+   "steps": [
+    "- [ ] pack",
+    [
+     "return"
+    ],
+    [
+     "tab"
+    ],
+    "passport"
+   ],
+   "typora": "- [ ] pack\n  - [ ] passport",
+   "obsidian": "- [ ] pack\n\t- [ ] passport",
+   "pile": "- [ ] pack\n- [ ] \tpassport",
+   "oldpile": "- [ ] pack\n  - [ ] passport"
+  }
+ }
+}

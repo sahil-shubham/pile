@@ -1,0 +1,6 @@
+title: Enter on an empty nested task: back out one level and go on (D8)
+setups: pile line
+start: "- [ ] pack\n  - [ ] passport"
+expect both: "- [ ] pack\n  - [ ] passport\n- [ ] tickets"
+---
+<enter><enter>tickets

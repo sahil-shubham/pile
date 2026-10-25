@@ -35,6 +35,10 @@ mod math;
 mod caret;
 /// Focus and typewriter modes (D25, E7).
 mod modes;
+/// Writing sessions replayed key by key, with what a writer relies on checked after each.
+mod sessions;
+/// Writing feel: the heading marker in the margin, the line being typed and its commit (`writing-feel.md` §4).
+mod writing;
 
 struct NoAssets;
 

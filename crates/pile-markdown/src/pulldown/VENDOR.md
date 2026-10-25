@@ -64,3 +64,15 @@ release and delete this directory. Keep the local changes below exhaustive and a
    changes. Tests `tests::gfm_autolinks` (the GFM spec's non-email examples and cmark-gfm's edge cases, and a `ranges` fuzzer find kept whole in `tests/data/fuzz-ranges-1.md`: a candidate
    whose `://` lay past its block's end). For
    upstream issue #518 ("Full GFM Support").
+11. Feature (`mod.rs`, `firstpass.rs`, `parse.rs`, `scanners.rs`): pile's writing rules
+   (`docs/research/editor-core/writing-feel.md` §4). `Options::ENABLE_BARE_MARKERS_AS_TEXT` (W2): a line holding
+   only a block marker (`#`…`######`, `-`, `*`, `+`, `>`, `1.`, `1)`; `scanners::scan_bare_marker`) opens no
+   container or heading and interrupts no paragraph (a table still ends at it), so it is paragraph text; the first
+   pass records each such marker it reads as text in `Allocations::bare_markers` (`OffsetIter::bare_markers`). And
+   a provisional line (`Parser::new_provisional`, `Parser::new_with_broken_link_callback_provisional`, a line start;
+   W3, W5): on it a setext underline, a thematic break or an opening code fence is paragraph text, an empty
+   `-`/`*`/`+`/`1.`/`1)` item interrupts a paragraph, and a task box needs a space after it; `provisional_read`
+   (`OffsetIter::provisional_read`) says whether any of that changed the parse. `run_first_pass` takes the line;
+   `new_with_callbacks` passes none. Off by default, nothing else changes; pile-specific, not for upstream. Tests
+   in `syntax/tests.rs` (`a_bare_marker_is_paragraph_text`, `the_provisional_line_reads_as_typed`, the provisional
+   spec sweep) and the `parse`, `ranges` and `edits` fuzz targets.

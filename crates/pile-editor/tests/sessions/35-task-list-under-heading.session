@@ -1,0 +1,8 @@
+title: A checklist under a heading, a paragraph after
+setups: pile line
+expect pile: "## Today\n\n- [ ] write\n- [ ] run\n\nFelt good."
+expect line: "## Today\n- [ ] write\n- [ ] run\n\nFelt good."
+allow both: echo <sp> line="- " // W3: the space commits the bullet, which shows in its place
+allow both: echo <sp> line="- [ ] " // W3: the space commits the box, which shows in its place
+---
+## Today<enter>- [ ] write<enter>run<enter><enter>Felt good.

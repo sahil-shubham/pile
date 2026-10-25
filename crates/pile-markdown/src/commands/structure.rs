@@ -169,10 +169,21 @@ pub(crate) fn leaf_at(state: &EditorState, pos: usize) -> Option<(NodeKind, Rang
 // --- Enter. ---
 
 /// Enter (⏎): splits the block at the caret by Typora's rules, continuing lists, quotes and headings, leaving an
-/// empty item or quote line one level, and converting a fence, a rule or a table header line.
+/// empty item or quote line one level, and converting a fence, a rule or a table header line. The line being typed
+/// is read as its bytes say first (W5: the fence closes, the rule gets its paragraph), unless it shows an empty
+/// item (W3), which Enter leaves as it leaves any; an underline straight under text gets a blank line above it, so
+/// typing never makes a setext heading (W6). Every transaction it makes is `UserEvent::Structure("enter")`,
+/// whatever it does: the state ends the line being typed on it (W1).
 pub fn enter(state: &EditorState) -> Option<TransactionSpec> {
+    enter_by_rule(state).map(|spec| spec.with_user_event(UserEvent::Structure("enter")))
+}
+
+fn enter_by_rule(state: &EditorState) -> Option<TransactionSpec> {
     if state.config().read_only || state.selection().ranges().len() != 1 {
         return None;
+    }
+    if let Some(committed) = committed_for_enter(state) {
+        return enter(&committed);
     }
     if let Some(spec) = super::table::enter_in_table(state) {
         return Some(spec);
@@ -198,13 +209,15 @@ pub fn enter(state: &EditorState) -> Option<TransactionSpec> {
     let doc = state.doc();
     let pos = range.head();
     let line = doc.line_at(pos);
+    let leaf = leaf_at(state, pos);
+    if let Some(spec) = underline_enter(state, &line, &leaf) {
+        return Some(spec);
+    }
     let start = content_start(state, &line);
     let lb = line_break_at(doc, pos);
     let pieces = pieces(state, &line);
-    let leaf = leaf_at(state, pos);
     let text = line_text(doc, &line);
     let content = &text[start - line.from..];
-
     // A caret inside the container prefix, which only source mode allows: a plain line break, the spaces after
     // the caret going with it (`e2/structure.md` §0.2; Zed's `test_newline_unordered_list_continuation` case 8:
     // `‸- item` gives a blank line above, `-‸ item` gives `-\nitem`).
@@ -256,9 +269,7 @@ pub fn enter(state: &EditorState) -> Option<TransactionSpec> {
     }
 
     // An empty line in a list item or quote: leave one level (E-l12..18, E-q2, E-q3).
-    // (An item holding only a task box is empty too: pulldown reads `- [ ] ` with nothing after as text.)
-    let empty_task = matches!(pieces.last(), Some(Piece::Bullet { .. })) && matches!(content.trim_end(), "[ ]" | "[x]" | "[X]");
-    if (start == line.to || empty_task) && !pieces.is_empty() {
+    if start == line.to && !pieces.is_empty() {
         return leave_level(state, &line, &pieces, lb);
     }
 
@@ -331,6 +342,48 @@ pub fn enter(state: &EditorState) -> Option<TransactionSpec> {
     let insert = format!("{left}{lb}{between}{lb}{cont}{right}");
     let caret = pos + left.len() + 2 * lb.len() + between.len() + cont.len() + shift;
     edit(vec![Edit::insert(pos, insert.as_str())], caret, "enter")
+}
+
+/// The state Enter reads the caret's line by when that is the line being typed and reading it as typed changed
+/// the parse: the bytes' own reading when they make the line markup that was held as typed text (W5: a setext
+/// underline, a thematic break, a code fence), so Enter converts it; the line as shown otherwise, an empty item
+/// shown under text (W3) or an item whose box waits for its space.
+fn committed_for_enter(state: &EditorState) -> Option<EditorState> {
+    let pos = state.selection().main().head();
+    let line = state.doc().line_at(pos);
+    if state.syntax().provisional() != Some(line.from) {
+        return None;
+    }
+    if matches!(pieces(state, &line).last(), Some(Piece::Bullet { .. })) && content_start(state, &line) == line.to {
+        return None;
+    }
+    let committed = state.committed();
+    let held = match leaf_at(&committed, pos) {
+        Some((NodeKind::Heading { setext: true, .. } | NodeKind::Rule, _)) => true,
+        _ => is_fence_line(&committed, &line),
+    };
+    held.then_some(committed)
+}
+
+/// W6: Enter on a setext underline straight under text writes a blank line above it first, then does what Enter
+/// does on what the line has become: `---` a rule with a line after it, `-` text (a bare marker), `===` text.
+fn underline_enter(state: &EditorState, line: &Line, leaf: &Option<(NodeKind, Range<usize>)>) -> Option<TransactionSpec> {
+    let doc = state.doc();
+    let Some((NodeKind::Heading { setext: true, .. }, heading)) = leaf else { return None };
+    let underline = doc.line_at(heading.end.saturating_sub(1).max(heading.start));
+    if underline.number != line.number || doc.line_at(heading.start).number == line.number {
+        return None;
+    }
+    let pos = state.selection().main().head();
+    let blank = format!("{}{}", trimmed(&continuation(doc, &pieces(state, line))), line_break_at(doc, pos));
+    let inserted = state.update(TransactionSpec::edits([Edit::insert(line.from, blank.as_str())]).with_selection(Selection::cursor(pos + blank.len())));
+    let next = inserted.state();
+    let rest = enter(&next)?;
+    let changes = inserted.changes().compose(&match &rest.changes {
+        Changes::Set(set) => set.clone(),
+        Changes::Edits(edits) => ChangeSet::of(edits.clone(), next.doc().len()),
+    });
+    Some(TransactionSpec { changes: Changes::Set(changes), ..rest })
 }
 
 /// Shift-Enter (⇧⏎): a soft line break in the same paragraph, inline spans split as Enter splits them.
@@ -464,12 +517,19 @@ fn innermost_list_tight(state: &EditorState, pos: usize) -> Option<bool> {
     })
 }
 
-/// The first line of the innermost list item holding `pos`.
+/// The first line of the innermost list item holding `pos`, or ending on `pos`'s line before it (an empty task
+/// `- [ ] ` ends at its box, before the space: B4).
 fn item_first_line(state: &EditorState, pos: usize) -> Option<Line> {
     let (start, block) = block_at(state, pos)?;
+    let doc = state.doc();
     let at = pos - start;
-    let item = block.nodes().iter().rev().find(|n| matches!(n.kind, NodeKind::Item { .. }) && n.range.start <= at && at <= n.range.end)?;
-    Some(state.doc().line_at(start + item.range.start))
+    let line_from = doc.line_at(pos).from;
+    let item = block.nodes().iter().rev().find(|n| {
+        matches!(n.kind, NodeKind::Item { .. })
+            && n.range.start <= at
+            && (at <= n.range.end || doc.line_at(start + n.range.end).from == line_from)
+    })?;
+    Some(doc.line_at(start + item.range.start))
 }
 
 /// A paired span's opening and closing markers, if it has both.
@@ -612,8 +672,15 @@ fn leave_level(state: &EditorState, line: &Line, pieces: &[Piece], lb: &str) -> 
                 let caret = above.from + replacement.len();
                 return edit(vec![Edit::replace(above.from..line.to, replacement.as_str())], caret, "leave quote");
             }
-            let caret = line.from + remaining_text.len();
-            edit(vec![Edit::replace(line.from..line.to, remaining_text.as_str())], caret, "leave quote")
+            // Under the quote's text (Line Enter wrote no empty quote line): a blank line, or what follows would be
+            // the quote's lazy continuation (B5).
+            let quotes = |pieces: &[Piece]| pieces.iter().filter(|p| matches!(p, Piece::Quote(_))).count();
+            let under_text = above.as_ref().is_some_and(|a| {
+                !crate::syntax::is_blank_line(&line_text(doc, a)) && quotes(&self::pieces(state, a)) >= quotes(pieces)
+            });
+            let replacement = if under_text { format!("{}{lb}{remaining_text}", trimmed(&remaining_text)) } else { remaining_text };
+            let caret = line.from + replacement.len();
+            edit(vec![Edit::replace(line.from..line.to, replacement.as_str())], caret, "leave quote")
         }
         Piece::Indent(_) => None,
     }
@@ -682,13 +749,14 @@ pub(crate) use paste::paste_lines;
 #[cfg(test)]
 mod tests;
 
-
 // --- Backspace at a block's start. ---
 
 /// Backspace (⌫): at a block's text start, removes one level of structure per press (Typora's chain,
-/// `e2/structure.md` §3): a task's box, a list item (outdenting a nested one, turning a top-level one into a
-/// paragraph that splits the list), a quote level, a heading's or fence's markup, or merges with the block above.
-/// In a table, at a cell's text start, it goes to the previous cell's text end. Anywhere else, and with a
+/// `e2/structure.md` §3): a list item's whole marker, box and bullet together (outdenting a nested item, turning
+/// a top-level one into a paragraph that splits the list), a quote level, a heading's or fence's markup, or merges
+/// with the block above. On an empty item it does what Enter does; right after the space that completed a marker
+/// was typed, it takes only that space, so the marker is text again (W7, `research/editor-core/writing-feel.md`
+/// §4). In a table, at a cell's text start, it goes to the previous cell's text end. Anywhere else, and with a
 /// selection, it is the plain ⌫ ([`crate::commands::delete_char_backward`]), which on the page clears a selection
 /// reaching into a table per cell, keeping every pipe and the delimiter row (D17).
 pub fn backspace(state: &EditorState) -> Option<TransactionSpec> {
@@ -706,13 +774,19 @@ pub fn backspace(state: &EditorState) -> Option<TransactionSpec> {
     if pos != start {
         return plain();
     }
+    // Right after typing the space that made a marker: only the space goes (Word's and Notes' undo of an
+    // autoformat).
+    if state.provisional().and_then(|p| p.space) == Some(pos) && pos > line.from && doc.byte(pos - 1) == b' ' {
+        let spec = TransactionSpec::edits([Edit::delete(pos - 1..pos)]).with_selection(Selection::cursor(pos - 1));
+        return Some(spec.with_user_event(UserEvent::Delete(crate::transaction::Delete::Backward)).scrolled());
+    }
     let pieces = pieces(state, &line);
     let leaf = leaf_at(state, pos);
     let leaf_starts_here = leaf.as_ref().is_none_or(|(_, r)| doc.line_at(r.start).number == line.number);
 
-    // A task: its box goes (B1).
-    if let Some(Piece::Bullet { task: Some(task), .. }) = pieces.last() {
-        return edit(vec![Edit::delete(task.clone())], task.start, "backspace");
+    // An empty item: as Enter, one level out (D6).
+    if matches!(pieces.last(), Some(Piece::Bullet { .. })) && start == line.to {
+        return leave_level(state, &line, &pieces, line_break_at(doc, pos));
     }
     // A list item's first line: outdent a nested item, or make a top-level one a paragraph (B2..B5).
     if let Some(Piece::Bullet { range, marker, .. }) = pieces.last()

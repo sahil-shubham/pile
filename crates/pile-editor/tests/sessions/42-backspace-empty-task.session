@@ -1,0 +1,7 @@
+title: Backspace on the empty task Enter made, then plain text: the whole marker goes at once (W7, D6)
+setups: pile line
+expect both: "- [ ] a\n\nb"
+allow both: echo <sp> line="- " // W3: the space commits the bullet, which shows in its place
+allow both: echo <sp> line="- [ ] " // W3: the space commits the box, which shows in its place
+---
+- [ ] a<enter><bs>b

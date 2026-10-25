@@ -1,0 +1,5 @@
+title: Fixing a typo mid-line, then going on at the end
+setups: pile line
+expect both: "I went to the store yesterday. It was closed."
+---
+I went to the stroe yesterday.<click:stroe><bs><bs><bs>ore<cmd-right> It was closed.
