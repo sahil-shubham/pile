@@ -13,6 +13,15 @@
 //! A step that fails takes back the ones before (`Session::undo`). The OAuth token is revoked
 //! as soon as that's done (`Session::revoke`); pile keeps only the bucket's key, in the
 //! Keychain, as for any bucket.
+//!
+//! Adding or removing a device asks again, each time (`SignIn::consent`, the token scope
+//! alone): the Mac mints the new device a token of its own for the bucket
+//! (`Session::invite`), which goes in that device's link, or deletes a device's token
+//! (`Session::remove`). No refresh token is kept, so nothing on the Mac can make or delete
+//! tokens between those moments. A token whose making can't be confirmed is looked for and
+//! removed; one pile can't make sure of is named, for the dashboard (`Failure::LeftBehind`).
+//! An add is described before its token is made (`Session::prepare_invite`, which the caller
+//! keeps), so a token made as pile quits can be found and removed later (`Session::clean_up`).
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -23,7 +32,7 @@ use rusty_s3::UrlStyle;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::connection::{Connection, r2_endpoint};
+use crate::connection::{Connection, Invite, Minted, Unfinished, r2_endpoint};
 use crate::store::{S3Store, Store, agent};
 
 /// What pile asks Cloudflare for: the accounts (to pick one), R2 (to make the bucket and lock
@@ -34,6 +43,11 @@ pub const SCOPES: [&str; 3] = [
     "workers-r2.write",
     "account_api_tokens:create",
 ];
+
+/// What adding or removing a device asks for: account tokens (the device's key), and R2 (to
+/// lock the devices' notes on a bucket locked before they were, `Session::lock_history`); the
+/// account and the bucket are the connection's.
+pub const DEVICE_SCOPES: [&str; 2] = ["account_api_tokens:create", "workers-r2.write"];
 
 /// The port the browser comes back to: one, fixed, as Cloudflare matches a client's redirect
 /// exactly. Unassigned at IANA (47101–47556, checked 2026-10-25), not Wrangler's 8976, and
@@ -121,6 +135,18 @@ pub enum Failure {
     PortBusy(u16),
     Network(String),
     Api(String),
+    /// The connection's key was entered by hand (the S3 section), not made by pile: there's
+    /// no account to make another device's key in, so its link carries this one's.
+    NotMinted,
+    /// A key pile made may still be in the account, and pile couldn't make sure it's gone:
+    /// its name, and what went wrong.
+    LeftBehind {
+        name: String,
+        why: String,
+    },
+    /// The device's name leaves its key's name longer than Cloudflare takes: at most this
+    /// many characters fit.
+    NameTooLong(usize),
 }
 
 impl Failure {
@@ -173,7 +199,7 @@ impl std::fmt::Display for Failure {
             Failure::BucketInUse(bucket) => write!(
                 f,
                 "{bucket} already holds a pile synced with another key. Join from a device \
-                 that syncs through it (Settings → Copy link), or pick a new bucket."
+                 that syncs through it (there, Settings → Add a device), or pick a new bucket."
             ),
             Failure::BucketNotEmpty(bucket) => write!(
                 f,
@@ -182,6 +208,23 @@ impl std::fmt::Display for Failure {
             ),
             Failure::Network(e) => write!(f, "Couldn't reach Cloudflare ({e})."),
             Failure::Api(e) => write!(f, "Cloudflare said: {e}"),
+            Failure::NotMinted => write!(
+                f,
+                "This bucket's key was entered by hand (under \"Use any S3-compatible \
+                 bucket\"), so pile can't make a key for each device: a link carries this \
+                 device's own key."
+            ),
+            Failure::NameTooLong(room) => write!(
+                f,
+                "That name is too long: the device's key is named after it, and Cloudflare takes \
+                 key names up to {TOKEN_NAME_MAX} characters, which leaves {room} for the device's \
+                 name."
+            ),
+            Failure::LeftBehind { name, why } => write!(
+                f,
+                "{why} pile couldn't make sure the key \"{name}\" is gone: if the dashboard \
+                 lists it (Manage Account → Account API Tokens), delete it there."
+            ),
         }
     }
 }
@@ -193,11 +236,26 @@ pub struct SignIn {
     verifier: String,
     state: String,
     redirect: String,
+    /// What it asked for; a token granted less is refused.
+    scopes: &'static [&'static str],
 }
 
 impl SignIn {
-    /// Listens on the loopback address and gives the page to open in the browser.
+    /// Signing in to make the bucket (`SCOPES`): listens on the loopback address and gives the
+    /// page to open in the browser.
     pub fn start(cloudflare: &Cloudflare) -> Result<(SignIn, String), Failure> {
+        SignIn::asking(cloudflare, &SCOPES)
+    }
+
+    /// Asking to add or remove a device (`DEVICE_SCOPES`), as `start` does.
+    pub fn consent(cloudflare: &Cloudflare) -> Result<(SignIn, String), Failure> {
+        SignIn::asking(cloudflare, &DEVICE_SCOPES)
+    }
+
+    fn asking(
+        cloudflare: &Cloudflare,
+        scopes: &'static [&'static str],
+    ) -> Result<(SignIn, String), Failure> {
         let listener = TcpListener::bind(("127.0.0.1", cloudflare.port)).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AddrInUse {
                 Failure::PortBusy(cloudflare.port)
@@ -223,7 +281,7 @@ impl SignIn {
                 ("response_type", "code"),
                 ("client_id", &cloudflare.client_id),
                 ("redirect_uri", &redirect),
-                ("scope", &SCOPES.join(" ")),
+                ("scope", &scopes.join(" ")),
                 ("state", &state),
                 ("code_challenge", &challenge),
                 ("code_challenge_method", "S256"),
@@ -236,6 +294,7 @@ impl SignIn {
                 verifier,
                 state,
                 redirect,
+                scopes,
             },
             url,
         ))
@@ -257,6 +316,7 @@ impl SignIn {
             listener,
             verifier,
             redirect,
+            scopes,
             ..
         } = self;
         drop(listener);
@@ -298,7 +358,7 @@ impl SignIn {
         // that needs it.
         if let Some(granted) = body["scope"].as_str() {
             let granted: Vec<&str> = granted.split_whitespace().collect();
-            let missing: Vec<String> = SCOPES
+            let missing: Vec<String> = scopes
                 .iter()
                 .filter(|s| !granted.contains(s))
                 .map(|s| (*s).to_owned())
@@ -484,7 +544,8 @@ impl Session {
     }
 
     /// Makes (or takes) the bucket and mints this device's key for it, named
-    /// `pile · <device> · <date>`; waits for the key to work (a new token takes a moment on R2)
+    /// `pile · <device> · <date> · <id>` (`token_name`, the device's name shortened to fit);
+    /// waits for the key to work (a new token takes a moment on R2)
     /// and, for a bucket that was there, that it's empty; then, last, locks its history. A
     /// step that fails takes back what came before it (`undo`): no token, bucket or lock is
     /// left for a bucket pile didn't take.
@@ -545,14 +606,57 @@ impl Session {
         date: &str,
     ) -> Result<Connection, Failure> {
         let (account, name) = (undo.account.clone(), undo.bucket.clone());
-        let group = tokens_scope(self.call(
-            "GET",
-            &format!(
-                "/accounts/{account}/tokens/permission_groups?name={}",
-                encode(BUCKET_ITEM_WRITE)
-            ),
-            None,
-        ))?;
+        // The computer's name, as much of it as the token's name has room for.
+        let device: String = device.chars().take(device_name_room(date)).collect();
+        let token_name = token_name(&device, date, &add_id()?);
+        let (id, secret) = self.new_token(&account, &name, &token_name)?;
+        undo.token = Some(id.clone());
+        let mut connection = Connection::s3(
+            &r2_endpoint(&account).map_err(|e| Failure::Api(e.to_string()))?,
+            "auto",
+            &name,
+            &id,
+            &secret,
+        )
+        .map_err(|e| Failure::Api(e.to_string()))?;
+        connection.endpoint = endpoint.to_owned();
+        connection.minted = Some(Minted {
+            account,
+            name: token_name,
+        });
+        // Everything in it, whatever the prefix: pile locks `c/` and `o/` for good, so it
+        // takes no bucket that holds anything.
+        let held = self.usable(&connection, "")?;
+        if held.iter().any(|n| n.starts_with("m/")) {
+            return Err(Failure::BucketInUse(name));
+        }
+        if !held.is_empty() {
+            return Err(Failure::BucketNotEmpty(name));
+        }
+        Ok(connection)
+    }
+
+    /// Mints a token named `name` for `bucket` alone (*Workers R2 Storage Bucket Item Write*:
+    /// reading and writing its objects, nothing on the account): its id, and the S3 secret
+    /// made from its value. Should Cloudflare's answer be lost on the way, the token of that
+    /// name (no other has it: `token_name`'s id) is looked for and removed, so no key is left
+    /// that no device holds; if pile can't tell, it says which name to look for.
+    fn new_token(
+        &self,
+        account: &str,
+        bucket: &str,
+        name: &str,
+    ) -> Result<(String, String), Failure> {
+        let group = self
+            .call(
+                "GET",
+                &format!(
+                    "/accounts/{account}/tokens/permission_groups?name={}",
+                    encode(BUCKET_ITEM_WRITE)
+                ),
+                None,
+            )
+            .map_err(tokens_scope)?;
         let Some(group) = group["result"]
             .as_array()
             .into_iter()
@@ -564,46 +668,187 @@ impl Session {
                 "no \"{BUCKET_ITEM_WRITE}\" permission for account tokens"
             )));
         };
-        let token = tokens_scope(self.call(
+        let made = self.call(
             "POST",
             &format!("/accounts/{account}/tokens"),
             Some(json!({
-                "name": format!("pile · {device} · {date}"),
+                "name": name,
                 "policies": [{
                     "effect": "allow",
                     "resources": {
-                        format!("com.cloudflare.edge.r2.bucket.{account}_default_{name}"): "*"
+                        format!("com.cloudflare.edge.r2.bucket.{account}_default_{bucket}"): "*"
                     },
                     "permission_groups": [{ "id": group }],
                 }],
             })),
-        ))?;
-        let id = token["result"]["id"].as_str();
-        undo.token = id.map(str::to_owned);
-        let (Some(id), Some(value)) = (id, token["result"]["value"].as_str()) else {
-            return Err(Failure::Api(
-                "the new token came back without its id or value".into(),
-            ));
+        );
+        let token = match made {
+            Ok(token) => token,
+            Err(failure @ Failure::Network(_)) => {
+                return Err(self.lost_answer(account, name, failure));
+            }
+            Err(failure) => return Err(tokens_scope(failure)),
         };
-        let mut connection = Connection::s3(
-            &r2_endpoint(&account).map_err(|e| Failure::Api(e.to_string()))?,
-            "auto",
-            &name,
-            id,
-            &hex(&Sha256::digest(value.as_bytes())),
-        )
-        .map_err(|e| Failure::Api(e.to_string()))?;
-        connection.endpoint = endpoint.to_owned();
-        // Everything in it, whatever the prefix: pile locks `c/` and `o/` for good, so it
-        // takes no bucket that holds anything.
-        let held = self.usable(&connection)?;
-        if held.iter().any(|n| n.starts_with("m/")) {
-            return Err(Failure::BucketInUse(name));
+        let id = token["result"]["id"].as_str().filter(|id| !id.is_empty());
+        match (id, token["result"]["value"].as_str()) {
+            (Some(id), Some(value)) => Ok((id.to_owned(), hex(&Sha256::digest(value.as_bytes())))),
+            (Some(id), None) => Err(self.take_back(
+                account,
+                id,
+                name,
+                Failure::Api("the new token came back without its value".into()),
+            )),
+            (None, _) => Err(self.lost_answer(
+                account,
+                name,
+                Failure::Api("the new token came back without its id".into()),
+            )),
         }
-        if !held.is_empty() {
-            return Err(Failure::BucketNotEmpty(name));
+    }
+
+    /// The ids of the account's tokens named `name`.
+    fn tokens_named(&self, account: &str, name: &str) -> Result<Vec<String>, Failure> {
+        let mut out = Vec::new();
+        for page in 1.. {
+            let body = self.call(
+                "GET",
+                &format!("/accounts/{account}/tokens?per_page=50&page={page}"),
+                None,
+            )?;
+            let result = body["result"].as_array().cloned().unwrap_or_default();
+            out.extend(
+                result
+                    .iter()
+                    .filter(|t| t["name"].as_str() == Some(name))
+                    .filter_map(|t| t["id"].as_str().map(str::to_owned)),
+            );
+            let total = body["result_info"]["total_pages"].as_u64().unwrap_or(1);
+            if result.is_empty() || page >= total {
+                break;
+            }
         }
-        Ok(connection)
+        Ok(out)
+    }
+
+    /// Making the token `name` failed without saying what it made: one of that name (none but
+    /// that attempt's has it) is removed. `failure`, or, if pile can't make sure, which name to
+    /// look for.
+    fn lost_answer(&self, account: &str, name: &str, failure: Failure) -> Failure {
+        let left = |why: String| Failure::LeftBehind {
+            name: name.to_owned(),
+            why,
+        };
+        let Ok(now) = self.tokens_named(account, name) else {
+            return left(failure.to_string());
+        };
+        for id in &now {
+            if let Err(e) = self.remove(account, id) {
+                return left(format!("{failure} {e}"));
+            }
+        }
+        failure
+    }
+
+    /// `failure` came after the token `id` was made: it's removed, as no device will hold
+    /// it. `failure`, or, if the token couldn't be removed, which one to look for.
+    fn take_back(&self, account: &str, id: &str, name: &str, failure: Failure) -> Failure {
+        match self.remove(account, id) {
+            Ok(()) => failure,
+            Err(e) => Failure::LeftBehind {
+                name: name.to_owned(),
+                why: format!("{failure} {e}"),
+            },
+        }
+    }
+
+    /// Another device's own token for the bucket `from` syncs through (this device's
+    /// connection, one pile minted), as `prepare_invite` named it, and the connection that
+    /// device joins with: `from`'s bucket and encryption key, that token, and nothing of
+    /// `from`'s own key or of the devices it added. Returned once the token works (R2 takes a
+    /// moment to know a new one); a failure after it was made removes it.
+    pub fn invite(&self, from: &Connection, adding: &Unfinished) -> Result<Invited, Failure> {
+        let Some(minted) = &from.minted else {
+            return Err(Failure::NotMinted);
+        };
+        let account = &minted.account;
+        let name = adding.name.clone();
+        let (id, secret) = self.new_token(account, &from.bucket, &name)?;
+        let connection = Connection {
+            key_id: id.clone(),
+            secret,
+            minted: Some(Minted {
+                account: account.clone(),
+                name: name.clone(),
+            }),
+            invites: Vec::new(),
+            unfinished: Vec::new(),
+            ..from.clone()
+        };
+        // A listing only of the devices' notes: it's the key working that's asked, not what
+        // the bucket holds.
+        if let Err(failure) = self.usable(&connection, "j/") {
+            return Err(self.take_back(account, &id, &name, failure));
+        }
+        Ok(Invited {
+            connection,
+            invite: Invite {
+                token: id,
+                name,
+                device: adding.device.clone(),
+            },
+        })
+    }
+
+    /// Removes what an add that didn't finish (`adding`, kept in `from`) may have left: the
+    /// token bearing its name, whose id no other of pile's tokens has (`token_name`), unless
+    /// it's `from`'s own, one it added (`from.invites`) or one in `known` (the devices' tokens
+    /// on the bucket). How many went. If the tokens can't be listed, which name to look for.
+    pub fn clean_up(
+        &self,
+        from: &Connection,
+        adding: &Unfinished,
+        known: &[String],
+    ) -> Result<usize, Failure> {
+        let Some(minted) = &from.minted else {
+            return Err(Failure::NotMinted);
+        };
+        let account = &minted.account;
+        let now = self
+            .tokens_named(account, &adding.name)
+            .map_err(|e| Failure::LeftBehind {
+                name: adding.name.clone(),
+                why: format!("pile couldn't list the account's keys ({e})."),
+            })?;
+        let left = now.iter().filter(|id| {
+            **id != from.key_id
+                && !known.contains(id)
+                && !from.invites.iter().any(|i| &i.token == *id)
+        });
+        let mut removed = 0;
+        for id in left {
+            self.remove(account, id).map_err(|e| Failure::LeftBehind {
+                name: adding.name.clone(),
+                why: format!("pile couldn't remove it ({e})."),
+            })?;
+            removed += 1;
+        }
+        Ok(removed)
+    }
+
+    /// Deletes the token `token` from `account`: the device holding it can't reach the bucket
+    /// from its next request. Nothing in the bucket changes. A token that's gone already
+    /// (removed before, or in the dashboard) counts as removed.
+    pub fn remove(&self, account: &str, token: &str) -> Result<(), Failure> {
+        let (status, body) = self.send(
+            "DELETE",
+            &format!("/accounts/{account}/tokens/{token}"),
+            None,
+        )?;
+        if status == 404 || (200..300).contains(&status) && body["success"].as_bool() != Some(false)
+        {
+            return Ok(());
+        }
+        Err(api_error(status, &body).into())
     }
 
     /// Takes back what `make` did (best effort; each step is tried): the bucket's lock rules
@@ -619,11 +864,7 @@ impl Session {
             }
         }
         if let Some(token) = &undo.token
-            && let Err(e) = self.call(
-                "DELETE",
-                &format!("/accounts/{account}/tokens/{token}"),
-                None,
-            )
+            && let Err(e) = self.remove(account, token)
         {
             eprintln!("pile: couldn't remove the token made for {bucket}: {e}");
         }
@@ -638,17 +879,22 @@ impl Session {
         }
     }
 
-    /// Lists the whole bucket through `connection` until the new key works (R2 takes a moment
-    /// to know a new token), for up to half a minute. A stand-in's plain-http or folder
-    /// endpoint is reached as it is; pile's own connections take https only.
-    fn usable(&self, connection: &Connection) -> Result<Vec<String>, Failure> {
+    /// Lists the bucket (names under `prefix`) through `connection` until the new key works
+    /// (R2 takes a moment to know a new token), for up to half a minute. A stand-in's
+    /// plain-http or folder endpoint is reached as it is; pile's own connections take https
+    /// only.
+    fn usable(&self, connection: &Connection, prefix: &str) -> Result<Vec<String>, Failure> {
         let store: Box<dyn Store> = if connection.endpoint.starts_with("file://") {
             connection.store()
         } else {
             S3Store::new(
                 &connection.endpoint,
                 connection.region(),
-                UrlStyle::Path,
+                if connection.virtual_host {
+                    UrlStyle::VirtualHost
+                } else {
+                    UrlStyle::Path
+                },
                 &connection.bucket,
                 &connection.key_id,
                 &connection.secret,
@@ -658,7 +904,7 @@ impl Session {
         .map_err(|e| Failure::Api(e.to_string()))?;
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            match store.list("") {
+            match store.list(prefix) {
                 Ok(names) => return Ok(names),
                 Err(e) if Instant::now() >= deadline => {
                     return Err(Failure::Api(format!(
@@ -670,9 +916,10 @@ impl Session {
         }
     }
 
-    /// Locks `c/` and `o/` for good. The bucket's other rules stay (setting the rules replaces
-    /// them all); a rule under pile's id stays only if it's exactly pile's (enabled, that
-    /// prefix, indefinite), else pile's takes its place. The rules before go in `undo`.
+    /// Locks `c/`, `o/` and `j/` for good (`PILE_LOCKS`). The bucket's other rules stay
+    /// (setting the rules replaces them all); a rule under pile's id stays only if it's exactly
+    /// pile's (enabled, that prefix, indefinite), else pile's takes its place. The rules before
+    /// go in `undo`.
     fn lock(&self, undo: &mut Undo) -> Result<(), String> {
         let path = format!("/accounts/{}/r2/buckets/{}/lock", undo.account, undo.bucket);
         let before: Vec<Value> = match self.call("GET", &path, None) {
@@ -691,6 +938,31 @@ impl Session {
         // Kept before the call: one that went through though its answer was lost is taken
         // back too.
         undo.rules_before = Some(before);
+        self.call("PUT", &path, Some(json!({ "rules": rules })))
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Locks the history of the bucket `from` syncs through as `lock` does, if it isn't all
+    /// locked yet: a bucket locked before the devices' notes (`j/`) were gets their rule, at
+    /// the next add or remove. Nothing to take back: pile's rules only ever join a bucket's.
+    pub fn lock_history(&self, from: &Connection) -> Result<(), String> {
+        let Some(minted) = &from.minted else {
+            return Ok(());
+        };
+        let path = format!(
+            "/accounts/{}/r2/buckets/{}/lock",
+            minted.account, from.bucket
+        );
+        let before: Vec<Value> =
+            self.call("GET", &path, None).map_err(|e| e.to_string())?["result"]["rules"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+        let rules = with_pile_locks(&before);
+        if rules == before {
+            return Ok(());
+        }
         self.call("PUT", &path, Some(json!({ "rules": rules })))
             .map(drop)
             .map_err(|e| e.to_string())
@@ -720,6 +992,15 @@ impl Session {
 
     /// One API call: its `result` envelope, or what Cloudflare said went wrong.
     fn call(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, Failure> {
+        let (status, body) = self.send(method, path, body)?;
+        if (200..300).contains(&status) && body["success"].as_bool() != Some(false) {
+            return Ok(body);
+        }
+        Err(api_error(status, &body).into())
+    }
+
+    /// One API call's status and body, whatever it said; an error only if no answer came.
+    fn send(&self, method: &str, path: &str, body: Option<Value>) -> Result<(u16, Value), Failure> {
         let url = format!("{}{path}", self.cloudflare.api);
         let auth = format!("Bearer {}", self.token);
         let sent = match (method, body) {
@@ -746,22 +1027,67 @@ impl Session {
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or(Value::Null);
-        if (200..300).contains(&status) && body["success"].as_bool() != Some(false) {
-            return Ok(body);
-        }
-        let errors: Vec<(i64, String)> = body["errors"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|e| {
-                (
-                    e["code"].as_i64().unwrap_or(0),
-                    e["message"].as_str().unwrap_or_default().to_owned(),
-                )
-            })
-            .collect();
-        Err(ApiError { status, errors }.into())
+        Ok((status, body))
     }
+}
+
+/// What `Session::invite` made: the connection the new device joins with (its link), and the
+/// token, for this device to remember (`Connection::invites`).
+#[derive(Debug)]
+pub struct Invited {
+    pub connection: Connection,
+    pub invite: Invite,
+}
+
+/// The most characters Cloudflare takes in a token's name.
+pub const TOKEN_NAME_MAX: usize = 120;
+
+/// What a token pile mints is named in Cloudflare: `pile · <device> · <date> · <id>`, `id`
+/// four random letters and digits kept before the token is made (`add_id`), so no two of
+/// pile's tokens share a name and the one an add made is found by it alone (a lost answer,
+/// `Session::clean_up`), never another Mac's for a device of the same name.
+pub fn token_name(device: &str, date: &str, id: &str) -> String {
+    format!("pile · {device} · {date} · {id}")
+}
+
+/// How many characters of a device's name a token's name (`token_name`) has room for.
+pub fn device_name_room(date: &str) -> usize {
+    TOKEN_NAME_MAX.saturating_sub(token_name("", date, "0000").chars().count())
+}
+
+/// What adding `device` on `date` to the bucket `from` syncs through will make, before
+/// Cloudflare is asked: the token's name, with a new id. Refused when `from`'s key isn't one
+/// pile made, or the name leaves the token's name too long for Cloudflare. The caller keeps it
+/// (`Connection::unfinished`) before `Session::invite`, so a token made just as pile quits can
+/// be found later (`Session::clean_up`).
+pub fn prepare_invite(from: &Connection, device: &str, date: &str) -> Result<Unfinished, Failure> {
+    if from.minted.is_none() {
+        return Err(Failure::NotMinted);
+    }
+    let room = device_name_room(date);
+    if device.chars().count() > room {
+        return Err(Failure::NameTooLong(room));
+    }
+    Ok(Unfinished {
+        name: token_name(device, date, &add_id()?),
+        device: device.to_owned(),
+    })
+}
+
+/// What Cloudflare said, from a refusal's body.
+fn api_error(status: u16, body: &Value) -> ApiError {
+    let errors: Vec<(i64, String)> = body["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|e| {
+            (
+                e["code"].as_i64().unwrap_or(0),
+                e["message"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    ApiError { status, errors }
 }
 
 /// An API call Cloudflare refused.
@@ -786,8 +1112,13 @@ impl From<ApiError> for Failure {
     }
 }
 
-/// The rules pile locks its history with: chunks and snapshots, for good.
-const PILE_LOCKS: [(&str, &str); 2] = [("pile-chunks", "c/"), ("pile-objects", "o/")];
+/// The rules pile locks its history with, for good: chunks, snapshots, and the devices' notes
+/// (`j/`: who took each token, and which were removed), so a link stays used once used.
+const PILE_LOCKS: [(&str, &str); 3] = [
+    ("pile-chunks", "c/"),
+    ("pile-objects", "o/"),
+    ("pile-joins", "j/"),
+];
 
 /// `rules` with pile's locks in. A rule under one of pile's ids counts only if it's exactly
 /// pile's (on, that prefix, indefinite); one that's off, on another prefix or for a time is
@@ -835,12 +1166,10 @@ fn no_r2(failure: Failure) -> Failure {
 }
 
 /// A refusal to list permission groups or make a token is the token scope missing.
-fn tokens_scope(result: Result<Value, Failure>) -> Result<Value, Failure> {
-    match result {
-        Err(Failure::Api(said)) if said.starts_with("HTTP 401") || said.starts_with("HTTP 403") => {
-            Err(Failure::MissingScopes(vec![
-                "account_api_tokens:create".into(),
-            ]))
+fn tokens_scope(failure: Failure) -> Failure {
+    match failure {
+        Failure::Api(said) if said.starts_with("HTTP 401") || said.starts_with("HTTP 403") => {
+            Failure::MissingScopes(vec!["account_api_tokens:create".into()])
         }
         other => other,
     }
@@ -856,13 +1185,21 @@ fn oauth_error(body: &Value, status: u16) -> String {
 
 /// `pile-` and eight random lowercase letters and digits.
 fn new_bucket_name() -> Result<String, Failure> {
+    Ok(format!("pile-{}", random_name::<8>()?))
+}
+
+/// Four random lowercase letters and digits: what tells one of pile's token names from
+/// another of the same device and day (`token_name`).
+fn add_id() -> Result<String, Failure> {
+    random_name::<4>()
+}
+
+fn random_name<const N: usize>() -> Result<String, Failure> {
     const ALPHABET: &[u8; 36] = b"abcdefghijklmnopqrstuvwxyz0123456789";
-    let bytes = random::<8>()?;
-    let suffix: String = bytes
+    Ok(random::<N>()?
         .iter()
         .map(|b| ALPHABET[usize::from(*b) % ALPHABET.len()] as char)
-        .collect();
-    Ok(format!("pile-{suffix}"))
+        .collect())
 }
 
 fn random<const N: usize>() -> Result<[u8; N], Failure> {

@@ -175,7 +175,9 @@ thing built after the engine, and it uses the same merge:
 - **R2 layout**, every object write-once (`If-None-Match: *`, which R2 honours atomically):
   - `o/<keyed hash>`: content (snapshots, large inserts);
   - `l/<writer>/<doc>/<seq range>`: closed log chunks;
-  - `m/<writer>/<seq>`: manifests (what a writer has published).
+  - `m/<writer>/<seq>`: manifests (what a writer has published: a full one, or a delta on its latest full one, each
+    saying its sync format; *Sync 5, traffic and formats*);
+  - `j/<keyed hash>`: which device took a token pile minted, and that a token was removed (*Devices*, below).
 
   A device writes only under its own writer id and lists the others' prefixes to pull. Nothing is ever overwritten,
   so nothing needs locks or compare-and-swap, and the same layout works over any carrier (an iCloud Drive or
@@ -396,11 +398,11 @@ tripwire.
   started before ids came from the date wins over one with the date's id, then the earlier id; the other goes
   beside it as `<day>.<device>.md` (a stem of the day) on every device, its history moved with it (`doc::move_page`).
 - The app syncs every 30 s while in front (never in the back), when it comes to the front and when it goes to the
-  back, off the UI thread; open pages take what came through their windows. `pile sync connect | link | join | now |
-  status | forget` (`join` asks for the link with the typing hidden; never on the command line, where shell history
-  keeps it); the connection (bucket, token, key) is in the Keychain, never in the pile. The iPhone joins with
-  `scripts/ios.sh device --sync`, which hands it this Mac's link through the app's own folder; the app deletes the
-  file as soon as it's read, then keeps the link in its Keychain.
+  back, off the UI thread; open pages take what came through their windows. `pile sync connect | invite | link |
+  join | now | status | forget` (`join` asks for the link with the typing hidden; never on the command line, where
+  shell history keeps it); the connection (bucket, token, key) is in the Keychain, never in the pile. The iPhone
+  joins with `scripts/ios.sh device --sync`, which hands it a link from this Mac (`pile sync invite iPhone`)
+  through the app's own folder; the app deletes the file as soon as it's read, then joins as Settings does.
 - Tests (`crates/pile-sync/tests`): a pile travels from the Mac to an empty phone, writing on both merges and both
   go quiet afterwards, and the bucket holds nothing readable; today started on both is one page; pages started on
   both before day ids end up side by side; the day you were already writing in keeps its place; a page open on one
@@ -417,10 +419,10 @@ tripwire.
   one `GET` on that path is taken, anything else gets 404, then the listener closes; why loopback, and the
   alternatives: `docs/research/sync-release.md` §2.5), the state checked; then the account (chosen if there are
   several), a new bucket `pile-<8 letters>` or one that's there; an account API token for that bucket
-  only (*Workers R2 Storage Bucket Item Write*, named `pile · <device> · <date>`; S3 key = its id, secret = SHA-256
+  only (*Workers R2 Storage Bucket Item Write*, named `pile · <device> · <date> · <id>`; S3 key = its id, secret = SHA-256
   of its value); the whole bucket listed with it (a bucket that was there must be empty: manifests mean another
   pile, which joins with its link; anything else is refused too, as pile's locks are for good); then, last, a lock
-  on `c/` and `o/` (indefinite; the bucket's other rules kept; a rule under pile's id counts only if it's on, that
+  on `c/`, `o/` and `j/` (indefinite; the bucket's other rules kept; a rule under pile's id counts only if it's on, that
   prefix and indefinite, else it's replaced). Checked, kept, and the OAuth token revoked. Any step that fails after
   the bucket or token was made takes them back (`Session::undo`: the lock rules as they were, the token, a bucket
   pile made), Settings included when the connection can't be kept (a Keychain that refuses). Closing Settings stops
@@ -446,12 +448,89 @@ tripwire.
   accounts, RFC 7636's PKCE vector), `connection.rs` against a stand-in S3 (each capability failing, the region,
   addressing), `crates/pile/tests/sync_connect.rs` through the window (the order, signing in to a connected
   bucket, a scope left out, presets, validation).
-- Not yet: a token per added device from the Mac (the phone joins with the Mac's link, so shares its token);
-  removing a device's token from Settings; a recovery phrase for the key (lose every device and the bucket can't be
+- **Devices** (2026-10-26, `docs/research/sync-release.md` §2.2 option 1, §7 q2–3): the Mac mints each device a
+  token of its own; the phone never talks to Cloudflare. A connection pile minted carries `Connection::minted`
+  (the account, the token's name); one entered by hand has none, and links and connections from before read as
+  that. Settings → **Devices** lists every device on the bucket (`pile_sync::devices::list`: this one; the
+  others this device took writing from, by the names their manifests give; the notes below; the devices this one
+  added that haven't joined), each with its key: its own (the token's name, `pile · <device> · <date> · <id>`, the
+  id four random letters and digits so no two of pile's tokens share a name; at most 120 characters, Cloudflare's
+  limit, so a device's name longer than the room left is refused before Cloudflare is asked, saying how many fit;
+  signing in shortens the computer's name instead), added and not joined yet, or shared (joined with a link that
+  carried another device's key, so it can't be cut off alone). **Add a device…** (the device's name, then
+  Cloudflare's consent page, scopes `account_api_tokens:create` and `workers-r2.write`, the second to give a bucket
+  locked before `j/` was its rule) mints a token for the bucket alone (*Workers R2 Storage Bucket Item Write*: its
+  objects, nothing on the account), waits for it to work, and copies a link holding that token and the encryption
+  key, never the Mac's own token nor the devices it added; the Mac remembers the token (`Connection::invites`, in
+  its Keychain item). An add carries the connection it started on: every change it makes to the kept connection
+  is to that one, only while this device still syncs through it, else the token it made is removed. Changes go to
+  the connection as the Keychain holds it then, not the app's copy, under a lock file every pile process takes
+  (`Connection::update`, `sync-<account>.lock` beside pile's state), so what `pile sync invite` kept while the app
+  ran stays.
+  **Remove** (consent again) deletes that token (`DELETE /accounts/{id}/tokens/{token}`; one already gone counts
+  as removed), notes the removal in the bucket and forgets the invite; the screen says what it does and doesn't
+  do: the device keeps its copy and the key, what it wrote stays, and a lost or stolen one calls for a new bucket
+  and key. Nothing in the bucket or the pile is removed, so G5/G6 hold as they did; G8 is unchanged. A link pile
+  minted works once: joining writes a sealed, write-once note `j/<keyed hash of "j/<token id>">` naming the
+  device (`Connection::claim`, in `sync::connect`, so Settings, `take_link_file` and `pile sync join` all do it);
+  another device with the same link is refused, naming the first; the same device joining again goes through.
+  `j/` is locked for good with the history, and nothing takes a note back: a device that took a link and then
+  couldn't keep the connection has used it (it says so: try again there, or remove it on the Mac and add it
+  again for a new link). This device's own connection (signing in, or entered by hand) is kept first and noted
+  after (`sync::Joining::Own`), so one that can't be kept leaves a bucket pile made empty for its undo. A
+  removal is a second note, `j/<keyed hash of "j/<token id>/removed">`, never a rewrite; both are sealed under
+  their own name and checked to be the note that name is for. No failure leaves a token nobody holds: consent
+  refused, an expired code, Cloudflare unreachable, a cancel or Settings closing before the link shows make none
+  or remove it while the consent holds; a token whose answer was lost is found by its name (its id is that
+  attempt's alone) and removed; if pile can't tell (tokens can't be listed), it names the key to delete in
+  the dashboard (`Failure::LeftBehind`). pile quitting between making a key and remembering it is the one
+  failure nothing running can undo, so an add is noted in the Keychain before its key is made
+  (`Connection::unfinished`: the key's name, id and all) and the note gives way to the key once it's remembered,
+  or goes once what was made is removed. A note still there shows in Devices as an add that didn't finish, with
+  **Clean up**: consent, then the token bearing that exact name is deleted unless a device holds it (this one's,
+  one it added, any on the bucket's list), and the note goes. Another Mac adding a device of the same name the
+  same day has another id, so its key is never touched. Judged against scanning every `pile · …` key after a
+  consent and deleting the ones with no record here: that would delete keys another Mac on the same bucket added
+  and hasn't seen joined, or keys of another pile in the same account, since this Mac's records aren't all of
+  them. A bucket entered by hand keeps **Copy link**, and the screen says its
+  one key is shared and how to cut a device off (a new key in the provider's dashboard). On the iPhone the list
+  shows; adding and removing say to use the Mac. `pile sync invite <device>` does the same from a terminal
+  (`scripts/ios.sh device --sync` uses it); `pile sync link` refuses a key pile minted.
+  **Consent each time, judged against keeping a refresh token** (§7 q3): with `offline_access` the Mac could add
+  and remove devices without a browser, but it would hold, in its Keychain, a credential that makes and deletes
+  account tokens (account-wide, not bucket-scoped) for as long as the refresh token lives; a leaked Mac Keychain
+  would then mint keys to every bucket. Refresh tokens also rotate on use and Cloudflare's older Hydra revoked the
+  whole chain on a reuse (§2.1), so a crash between using one and storing the next locks pile out until consent
+  anyway. Adding a device is rare and already needs the person at both devices; one browser hop costs little.
+  Built: consent each time. Kept as an option, not built: request `offline_access`, keep the refresh token in the
+  Keychain beside the connection (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`), trade it at add/remove time,
+  store the rotated one before using the new access token, and on any refusal fall back to the consent page.
+  Tests: `cloudflare/tests.rs` (a token each, the link carrying it and not the Mac's, that bucket's objects only;
+  remove deletes that token alone, gone already is fine, a refused delete changes nothing; refused, expired,
+  unreachable, scope left out, a lost answer found and removed, a lost answer that can't be checked naming the
+  key; a bucket entered by hand asks Cloudflare nothing), `connection.rs` (a link round trip with and without
+  `minted`, invites never in it, links from before; a link taken once, again by the same device, refused to
+  another, notes sealed and bound to their names), `tests/joining.rs` (the list on a folder carrier: own, added,
+  shared, removed devices gone, their writing kept), `crates/pile/tests/sync_connect.rs` through the window (add,
+  the copied link, join, refuse a second, remove; refused and cancelled consent make no key; Settings closing
+  once Cloudflare said yes removes the key it made, leaving no note in the bucket; a key left as pile quit is
+  cleaned up, the joined device's key, the Mac's and another Mac's same-named new key spared; a link taken by a
+  device that couldn't keep it stays used; a key made for a connection left meanwhile is removed, nothing of it
+  kept on the new one; what `pile sync invite` kept meanwhile stays; a name too long is refused before
+  Cloudflare; a bucket entered by hand), `tests/sync.rs` (a minted link left in the folder joins and is taken),
+  `cloudflare/tests.rs` again (Clean up removes only the key bearing its own id; names fit 120 characters; `j/`
+  locked at sign-in and added to an older lock), `connection.rs` (two processes changing the kept connection at
+  once both keep their change).
+  Needs the real Cloudflare: whether the client may ask for `account_api_tokens:create` with `workers-r2.write`
+  alone, whether the tokens scope
+  lets pile delete and list account tokens (`DELETE`/`GET /accounts/{id}/tokens…`; Cloudflare's reference names
+  *Account API Tokens Write* for both, the OAuth scope catalog only `:create`), what `DELETE` says of a token
+  that's gone (taken as 404), and how soon a deleted token stops working on R2's S3 endpoint.
+- Not yet: a recovery phrase for the key (lose every device and the bucket can't be
   read; the piles on the devices are the copies that matter); images and other files in the pile; deleting a page on
   one device (the others keep it); thread places (`.pile/threads`); two devices that both had the same plain file
   before syncing, with different text, get both texts in it; a busy first sync opening a page you open at that
-  moment says it's busy; uploads are one at a time.
+  moment says it's busy.
 
 **Sync 5, hardened** (2026-10-19, after `docs/reviews/review2-sync.md`):
 - **Threat model.** The bucket, and whatever carries it (R2, a synced folder, the network), isn't trusted: it sees
@@ -499,9 +578,14 @@ tripwire.
 - **Decisions**: per-device signing keys (so one device can't write as another) and one-time, expiring invites
   with scoped, non-delete tokens instead of a link that holds the bucket token and the key both need Cloudflare's
   API (OAuth, minting tokens) and a place for a device's public key to be vouched for; deferred to the Cloudflare
-  connection (`PLAN-roadmap.md`). Until then: a link is a password (shown as one, never on a command line, the
-  iPhone's copy deleted as soon as it's read), and after a device joins, rolling the R2 token in Cloudflare and
-  connecting again cuts off an old link's bucket access (the key stays: the pile's data is sealed with it).
+  connection (`PLAN-roadmap.md`). Since 2026-10-26 (*Devices*, above) a device added on a bucket pile made gets a
+  token of its own in a link that works once, and removing it deletes that token; the token still reads and
+  writes (R2's bucket-item permission has no write-without-delete; the lock on `c/`, `o/` and `j/` is what keeps
+  history and used links),
+  the link doesn't expire (the token is the device's from then on), and signing keys are still to come. A link is
+  a password (shown as one, never on a command line, the iPhone's copy deleted as soon as it's read). On a bucket
+  entered by hand, rolling its token in the provider's dashboard and connecting again cuts off an old link's
+  bucket access (the key stays: the pile's data is sealed with it).
   A device whose sync stopped because its history and the bucket's disagree needs a new writer id to sync again.
 - Tests (`crates/pile-sync/tests/faults.rs`, a store that fails on cue): a write that went through but was reported
   failed (snapshot, chunk, manifest) converges on the retry with more written in between; a second device syncing as
@@ -517,6 +601,43 @@ tripwire.
   leaves nothing readable even when reading it back or removing it fails. In `crypto`: every cut or made-up envelope
   is refused without a panic, 20 000 seals have 20 000 nonces, one kind of object never opens as another. In
   `connection`: non-HTTPS endpoints refused in links, connections and stores.
+
+**Sync 5, traffic and formats** (2026-10-26; the options and the numbers: `docs/research/sync-release.md` §3.7, §3.8,
+§5.8):
+- **Delta manifests.** A push sends a delta on the device's latest full manifest (`base`): the documents whose
+  entries changed since, whole, and those gone; a full one again once the delta would be a quarter of it, or when
+  its base has gone from the bucket or something else was written in its place (a digest of the sealed base it
+  wrote, checked once by reading it back, then by what the list says of it: an ETag, or a file's inode, size and
+  time). A device keeps its newest ten manifests and the full ones they build on. One hour of typing synced every
+  30 s went from 44.8 MB up and 45.2 MB down to 0.9 and 1.4 (*measured*).
+- **Pulls read what's new only**: another device's newest isn't read again while its number is the one taken and
+  everything it named came whole; a delta on a base taken whole is read alone; a device joining reads two. An older
+  number is a rollback, told from the list; a delta on an older base than one taken is refused; a manifest or base
+  the list says was written over is read again, not taken as known. This device's copies of another's history are
+  checked by size each pull (cut short or added to here: everything is read again).
+- **Bookkeeping waits**: growth with no writing in it (taking in, opening, saving, snaps of text already sent, a base
+  started from others' version) is held for the next push with writing, or five minutes (`Report::held`).
+- **Pushes look at what grew** (`pile_core::dirty`): each log record notes its document in this process; a log that
+  wrote leaves `.pile/dirty/<doc>` when it flushes or closes, for another process's sync; a history moved to
+  another id marks both; a process's first push looks at everything; a take that fails part way hands back all it
+  took.
+- **Eight at a time** when there are many: documents' chunks up (snapshots two pages share go once) and down. A phone
+  joining over a bucket 50 ms away: 111 s → 30 s.
+- **Sync format 1** (`pile_core::format`): manifests say their format (`f`) and the newest their device reads
+  (`reads`); segments say theirs on their first line (the opening snap's `f`; none is 1), and manifest entries name
+  those past the first. A device writes no newer format than every device it has seen reads (`.pile/format` for the
+  log), and never says or writes less than the newest in its published history (no way down: a device that can't
+  read it updates); one meeting a format it can't read takes nothing of that device's and says "update pile"; a page
+  with a newer segment anywhere in its own history opens read-only, nothing cut, and stays unsent.
+  `Sync::with_formats` and `pile_core::format::playing` play older and newer builds in tests.
+- **iPhone**: the sync going to the back runs in a `beginBackgroundTask` (`pile::sync::keep_running_with`, from
+  `crates/pile-ios/ios/main.m`), let go once no sync is running or waiting; a short one bridges
+  `sceneDidEnterBackground` to it. Cut off by iOS, the push is an interrupted one and finishes next time.
+- Tests: `crates/pile-sync/tests/simulation.rs` (three devices, one an older build; twelve seeded runs of writing,
+  syncs, cut-off pushes and pulls, restarts, deleted manifests and a cloned device; then convergence, every line
+  typed kept, every history on every device byte for byte, rollbacks reported, the clone stopped),
+  `tests/traffic.rs`, `tests/formats.rs`; `pile_core::{format, dirty, log}` units; `crates/pile/tests/sync.rs` (kept
+  running until the last sync), `crates/pile/tests/open.rs` (a newer page read-only).
 
 ## Open questions
 

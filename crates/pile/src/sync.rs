@@ -3,11 +3,14 @@
 //! goes to the back; never while it's in the back. Pile is in front while any of its windows is
 //! active (on the iPhone, while the app is). The network runs off the UI thread, one sync at a
 //! time; pages open in a window take the new writing in through the window
-//! (`Pad::take_in_elsewhere`), others are updated on disk.
+//! (`Pad::take_in_elsewhere`), others are updated on disk. Where the system would stop an app
+//! that went to the back (iOS), it's asked to let pile finish the sync it started going there
+//! (`keep_running_with`), so writing done just before isn't left only on this device.
 //!
 //! The connection (bucket, token, encryption key) is kept where `Secrets` says: the Keychain on
-//! a device, never in the pile. Settings connects and disconnects (`connect`, `disconnect`);
-//! `pile sync …` does the same from a terminal.
+//! a device, never in the pile. Settings connects and disconnects (`connect`, `disconnect`) and
+//! adds and removes devices (`devices`, `change_connection`); `pile sync …` connects, and adds a
+//! device (`invite`), from a terminal.
 
 use std::io::{self, BufRead, Write};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -18,7 +21,8 @@ use jiff::Zoned;
 use pile_core::PileDir;
 use pile_core::time::now;
 use pile_sync::Sync;
-use pile_sync::connection::{self, Connection};
+use pile_sync::cloudflare::{self, Cloudflare, Session, SignIn};
+use pile_sync::connection::{self, Connection, Unfinished};
 
 use crate::windows;
 
@@ -34,6 +38,20 @@ pub trait Secrets: Send + std::marker::Sync {
     fn load(&self) -> io::Result<Option<Connection>>;
     fn save(&self, connection: &Connection) -> io::Result<()>;
     fn forget(&self) -> io::Result<()>;
+    /// Changes the connection as it's kept now, not as this process last read it: another
+    /// pile on this device (`pile sync invite`) may have changed it since. The connection as
+    /// kept; an error if none is, or `change` refused.
+    fn update(
+        &self,
+        change: &mut dyn FnMut(&mut Connection) -> io::Result<()>,
+    ) -> io::Result<Connection> {
+        let mut connection = self.load()?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "this device doesn't sync any more")
+        })?;
+        change(&mut connection)?;
+        self.save(&connection)?;
+        Ok(connection)
+    }
 }
 
 /// The Keychain (macOS and iOS).
@@ -48,6 +66,13 @@ impl Secrets for Keychain {
     }
     fn forget(&self) -> io::Result<()> {
         Connection::forget(&account())
+    }
+    /// Under the lock every pile process takes (`Connection::update`).
+    fn update(
+        &self,
+        change: &mut dyn FnMut(&mut Connection) -> io::Result<()>,
+    ) -> io::Result<Connection> {
+        Connection::update(&account(), change)
     }
 }
 
@@ -96,7 +121,17 @@ pub struct State {
     /// Syncs every 30 seconds while pile is in front; dropped, which stops it, as pile goes to
     /// the back.
     timer: Option<Task<()>>,
+    /// Asks the system to keep pile running (`keep_running_with`).
+    keep_running: Option<Arc<KeepRunning>>,
+    /// The system keeping pile running for the sync it started going to the back: called once
+    /// no sync is running or waiting.
+    kept: Option<Kept>,
 }
+
+/// Asks the system to keep the app running for a while; what it returns says it's done.
+pub type KeepRunning = dyn Fn() -> Kept + Send + std::marker::Sync;
+/// Says the app needn't be kept running any more.
+pub type Kept = Box<dyn FnOnce() + Send>;
 impl Global for State {}
 
 /// A sync that went through: when it finished, and what it couldn't do
@@ -149,6 +184,8 @@ pub fn init_with(name: Option<String>, secrets: Arc<dyn Secrets>, run: Arc<Run>,
         last: None,
         front: false,
         timer: None,
+        keep_running: None,
+        kept: None,
     });
     // Every window says when it becomes active or stops being active.
     cx.observe_new::<gpui_kit::base::Root>(|_, window, cx| {
@@ -193,7 +230,36 @@ fn settle_front(cx: &mut App) {
     let state = cx.global_mut::<State>();
     state.front = front;
     state.timer = timer;
+    // Going to the back: kept running until the sync this starts (and any waiting) is done.
+    if !front
+        && let Some(keep_running) = state.keep_running.clone()
+        && let Some(done) = state.kept.replace(keep_running())
+    {
+        done();
+    }
     sync_now(cx);
+    let_go_if_idle(cx);
+}
+
+/// How the system keeps pile running after it goes to the back (iOS: `beginBackgroundTask`):
+/// asked as pile goes there, and told it's done once no sync is running or waiting.
+pub fn keep_running_with(keep_running: Arc<KeepRunning>, cx: &mut App) {
+    if cx.has_global::<State>() {
+        cx.global_mut::<State>().keep_running = Some(keep_running);
+    }
+}
+
+/// Tells the system pile needn't be kept running, unless a sync is running.
+fn let_go_if_idle(cx: &mut App) {
+    if !cx.has_global::<State>() {
+        return;
+    }
+    let state = cx.global_mut::<State>();
+    if !state.running
+        && let Some(done) = state.kept.take()
+    {
+        done();
+    }
 }
 
 pub fn status(cx: &App) -> Status {
@@ -211,29 +277,88 @@ pub fn status(cx: &App) -> Status {
     }
 }
 
-/// This device's connection as a link another device joins with (it holds the key).
+/// This device's connection as a link another device joins with (it holds the key): only for
+/// a bucket whose key was entered by hand, which every device shares. A device whose token
+/// pile minted hands out no link of its own (it would carry that token): it adds a device
+/// instead, which gets a token of its own (`invite`).
 pub fn link(cx: &App) -> Option<String> {
     cx.try_global::<State>()?
         .connection
         .as_ref()
+        .filter(|c| c.minted.is_none())
         .map(Connection::link)
 }
 
-/// Checks `connection` (a test write, off the UI thread), keeps it, and syncs. The error says
-/// what went wrong, for Settings to show; nothing is kept then.
-pub fn connect(connection: Connection, cx: &mut App) -> Task<Result<(), String>> {
-    let Some(secrets) = cx.try_global::<State>().map(|s| s.secrets.clone()) else {
+/// This device's connection, if it has one.
+pub fn connection(cx: &App) -> Option<Connection> {
+    cx.try_global::<State>()?.connection.clone()
+}
+
+/// How a connection comes to this device, which says when its token is taken
+/// (`Connection::claim`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Joining {
+    /// Another device's link: its token is taken before anything is kept, so a link works
+    /// once even when this device then can't keep it (it can try again; any other device is
+    /// refused).
+    Link,
+    /// This device's own (made by signing in, or entered by hand): kept first, then noted in
+    /// the bucket (no other device holds its token), so one that can't be kept leaves the
+    /// bucket as it was, for signing in to take back.
+    Own,
+}
+
+/// Checks `connection` (a test write, off the UI thread), takes its token for this device if
+/// pile minted it (a link works once: `Connection::claim`), keeps it, and syncs; `joining`
+/// says in which order. The error says what went wrong, for Settings to show; nothing is kept
+/// then.
+pub fn connect(connection: Connection, joining: Joining, cx: &mut App) -> Task<Result<(), String>> {
+    let Some(state) = cx.try_global::<State>() else {
         return Task::ready(Err("sync isn't running in this app".into()));
     };
+    let (secrets, name) = (state.secrets.clone(), state.name.clone());
+    let writer = windows::pile(cx).writer().to_owned();
     cx.spawn(async move |cx| {
         let checked = connection.clone();
         cx.background_spawn(async move {
             checked
                 .check()
                 .map_err(|e| format!("The bucket failed pile's test: {e}"))?;
-            secrets
-                .save(&checked)
-                .map_err(|e| format!("Couldn't keep the connection: {e}"))
+            let today = now().strftime("%Y-%m-%d").to_string();
+            let claim = || {
+                checked.claim(&writer, &name, &today).map_err(|e| {
+                    if e.kind() == io::ErrorKind::AlreadyExists {
+                        e.to_string()
+                    } else {
+                        format!("Couldn't note in the bucket that this device joined: {e}")
+                    }
+                })
+            };
+            match joining {
+                Joining::Link => {
+                    claim()?;
+                    secrets.save(&checked).map_err(|e| {
+                        let used = if checked.minted.is_some() {
+                            " The link is this device's now: try again here. If this device \
+                             can't keep it, remove it on the Mac that added it (Settings → \
+                             Devices) and add it again for a new link."
+                        } else {
+                            ""
+                        };
+                        format!("Couldn't keep the connection: {e}.{used}")
+                    })
+                }
+                Joining::Own => {
+                    secrets
+                        .save(&checked)
+                        .map_err(|e| format!("Couldn't keep the connection: {e}"))?;
+                    claim().inspect_err(|_| {
+                        if let Err(e) = secrets.forget() {
+                            eprintln!("pile: couldn't let go of the connection: {e}");
+                        }
+                    })
+                }
+            }
         })
         .await?;
         cx.update(|cx| {
@@ -241,6 +366,61 @@ pub fn connect(connection: Connection, cx: &mut App) -> Task<Result<(), String>>
             sync_now(cx);
         });
         Ok(())
+    })
+}
+
+/// Changes this device's kept connection in place (the devices it added), as the Keychain
+/// holds it now (`Secrets::update`: what `pile sync invite` wrote meanwhile stays), and here,
+/// without starting over: syncing goes on as it was. Only while this device still syncs
+/// through `from` (the connection an add or remove started on): an error if it doesn't any
+/// more, syncs elsewhere now, or the connection couldn't be kept.
+pub fn change_connection(
+    cx: &mut App,
+    from: &Connection,
+    change: impl FnOnce(&mut Connection),
+) -> Result<(), String> {
+    const ELSEWHERE: &str = "This device doesn't sync through that bucket any more.";
+    let Some(state) = cx.try_global::<State>() else {
+        return Err("sync isn't running in this app".into());
+    };
+    if !state
+        .connection
+        .as_ref()
+        .is_some_and(|c| c.same_place(from))
+    {
+        return Err(ELSEWHERE.into());
+    }
+    let mut change = Some(change);
+    let kept = state
+        .secrets
+        .update(&mut |c| {
+            if !c.same_place(from) {
+                return Err(io::Error::other(ELSEWHERE));
+            }
+            if let Some(change) = change.take() {
+                change(c);
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("Couldn't keep the connection: {e}"))?;
+    cx.global_mut::<State>().connection = Some(kept);
+    Ok(())
+}
+
+/// The devices syncing through this device's bucket (`pile_sync::devices::list`), off the UI
+/// thread; none when this device isn't connected.
+pub fn devices(cx: &mut App) -> Task<Result<Vec<pile_sync::devices::Device>, String>> {
+    let Some(state) = cx.try_global::<State>() else {
+        return Task::ready(Ok(Vec::new()));
+    };
+    let Some(connection) = state.connection.clone() else {
+        return Task::ready(Ok(Vec::new()));
+    };
+    let name = state.name.clone();
+    let pile = windows::pile(cx);
+    cx.background_spawn(async move {
+        pile_sync::devices::list(&pile, &connection, &name)
+            .map_err(|e| format!("Couldn't list the devices: {e}"))
     })
 }
 
@@ -316,6 +496,7 @@ pub fn sync_now(cx: &mut App) {
             if std::mem::take(&mut state.again) {
                 sync_now(cx);
             }
+            let_go_if_idle(cx);
         });
     })
     .detach();
@@ -328,29 +509,76 @@ fn run(pile: &PileDir, connection: &Connection, name: &str) -> io::Result<pile_s
 }
 
 /// A link another device wrote into this one's folder (`scripts/ios.sh device --sync`): the file
-/// is removed as soon as it's read (it holds the key), then the link is kept. Call after
-/// `start`. Whether there was one.
-pub fn take_link_file(path: &std::path::Path, cx: &mut App) -> io::Result<bool> {
+/// is removed as soon as it's read (it holds the key), then the link connects as one pasted in
+/// Settings does (`connect`). Call after `start`. The connecting, if there was a link.
+pub fn take_link_file(
+    path: &std::path::Path,
+    cx: &mut App,
+) -> io::Result<Option<Task<Result<(), String>>>> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
     std::fs::remove_file(path)?;
     let connection = Connection::from_link(&text)?;
-    if let Some(state) = cx.try_global::<State>() {
-        state.secrets.save(&connection)?;
-        keep(Some(connection), cx);
+    Ok(Some(connect(connection, Joining::Link, cx)))
+}
+
+/// How long adding or removing a device waits for the browser to come back from Cloudflare.
+pub const CONSENT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// A device was added (`Session::invite`), but its link won't be seen or this device couldn't
+/// remember its token (`why`): nothing here could remove it later, so it's removed now, with
+/// the consent still open. What to say: `Ok` once it's gone (its `Connection::unfinished`
+/// note can go too), `Err` if it may be left (the note stays, for Clean up).
+pub fn forget_invite(
+    session: &Session,
+    from: &Connection,
+    invite: &connection::Invite,
+    why: &str,
+) -> Result<String, String> {
+    let account = from.minted.as_ref().map_or("", |m| m.account.as_str());
+    match session.remove(account, &invite.token) {
+        Ok(()) => Ok(format!(
+            "{} wasn't added, and the key made for it is gone again: {why}",
+            invite.device
+        )),
+        Err(e) => Err(cloudflare::Failure::LeftBehind {
+            name: invite.name.clone(),
+            why: format!(
+                "{} wasn't added ({why}), and its key couldn't be removed ({e}).",
+                invite.device
+            ),
+        }
+        .to_string()),
     }
-    Ok(true)
+}
+
+/// Drops this device's note of adding the key `name` (`Connection::unfinished`): the add
+/// finished, or what it made is gone. A note that can't be dropped stays, which only means
+/// Clean up is offered for a key that isn't there.
+pub fn finished_adding(cx: &mut App, from: &Connection, name: &str) {
+    let noted = cx
+        .try_global::<State>()
+        .and_then(|s| s.connection.as_ref())
+        .is_some_and(|c| c.unfinished.iter().any(|u| u.name == name));
+    if noted
+        && let Err(e) = change_connection(cx, from, |c| c.unfinished.retain(|u| u.name != name))
+    {
+        eprintln!("pile: couldn't drop the note of adding {name}: {e}");
+    }
 }
 
 // ---- `pile sync …` --------------------------------------------------------------------------
 
-const USAGE: &str = "usage: pile sync connect | link | join | now | status | forget\n\
+const USAGE: &str = "usage: pile sync connect | invite <device> | link | join | now | status | forget\n\
 connect   ask for an S3-compatible bucket's details (its endpoint, or a Cloudflare account id for R2; the region; \
 the bucket; an access key id and secret), check it, and keep it in the Keychain with a new encryption key\n\
-link      print this device's connection, for another device to join with (it holds the key: treat it as a password)\n\
+invite    add the device named <device>: on a bucket pile made with Cloudflare, ask Cloudflare (in your browser) for \
+a key for that device alone and print its link, which works once; on a bucket entered by hand, print this device's \
+link (it holds the key: treat it as a password)\n\
+link      print this device's connection, for another device to join with, on a bucket entered by hand\n\
 join      connect this device with a link another printed (asked for, not typed after `join`)\n\
 now       sync this pile once and say what happened\n\
 status    say whether this device is connected, and where to\n\
@@ -387,7 +615,7 @@ fn cli_run(args: &[String]) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             check(&connection)?;
             saved(&connection)?;
-            println!("Connected. `pile sync link` prints the link your other devices join with.");
+            println!("Connected. `pile sync invite <device>` prints the link a device joins with.");
             Ok(())
         }
         Some("join") => {
@@ -403,13 +631,73 @@ fn cli_run(args: &[String]) -> Result<(), String> {
             let link = ask_secret("link: ")?;
             let connection = Connection::from_link(&link).map_err(|e| e.to_string())?;
             check(&connection)?;
-            saved(&connection)?;
+            let pile = PileDir::from_env().map_err(|e| e.to_string())?;
+            let today = now().strftime("%Y-%m-%d").to_string();
+            // Taken first, as Settings does (`Joining::Link`): used once taken.
+            connection
+                .claim(pile.writer(), &connection::device_name(), &today)
+                .map_err(|e| e.to_string())?;
+            saved(&connection).map_err(|e| {
+                format!(
+                    "{e}. The link is this device's now: `pile sync join` again here with it, or \
+                     remove the device on the Mac that added it and add it again for a new link."
+                )
+            })?;
             println!("Connected to {}.", connection.bucket);
             Ok(())
         }
         Some("link") => {
             let connection = load()?;
+            if connection.minted.is_some() {
+                return Err(
+                    "This device's key is its own (pile made it with Cloudflare), so its link would \
+                     hand it out: add the device with `pile sync invite <device>` instead, which \
+                     makes that device a key of its own."
+                        .into(),
+                );
+            }
             println!("{}", connection.link());
+            Ok(())
+        }
+        Some("invite") => {
+            let device = args[1..].join(" ").trim().to_owned();
+            if device.is_empty() {
+                return Err("`pile sync invite <device>`: the device's name, like iPhone".into());
+            }
+            let connection = load()?;
+            if connection.minted.is_none() {
+                eprintln!("{}", cloudflare::Failure::NotMinted);
+                println!("{}", connection.link());
+                return Ok(());
+            }
+            // The key's name, checked before Cloudflare is asked.
+            let today = now().strftime("%Y-%m-%d").to_string();
+            let adding = cloudflare::prepare_invite(&connection, &device, &today)
+                .map_err(|e| e.to_string())?;
+            let client = Cloudflare::configured().ok_or(
+                "This build of pile has no Cloudflare sign-in (it's built with \
+                 PILE_CLOUDFLARE_CLIENT_ID), so it can't make the device a key.",
+            )?;
+            let (sign_in, url) = SignIn::consent(&client).map_err(|e| e.to_string())?;
+            eprintln!("Allow pile in your browser to add {device}: {url}");
+            let _ = std::process::Command::new("/usr/bin/open")
+                .arg(&url)
+                .status();
+            let session = sign_in
+                .finish(&std::sync::atomic::AtomicBool::new(false), CONSENT_TIMEOUT)
+                .map_err(|e| e.to_string())?;
+            if let Err(e) = session.lock_history(&connection) {
+                eprintln!(
+                    "The bucket's notes of who joined couldn't be locked ({e}): a link stays used \
+                     unless something removes its note."
+                );
+            }
+            let result = cli_invite(&session, &connection, &adding);
+            session.revoke();
+            println!("{}", result?);
+            eprintln!(
+                "That's {device}'s link: paste it into Settings there, and only there. It works once."
+            );
             Ok(())
         }
         Some("now") => {
@@ -448,6 +736,66 @@ fn load() -> Result<Connection, String> {
     Connection::load(&account())
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "not connected: `pile sync connect` or `pile sync join`".into())
+}
+
+/// `pile sync invite`, once Cloudflare said yes: notes the add in the Keychain before the key
+/// is made (`Connection::unfinished`, so a key made as pile is stopped is found by Settings →
+/// Clean up), makes it, then remembers it in place of the note; each change made to the
+/// connection as it's kept then, under the lock the app takes too (`Connection::update`), and
+/// only while it's still `from`. The link, or what to say.
+fn cli_invite(session: &Session, from: &Connection, adding: &Unfinished) -> Result<String, String> {
+    let account = account();
+    let same = |c: &Connection| {
+        if c.same_place(from) {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "this device syncs through another bucket now",
+            ))
+        }
+    };
+    let unnote = || {
+        let _ = Connection::update(&account, |c| {
+            same(c)?;
+            c.unfinished.retain(|u| u != adding);
+            Ok(())
+        });
+    };
+    Connection::update(&account, |c| {
+        same(c)?;
+        c.unfinished.push(adding.clone());
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    let invited = match session.invite(from, adding) {
+        Ok(invited) => invited,
+        Err(failure) => {
+            // `invite` took back what it made, unless it couldn't make sure: then the note
+            // stays for Clean up.
+            if !matches!(failure, cloudflare::Failure::LeftBehind { .. }) {
+                unnote();
+            }
+            return Err(failure.to_string());
+        }
+    };
+    let kept = Connection::update(&account, |c| {
+        same(c)?;
+        c.unfinished.retain(|u| u != adding);
+        c.invites.push(invited.invite.clone());
+        Ok(())
+    });
+    match kept {
+        Ok(_) => Ok(invited.connection.link()),
+        // Not remembered here, so not removable from here: it goes now. The note from before
+        // the key was made stays for Clean up if it couldn't.
+        Err(e) => {
+            let said = forget_invite(session, from, &invited.invite, &e.to_string());
+            if said.is_ok() {
+                unnote();
+            }
+            Err(said.unwrap_or_else(|said| said))
+        }
+    }
 }
 
 fn check(connection: &Connection) -> Result<(), String> {

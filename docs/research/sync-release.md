@@ -42,9 +42,9 @@ Numbers marked *measured* come from a throwaway probe (`/tmp/pile-sync-probe`, o
 | Connection | Built 2026-10-25 (`PLAN-sync.md`, "The connect screen"): **Sign in with Cloudflare** first (PKCE, loopback, makes the bucket, locks `c/` `o/`, mints this device's bucket token, revokes the OAuth token), then another device's link, then any S3-compatible bucket (endpoint presets, region, Test connection naming the failed capability); checked by a sealed test write; kept in the Keychain (`quest.pile.sync`, per writer). Waits on pile's OAuth client: §2.5 | `crates/pile-sync/src/cloudflare.rs`, `connection.rs`; `crates/pile/src/settings_page.rs` |
 | The link | Endpoint, bucket, **the bucket token and the master key** in one hex string: a password | `connection.rs:109-113`; `PLAN-sync.md:461-466` |
 | When it syncs | Coming to the front, every 30 s in front, once going to the back; never in the back; one at a time | `crates/pile/src/sync.rs:1-6, 30, 186-196` |
-| One sync | Push (LIST own manifests, walk every document's log folder, PUT new chunks and snapshots, PUT a whole new manifest, DELETE the eleventh-oldest), then pull (LIST all manifests, GET every other device's newest, GET missing chunks) | `crates/pile-sync/src/lib.rs:188-193, 238, 271-300, 655-663, 695-722` |
+| One sync | Push (LIST own manifests, look at the documents whose log grew, PUT their new chunks and snapshots, eight at a time, PUT a delta manifest, DELETE an old one), then pull (LIST all manifests, GET another device's newest only when its number changed, GET missing chunks eight at a time). Before 2026-10-26: every log folder walked, the whole manifest PUT and every other device's newest GET on every sync | `crates/pile-sync/src/lib.rs` (`push_dirty`, `pull_manifests`); §3.8 |
 | Write-once | `If-None-Match: *` on every PUT; a client courtesy, not enforced by the bucket | `crates/pile-sync/src/store.rs:150-171` |
-| Not yet | A token per added device minted from the Mac; recovery phrase; images and other files; deletes; thread places; uploads one at a time | `PLAN-sync.md`, "Not yet" under the connect screen |
+| Not yet | A token per added device minted from the Mac; recovery phrase; images and other files; deletes; thread places | `PLAN-sync.md`, "Not yet" under the connect screen |
 | Deferred to the Cloudflare connection | Per-device signing keys; one-time expiring invites with scoped, non-delete tokens | `PLAN-sync.md:461-466` |
 
 ## 2. Connecting Cloudflare
@@ -270,26 +270,117 @@ Class B stays under 1 % of its free tier; storage under 1 GB for years (§3.1), 
 |---|---|
 | G1–G3 (local durability) | Nothing from sync; the cadence must never wait on the network (it doesn't: sync is off the UI thread, `sync.rs:4`) |
 | G4 (convergence) | A sync format version that covers the merge's rules (tie-break and all): two builds that merge the same edits differently break G4 between them (§5.8) |
-| G5 (no lost edits across devices) | Push on a pause and on going to the back; **on iPhone, `beginBackgroundTask` around that push** (`crates/pile-ios/ios/main.m:130-133` does none, so iOS may suspend it mid-flight); retry; the quiet "only on this device" sign the guarantees doc asks for (`PLAN-guarantees.md:31`); bucket locks so what reached the bucket can't be deleted with a leaked token |
+| G5 (no lost edits across devices) | Push on a pause and on going to the back; **on iPhone, `beginBackgroundTask` around that push** (built 2026-10-26: `pile::sync::keep_running_with`, `crates/pile-ios/ios/main.m`; before, iOS could suspend it mid-flight); retry; the quiet "only on this device" sign the guarantees doc asks for (`PLAN-guarantees.md:31`); bucket locks so what reached the bucket can't be deleted with a leaked token |
 | G6 (history never destroyed) | Extends to the bucket through the lock; clean-up only after lifting it |
 | G7 (other apps' writes) | Sync 4: today an outside edit travels only once pile opens that page (§4.4) |
 | G8 (bad bucket data rejected) | Unchanged; skipping an unchanged manifest by its listed number (§3.7) keeps the rollback check, which also compares numbers (`lib.rs:738-746`) |
 
-### 3.7 Found in the code: fix before syncing more often
+### 3.7 Found in the code: fix before syncing more often (all five built 2026-10-26, §3.8)
 
-1. **Every pull downloads every other device's newest manifest, changed or not** (`lib.rs:714-722`; `load_manifest`
-   always GETs, `lib.rs:581-595`). The LIST already gives its number and the state remembers the last taken
-   (`lib.rs:738-751`): skip the GET when equal. Idle phone traffic goes from 178 KB per 30 s to nothing.
-2. **Every push sends the whole manifest** (`lib.rs:286-300`; "all of it, so the latest manifest is all another
-   needs", `lib.rs:59-67`). Delta manifests (changes since the last full one, a full one every N) or manifests sharded
-   by document cut a push to under 1 KB `[INFERENCE]`. Pairs with compacting closed day segments (`PLAN-sync.md:251`),
-   since the chunk list grows with every push (+11 KB a week at 30 s, *measured*).
+1. **Every pull downloads every other device's newest manifest, changed or not** (`load_manifest` always GETs). The
+   LIST already gives its number and the state remembers the last taken: skip the GET when equal. *Built*: skipped
+   when the number is the one taken and everything it named came whole; an older number is still a rollback, told
+   from the LIST alone; this device's copies of that device's history are checked by size (a stat each) so one cut
+   short or added to here is still put right. Idle phone traffic: 178 KB per 30 s → 0.
+2. **Every push sends the whole manifest** ("all of it, so the latest manifest is all another needs"). *Built*:
+   cumulative delta manifests, judged against the other options in §3.8.
 3. **The phone answers every landing with its own push**: taking in writes a `merge` record, so its segment grows and
-   it publishes a 176 KB manifest each time (*measured*; `PLAN-sync.md:388-389` already keeps the Mac from landing it
-   back). Publish merge-only growth lazily (with the next real edit, or every few minutes).
-4. Push walks every document's log folder (`lib.rs:271-274`): 52–104 ms per sync here, more on the phone. A set of
-   documents whose log grew, from the writer thread, makes a pause-push cost what changed.
-5. Uploads and downloads go one at a time (`PLAN-sync.md:417`): what makes first syncs take minutes (§4.3).
+   it publishes a 176 KB manifest each time. *Built*: growth that's only bookkeeping (taking in, opening, saving,
+   snaps of text already published, a base started from others' version) waits for the next push with writing of
+   this device's own, or 5 minutes.
+4. Push walks every document's log folder: 52–104 ms per sync here, more on the phone. *Built*: a dirty set
+   (`pile_core::dirty`): every log record notes its document at once in this process (an atomic load when it's
+   already noted), a log that wrote leaves `.pile/dirty/<doc>` when it flushes or closes (another process: `pile
+   sync now` in a terminal), and each process's first push looks at everything once (what a crash lost).
+5. Uploads and downloads go one at a time: what makes first syncs take minutes (§4.3). *Built*: up to eight
+   documents at once, each document's chunks in order; snapshots shared by two pages go up once.
+
+### 3.8 Not re-sending the whole manifest: the options, judged, and what was built (2026-10-26)
+
+*Measured before* (the probe, §3.2's pile; one hour of the Mac typing an edit a second, the phone syncing every
+30 s): the Mac's manifest is 178–201 KB and goes up whole on every push and down whole on every pull, so **44.8 MB
+up and 45.2 MB down an hour, 98 % of it manifests**; a week at 30 s grows it to 201 KB (+16 bytes a chunk).
+
+Criteria: bytes per push and per pull; R2 operations (Class A: PUT, LIST; Class B: GET); what a device joining must
+read; whether rollback and fork detection (G8) still hold; what a leaked token can do by deleting manifests (`m/`
+isn't locked, §2.2); what a push cut off part way leaves; how much there is to get wrong.
+
+| Option | Push | Pull | Ops | Joining reads | G8 | A manifest deleted (leaked token) | Cut off mid-push | Simplicity |
+|---|---|---|---|---|---|---|---|---|
+| **Whole manifest** (before) | ~180–200 KB | the same | 1 PUT, 1 GET | 1 | the number only goes up | the newest: readers report a rollback, the writer sends everything again; older ones: nothing | nothing published until the manifest; the retry lands on its chunks | simplest |
+| **Chained deltas** (each what changed since the previous one; a full one every N) | one push's change, < 1 KB | one GET **per push missed** (a phone away an hour at 30 s: 120 GETs) | 1 PUT; B grows with time away | the last full + up to N deltas | the chain must be unbroken: a gap is a rollback or damage, and can't be told from pruning, so every delta since the last full must be kept | **any one** delta deleted stops every reader at the gap until the next full | as before | a chain to walk and check, pruning bound to it |
+| **Cumulative deltas** (what changed since the last full one; a full one once the delta would be a quarter of it, or its base is gone) — **built** | the changed documents' entries, whole: 0.4–2 KB for a page typed an hour; a full ~190 KB about once per quarter-pile of change | 1 GET of the newest when it changed, plus its base once per base | 1 PUT, 1 GET (2 when the base changed) | 2 (newest + base) | numbers as before, and a base never goes back (a delta on an older base than one taken is refused) | a delta: readers take the newest left (rollback reported if it was the newest, as before); the base: devices that took it lose nothing, a joining device says so and the writer, seeing it gone in its own LIST, publishes a full one on its next push | as before; the next delta is worked out from what was last saved | one object kind, the same names; ~150 lines |
+| **Sharded by document** (K shards by document id; a root names each shard's version) | root (K × ~20 B: 1.3 KB at K = 64) + the changed shard (pile/K: ~3 KB) | root + changed shards | **2 PUTs** a push (+1 A) | 1 + K (65) | root number + shard versions | one shard deleted makes its documents unreadable until rewritten; the writer must check every shard each push | shards before root; fine | two kinds, per-shard pruning, K to tune; shards still grow with the pile |
+| **Manifest of manifests** (content-addressed shards; a root lists their hashes) | as sharding; unchanged shards keep their names | as sharding | as sharding | 1 + K | as sharding | shards could live under the locked `c/`, so a leaked token could only delete roots, which the writer republishes: the one thing deltas don't give. But locked shards can never be pruned: ~3 KB × 120 pushes an hour kept forever `[INFERENCE: ~0.5 GB a year at 4 h of typing a day]` | as sharding | the most parts |
+| **Chunk-list compaction** with closed-segment compaction | unchanged (still the whole list) | unchanged | a rewrite of each closed segment | 1 | needs readers to accept a second chunking of a segment | — | — | chunks are under the locked `c/`: compacting writes second copies under new names, the old ones stay; doesn't touch what a push re-sends |
+| Compressing the whole manifest | `[INFERENCE: 2–3× smaller; hex ids and BLAKE3 object ids compress poorly]`: 60–90 KB | the same | as before | 1 | as before | as before | as before | trivial, but still the whole pile every push |
+
+**Built: cumulative deltas.** They cut a push to what it changed while a pull stays one GET, a device joining reads
+two manifests, and deleting a delta costs nothing a reader can't recover from on its own; the base, the one manifest
+that matters, is rewritten by its writer on the next push after it's gone. Sharding pays an extra PUT on every
+push for a smaller full manifest that's rarely sent; chained deltas turn time away into GETs and any deleted delta
+into a stall; the manifest of manifests buys deletion-resistance with unprunable storage; compaction and
+compression don't change the order of growth. Compaction stays for when closed segments are compacted anyway
+(`PLAN-sync.md`, *Not now*): with deltas the chunk lists of closed segments only travel in full manifests.
+
+The manifest, format 1: `{f, reads, writer, name, seq, base?, docs, gone?}`. `f`: the format it's in; `reads`: the
+newest its device reads (§5.8). No `base`: a full one, all of it. `base: b`: a delta on this device's full manifest
+`b`: `docs` holds every document whose entry changed since `b`, whole, `gone` those that left. An entry names a
+segment's format when it's after the first (`formats`). A device keeps its newest ten and every full one they
+build on (it remembers which; when it doesn't, after losing its state, it prunes nothing until ten newer say). A
+reader remembers, per device, the number taken, its base, and whether all it named came whole (`whole`) and whether
+all its base named that no delta changed came whole (`base_whole`): a delta on a base taken whole needs only itself.
+A device that lost its state rebuilds what it published from its newest manifest and that one's base. Other names
+in the bucket: `c/` chunks, `o/` snapshots, `j/` join claims (`connection`), unchanged.
+
+Manifests aren't locked, so a leaked token can also write something else under a manifest's name. Each device
+remembers a digest of the sealed base it wrote and, once it has read it back to that digest, what the bucket's list
+says of it (`Store::list_tagged`: the ETag; a file's inode, size and time on a folder); when the list says otherwise
+it reads it again, and if it isn't what was written a full one goes on that push. Readers remember the same of the
+newest manifest and the base they took, and read again (rather than skipping the GET) when the list says something
+else is there; what doesn't open is skipped and said, and nothing more of that device is taken until its next full
+manifest. The cost: one GET of each new base, once.
+
+*Measured after* (same probe and pile, `/tmp/pile-sync-probe`, release, this M4; "before" is the same probe on the
+tree as it was this morning, `git archive` of `e3396c9`; local times are the Mac doing both devices' work, some runs
+sharing the CPU with test runs, so times are ±30 %):
+
+| | Before | After |
+|---|---|---|
+| One hour typing, Mac syncs every 30 s, phone every 30 s: both devices | 969 A, 1,132 B, **44.8 MB up, 45.2 MB down** | 747 A, 911 B, **0.91 MB up, 1.40 MB down** |
+| … per Mac sync | 4.0 A, 193 KB up, 181 KB down, 110 ms | 4.0 A, 6.4 KB up (1.3 KB of it manifest), 49 ms |
+| … per phone sync | 4.0 A, 2.0 B, 177 KB up, 193 KB down | 2.2 A, 2.0 B, 1.1 KB up, 6.4 KB down |
+| One hour typing, Mac every 10 s | 1,929 A, 1,612 B, 90.5 MB up, 88.0 MB down, 65 ms a Mac sync | 1,707 A, 1,151 B, 1.8 MB up, 1.6 MB down, 41 ms |
+| Seven days of that hour at 30 s, per hour | 969 A, 578 B, 46.2 MB up, 46.4 MB down; manifest 201 KB at the end | 750 A, 358 B, 1.7 MB up, 1.7 MB down; the newest manifest 14 KB (a delta) |
+| Idle sync, phone (nothing new) | 0–1 GET of 187 KB | 2 LISTs, nothing read |
+| The phone's first sync after joining (a base for each of 647 pages it made) | at once: 1,297 A, 648 B, 1.6 MB up | held: 2 A; it goes 5 min later (1,286 A, 636 B) |
+| First sync, Mac (703 chunks, 686 snapshots) | 1,409 A, 17 B, 5.0 MB, 25.5 s local | 1,392 A, 0 B, 5.0 MB, 21.9 s local |
+| **A phone joining: 1,390 GETs**, 50 ms a request (`PROBE_LATENCY_MS=50`) | **111 s** (139 s in a second run sharing the CPU) | **30 s** (35 s); ~20 s of it is making 647 pages locally |
+| First sync, Mac, 50 ms a request | 104 s (113 s) | 50 s (53 s) |
+
+The per-hour Class B after includes, once, the Mac reading the 647 bases the phone published (636 GETs, 0.6 MB);
+without it a typing hour is ~275 Class B. Class A barely moves: deltas save bytes, not requests (a push is still
+LIST + PUT chunk + PUT manifest + LIST); the phone's 4 → 2.2 a sync is the bookkeeping held back. At the recommended
+cadence (≤ every 10 s) a typing hour moves ~3.4 MB instead of ~178 MB.
+
+What keeps the guarantees, and the tests that would fail without it:
+
+- **G4, G5**: `crates/pile-sync/tests/simulation.rs`: three devices (one on an older build), a folder bucket, twelve
+  seeds of 70 random steps (writing and deleting whole lines on three pages, syncs, pushes and pulls alone, pushes
+  and pulls cut off part way with writes lost or gone through unanswered, restarts that forget the dirty set,
+  manifests deleted, newest or any, a cloned device syncing as one), then settling: every device has the same pages
+  and text, every line typed is there once unless deleted, and every device's whole history, bookkeeping included,
+  is on every other byte for byte. Holding bookkeeping back without handing it back to the dirty set fails it (and
+  `tests/traffic.rs`).
+- **G8**: a newest manifest a device had taken, deleted or written over, is reported (the simulation asserts it
+  each time; it does both); a delta on an older base than one taken is refused; a base written over goes again as a
+  full one on the writer's next push, and a reader that had it whole reads it again rather than taking the new
+  delta on it (`tests/traffic.rs`); a cloned device is stopped and its writing reaches nobody; `tests/faults.rs`
+  unchanged and green (forged manifests, rollbacks, restored piles, damaged copies).
+- **Traffic**: `tests/traffic.rs`: a push after one edit to a 40-page pile is a delta naming one page, under a tenth
+  of a full one; the phone reads only it; a device joining reads two manifests; a quiet pull reads none; a full one
+  goes again once the changes reach a quarter, and on the next push after its base is deleted; taking in waits for
+  writing of the device's own, or five minutes.
 
 ## 4. The pile Sahil already has
 
@@ -446,44 +537,69 @@ No pile crash reports exist on this Mac (`~/Library/Logs/DiagnosticReports`).
 | Sentry or similar | A third party gets stack traces, which can hold note text | No: "no telemetry" (`PLAN-roadmap.md:57`) |
 | Own endpoint (a Worker on `pile.quest`), opt-in per report | Sahil's infrastructure | When other people use pile |
 
-### 5.8 Sync format versions across devices
+### 5.8 Sync format versions across devices (built 2026-10-26: format 1)
 
-Nothing versions the format today: the manifest has no version (`lib.rs:59-67`), log records are a tagged enum
-(`crates/pile-core/src/log.rs:157-159`), only the envelope says `pile1` (`crates/pile-sync/src/crypto.rs:14`). An older
-build reads an unknown record kind as damage (`log.rs:394-401`): in another device's history it cuts that writer
-there (reported, nothing merged after); **in its own log, a trailing one is cut off as a torn tail and a middle one
-sets the file aside** (`log.rs:422-451, 924-941`). So installing an older build after a format change, or a phone a
-release behind, can drop writing. Proposal for discussion:
+Before: nothing versioned the format: the manifest had no version, log records are a tagged enum, only the envelope
+says `pile1` (`crates/pile-sync/src/crypto.rs`). An older build reads an unknown record kind as damage: in another
+device's history it cuts that writer there (reported, nothing merged after); **in its own log, a trailing one is cut
+off as a torn tail and a middle one sets the file aside**. So installing an older build after a format change, or a
+phone a release behind, could drop writing. Built (`pile_core::format`; `pile_sync`, *Formats*), one number for the
+log's records, the bucket's layout and manifests, and the merge's rules; everything as of 2026-10-26 is **format
+1**:
 
-1. Every manifest says which format it writes and the newest it reads; each segment starts with its format.
-2. A device writes format N+1 only when every device seen in the bucket recently reads it; otherwise it keeps writing
-   N and Settings says "Update pile on iPhone to turn on …".
-3. Meeting a format it can't read, a device stops taking that writer's new chunks (its ledger stays), says "Update
-   pile on this Mac to get iPhone's writing", and keeps writing its own.
-4. A build that finds a newer format in its own log opens it read-only rather than treating it as damage.
+1. Every manifest says the format it's in (`f`) and the newest its device reads (`reads`); each segment says its
+   format on its first line, which in every format is `<crc32c> <json object>` with `f` in it (format 1: the
+   opening snap; absent, as in every segment written before, is 1).
+2. A device writes the newest format it writes that every device it has seen in the bucket reads
+   (`Sync::writing`), **but never says, or writes, less than the newest format in the history it has published**
+   (each manifest entry names its segments' formats past the first; a manifest saying less is refused): a segment
+   opened in a newer format goes on in it, so there's no way back down, and a device that can't read it has to
+   update. Its manifests follow at once, and its log through `.pile/format`, which sync keeps and the log reads when
+   it opens a segment (never past what the build writes; a pile that never synced writes 1). "Seen" counts every
+   device this one has taken a manifest from, gone or not: one that comes back with an old build isn't sent what it
+   can't read unless this device's history already is. (Settings showing "Update pile on iPhone to turn on …" comes
+   with the first format 2 feature.)
+3. Meeting a manifest in a format it can't read, a device takes nothing of that device's (its ledger stays), says
+   "<device> writes a newer format of pile's sync: update pile on this device to get its writing", and keeps writing
+   its own; it doesn't read the same manifest again while its number stands. A segment in a newer format named by a
+   manifest it can read is refused the same way, chunk by chunk, and the rest is taken. Merging leaves a writer's
+   history out from a newer segment on, saying why.
+4. A build that finds a newer format **anywhere** in its own history of a page (not only the newest segment: writing
+   on after a newer segment would build on what it can't see) doesn't cut or set anything aside: the page opens
+   read-only showing its file, with "This page's history was written by a newer version of pile; update pile on this
+   device to edit it" (`DocLog::open` fails with `Unsupported`; `Pad`), and push leaves the page unsent until a build
+   that reads it runs. A test plays a newer pile-core with `pile_core::format::playing`.
 5. Ship "reads N+1" in one release and "writes N+1" in the next (TestFlight internal has no review delay; external and
    App Store do, so readers go out first).
 6. The merge's rules (tie-break and all) are part of the format: two engines merging the same edits differently
    break G4 between versions; the `merge` record hash alarm (`PLAN-sync.md:236-237`) would catch it, not prevent it.
 
+Tests: `pile_core::format` (a segment's format, what a pile writes), `pile_core::log` (every segment says it; a
+newer one in its own log refused untouched), `crates/pile-sync/tests/formats.rs` (rules 1–4 with older and newer
+builds played by `Sync::with_formats`), `crates/pile/tests/open.rs` (the page read-only), and the three-device
+simulation (§3.8, below).
+
 ## 6. Recommendation and first steps
 
 1. **Back up now** (§4.6 step 1). No code.
-2. **pile-sync fixes** (§3.7 items 1, 3, 5) and the iPhone background task (§3.6 G5); then push on a pause, ≤ every
-   10 s (§3.3).
-3. **A format version** (§5.8) before any build reaches another device through TestFlight or Sparkle.
+2. ~~**pile-sync fixes** (§3.7) and the iPhone background task (§3.6 G5)~~ built 2026-10-26 (§3.7, §3.8; the
+   push going to the back runs in `beginBackgroundTask`, `crates/pile-ios/ios/main.m`); then push on a pause, ≤
+   every 10 s (§3.3), which the dirty set makes cheap: a push looks only at what grew.
+3. ~~**A format version** (§5.8)~~ built 2026-10-26: format 1, before any build reaches another device.
 4. **Cloudflare**: Sahil creates a private OAuth client (dashboard → Manage Account → OAuth clients; PKCE, `none` auth,
    redirect per §2.2); `GET /oauth/scopes` confirms the token scope; pile gets **Connect Cloudflare…** (§2.2), with
    bucket locks and a token per device. Keep "paste bucket details" as the fallback.
 5. **Dry run on a copy**, then the real first sync and a restore check (§4.6 steps 2–4), then the phone.
 6. **`scripts/release.sh`**: hardened runtime, notarization, monotonic build numbers; TestFlight internal with the
    privacy manifest, purpose strings and export answer.
-7. Later: delta manifests and segment compaction; Sparkle (or own updater) when a second Mac appears; attachments;
-   Sync 4; the Worker in his account for pokes and per-device keys.
+7. Later: segment compaction; Sparkle (or own updater) when a second Mac appears; attachments; Sync 4; the Worker
+   in his account for pokes and per-device keys.
 
-Checks for the main agent: none (no code changed). The probe in `/tmp/pile-sync-probe` can be rerun:
+Checks for the main agent (2026-10-26): `cargo test -p pile-sync -p pile-core -p pile`, clippy, `cargo build -p
+pile-ios --target aarch64-apple-ios-sim`. The probe in `/tmp/pile-sync-probe` can be rerun:
 `CARGO_TARGET_DIR=/tmp/pile-sync-probe/target cargo build --release` there, then
-`./target/release/pile-sync-probe <push every s> <days> <edits a day>`.
+`[PROBE_LATENCY_MS=50] ./target/release/pile-sync-probe <push every s> <days> <edits a day>`; the "before" build of
+it is `/tmp/pile-sync-probe-base` (the same source against a copy of the tree before these changes).
 
 ## 7. Questions only Sahil can answer
 

@@ -254,21 +254,91 @@ fn a_link_left_in_the_folder_is_gone_once_read_even_if_it_cant_be_used(cx: &mut 
     app.cx.update(sync::disconnect).expect("forgotten");
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("sync-link");
+    let bucket = tempfile::tempdir().unwrap();
 
     std::fs::write(&file, "not a link").unwrap();
     let taken = app.cx.update(|cx| sync::take_link_file(&file, cx));
     assert!(taken.is_err());
     assert!(!file.exists(), "it held a key: it doesn't stay behind");
 
-    let link = Connection {
-        endpoint: format!("file://{}", dir.path().display()),
+    // A link carrying a token pile minted for this device: checked, taken, kept.
+    let minted = Connection {
+        endpoint: format!("file://{}", bucket.path().display()),
+        key_id: "phone-token".into(),
         key: "07".repeat(32),
+        minted: Some(pile_sync::connection::Minted {
+            account: "acct".into(),
+            name: "pile · iPhone · 2026-10-26".into(),
+        }),
         ..Connection::default()
-    }
-    .link();
-    std::fs::write(&file, &link).unwrap();
-    assert!(app.cx.update(|cx| sync::take_link_file(&file, cx)).unwrap());
+    };
+    std::fs::write(&file, minted.link()).unwrap();
+    let joining = app
+        .cx
+        .update(|cx| sync::take_link_file(&file, cx))
+        .unwrap()
+        .expect("a link");
     assert!(!file.exists());
-    assert_eq!(app.cx.update(|cx| sync::link(cx)), Some(link));
-    assert!(!app.cx.update(|cx| sync::take_link_file(&file, cx)).unwrap());
+    let joined = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let into = joined.clone();
+    app.cx
+        .update(|cx| cx.spawn(async move |_| *into.borrow_mut() = Some(joining.await)))
+        .detach();
+    app.cx.run_until_parked();
+    assert_eq!(joined.borrow_mut().take(), Some(Ok(())));
+    assert_eq!(
+        app.cx.update(|cx| sync::connection(cx)),
+        Some(minted.clone())
+    );
+    let notes: Vec<_> = std::fs::read_dir(bucket.path().join("j"))
+        .unwrap()
+        .collect();
+    assert_eq!(notes.len(), 1, "the token is taken for this device");
+    // Its own token isn't handed on as a link: another device gets one of its own.
+    assert_eq!(app.cx.update(|cx| sync::link(cx)), None);
+    assert!(
+        app.cx
+            .update(|cx| sync::take_link_file(&file, cx))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[gpui_kit::test]
+fn going_to_the_back_keeps_pile_running_until_its_syncs_are_done(cx: &mut TestAppContext) {
+    let mut app = launch(cx);
+    // What the system was asked, and how many syncs had run by then.
+    let asked = Arc::new(Mutex::new(Vec::<(&str, usize)>::new()));
+    let (syncs, log) = (app.syncs.clone(), asked.clone());
+    app.cx.update(|cx| {
+        sync::keep_running_with(
+            Arc::new(move || {
+                log.lock().unwrap().push(("keep", syncs.ran()));
+                let (syncs, log) = (syncs.clone(), log.clone());
+                Box::new(move || log.lock().unwrap().push(("let go", syncs.ran())))
+            }),
+            cx,
+        )
+    });
+    let main = app.window;
+    app.come_forward(main);
+    assert_eq!(app.syncs.ran(), 1);
+    assert!(asked.lock().unwrap().is_empty(), "coming to the front keeps nothing");
+
+    // A sync running as pile goes to the back: the one going there asks for runs after it, and
+    // pile is let go only once both are done.
+    app.ask();
+    app.go_back();
+    assert_eq!(app.syncs.ran(), 3);
+    let got = asked.lock().unwrap().clone();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[0].0, "keep");
+    assert_eq!(got[1], ("let go", 3), "after the last sync");
+
+    // Not connected: nothing runs, and pile is let go at once.
+    app.come_forward(main);
+    app.cx.update(sync::disconnect).expect("forgotten");
+    app.go_back();
+    assert_eq!(app.syncs.ran(), 4);
+    assert_eq!(asked.lock().unwrap()[2..], [("keep", 4), ("let go", 4)]);
 }

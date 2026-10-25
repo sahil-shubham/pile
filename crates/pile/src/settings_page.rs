@@ -6,6 +6,12 @@
 //! A device that doesn't sync yet has three ways in, in this order: signing in with Cloudflare
 //! (pile makes the bucket and this device's key: `pile_sync::cloudflare`), joining another
 //! device with its link, or any S3-compatible bucket made by hand, tested before it's kept.
+//!
+//! A device that syncs lists the devices on the bucket (`pile_sync::devices`). On a bucket pile
+//! made with Cloudflare, the Mac adds a device by asking Cloudflare in the browser for a key
+//! for that device alone, whose one-time link it copies, and removes one by asking again to
+//! delete its key; nothing that could make or delete keys is kept between those moments. A
+//! bucket entered by hand has one key, which its link carries, and the page says so.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,8 +26,9 @@ use gpui_kit::{
 };
 use pile_agent::zdr::Verdict;
 use pile_core::PileDir;
-use pile_sync::cloudflare::{Account, Bucket, Cloudflare, Failure, Session, SignIn};
+use pile_sync::cloudflare::{self, Account, Bucket, Cloudflare, Failure, Session, SignIn};
 use pile_sync::connection::{self, Capability, CheckFailed, Connection};
+use pile_sync::devices::{Device, Key};
 
 use crate::settings::Settings;
 use crate::style::Style;
@@ -133,6 +140,16 @@ enum Part {
     Link,
     S3,
     Connected,
+    Devices,
+}
+
+/// Asking Cloudflare to add or remove a device, as far as it's got.
+enum Asking {
+    Idle,
+    /// Cloudflare's page is open in the browser; setting this stops waiting for it.
+    Waiting(Arc<AtomicBool>),
+    /// Allowed: making or deleting the key.
+    Working,
 }
 
 /// Signing in with Cloudflare, as far as it's got.
@@ -253,6 +270,14 @@ pub struct SettingsPage {
     key_id: Entity<InputState>,
     secret: Entity<InputState>,
     sync_note: Option<(Part, Note)>,
+    /// Adding or removing a device.
+    asking: Asking,
+    /// The name of the device to add.
+    device: Entity<InputState>,
+    /// The devices on the bucket, once listed, or why they couldn't be.
+    devices: Option<Result<Vec<Device>, String>>,
+    /// Where the devices were listed for: listed again when this device connects elsewhere.
+    listed_for: Option<String>,
     // Agent.
     model: Entity<InputState>,
     key: Entity<InputState>,
@@ -297,7 +322,12 @@ impl SettingsPage {
         let endpoint = field(preset.placeholder(), String::new(), false, window, cx);
         let region = field("blank: the endpoint's", "auto".into(), false, window, cx);
         let observe = vec![
-            cx.observe_global::<sync::State>(|_, cx| cx.notify()),
+            cx.observe_global::<sync::State>(|this: &mut Self, cx| {
+                if sync::status(cx).place != this.listed_for {
+                    this.list_devices(cx);
+                }
+                cx.notify()
+            }),
             cx.observe_global::<agent::AgentEndpoint>(|_, cx| cx.notify()),
             cx.observe_global::<agent::Retention>(|_, cx| cx.notify()),
             // The verdict under the model follows what's typed.
@@ -339,7 +369,7 @@ impl SettingsPage {
         ];
         agent::check_retention(cx);
         cx.on_release(|this, cx| this.let_go(cx)).detach();
-        let page = Self {
+        let mut page = Self {
             pile,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
@@ -359,11 +389,22 @@ impl SettingsPage {
             key_id: field("", String::new(), false, window, cx),
             secret: field("", String::new(), true, window, cx),
             sync_note: None,
+            asking: Asking::Idle,
+            device: field(
+                "the device's name, like iPhone",
+                String::new(),
+                false,
+                window,
+                cx,
+            ),
+            devices: None,
+            listed_for: None,
             model,
             key: field(Self::key_placeholder(cx), String::new(), true, window, cx),
             agent_note: None,
             _observe: observe,
         };
+        page.list_devices(cx);
         page.focus.focus(window, cx);
         page
     }
@@ -466,7 +507,8 @@ impl SettingsPage {
 
     /// Settings going away: a wait for the browser stops (and its listener closes), and a
     /// sign-in nobody will finish is revoked. A bucket being made finishes on its own and
-    /// revokes the sign-in itself.
+    /// revokes the sign-in itself; so does a device being added (its key removed again, as
+    /// nobody will see its link) or removed.
     fn let_go(&mut self, cx: &mut App) {
         match std::mem::replace(&mut self.signing, Signing::Idle) {
             Signing::Waiting(cancel) => cancel.store(true, Ordering::Relaxed),
@@ -476,6 +518,9 @@ impl SettingsPage {
                     .detach();
             }
             Signing::Idle | Signing::Making => {}
+        }
+        if let Asking::Waiting(cancel) = &self.asking {
+            cancel.store(true, Ordering::Relaxed);
         }
     }
 
@@ -593,7 +638,8 @@ impl SettingsPage {
                 Err(failure) => Note::Problem(failure.to_string().into()),
                 Ok(made) => {
                     let bucket = made.connection.bucket.clone();
-                    let connecting = cx.update(|cx| sync::connect(made.connection, cx));
+                    let connecting =
+                        cx.update(|cx| sync::connect(made.connection, sync::Joining::Own, cx));
                     match connecting.await {
                         Err(error) => {
                             // Not kept here: the token, the lock and a bucket pile made for it
@@ -648,7 +694,8 @@ impl SettingsPage {
             Err(_) => self.say(
                 Part::Link,
                 Note::Problem(
-                    "That isn't a sync link. On your other device: Settings → Copy link.".into(),
+                    "That isn't a sync link. On your other device: Settings → Devices → Add a device."
+                        .into(),
                 ),
                 cx,
             ),
@@ -745,7 +792,12 @@ impl SettingsPage {
         cx: &mut Context<Self>,
     ) {
         self.say(part, Note::Busy("Checking the bucket…".into()), cx);
-        let task = sync::connect(connection, cx);
+        let joining = if part == Part::Link {
+            sync::Joining::Link
+        } else {
+            sync::Joining::Own
+        };
+        let task = sync::connect(connection, joining, cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
@@ -768,18 +820,407 @@ impl SettingsPage {
         .detach();
     }
 
+    // ---- Sync: the devices on the bucket ----------------------------------------------------
+
+    /// Lists the devices on the bucket again (off the UI thread); none while not connected.
+    fn list_devices(&mut self, cx: &mut Context<Self>) {
+        self.listed_for = sync::status(cx).place;
+        if self.listed_for.is_none() {
+            self.devices = None;
+            return;
+        }
+        let listing = sync::devices(cx);
+        let place = self.listed_for.clone();
+        cx.spawn(async move |this, cx| {
+            let listed = listing.await;
+            this.update(cx, |this, cx| {
+                if this.listed_for == place {
+                    this.devices = Some(listed);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Copy link, on a bucket entered by hand: its one key, which every device shares.
     fn copy_link(&mut self, cx: &mut Context<Self>) {
         if let Some(link) = sync::link(cx) {
             cx.write_to_clipboard(ClipboardItem::new_string(link));
             self.say(
-                Part::Connected,
+                Part::Devices,
                 Note::Done(
-                    "Copied. Paste it into Settings on your other device; it holds your key, so only there."
+                    "Copied. Paste it into Settings on your other device, and only there: it holds the encryption key and this bucket's one key."
                         .into(),
                 ),
                 cx,
             );
         }
+    }
+
+    /// Opens Cloudflare's page in the browser to let pile `what` (add or remove a device), and
+    /// waits for it; `None`, saying why, if it can't.
+    fn ask_cloudflare(
+        &mut self,
+        what: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<(SignIn, Arc<AtomicBool>)> {
+        let Some(client) = cloudflare_client(cx) else {
+            self.say(
+                Part::Devices,
+                Note::Problem(
+                    "This build of pile has no Cloudflare sign-in (it's built with PILE_CLOUDFLARE_CLIENT_ID), so it can't ask Cloudflare to add or remove a device's key."
+                        .into(),
+                ),
+                cx,
+            );
+            return None;
+        };
+        let (sign_in, url) = match SignIn::consent(&client) {
+            Ok(started) => started,
+            Err(failure) => {
+                self.say(Part::Devices, Note::Problem(failure.to_string().into()), cx);
+                return None;
+            }
+        };
+        cx.open_url(&url);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.asking = Asking::Waiting(cancel.clone());
+        self.say(
+            Part::Devices,
+            Note::Busy(
+                format!("Waiting for Cloudflare in your browser: allow pile there to {what}, then come back.")
+                    .into(),
+            ),
+            cx,
+        );
+        Some((sign_in, cancel))
+    }
+
+    /// Cloudflare said yes: making or deleting the key now.
+    fn allowed(&mut self, busy: String, cx: &mut Context<Self>) {
+        self.asking = Asking::Working;
+        self.say(Part::Devices, Note::Busy(busy.into()), cx);
+    }
+
+    /// Adding or removing a device ended, saying `note`.
+    fn asked(&mut self, note: Note, cx: &mut Context<Self>) {
+        self.asking = Asking::Idle;
+        self.say(Part::Devices, note, cx);
+    }
+
+    /// Stops waiting for the browser.
+    pub fn cancel_asking(&mut self, cx: &mut Context<Self>) {
+        if let Asking::Waiting(cancel) = &self.asking {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        cx.notify();
+    }
+
+    /// Add a device: Cloudflare, in the browser, lets pile make a key for that device alone,
+    /// named after it; its link (that key and the encryption key, nothing of this device's own)
+    /// goes on the clipboard, and this device remembers the key, to remove it later. Before the
+    /// key is made, this device notes that it's adding it (`Connection::unfinished`), so one
+    /// made as pile quits is offered for Clean up next time. A key that can't be remembered, or
+    /// whose link nobody will see (Settings closed), is removed again while Cloudflare's yes
+    /// still holds; then pile lets go of it. All of it goes on whether Settings stays open.
+    pub fn add_device(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.asking, Asking::Idle) {
+            return;
+        }
+        let device = self.device.read(cx).value().trim().to_owned();
+        if device.is_empty() {
+            self.say(
+                Part::Devices,
+                Note::Problem(
+                    "Name the device first, like iPhone: its key is named after it.".into(),
+                ),
+                cx,
+            );
+            return;
+        }
+        let Some(from) = sync::connection(cx) else {
+            return;
+        };
+        // The key's name (checked for length, with its id), before Cloudflare is asked.
+        let adding = match cloudflare::prepare_invite(&from, &device, &today()) {
+            Ok(adding) => adding,
+            Err(failure) => {
+                self.say(Part::Devices, Note::Problem(failure.to_string().into()), cx);
+                return;
+            }
+        };
+        let Some((sign_in, cancel)) = self.ask_cloudflare(&format!("add {device}"), cx) else {
+            return;
+        };
+        let consented =
+            cx.background_spawn(async move { sign_in.finish(&cancel, sync::CONSENT_TIMEOUT) });
+        // Every change below is to `from`, the connection this started on, and only while
+        // this device still syncs through it (`sync::change_connection`).
+        cx.spawn(async move |this, cx| {
+            let session = match consented.await {
+                Ok(session) => Arc::new(session),
+                Err(failure) => {
+                    this.update(cx, |this, cx| this.asked(failure_note(failure), cx))
+                        .ok();
+                    return;
+                }
+            };
+            let revoke = |session: Arc<Session>, cx: &mut gpui_kit::AsyncApp| {
+                cx.background_spawn(async move { session.revoke() }).detach();
+            };
+            let busy = format!("Making {device}'s key…");
+            if this.update(cx, |this, cx| this.allowed(busy, cx)).is_err() {
+                // Closed before anything was made.
+                revoke(session, cx);
+                return;
+            }
+            // A bucket locked before the devices' notes were gets their rule now.
+            let locked = {
+                let (session, from) = (session.clone(), from.clone());
+                cx.background_spawn(async move { session.lock_history(&from) })
+                    .await
+            };
+            // Noted before the key is made; on the UI thread, so it can't cross a Disconnect.
+            let noted = cx.update(|cx| {
+                sync::change_connection(cx, &from, |c| c.unfinished.push(adding.clone()))
+            });
+            if let Err(why) = noted {
+                revoke(session, cx);
+                this.update(cx, |this, cx| this.asked(Note::Problem(why.into()), cx))
+                    .ok();
+                return;
+            }
+            let invited = {
+                let (session, from, adding) = (session.clone(), from.clone(), adding.clone());
+                cx.background_spawn(async move { session.invite(&from, &adding) })
+                    .await
+            };
+            let invited = match invited {
+                Ok(invited) => invited,
+                Err(failure) => {
+                    // `invite` took back what it made, unless it couldn't make sure: then the
+                    // note stays, for Clean up.
+                    if !matches!(failure, Failure::LeftBehind { .. }) {
+                        cx.update(|cx| sync::finished_adding(cx, &from, &adding.name));
+                    }
+                    revoke(session, cx);
+                    this.update(cx, |this, cx| this.asked(failure_note(failure), cx))
+                        .ok();
+                    return;
+                }
+            };
+            // Remembered in place of the note, then the link, if Settings is still there and
+            // this device still syncs through `from`.
+            let link = invited.connection.link();
+            let invite = invited.invite.clone();
+            let shown = this.update(cx, |this, cx| {
+                sync::change_connection(cx, &from, |c| {
+                    c.unfinished.retain(|u| *u != adding);
+                    c.invites.push(invite);
+                })?;
+                cx.write_to_clipboard(ClipboardItem::new_string(link));
+                let unlocked = match &locked {
+                    Ok(()) => String::new(),
+                    Err(e) => format!(" (The bucket's notes of who joined couldn't be locked: {e}.)"),
+                };
+                this.asked(
+                    Note::Done(
+                        format!("Copied {device}'s link. Paste it into Settings on {device}, and only there: it holds that device's own key and the encryption key, and it works once.{unlocked}")
+                            .into(),
+                    ),
+                    cx,
+                );
+                this.list_devices(cx);
+                Ok::<(), String>(())
+            });
+            let why = match shown {
+                Ok(Ok(())) => None,
+                Ok(Err(why)) => Some(why),
+                Err(_) => Some("Settings closed before its link was shown.".to_owned()),
+            };
+            if let Some(why) = why {
+                let forgot = {
+                    let (session, from) = (session.clone(), from.clone());
+                    cx.background_spawn(async move {
+                        sync::forget_invite(&session, &from, &invited.invite, &why)
+                    })
+                    .await
+                };
+                if forgot.is_ok() {
+                    cx.update(|cx| sync::finished_adding(cx, &from, &adding.name));
+                }
+                let said = forgot.unwrap_or_else(|said| said);
+                this.update(cx, |this, cx| this.asked(Note::Problem(said.into()), cx))
+                    .ok();
+            }
+            revoke(session, cx);
+        })
+        .detach();
+    }
+
+    /// Clean up after an add that didn't finish (pile quit, or couldn't make sure its key was
+    /// gone): Cloudflare, in the browser, lets pile remove the key bearing that add's name
+    /// (its id is that add's alone), unless a device holds it (any on the bucket's list, this
+    /// device's own, those it added); then the note goes. Offered once the devices are listed,
+    /// as their keys are what's spared.
+    pub fn clean_up(&mut self, name: &str, cx: &mut Context<Self>) {
+        if !matches!(self.asking, Asking::Idle) {
+            return;
+        }
+        let Some(from) = sync::connection(cx) else {
+            return;
+        };
+        let Some(adding) = from.unfinished.iter().find(|u| u.name == name).cloned() else {
+            return;
+        };
+        let Some(Ok(devices)) = &self.devices else {
+            return;
+        };
+        let known: Vec<String> = devices
+            .iter()
+            .filter_map(|d| d.key.token().map(|(t, _)| t.to_owned()))
+            .collect();
+        let device = adding.device.clone();
+        let Some((sign_in, cancel)) =
+            self.ask_cloudflare(&format!("clean up after adding {device}"), cx)
+        else {
+            return;
+        };
+        let consented =
+            cx.background_spawn(async move { sign_in.finish(&cancel, sync::CONSENT_TIMEOUT) });
+        cx.spawn(async move |this, cx| {
+            let session = match consented.await {
+                Ok(session) => session,
+                Err(failure) => {
+                    this.update(cx, |this, cx| this.asked(failure_note(failure), cx))
+                        .ok();
+                    return;
+                }
+            };
+            let busy = format!("Looking for a key adding {device} left…");
+            this.update(cx, |this, cx| this.allowed(busy, cx)).ok();
+            let cleaned = {
+                let (adding, from) = (adding.clone(), from.clone());
+                cx.background_spawn(async move {
+                    let cleaned = session.clean_up(&from, &adding, &known);
+                    session.revoke();
+                    cleaned
+                })
+                .await
+            };
+            let note = match cleaned {
+                Ok(removed) => {
+                    cx.update(|cx| sync::finished_adding(cx, &from, &adding.name));
+                    Note::Done(
+                        if removed == 0 {
+                            format!("Adding {device} left no key behind.")
+                        } else {
+                            format!(
+                                "Removed the key adding {device} left behind (\"{}\").",
+                                adding.name
+                            )
+                        }
+                        .into(),
+                    )
+                }
+                Err(failure) => Note::Problem(failure.to_string().into()),
+            };
+            this.update(cx, |this, cx| this.asked(note, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Remove the device holding the token `token` (Remove on its row): Cloudflare, in the
+    /// browser, lets pile delete that key; the bucket gets a note that it's gone (every
+    /// device's list leaves it out), and this device forgets it if it added it. Nothing in the
+    /// bucket or the pile is removed.
+    pub fn remove_device(&mut self, token: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let listed = self.devices.as_ref().and_then(|d| d.as_ref().ok());
+        let Some(device) = listed
+            .into_iter()
+            .flatten()
+            .find(|d| d.removable && d.key.token().is_some_and(|(t, _)| t == token))
+            .cloned()
+        else {
+            return;
+        };
+        if !matches!(self.asking, Asking::Idle) {
+            return;
+        }
+        let Some((token, name)) = device
+            .key
+            .token()
+            .map(|(t, n)| (t.to_owned(), n.to_owned()))
+        else {
+            return;
+        };
+        let Some(from) = sync::connection(cx) else {
+            return;
+        };
+        let Some(account) = from.minted.as_ref().map(|m| m.account.clone()) else {
+            return;
+        };
+        let who = device.name;
+        let Some((sign_in, cancel)) = self.ask_cloudflare(&format!("remove {who}"), cx) else {
+            return;
+        };
+        let consented =
+            cx.background_spawn(async move { sign_in.finish(&cancel, sync::CONSENT_TIMEOUT) });
+        cx.spawn_in(window, async move |this, cx| {
+            let session = match consented.await {
+                Ok(session) => session,
+                Err(failure) => {
+                    this.update(cx, |this, cx| this.asked(failure_note(failure), cx)).ok();
+                    return;
+                }
+            };
+            // Asked for, so done even if Settings closed meanwhile.
+            let busy = format!("Removing {who}'s key…");
+            this.update(cx, |this, cx| this.allowed(busy, cx)).ok();
+            let (token_, from_, name_) = (token.clone(), from.clone(), name.clone());
+            let removed = cx
+                .background_spawn(async move {
+                    let removed = session.remove(&account, &token_);
+                    session.revoke();
+                    removed?;
+                    // Every device's list leaves it out from now.
+                    Ok::<_, Failure>(from_.removed(&token_, &name_, &today()).err())
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                let note = match removed {
+                    Err(failure) => Note::Problem(
+                        format!("{failure} {who}'s key (\"{name}\") is as it was, so it still syncs; it can also be deleted in Cloudflare's dashboard (Manage Account → Account API Tokens).").into(),
+                    ),
+                    Ok(unnoted) => {
+                        let forgot = if from.invites.iter().any(|i| i.token == token) {
+                            sync::change_connection(cx, &from, |c| {
+                                c.invites.retain(|i| i.token != token)
+                            })
+                                .err()
+                        } else {
+                            None
+                        };
+                        let mut said = format!(
+                            "Removed {who}'s key: from its next sync, the bucket refuses it. {who} keeps its copy of the pile and the encryption key; what it wrote stays here."
+                        );
+                        if let Some(e) = unnoted {
+                            said.push_str(&format!(" (The bucket couldn't be told, so it may still be listed: {e}.)"));
+                        }
+                        if let Some(e) = forgot {
+                            said.push_str(&format!(" ({e})"));
+                        }
+                        Note::Done(said.into())
+                    }
+                };
+                this.asked(note, cx);
+                this.list_devices(cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn disconnect(&mut self, cx: &mut Context<Self>) {
@@ -850,6 +1291,8 @@ impl SettingsPage {
         let focused = |input: &Entity<InputState>| input.focus_handle(cx).is_focused(window);
         if focused(&self.link) {
             self.join(window, cx);
+        } else if focused(&self.device) {
+            self.add_device(cx);
         } else if self.s3_fields().into_iter().any(|f| focused(&f)) {
             self.connect_bucket(window, cx);
         } else if focused(&self.model) || focused(&self.key) {
@@ -899,6 +1342,8 @@ impl SettingsPage {
         if sync::status(cx).place.is_none() {
             out.push(self.link.clone());
             out.extend(self.s3_fields());
+        } else if matches!(self.adding(cx), Adding::Here) {
+            out.push(self.device.clone());
         }
         out.extend([self.model.clone(), self.key.clone()]);
         out
@@ -1021,6 +1466,20 @@ fn sync_line(status: &sync::Status) -> (String, bool) {
     }
 }
 
+/// What adding or removing a device says when Cloudflare's part stopped: a cancel isn't a
+/// problem.
+fn failure_note(failure: Failure) -> Note {
+    match failure {
+        Failure::Cancelled => Note::Done("Cancelled: nothing changed.".into()),
+        failure => Note::Problem(failure.to_string().into()),
+    }
+}
+
+/// Today, as a token's name and a device's note say it.
+fn today() -> String {
+    pile_core::time::now().strftime("%Y-%m-%d").to_string()
+}
+
 /// A failed Test connection: what worked before the capability that didn't, then that.
 fn test_failure(error: &std::io::Error) -> String {
     let Some(failed) = CheckFailed::of(error) else {
@@ -1081,10 +1540,45 @@ fn note_line(note: Option<&Note>) -> Option<(SharedString, bool)> {
 
 const CLOUDFLARE_TITLE: &str = "Sign in with Cloudflare";
 const CLOUDFLARE_ABOUT: &str = "pile makes an R2 bucket in your account, locks its history against removal, and keeps only a key for that bucket on this device.";
-const CLOUDFLARE_PHONE: &str =
-    "Sign in on your Mac (Settings → Sign in with Cloudflare), then join here with its link.";
+const CLOUDFLARE_PHONE: &str = "Sign in on your Mac (Settings → Sign in with Cloudflare), add this iPhone there (Add a device), and join here with the link it copies.";
 const JOIN_TITLE: &str = "Join your other device";
 const S3_TITLE: &str = "Use any S3-compatible bucket";
+const DEVICES_TITLE: &str = "Devices";
+const ADD_ABOUT: &str = "Add a device: Cloudflare asks you, in the browser, to let pile make a key for that device alone. Its link (that key and the encryption key, nothing of this Mac's own) is copied: paste it into Settings on that device, and only there. It works once.";
+const REMOVE_ABOUT: &str = "Remove asks Cloudflare again, then deletes that device's key: from its next sync, the bucket refuses it. It keeps its copy of the pile and the encryption key, and what it wrote stays here. If it was lost or stolen, that key still opens what's in the bucket: move to a new bucket and key (Disconnect, sign in with Cloudflare for a new bucket, add your devices again), so nothing written from then on can be read with it.";
+const ADD_ON_MAC: &str =
+    "Add or remove a device on your Mac (Settings → Devices): Cloudflare asks you there.";
+const SHARED_ABOUT: &str = "This bucket's key was entered by hand, so pile can't make one for each device: the link carries this device's key, and every device that joins with it shares it. To cut one off, make a new key in your provider's dashboard and connect each device you keep again.";
+const LISTING: &str = "Listing the devices…";
+
+/// How this device adds another.
+enum Adding {
+    /// It asks Cloudflare for a key for the new device (a Mac whose own key pile made).
+    Here,
+    /// Its key is pile's, but asking Cloudflare happens on the Mac.
+    OnMac,
+    /// The bucket's one key goes in the link.
+    Shared,
+}
+
+/// What the devices list says of an add that didn't finish, after the device's name.
+fn unfinished_detail(adding: &connection::Unfinished) -> String {
+    format!(
+        "adding it didn't finish: a key named \"{}\" may be left in Cloudflare",
+        adding.name
+    )
+}
+
+/// What the devices list says of a device, after its name.
+fn device_detail(device: &Device) -> String {
+    let this = if device.this { "this device · " } else { "" };
+    match &device.key {
+        Key::Own { name, .. } => format!("{this}its own key, {name}"),
+        Key::Invited { name, .. } => format!("added, not joined yet · {name}"),
+        Key::Shared if device.this => format!("{this}the bucket's one key"),
+        Key::Shared => "shares another device's key, so it can't be removed alone".into(),
+    }
+}
 
 impl SettingsPage {
     /// The note under `part`, if the last one is about it.
@@ -1107,6 +1601,47 @@ impl SettingsPage {
                 out.push(format!("Syncing through {place}."));
                 out.push(sync_line(&status).0);
                 note(Part::Connected, &mut out);
+                out.push(DEVICES_TITLE.into());
+                match &self.devices {
+                    None => out.push(LISTING.into()),
+                    Some(Err(e)) => out.push(e.clone()),
+                    Some(Ok(devices)) => {
+                        for device in devices {
+                            let remove = if self.offers_remove(device, cx) {
+                                " [Remove]"
+                            } else {
+                                ""
+                            };
+                            out.push(format!(
+                                "{} — {}{remove}",
+                                device.name,
+                                device_detail(device)
+                            ));
+                        }
+                    }
+                }
+                for adding in self.unfinished(cx) {
+                    let clean = if self.offers_clean_up(cx) {
+                        " [Clean up]"
+                    } else {
+                        ""
+                    };
+                    out.push(format!(
+                        "{} — {}{clean}",
+                        adding.device,
+                        unfinished_detail(&adding)
+                    ));
+                }
+                match self.adding(cx) {
+                    Adding::Here => out.extend([
+                        "Add a device…".into(),
+                        ADD_ABOUT.into(),
+                        REMOVE_ABOUT.into(),
+                    ]),
+                    Adding::OnMac => out.push(ADD_ON_MAC.into()),
+                    Adding::Shared => out.extend(["Copy link".into(), SHARED_ABOUT.into()]),
+                }
+                note(Part::Devices, &mut out);
             }
             None => {
                 out.push(CLOUDFLARE_TITLE.into());
@@ -1166,6 +1701,34 @@ impl SettingsPage {
 // ---- Sections ---------------------------------------------------------------------------------
 
 impl SettingsPage {
+    /// How this device adds another.
+    fn adding(&self, cx: &App) -> Adding {
+        match sync::connection(cx) {
+            Some(c) if c.minted.is_some() && touch::enabled(cx) => Adding::OnMac,
+            Some(c) if c.minted.is_some() => Adding::Here,
+            _ => Adding::Shared,
+        }
+    }
+
+    /// Whether `device` has a Remove button: removable from here, on the Mac (the phone
+    /// can't ask Cloudflare), while nothing else is being asked.
+    fn offers_remove(&self, device: &Device, cx: &App) -> bool {
+        device.removable && !touch::enabled(cx) && matches!(self.asking, Asking::Idle)
+    }
+
+    /// Adds this device noted and didn't finish (`Connection::unfinished`).
+    fn unfinished(&self, cx: &App) -> Vec<connection::Unfinished> {
+        sync::connection(cx).map_or_else(Vec::new, |c| c.unfinished)
+    }
+
+    /// Whether Clean up is offered: on the Mac, once the devices (whose keys it spares) are
+    /// listed, while nothing else is being asked.
+    fn offers_clean_up(&self, cx: &App) -> bool {
+        matches!(self.adding(cx), Adding::Here)
+            && matches!(self.devices, Some(Ok(_)))
+            && matches!(self.asking, Asking::Idle)
+    }
+
     fn sync_section(&self, style: &Style, cx: &mut Context<Self>) -> AnyElement {
         let p = style.palette;
         let status = sync::status(cx);
@@ -1186,15 +1749,15 @@ impl SettingsPage {
                             .child(button("sync-now", "Sync now", p.accent, style).on_click(
                                 cx.listener(|_, _: &ClickEvent, _, cx| sync::sync_now(cx)),
                             ))
-                            .child(button("sync-copy", "Copy link", p.accent, style).on_click(
-                                cx.listener(|this, _: &ClickEvent, _, cx| this.copy_link(cx)),
-                            ))
-                            .child(button("sync-disconnect", "Disconnect", p.danger, style).on_click(
-                                cx.listener(|this, _: &ClickEvent, _, cx| this.disconnect(cx)),
-                            )),
+                            .child(
+                                button("sync-disconnect", "Disconnect", p.danger, style).on_click(
+                                    cx.listener(|this, _: &ClickEvent, _, cx| this.disconnect(cx)),
+                                ),
+                            ),
                     )
-                    .child(hint(style, "Your other devices join with the link: copy it here, paste it there. It holds the key, so paste it only into your own devices."))
-                    .children(note(self.note_at(Part::Connected), style));
+                    .children(note(self.note_at(Part::Connected), style))
+                    .child(div().h(px(4.)))
+                    .child(self.devices_part(style, cx));
             }
             None => {
                 section = section
@@ -1203,7 +1766,7 @@ impl SettingsPage {
                     .child(label(style, JOIN_TITLE))
                     .child(hint(
                         style,
-                        "On a device that already syncs: Settings → Copy link. Paste it here.",
+                        "On a device that already syncs: Settings → Devices → Add a device (or Copy link). Paste the link here.",
                     ))
                     .child(field(&self.link, style))
                     .child(
@@ -1217,6 +1780,104 @@ impl SettingsPage {
             }
         }
         section.into_any_element()
+    }
+
+    /// The devices on the bucket, adding one and removing one.
+    fn devices_part(&self, style: &Style, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let p = style.palette;
+        let mut part = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(label(style, DEVICES_TITLE));
+        match &self.devices {
+            None => part = part.child(hint(style, LISTING)),
+            Some(Err(e)) => {
+                part = part.child(
+                    div()
+                        .text_size(style.type_.small_size)
+                        .text_color(p.danger)
+                        .child(e.clone()),
+                );
+            }
+            Some(Ok(devices)) => {
+                for (i, device) in devices.iter().enumerate() {
+                    let mut line = row()
+                        .items_center()
+                        .child(div().text_color(p.ink).child(device.name.clone()))
+                        .child(
+                            div()
+                                .text_size(style.type_.small_size)
+                                .text_color(p.muted)
+                                .child(device_detail(device)),
+                        );
+                    if let Some((token, _)) = device
+                        .key
+                        .token()
+                        .filter(|_| self.offers_remove(device, cx))
+                    {
+                        let token = token.to_owned();
+                        line = line.child(
+                            button(("device-remove", i), "Remove", p.danger, style).on_click(
+                                cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.remove_device(&token, window, cx)
+                                }),
+                            ),
+                        );
+                    }
+                    part = part.child(line);
+                }
+            }
+        }
+        for (i, adding) in self.unfinished(cx).into_iter().enumerate() {
+            let mut line = row()
+                .items_center()
+                .child(div().text_color(p.ink).child(adding.device.clone()))
+                .child(
+                    div()
+                        .text_size(style.type_.small_size)
+                        .text_color(p.muted)
+                        .child(unfinished_detail(&adding)),
+                );
+            if self.offers_clean_up(cx) {
+                let name = adding.name.clone();
+                line = line.child(
+                    button(("device-clean-up", i), "Clean up", p.accent, style).on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| this.clean_up(&name, cx)),
+                    ),
+                );
+            }
+            part = part.child(line);
+        }
+        part = match self.adding(cx) {
+            Adding::Here => {
+                let mut buttons = row().child(
+                    button("device-add", "Add a device…", p.accent, style)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.add_device(cx))),
+                );
+                if matches!(self.asking, Asking::Waiting(_)) {
+                    buttons =
+                        buttons.child(button("device-cancel", "Cancel", p.muted, style).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_asking(cx)),
+                        ));
+                }
+                part.child(labelled(&self.device, "Device", style))
+                    .child(buttons)
+                    .child(hint(style, ADD_ABOUT))
+                    .child(hint(style, REMOVE_ABOUT))
+            }
+            Adding::OnMac => part.child(hint(style, ADD_ON_MAC)),
+            Adding::Shared => part
+                .child(
+                    row().child(
+                        button("sync-copy", "Copy link", p.accent, style).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.copy_link(cx)),
+                        ),
+                    ),
+                )
+                .child(hint(style, SHARED_ABOUT)),
+        };
+        part.children(note(self.note_at(Part::Devices), style))
     }
 
     /// The default way in: Cloudflare signs in, pile makes the rest.
@@ -1504,7 +2165,7 @@ fn field_box(style: &Style) -> gpui_kit::Div {
 }
 
 fn button(
-    id: &'static str,
+    id: impl Into<ElementId>,
     text: &'static str,
     color: Hsla,
     style: &Style,

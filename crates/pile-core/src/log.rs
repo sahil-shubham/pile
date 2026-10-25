@@ -13,12 +13,14 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use jiff::civil::Date;
 use jiff::{Timestamp, Zoned};
 use serde::{Deserialize, Serialize};
 
 use crate::save::{self, Saved};
+use crate::{dirty, format};
 use crate::time::stamp;
 
 /// One change: replace UTF-8 byte range `from..to` with `text`.
@@ -176,6 +178,11 @@ pub enum Record {
             skip_serializing_if = "Option::is_none"
         )]
         sv: Option<Option<(u64, String)>>,
+        /// On a segment's opening snap: the sync format the segment is written in
+        /// (`crate::format`). Absent on other snaps, and on opening snaps written before formats
+        /// were numbered (2026-10-26), which are format 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        f: Option<u32>,
     },
     Edit {
         s: u64,
@@ -642,6 +649,14 @@ fn segments(dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(out)
 }
 
+/// The document id a writer's folder (`log/<doc-id>/<writer>`) is under.
+fn doc_id_of(dir: &Path) -> &str {
+    dir.parent()
+        .and_then(|doc| doc.file_name())
+        .and_then(|name| name.to_str())
+        .expect("log/<doc-id>/<writer>")
+}
+
 /// A document's folder (`log/<doc-id>`) and one writer's folder in it.
 fn doc_dirs(private: &Path, writer: &str, doc_id: &str) -> (PathBuf, PathBuf) {
     let doc = private.join("log").join(doc_id);
@@ -780,6 +795,10 @@ pub struct DocLog {
     file: Option<Segment>,
     segment: Option<Date>,
     state: State,
+    /// When this log last noted its document as grown for sync (`dirty::wrote`).
+    noted: u64,
+    /// Written since the last marker for other processes (`dirty::mark`), left on flushing.
+    unmarked: AtomicBool,
 }
 
 impl DocLog {
@@ -806,13 +825,7 @@ impl DocLog {
         let before_v2 = !unmoved(&doc)?.is_empty();
 
         let Some(mut log) = Self::load(&doc, &dir, &objects, now)? else {
-            let mut log = DocLog {
-                dir,
-                objects,
-                file: None,
-                segment: None,
-                state: State::default(),
-            };
+            let mut log = DocLog::new(dir, objects, None, None, State::default());
             log.state.text = file_text.clone().unwrap_or_default();
             log.snap(SnapWhy::Base, now)?;
             if file_text.is_some() {
@@ -883,13 +896,7 @@ impl DocLog {
         if !writer_segments(&doc, &dir)?.is_empty() || !unmoved(&doc)?.is_empty() {
             return Self::open(private, writer, doc_id, path, now).map(|(log, _)| log);
         }
-        let mut log = DocLog {
-            dir,
-            objects,
-            file: None,
-            segment: None,
-            state: State::default(),
-        };
+        let mut log = DocLog::new(dir, objects, None, None, State::default());
         log.state.text = text.to_owned();
         log.roll_at(now, SnapWhy::Base, v)?;
         Ok(log)
@@ -903,6 +910,14 @@ impl DocLog {
     /// snaps said so, recording no `save`, takes it from the segments before it (`last_save_in`).
     fn load(doc: &Path, dir: &Path, objects: &Path, now: &Zoned) -> io::Result<Option<DocLog>> {
         let paths = writer_segments(doc, dir)?;
+        // Written by a newer pile, anywhere in this writer's history: its records aren't damage,
+        // just records this build can't read, and writing on after them would make history on
+        // top of what it can't see. Nothing is cut or set aside, and nothing is written.
+        for path in &paths {
+            if format::of_file(path)? > format::reads() {
+                return Err(format::newer_error("This page's history"));
+            }
+        }
         for (i, path) in paths.iter().enumerate().rev() {
             let bytes = fs::read(path)?;
             let scan = scan(&bytes);
@@ -914,13 +929,7 @@ impl DocLog {
             if state.saved.is_none() && !says_saved {
                 state.saved = last_save_in(&paths[..i], state.seq)?;
             }
-            let mut log = DocLog {
-                dir: dir.to_owned(),
-                objects: objects.to_owned(),
-                file: None,
-                segment: None,
-                state,
-            };
+            let mut log = DocLog::new(dir.to_owned(), objects.to_owned(), None, None, state);
             if scan.damage == Damage::Mid || applied < scan.records.len() {
                 let verified = &bytes[..scan.ends[applied - 1]];
                 set_aside(path)?;
@@ -973,16 +982,39 @@ impl DocLog {
 
     /// The document's id, as its history folder is named.
     pub fn doc_id(&self) -> &str {
-        self.dir
-            .parent()
-            .and_then(|doc| doc.file_name())
-            .and_then(|name| name.to_str())
-            .expect("log/<doc-id>/<writer>")
+        doc_id_of(&self.dir)
+    }
+
+    fn new(
+        dir: PathBuf,
+        objects: PathBuf,
+        file: Option<Segment>,
+        segment: Option<Date>,
+        state: State,
+    ) -> DocLog {
+        DocLog {
+            dir,
+            objects,
+            file,
+            segment,
+            state,
+            noted: 0,
+            unmarked: AtomicBool::new(false),
+        }
+    }
+
+    /// The pile's private folder (`.pile`), which holds `objects` and `log`.
+    fn private(&self) -> &Path {
+        self.objects.parent().expect("<private>/objects")
     }
 
     fn write(&mut self, record: &Record) -> io::Result<()> {
         let line = encode(record);
-        self.file.as_mut().expect("segment is open").append(&line)
+        self.file.as_mut().expect("segment is open").append(&line)?;
+        let private = self.objects.parent().expect("<private>/objects");
+        dirty::wrote(private, doc_id_of(&self.dir), &mut self.noted);
+        self.unmarked.store(true, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Opens today's segment if the current one is from an earlier day (or none is open), starting
@@ -1038,6 +1070,7 @@ impl DocLog {
             why,
             v,
             sv: opening.then(|| self.state.saved.clone()),
+            f: opening.then(|| format::writing(self.private())),
         };
         self.write(&record)?;
         self.state.edits_since_snap = 0;
@@ -1236,10 +1269,27 @@ impl DocLog {
 
     /// Forces everything written so far to stable storage (`F_FULLFSYNC`).
     pub fn sync(&self) -> io::Result<()> {
-        match &self.file {
-            Some(segment) => save::full_sync(&segment.file),
-            None => Ok(()),
+        if let Some(segment) = &self.file {
+            save::full_sync(&segment.file)?;
         }
+        self.mark()
+    }
+
+    /// Leaves the marker another process's sync finds, if anything was written since the last.
+    fn mark(&self) -> io::Result<()> {
+        if self.unmarked.swap(false, Ordering::Relaxed)
+            && let Err(e) = dirty::mark(self.private(), self.doc_id())
+        {
+            self.unmarked.store(true, Ordering::Relaxed);
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DocLog {
+    fn drop(&mut self) {
+        let _ = self.mark();
     }
 }
 
@@ -1255,22 +1305,37 @@ pub enum Target {
 }
 
 /// All verifiable records of what `writer` (this device) recorded of a document, oldest first,
-/// including what it recorded before log v2. Damaged lines end their segment's reading.
+/// including what it recorded before log v2. Damaged lines end their segment's reading; a
+/// segment in a format this build can't read ends the whole reading there (`history_read`).
 pub fn history(private: &Path, writer: &str, doc_id: &str) -> io::Result<Vec<Record>> {
+    history_read(private, writer, doc_id).map(|(records, _)| records)
+}
+
+/// `history`, and whether it stopped at a segment in a format this build can't read.
+pub fn history_read(
+    private: &Path,
+    writer: &str,
+    doc_id: &str,
+) -> io::Result<(Vec<Record>, bool)> {
     let (doc, dir) = doc_dirs(private, writer, doc_id);
     read_segments(writer_segments(&doc, &dir)?)
 }
 
 pub(crate) fn read_history(dir: &Path) -> io::Result<Vec<Record>> {
-    read_segments(segments(dir)?)
+    read_segments(segments(dir)?).map(|(records, _)| records)
 }
 
-fn read_segments(paths: Vec<PathBuf>) -> io::Result<Vec<Record>> {
+fn read_segments(paths: Vec<PathBuf>) -> io::Result<(Vec<Record>, bool)> {
     let mut out = Vec::new();
     for path in paths {
-        out.extend(scan(&fs::read(path)?).records);
+        let bytes = fs::read(path)?;
+        // What follows can't be read, and history after a gap means nothing.
+        if format::of_segment(&bytes) > format::reads() {
+            return Ok((out, true));
+        }
+        out.extend(scan(&bytes).records);
     }
-    Ok(out)
+    Ok((out, false))
 }
 
 /// The latest `save` at or before state `seq` in `paths` (segments, oldest first): what the file
@@ -1349,7 +1414,14 @@ pub fn rename_history(private: &Path, from: &str, to: &str) -> io::Result<()> {
         ));
     }
     fs::rename(&from, &to)?;
-    File::open(private.join("log"))?.sync_all()
+    File::open(private.join("log"))?.sync_all()?;
+    // Both ids' histories changed for sync: one is gone, the other new.
+    for id in [&from, &to] {
+        if let Some(id) = id.file_name().and_then(|n| n.to_str()) {
+            dirty::touched(private, id)?;
+        }
+    }
+    Ok(())
 }
 
 /// The document as `writer` had it at `target`: (sequence number, text). `None` if the target is
@@ -1547,6 +1619,122 @@ mod tests {
                 "tail truncated at {cut}"
             );
         }
+    }
+
+    /// A line as the log writes one, from any JSON (records this build doesn't know included).
+    fn raw_line(json: &str) -> Vec<u8> {
+        let mut line = format!("{:08x} ", crc32c::crc32c(json.as_bytes())).into_bytes();
+        line.extend_from_slice(json.as_bytes());
+        line.push(b'\n');
+        line
+    }
+
+    #[test]
+    fn every_segment_starts_by_saying_its_format() {
+        let f = fixture();
+        let (mut log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 0)).unwrap();
+        log.record("one", Src::Key, &day1(9, 1), &day1(9, 1))
+            .unwrap();
+        let next_day = at("2026-10-09T09:00:00[Asia/Kolkata]");
+        log.record("one two", Src::Key, &next_day, &next_day)
+            .unwrap();
+        drop(log);
+        for day in ["2026-10-08", "2026-10-09"] {
+            let bytes = fs::read(segment(&f, day)).unwrap();
+            assert!(
+                matches!(scan(&bytes).records.first(), Some(Record::Snap { f: Some(1), .. })),
+                "{day}"
+            );
+            assert_eq!(format::of_segment(&bytes), 1);
+        }
+        // One from before formats were numbered says none, and is the first.
+        let records = history(&f.private, W, "doc").unwrap();
+        let mut old = Vec::new();
+        for record in &records[..2] {
+            let mut record = record.clone();
+            if let Record::Snap { f, .. } = &mut record {
+                *f = None;
+            }
+            old.extend(encode(&record));
+        }
+        assert_eq!(format::of_segment(&old), format::FIRST);
+    }
+
+    #[test]
+    fn a_newer_format_in_its_own_log_opens_read_only_and_nothing_is_cut() {
+        let f = fixture();
+        let (mut log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 0)).unwrap();
+        log.record("written here", Src::Key, &day1(9, 1), &day1(9, 1))
+            .unwrap();
+        drop(log);
+        let ours = fs::read(segment(&f, "2026-10-08")).unwrap();
+        // The next day a newer pile wrote on this device (installed, then this one put back):
+        // a segment in format 2, with records this build has never heard of, mid-file and last.
+        let newer = segment(&f, "2026-10-09");
+        let mut bytes = raw_line(
+            r#"{"k":"snap","s":1,"t":"2026-10-09T03:30:00Z","obj":"b3:00","len":12,"why":"segment","f":2}"#,
+        );
+        bytes.extend(raw_line(r#"{"k":"mark","s":1,"at":[0,7]}"#));
+        bytes.extend(raw_line(r#"{"k":"edit","s":2,"something":"new"}"#));
+        bytes.extend(raw_line(r#"{"k":"mark","s":2}"#));
+        fs::write(&newer, &bytes).unwrap();
+
+        let later = at("2026-10-09T10:00:00[Asia/Kolkata]");
+        let err = DocLog::open(&f.private, W, "doc", &f.page, &later)
+            .err()
+            .expect("refused");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}");
+        assert!(err.to_string().contains("newer version of pile"), "{err}");
+        // Nothing cut, set aside or written after it; the older day untouched.
+        assert_eq!(fs::read(&newer).unwrap(), bytes);
+        assert_eq!(fs::read(segment(&f, "2026-10-08")).unwrap(), ours);
+        let dir = f.private.join("log/doc").join(W);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "no file set aside");
+        assert!(
+            DocLog::start(&f.private, W, "doc", &f.page, "x", None, &later).is_err(),
+            "starting it over is refused the same way"
+        );
+        // Reading the history stops before what it can't read, and says so.
+        let (records, stopped) = history_read(&f.private, W, "doc").unwrap();
+        assert!(stopped);
+        assert_eq!(records, scan(&ours).records);
+    }
+
+    #[test]
+    fn a_newer_format_anywhere_in_its_own_log_opens_read_only_not_just_the_newest() {
+        let f = fixture();
+        // A newer pile wrote the first day; the next day's segment is in this build's format
+        // (written by the newer pile too, before it agreed a newer one). This build mustn't go on
+        // from the second as if the first were readable.
+        let (mut log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 0)).unwrap();
+        log.record("one", Src::Key, &day1(9, 1), &day1(9, 1))
+            .unwrap();
+        let next_day = at("2026-10-09T09:00:00[Asia/Kolkata]");
+        log.record("one two", Src::Key, &next_day, &next_day)
+            .unwrap();
+        drop(log);
+        let first = segment(&f, "2026-10-08");
+        let bytes = fs::read(&first).unwrap();
+        let end = bytes.iter().position(|&b| b == b'\n').unwrap();
+        let mut snap: serde_json::Value = serde_json::from_slice(&bytes[9..end]).unwrap();
+        snap["f"] = 2.into();
+        let mut newer = raw_line(&snap.to_string());
+        newer.extend(&bytes[end + 1..]);
+        fs::write(&first, &newer).unwrap();
+        let second = fs::read(segment(&f, "2026-10-09")).unwrap();
+
+        let later = at("2026-10-09T10:00:00[Asia/Kolkata]");
+        let err = DocLog::open(&f.private, W, "doc", &f.page, &later)
+            .err()
+            .expect("refused");
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported, "{err}");
+        assert_eq!(fs::read(&first).unwrap(), newer);
+        assert_eq!(fs::read(segment(&f, "2026-10-09")).unwrap(), second, "nothing written");
+        // A build that reads it goes on as usual.
+        let (log, _) = format::playing(2, 2, || {
+            DocLog::open(&f.private, W, "doc", &f.page, &later).unwrap()
+        });
+        assert_eq!(log.text(), "one two");
     }
 
     #[test]
@@ -1850,6 +2038,7 @@ mod tests {
             why: SnapWhy::Segment,
             v: None,
             sv: None,
+            f: None,
         };
         let edit = |s: u64, from: usize, text: &str, after: &str| Record::Edit {
             s,

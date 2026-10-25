@@ -53,6 +53,12 @@ impl Reply {
             body: body.to_string().into_bytes(),
         }
     }
+
+    /// No answer: the connection closes once the request is read, as when the network drops
+    /// after the request went through.
+    pub fn dropped() -> Reply {
+        Reply::new(0, "")
+    }
 }
 
 type Handler = dyn Fn(&Request) -> Reply + Send + Sync;
@@ -84,6 +90,9 @@ pub fn serve(handler: impl Fn(&Request) -> Reply + Send + Sync + 'static) -> Ser
             };
             let reply = handler(&request);
             kept.lock().unwrap().push(request);
+            if reply.status == 0 {
+                continue;
+            }
             let head = format!(
                 "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 reply.status,

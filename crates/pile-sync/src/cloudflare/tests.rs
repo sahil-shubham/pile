@@ -28,6 +28,57 @@ struct Fake {
     rules: Option<Value>,
     /// Set as the token endpoint answers: a cancel that comes while the code is traded.
     cancel_on_token: Option<Arc<AtomicBool>>,
+    /// The account's tokens (id, name), as the API makes and deletes them.
+    tokens: Tokens,
+    /// Making a token goes through, but its answer never arrives.
+    lose_token_answer: bool,
+    /// The account's tokens can't be listed.
+    no_token_list: bool,
+    /// Tokens can't be deleted.
+    no_delete: bool,
+}
+
+/// The stand-in account's tokens: `token-id`, `token-id-2`, … with values `token-value`, ….
+/// How many were made, and those there are (id, name).
+#[derive(Clone, Default)]
+struct Tokens(Arc<Mutex<Made>>);
+
+type Made = (usize, Vec<(String, String)>);
+
+impl Tokens {
+    fn make(&self, name: &str) -> (String, String) {
+        let mut tokens = self.0.lock().unwrap();
+        tokens.0 += 1;
+        let n = tokens.0;
+        let (id, value) = if n == 1 {
+            ("token-id".to_owned(), "token-value".to_owned())
+        } else {
+            (format!("token-id-{n}"), format!("token-value-{n}"))
+        };
+        tokens.1.push((id.clone(), name.to_owned()));
+        (id, value)
+    }
+
+    /// The tokens there are, by name.
+    fn names(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .1
+            .iter()
+            .map(|(_, n)| n.clone())
+            .collect()
+    }
+
+    fn ids(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .1
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
 }
 
 fn stand_in(fake: Fake) -> (Cloudflare, Server) {
@@ -146,9 +197,37 @@ fn api(fake: &Fake, lock: &Mutex<Value>, r: &Request, path: &str) -> Reply {
             )
         }
         ("POST", p) if p == format!("/accounts/{ACCOUNT}/tokens") => {
-            ok(json!({ "id": "token-id", "value": "token-value" }))
+            let body: Value = serde_json::from_slice(&r.body).unwrap();
+            let (id, value) = fake.tokens.make(body["name"].as_str().unwrap());
+            if fake.lose_token_answer {
+                return Reply::dropped();
+            }
+            ok(json!({ "id": id, "value": value }))
         }
-        ("DELETE", p) if p == format!("/accounts/{ACCOUNT}/tokens/token-id") => ok(json!({})),
+        ("GET", p) if p.starts_with(&format!("/accounts/{ACCOUNT}/tokens?")) => {
+            if fake.no_token_list {
+                return refused(403, 9109, "Unauthorized to access requested resource");
+            }
+            let tokens = fake.tokens.0.lock().unwrap();
+            Reply::json(
+                200,
+                json!({ "success": true, "errors": [], "result_info": { "total_pages": 1 },
+                    "result": tokens.1.iter().map(|(id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>() }),
+            )
+        }
+        ("DELETE", p) if p.starts_with(&format!("/accounts/{ACCOUNT}/tokens/")) => {
+            if fake.no_delete {
+                return refused(403, 9109, "Unauthorized to access requested resource");
+            }
+            let id = p.rsplit('/').next().unwrap();
+            let mut tokens = fake.tokens.0.lock().unwrap();
+            let before = tokens.1.len();
+            tokens.1.retain(|(t, _)| t != id);
+            if tokens.1.len() == before {
+                return refused(404, 1003, "Token not found");
+            }
+            ok(json!({ "id": id }))
+        }
         ("DELETE", p) if p.starts_with(&format!("{buckets}/")) => ok(json!({})),
         _ => refused(404, 7003, "No route for that URI"),
     }
@@ -267,7 +346,7 @@ fn signing_in_makes_a_locked_bucket_and_a_key_for_it_alone() {
     };
     assert_eq!(body("POST", "/r2/buckets")["name"], c.bucket.as_str());
     let rules = body("PUT", "/lock")["rules"].clone();
-    for prefix in ["c/", "o/"] {
+    for prefix in ["c/", "o/", "j/"] {
         assert!(
             rules
                 .as_array()
@@ -280,7 +359,16 @@ fn signing_in_makes_a_locked_bucket_and_a_key_for_it_alone() {
         );
     }
     let token = body("POST", "/tokens");
-    assert_eq!(token["name"], "pile · Sahil's MacBook Pro · 2026-10-25");
+    // Named for this device and day, with the id that tells it from any other of pile's.
+    let name = token["name"].as_str().unwrap();
+    let id = name
+        .strip_prefix("pile · Sahil's MacBook Pro · 2026-10-25 · ")
+        .unwrap_or_else(|| panic!("{name}"));
+    assert!(
+        id.len() == 4 && id.bytes().all(|b| b.is_ascii_alphanumeric()),
+        "{id}"
+    );
+    assert_eq!(c.minted.as_ref().unwrap().name, name);
     let policy = &token["policies"][0];
     assert_eq!(policy["effect"], "allow");
     assert_eq!(policy["permission_groups"][0]["id"], "group-item-write");
@@ -465,7 +553,11 @@ fn a_rule_under_piles_id_counts_only_if_it_is_exactly_piles() {
             1,
             "{case}: their rule stays"
         );
-        for (id, prefix) in [("pile-chunks", "c/"), ("pile-objects", "o/")] {
+        for (id, prefix) in [
+            ("pile-chunks", "c/"),
+            ("pile-objects", "o/"),
+            ("pile-joins", "j/"),
+        ] {
             let same: Vec<&Value> = rules.iter().filter(|r| r["id"] == id).collect();
             assert_eq!(same, [&right(id, prefix)], "{case}: {id}");
         }
@@ -476,7 +568,8 @@ fn a_rule_under_piles_id_counts_only_if_it_is_exactly_piles() {
         rules: Some(json!([
             theirs,
             right("pile-chunks", "c/"),
-            right("pile-objects", "o/")
+            right("pile-objects", "o/"),
+            right("pile-joins", "j/")
         ])),
         ..Fake::default()
     });
@@ -830,5 +923,580 @@ fn only_a_get_on_piles_path_is_taken_and_then_nothing_listens() {
     assert!(
         std::net::TcpStream::connect(host).is_err(),
         "closed once it's back"
+    );
+}
+
+// ---- Adding and removing devices --------------------------------------------------------------
+
+/// Adding `device` as Settings does: what it will make, then making it.
+fn add(session: &Session, from: &Connection, device: &str, date: &str) -> Result<Invited, Failure> {
+    let adding = prepare_invite(from, device, date)?;
+    session.invite(from, &adding)
+}
+
+/// Cloudflare asked again, to add or remove a device.
+fn consented(cloudflare: &Cloudflare) -> (Session, String) {
+    let (sign_in, url) = SignIn::consent(cloudflare).unwrap();
+    browser(&url, |state| {
+        format!("code=the-code&state={}", encode(state))
+    });
+    let session = sign_in
+        .finish(&AtomicBool::new(false), Duration::from_secs(10))
+        .unwrap();
+    (session, url)
+}
+
+/// The Mac's connection, as signing in made it, syncing through the folder `bucket`.
+fn the_macs(fake: Fake, bucket: &std::path::Path) -> (Connection, Cloudflare, Server) {
+    let (cloudflare, server) = stand_in(fake);
+    let (sign_in, url) = SignIn::start(&cloudflare).unwrap();
+    browser(&url, |state| {
+        format!("code=the-code&state={}", encode(state))
+    });
+    let session = sign_in
+        .finish(&AtomicBool::new(false), Duration::from_secs(10))
+        .unwrap();
+    let mut mac = session
+        .make(ACCOUNT, &Bucket::New, "Sahil's MacBook Pro", "2026-10-25")
+        .unwrap()
+        .connection;
+    session.revoke();
+    mac.endpoint = format!("file://{}", bucket.display());
+    (mac, cloudflare, server)
+}
+
+/// A Mac's connection pile minted, made by hand, through the folder `bucket`.
+fn minted_mac(bucket: &std::path::Path) -> Connection {
+    Connection {
+        endpoint: format!("file://{}", bucket.display()),
+        bucket: "pile-abcd1234".into(),
+        key_id: "mac-token".into(),
+        secret: "mac-secret".into(),
+        key: "07".repeat(32),
+        minted: Some(Minted {
+            account: ACCOUNT.into(),
+            name: "pile · Mac · 2026-10-25".into(),
+        }),
+        ..Connection::default()
+    }
+}
+
+/// Every string in a link's connection.
+fn strings_in(link: &str) -> Vec<String> {
+    let hex = link.strip_prefix("pile-sync:").unwrap();
+    let json: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+    fn walk(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::String(s) => out.push(s.clone()),
+            Value::Array(items) => items.iter().for_each(|v| walk(v, out)),
+            Value::Object(map) => map.values().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(&serde_json::from_slice(&json).unwrap(), &mut out);
+    out
+}
+
+#[test]
+fn adding_a_device_mints_it_a_token_of_its_own_which_its_link_carries() {
+    let bucket = tempfile::tempdir().unwrap();
+    let fake = Fake::default();
+    let tokens = fake.tokens.clone();
+    let (mut mac, cloudflare, server) = the_macs(fake, bucket.path());
+    let minted = mac.minted.clone().unwrap();
+    assert_eq!(minted.account, ACCOUNT);
+    assert!(
+        minted
+            .name
+            .starts_with("pile · Sahil's MacBook Pro · 2026-10-25 · "),
+        "{}",
+        minted.name
+    );
+    // A device the Mac added before: it never goes in another's link.
+    mac.invites.push(Invite {
+        token: "earlier".into(),
+        name: "pile · Old iPad · 2026-10-20".into(),
+        device: "Old iPad".into(),
+    });
+
+    let (session, url) = consented(&cloudflare);
+    let asked = parse_form(url.split_once('?').unwrap().1);
+    let scope = &asked.iter().find(|(k, _)| k == "scope").unwrap().1;
+    assert_eq!(
+        scope, "account_api_tokens:create workers-r2.write",
+        "the token scope, and R2 to lock the devices' notes"
+    );
+    let phone = add(&session, &mac, "Sahil's iPhone", "2026-10-26").unwrap();
+    let ipad = add(&session, &mac, "iPad", "2026-10-26").unwrap();
+    session.revoke();
+
+    // A token each, by name, all live.
+    assert_eq!(
+        tokens.names(),
+        [
+            minted.name.as_str(),
+            phone.invite.name.as_str(),
+            ipad.invite.name.as_str()
+        ]
+    );
+    assert!(
+        phone
+            .invite
+            .name
+            .starts_with("pile · Sahil's iPhone · 2026-10-26 · ")
+    );
+    assert!(ipad.invite.name.starts_with("pile · iPad · 2026-10-26 · "));
+    let ids = [
+        &mac.key_id,
+        &phone.connection.key_id,
+        &ipad.connection.key_id,
+    ];
+    assert_eq!(ids, ["token-id", "token-id-2", "token-id-3"]);
+    let secrets = [
+        &mac.secret,
+        &phone.connection.secret,
+        &ipad.connection.secret,
+    ];
+    assert!(secrets[0] != secrets[1] && secrets[1] != secrets[2] && secrets[0] != secrets[2]);
+    assert_eq!(
+        phone.connection.secret,
+        hex(&Sha256::digest(b"token-value-2"))
+    );
+    assert_eq!(
+        phone.invite,
+        Invite {
+            token: "token-id-2".into(),
+            name: phone.invite.name.clone(),
+            device: "Sahil's iPhone".into(),
+        }
+    );
+
+    // Its link: the same bucket and encryption key, its own token, nothing of the Mac's.
+    let link = phone.connection.link();
+    let joined = Connection::from_link(&link).unwrap();
+    assert_eq!(joined, phone.connection);
+    assert_eq!(
+        (
+            &joined.endpoint,
+            &joined.bucket,
+            &joined.key,
+            &joined.region
+        ),
+        (&mac.endpoint, &mac.bucket, &mac.key, &mac.region)
+    );
+    assert_eq!(
+        joined.minted.as_ref().map(|m| m.name.as_str()),
+        Some(phone.invite.name.as_str())
+    );
+    let carried = strings_in(&link);
+    for own in [&mac.key_id, &mac.secret, &"earlier".to_owned()] {
+        assert!(
+            !carried.contains(own),
+            "the link carries {own}: {carried:?}"
+        );
+    }
+    assert!(joined.invites.is_empty());
+
+    // Each token is for that bucket's objects and nothing else.
+    for made in server.requests().iter().filter(|r| {
+        r.method == "POST" && r.path() == format!("/client/v4/accounts/{ACCOUNT}/tokens")
+    }) {
+        let body: Value = serde_json::from_slice(&made.body).unwrap();
+        let policies = body["policies"].as_array().unwrap();
+        assert_eq!(policies.len(), 1);
+        assert_eq!(
+            policies[0]["permission_groups"],
+            json!([{ "id": "group-item-write" }])
+        );
+        let resources = policies[0]["resources"].as_object().unwrap();
+        assert_eq!(
+            resources.keys().collect::<Vec<_>>(),
+            [&format!(
+                "com.cloudflare.edge.r2.bucket.{ACCOUNT}_default_{}",
+                mac.bucket
+            )]
+        );
+    }
+}
+
+#[test]
+fn removing_a_device_deletes_its_token_alone() {
+    let bucket = tempfile::tempdir().unwrap();
+    std::fs::write(bucket.path().join("kept"), b"x").unwrap();
+    let fake = Fake::default();
+    let tokens = fake.tokens.clone();
+    let (mac, cloudflare, server) = the_macs(fake, bucket.path());
+    let (session, _) = consented(&cloudflare);
+    let phone = add(&session, &mac, "iPhone", "2026-10-26").unwrap();
+    let ipad = add(&session, &mac, "iPad", "2026-10-26").unwrap();
+    session.revoke();
+
+    let (session, _) = consented(&cloudflare);
+    session.remove(ACCOUNT, &phone.invite.token).unwrap();
+    session.revoke();
+    assert_eq!(
+        tokens.ids(),
+        [mac.key_id.clone(), ipad.invite.token.clone()]
+    );
+    let deletes: Vec<String> = requests_of(&server)
+        .into_iter()
+        .filter(|a| a.starts_with("DELETE"))
+        .collect();
+    assert_eq!(
+        deletes,
+        [format!(
+            "DELETE /client/v4/accounts/{ACCOUNT}/tokens/{}",
+            phone.invite.token
+        )],
+        "that token, and nothing in the bucket or the account besides"
+    );
+    assert!(bucket.path().join("kept").exists());
+
+    // Gone already (removed before, or in the dashboard): removed.
+    let (session, _) = consented(&cloudflare);
+    session.remove(ACCOUNT, &phone.invite.token).unwrap();
+    session.revoke();
+    assert_eq!(
+        tokens.ids(),
+        [mac.key_id.clone(), ipad.invite.token.clone()]
+    );
+}
+
+#[test]
+fn a_token_cloudflare_wont_delete_says_so_and_stays_listed() {
+    let fake = Fake {
+        no_delete: true,
+        ..Fake::default()
+    };
+    let tokens = fake.tokens.clone();
+    tokens.make("pile · iPhone · 2026-10-26");
+    let (cloudflare, _server) = stand_in(fake);
+    let (session, _) = consented(&cloudflare);
+    let failure = session.remove(ACCOUNT, "token-id").unwrap_err();
+    assert!(
+        matches!(&failure, Failure::Api(said) if said.starts_with("HTTP 403")),
+        "{failure:?}"
+    );
+    assert_eq!(tokens.ids(), ["token-id"]);
+}
+
+#[test]
+fn consent_refused_expired_or_cut_off_leaves_no_token_behind() {
+    let bucket = tempfile::tempdir().unwrap();
+    let mac = minted_mac(bucket.path());
+    let no_token_asked = |server: &Server| {
+        !server
+            .requests()
+            .iter()
+            .any(|r| r.method == "POST" && r.path().ends_with("/tokens"))
+    };
+
+    // No on Cloudflare's page.
+    let (cloudflare, server) = stand_in(Fake::default());
+    let (sign_in, url) = SignIn::consent(&cloudflare).unwrap();
+    browser(&url, |state| {
+        format!("error=access_denied&state={}", encode(state))
+    });
+    let failure = sign_in
+        .finish(&AtomicBool::new(false), Duration::from_secs(10))
+        .unwrap_err();
+    assert_eq!(failure, Failure::Denied("access_denied".into()));
+    assert!(no_token_asked(&server));
+
+    // A code that expired before it was traded.
+    let (cloudflare, server) = stand_in(Fake {
+        bad_code: true,
+        ..Fake::default()
+    });
+    let (sign_in, url) = SignIn::consent(&cloudflare).unwrap();
+    browser(&url, |state| format!("code=old&state={}", encode(state)));
+    let failure = sign_in
+        .finish(&AtomicBool::new(false), Duration::from_secs(10))
+        .unwrap_err();
+    assert_eq!(failure, Failure::Denied("The code expired".into()));
+    assert!(no_token_asked(&server));
+
+    // Cloudflare unreachable as the code is traded.
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = format!("http://{}", closed.local_addr().unwrap());
+    drop(closed);
+    let (mut cloudflare, server) = stand_in(Fake::default());
+    cloudflare.token = format!("{dead}/oauth2/token");
+    let (sign_in, url) = SignIn::consent(&cloudflare).unwrap();
+    browser(&url, |state| format!("code=c&state={}", encode(state)));
+    let failure = sign_in
+        .finish(&AtomicBool::new(false), Duration::from_secs(10))
+        .unwrap_err();
+    assert!(matches!(failure, Failure::Network(_)), "{failure:?}");
+    assert!(no_token_asked(&server));
+
+    // Allowed without the token scope: let go at once.
+    let (cloudflare, server) = stand_in(Fake {
+        granted: Some("account:read"),
+        ..Fake::default()
+    });
+    let (sign_in, url) = SignIn::consent(&cloudflare).unwrap();
+    browser(&url, |state| format!("code=c&state={}", encode(state)));
+    let failure = sign_in
+        .finish(&AtomicBool::new(false), Duration::from_secs(10))
+        .unwrap_err();
+    assert_eq!(
+        failure,
+        Failure::MissingScopes(vec![
+            "account_api_tokens:create".into(),
+            "workers-r2.write".into()
+        ])
+    );
+    assert!(no_token_asked(&server));
+    assert!(
+        server
+            .requests()
+            .iter()
+            .any(|r| r.path() == "/oauth2/revoke")
+    );
+
+    // The new token's answer lost on the way: found by its name and removed.
+    let fake = Fake {
+        lose_token_answer: true,
+        ..Fake::default()
+    };
+    let tokens = fake.tokens.clone();
+    tokens.make("pile · iPhone · 2026-10-20");
+    let (cloudflare, server) = stand_in(fake);
+    let (session, _) = consented(&cloudflare);
+    let failure = add(&session, &mac, "iPhone", "2026-10-26").unwrap_err();
+    assert!(matches!(failure, Failure::Network(_)), "{failure:?}");
+    assert_eq!(
+        tokens.names(),
+        ["pile · iPhone · 2026-10-20"],
+        "the one made is gone, the one there before stays"
+    );
+    assert!(
+        requests_of(&server)
+            .iter()
+            .any(|a| a == &format!("DELETE /client/v4/accounts/{ACCOUNT}/tokens/token-id-2"))
+    );
+
+    // ... and one made earlier the same day for a device of the same name stays too.
+    let fake = Fake {
+        lose_token_answer: true,
+        ..Fake::default()
+    };
+    let tokens = fake.tokens.clone();
+    tokens.make("pile · iPhone · 2026-10-26");
+    let (cloudflare, _server) = stand_in(fake);
+    let (session, _) = consented(&cloudflare);
+    add(&session, &mac, "iPhone", "2026-10-26").unwrap_err();
+    assert_eq!(tokens.ids(), ["token-id"]);
+
+    // Lost, and the tokens can't be listed: pile can't tell, so it names the key to look for.
+    let fake = Fake {
+        lose_token_answer: true,
+        no_token_list: true,
+        ..Fake::default()
+    };
+    let (cloudflare, _server) = stand_in(fake);
+    let (session, _) = consented(&cloudflare);
+    let failure = add(&session, &mac, "iPhone", "2026-10-26").unwrap_err();
+    let Failure::LeftBehind { name, .. } = &failure else {
+        panic!("{failure:?}");
+    };
+    assert!(name.starts_with("pile · iPhone · 2026-10-26 · "), "{name}");
+    let said = failure.to_string();
+    assert!(
+        said.contains(&format!("\"{name}\"")) && said.contains("Account API Tokens"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_bucket_entered_by_hand_has_no_token_to_make_so_its_link_is_shared() {
+    let (cloudflare, server) = stand_in(Fake::default());
+    let (session, _) = consented(&cloudflare);
+    let by_hand = Connection::r2(ACCOUNT, "my-pile", "dashboard-key", "dashboard-secret").unwrap();
+    let failure = add(&session, &by_hand, "iPhone", "2026-10-26").unwrap_err();
+    assert_eq!(failure, Failure::NotMinted);
+    assert!(failure.to_string().contains("entered by hand"), "{failure}");
+    assert!(
+        !server
+            .requests()
+            .iter()
+            .any(|r| r.path().starts_with("/client/v4/")),
+        "nothing asked of the account"
+    );
+}
+
+#[test]
+fn an_add_that_didnt_finish_is_cleaned_up_by_its_own_id_alone() {
+    let bucket = tempfile::tempdir().unwrap();
+    let mut mac = minted_mac(bucket.path());
+    let fake = Fake::default();
+    let tokens = fake.tokens.clone();
+    let (cloudflare, _server) = stand_in(fake);
+    let (session, _) = consented(&cloudflare);
+    // Two Macs on the bucket each adding an iPad the same day: their keys' names differ by
+    // the id each add kept before its key was made.
+    let ours = prepare_invite(&mac, "iPad", "2026-10-26").unwrap();
+    let theirs = prepare_invite(&mac, "iPad", "2026-10-26").unwrap();
+    for adding in [&ours, &theirs] {
+        assert!(
+            adding.name.starts_with("pile · iPad · 2026-10-26 · "),
+            "{}",
+            adding.name
+        );
+    }
+    assert_ne!(ours.name, theirs.name);
+    // Ours is made and pile quits before it's remembered; theirs is made and not joined
+    // yet, which nothing here knows of.
+    session.invite(&mac, &ours).unwrap();
+    session.invite(&mac, &theirs).unwrap();
+    assert_eq!(tokens.ids(), ["token-id", "token-id-2"]);
+    // And one this Mac added later with the same name, should one ever come to have it.
+    tokens.make(&ours.name);
+    mac.invites.push(Invite {
+        token: "token-id-3".into(),
+        name: ours.name.clone(),
+        device: "iPad".into(),
+    });
+    assert_eq!(session.clean_up(&mac, &ours, &[]).unwrap(), 1);
+    assert_eq!(
+        tokens.ids(),
+        ["token-id-2", "token-id-3"],
+        "only ours went: the other Mac's iPad keeps its key"
+    );
+    assert_eq!(
+        session.clean_up(&mac, &ours, &[]).unwrap(),
+        0,
+        "nothing left"
+    );
+    // A key a device on the bucket holds is spared too.
+    tokens.make(&ours.name);
+    assert_eq!(
+        session
+            .clean_up(&mac, &ours, &["token-id-4".into()])
+            .unwrap(),
+        0
+    );
+    session.revoke();
+
+    // The keys can't be listed: pile says which name to look for, and removes nothing.
+    let fake = Fake {
+        no_token_list: true,
+        ..Fake::default()
+    };
+    let tokens = fake.tokens.clone();
+    tokens.make(&ours.name);
+    let (cloudflare, _server) = stand_in(fake);
+    let (session, _) = consented(&cloudflare);
+    let failure = session.clean_up(&mac, &ours, &[]).unwrap_err();
+    assert!(
+        matches!(&failure, Failure::LeftBehind { name, .. } if *name == ours.name),
+        "{failure:?}"
+    );
+    assert_eq!(tokens.ids(), ["token-id"]);
+}
+
+#[test]
+fn a_device_name_too_long_for_its_keys_name_is_refused_before_cloudflare_is_asked() {
+    let bucket = tempfile::tempdir().unwrap();
+    let mac = minted_mac(bucket.path());
+    let room = device_name_room("2026-10-26");
+    let fits = "é".repeat(room);
+    let adding = prepare_invite(&mac, &fits, "2026-10-26").unwrap();
+    assert_eq!(adding.name.chars().count(), TOKEN_NAME_MAX);
+    let failure = prepare_invite(&mac, &format!("{fits}x"), "2026-10-26").unwrap_err();
+    assert_eq!(failure, Failure::NameTooLong(room));
+    assert!(
+        failure
+            .to_string()
+            .contains(&format!("leaves {room} for the device's name")),
+        "{failure}"
+    );
+    // Signing in shortens the computer's name to fit instead.
+    let (session, server, _) = signed_in(Fake::default());
+    let made = session
+        .make(ACCOUNT, &Bucket::New, &"M".repeat(300), "2026-10-26")
+        .unwrap();
+    let name = &made.connection.minted.unwrap().name;
+    assert_eq!(name.chars().count(), TOKEN_NAME_MAX, "{name}");
+    let posted = server
+        .requests()
+        .into_iter()
+        .find(|r| r.method == "POST" && r.path().ends_with("/tokens"))
+        .unwrap();
+    let posted: Value = serde_json::from_slice(&posted.body).unwrap();
+    assert_eq!(posted["name"], name.as_str());
+}
+
+#[test]
+fn the_devices_notes_are_locked_with_the_history_and_an_older_lock_gets_their_rule() {
+    let pile_rule = |id: &str, prefix: &str| json!({ "id": id, "enabled": true, "prefix": prefix, "condition": { "type": "Indefinite" } });
+    let theirs = json!({ "id": "keep-logs", "enabled": true, "prefix": "logs/",
+        "condition": { "type": "Age", "maxAgeSeconds": 86400 } });
+    // A bucket locked before `j/` was: history locked, the notes not.
+    let fake = Fake {
+        rules: Some(json!([
+            theirs,
+            pile_rule("pile-chunks", "c/"),
+            pile_rule("pile-objects", "o/")
+        ])),
+        ..Fake::default()
+    };
+    let (cloudflare, server) = stand_in(fake);
+    let bucket = tempfile::tempdir().unwrap();
+    let mac = minted_mac(bucket.path());
+    let (session, url) = consented(&cloudflare);
+    assert!(url.contains("workers-r2.write"), "{url}");
+    session.lock_history(&mac).unwrap();
+    let puts: Vec<Value> = server
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "PUT" && r.path().ends_with("/lock"))
+        .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap()["rules"].clone())
+        .collect();
+    assert_eq!(puts.len(), 1);
+    let rules = puts[0].as_array().unwrap();
+    assert!(rules.contains(&theirs), "their rule stays: {rules:?}");
+    for (id, prefix) in [
+        ("pile-chunks", "c/"),
+        ("pile-objects", "o/"),
+        ("pile-joins", "j/"),
+    ] {
+        assert!(rules.contains(&pile_rule(id, prefix)), "{id}: {rules:?}");
+    }
+    // Locked already: nothing set.
+    session.lock_history(&mac).unwrap();
+    assert_eq!(
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.method == "PUT" && r.path().ends_with("/lock"))
+            .count(),
+        1
+    );
+
+    // Signing in locks the notes with the history from the start.
+    let (session, server, _) = signed_in(Fake::default());
+    session
+        .make(ACCOUNT, &Bucket::New, "Mac", "2026-10-26")
+        .unwrap()
+        .locked
+        .unwrap();
+    let set = server
+        .requests()
+        .into_iter()
+        .find(|r| r.method == "PUT" && r.path().ends_with("/lock"))
+        .unwrap();
+    let set: Value = serde_json::from_slice(&set.body).unwrap();
+    assert!(
+        set["rules"]
+            .as_array()
+            .unwrap()
+            .contains(&pile_rule("pile-joins", "j/")),
+        "{set}"
     );
 }

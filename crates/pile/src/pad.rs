@@ -1040,6 +1040,11 @@ impl Pad {
                     self.kept = kept_seq(&opened);
                     (Some(doc), opened_notice(opened))
                 }
+                // Written by a newer pile (`pile_core::format`): shown as its file holds it.
+                Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+                    readonly = true;
+                    (None, Some(error.to_string().into()))
+                }
                 Err(error) => (
                     None,
                     Some(format!("Couldn't open this page: {error}").into()),
@@ -1069,6 +1074,10 @@ impl Pad {
                             });
                             (None, None)
                         }
+                        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+                            readonly = true;
+                            (None, Some(error.to_string().into()))
+                        }
                         Err(error) => (
                             None,
                             Some(format!("Couldn't open this file: {error}").into()),
@@ -1092,6 +1101,9 @@ impl Pad {
                         String::new()
                     }
                 }
+            }
+            (None, Some(Shown::Day(date))) if readonly => {
+                std::fs::read_to_string(self.pile.day_page(*date)).unwrap_or_default()
             }
             _ => String::new(),
         };

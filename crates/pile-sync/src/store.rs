@@ -17,6 +17,11 @@ pub trait Store: Send + Sync {
     fn get(&self, name: &str) -> io::Result<Option<Vec<u8>>>;
     /// Every name starting with `prefix`, sorted.
     fn list(&self, prefix: &str) -> io::Result<Vec<String>>;
+    /// `list`, each name with what tells the object there now from another written in its place
+    /// (an ETag; a file's inode, size and time), or `None` when the store can't say.
+    fn list_tagged(&self, prefix: &str) -> io::Result<Vec<(String, Option<String>)>> {
+        Ok(self.list(prefix)?.into_iter().map(|n| (n, None)).collect())
+    }
     /// Removes `name` (only ever a device's own superseded manifests, and a connection's probe).
     fn delete(&self, name: &str) -> io::Result<()>;
 }
@@ -60,7 +65,21 @@ impl Store for FolderStore {
     }
 
     fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
-        fn walk(dir: &Path, rel: &str, out: &mut Vec<String>) -> io::Result<()> {
+        Ok(self
+            .list_tagged(prefix)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect())
+    }
+
+    fn list_tagged(&self, prefix: &str) -> io::Result<Vec<(String, Option<String>)>> {
+        use std::os::unix::fs::MetadataExt;
+        fn walk(
+            dir: &Path,
+            rel: &str,
+            prefix: &str,
+            out: &mut Vec<(String, Option<String>)>,
+        ) -> io::Result<()> {
             let entries = match std::fs::read_dir(dir) {
                 Ok(entries) => entries,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -78,16 +97,23 @@ impl Store for FolderStore {
                     format!("{rel}/{name}")
                 };
                 if entry.file_type()?.is_dir() {
-                    walk(&entry.path(), &rel, out)?;
-                } else {
-                    out.push(rel);
+                    walk(&entry.path(), &rel, prefix, out)?;
+                } else if rel.starts_with(prefix) {
+                    let meta = entry.metadata()?;
+                    let tag = format!(
+                        "{}-{}-{}.{}",
+                        meta.ino(),
+                        meta.len(),
+                        meta.mtime(),
+                        meta.mtime_nsec()
+                    );
+                    out.push((rel, Some(tag)));
                 }
             }
             Ok(())
         }
         let mut out = Vec::new();
-        walk(&self.root, "", &mut out)?;
-        out.retain(|name| name.starts_with(prefix));
+        walk(&self.root, "", prefix, &mut out)?;
         out.sort();
         Ok(out)
     }
@@ -232,6 +258,14 @@ impl Store for S3Store {
     }
 
     fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
+        Ok(self
+            .list_tagged(prefix)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect())
+    }
+
+    fn list_tagged(&self, prefix: &str) -> io::Result<Vec<(String, Option<String>)>> {
         let mut out = Vec::new();
         let mut token: Option<String> = None;
         loop {
@@ -252,7 +286,11 @@ impl Store for S3Store {
             }
             let page = ListObjectsV2::parse_response(&text)
                 .map_err(|e| io::Error::other(format!("listing: {e}")))?;
-            out.extend(page.contents.into_iter().map(|o| o.key));
+            out.extend(
+                page.contents
+                    .into_iter()
+                    .map(|o| (o.key, (!o.etag.is_empty()).then_some(o.etag))),
+            );
             match page.next_continuation_token {
                 Some(next) => token = Some(next),
                 None => break,

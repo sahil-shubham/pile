@@ -4,9 +4,11 @@
 pub mod ages;
 pub mod backup;
 pub mod device;
+pub mod dirty;
 pub mod doc;
 pub mod edits;
 pub mod files;
+pub mod format;
 mod index;
 pub mod log;
 pub mod page;

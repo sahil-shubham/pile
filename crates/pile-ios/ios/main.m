@@ -22,6 +22,34 @@ static void PileResumeFrames(void *context) {
     controller.displayLink.paused = NO;
 }
 
+// Background tasks pile holds: the sync it starts going to the back runs in one (pile::sync's
+// keep_running_with), so iOS doesn't suspend it part way (docs/research/sync-release.md §3.6, G5).
+// Main thread only: UIKit calls the expiry handler there, and GPUI's foreground is there.
+static NSMutableSet<NSNumber *> *PileBackgroundTasks;
+
+static void PileEndBackgroundTask(uint64_t task) {
+    NSNumber *key = @(task);
+    if (![PileBackgroundTasks containsObject:key]) {
+        return;
+    }
+    [PileBackgroundTasks removeObject:key];
+    [UIApplication.sharedApplication endBackgroundTask:(UIBackgroundTaskIdentifier)task];
+}
+
+// If iOS runs out of time first, the task ends there: the push stops part way, which sync takes
+// as an interrupted push and finishes on the next one.
+static uint64_t PileBeginBackgroundTask(void) {
+    __block UIBackgroundTaskIdentifier task = UIBackgroundTaskInvalid;
+    task = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"pile sync"
+                                                      expirationHandler:^{
+                                                          PileEndBackgroundTask(task);
+                                                      }];
+    if (task != UIBackgroundTaskInvalid) {
+        [PileBackgroundTasks addObject:@(task)];
+    }
+    return task;
+}
+
 @implementation PileViewController
 
 - (void)viewDidLoad {
@@ -33,6 +61,8 @@ static void PileResumeFrames(void *context) {
                    ? [UIColor colorWithRed:0x1B / 255.0 green:0x1A / 255.0 blue:0x18 / 255.0 alpha:1]
                    : [UIColor colorWithRed:0xFB / 255.0 green:0xFA / 255.0 blue:0xF7 / 255.0 alpha:1];
     }];
+    PileBackgroundTasks = [NSMutableSet set];
+    pile_ios_set_background_task(PileBeginBackgroundTask, PileEndBackgroundTask);
     pile_ios_register();
     gpui_ios_set_embedded();
     gpui_ios_run_demo();
@@ -128,8 +158,14 @@ static void PileResumeFrames(void *context) {
 }
 
 - (void)sceneDidEnterBackground:(UIScene *)scene {
+    // pile notices it went to the back on its own queue, a moment after this returns, and only
+    // then starts its sync in a background task of its own: this one holds the app until then.
+    uint64_t bridge = PileBeginBackgroundTask();
     gpui_ios_did_enter_background(NULL);
     [self.page stopFrames];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        PileEndBackgroundTask(bridge);
+    });
 }
 
 @end

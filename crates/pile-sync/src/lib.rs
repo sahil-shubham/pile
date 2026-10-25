@@ -6,22 +6,36 @@
 //!   chunks (whole records only), with the snapshot objects they name, then a manifest: every
 //!   document this device has history of, where it is in the pile, which chunks hold it, and a
 //!   digest of each segment's chunks. A name that's taken is read back: it must hold what this
-//!   device would have written (its own earlier try), or sync stops (`forked`).
+//!   device would have written (its own earlier try), or sync stops (`forked`). Only documents
+//!   whose history grew are looked at (`pile_core::dirty`); growth that's only bookkeeping
+//!   (taking in, opening, saving) waits for the next push with writing in it, or a few minutes.
+//! - **Manifests** (`docs/research/sync-release.md` §3.8): a full one says everything; a delta
+//!   says what changed since the device's latest full one (`base`), so a push sends what it
+//!   changed rather than the whole pile's list. A full one goes again once the delta would be a
+//!   quarter of it, or its base has gone from the bucket.
 //! - **Pull**: each other device's newest manifest that opens and makes sense says what it has
-//!   (one older than one already taken is a rollback: reported, not taken); the chunks this
-//!   device hasn't got are appended, whole, to its copy of that device's segments, after the
-//!   snapshots their records name, and each page that changed takes them in
-//!   (`pile_core::Doc::take_in`): pages not open here are updated on disk now, open ones by their
-//!   window. A page this device hasn't got is made from the others' history.
+//!   (one older than one already taken is a rollback: reported, not taken; the same number
+//!   already taken whole isn't read again); the chunks this device hasn't got are appended,
+//!   whole, to its copy of that device's segments, after the snapshots their records name, and
+//!   each page that changed takes them in (`pile_core::Doc::take_in`): pages not open here are
+//!   updated on disk now, open ones by their window. A page this device hasn't got is made from
+//!   the others' history.
+//! - **Formats** (`pile_core::format`): every manifest says the format it's in and the newest
+//!   its device reads; a device writes no newer format than every device seen reads, and stops
+//!   taking a device's writing it can't read, saying so.
+//!
+//! Up to eight requests go at once when there are many (a first sync, a device joining).
 //!
 //! The bucket isn't trusted: everything is sealed on the device (`crypto`), and what comes back
 //! is checked before it's used. The devices holding the key are: any of them could write as
 //! another (`docs/PLAN-sync.md`, "Threat model"). Names in the bucket: `c/<keyed hash>` chunks,
 //! `o/<keyed hash>` objects, `m/<keyed hash of the writer>/<seq>` manifests (each device lists
-//! the others'; it keeps its own last ten).
+//! the others'; it keeps its own last ten and the full ones they build on), `j/<keyed hash>`
+//! join claims (`connection`).
 
 pub mod cloudflare;
 pub mod connection;
+pub mod devices;
 pub mod crypto;
 pub mod store;
 #[cfg(test)]
@@ -32,16 +46,37 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use jiff::Zoned;
+use pile_core::dirty::{self, Dirty};
 use pile_core::doc::{self, doc_id};
-use pile_core::log::{self, Record};
+use pile_core::format;
+use pile_core::log::{self, Record, SnapWhy};
 use pile_core::{Doc, Page, PileDir};
 use serde::{Deserialize, Serialize};
 
 pub use connection::{Capability, CheckFailed, check_store};
 pub use crypto::Keys;
 pub use store::{FolderStore, S3Store, Store};
+
+/// The sync formats a build reads and writes (`pile_core::format`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Formats {
+    /// The newest it reads.
+    pub reads: u32,
+    /// The newest it writes, once every device seen reads it.
+    pub writes: u32,
+}
+
+impl Formats {
+    /// This build's.
+    pub const BUILD: Formats = Formats {
+        reads: format::READS,
+        writes: format::WRITES,
+    };
+}
 
 /// What a device has published of one document.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -57,23 +92,131 @@ struct DocEntry {
     digests: BTreeMap<String, String>,
     /// Snapshot objects its segments name.
     objects: BTreeSet<String>,
+    /// Segment file name → its format, for segments in a format after the first
+    /// (`pile_core::format`): the manifest never says less than the newest of these.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    formats: BTreeMap<String, u32>,
 }
 
-/// What a device has published: all of it, so the latest manifest is all another needs.
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+/// The newest format of the history a manifest names.
+fn history_format(manifest: &Manifest) -> u32 {
+    manifest
+        .docs
+        .values()
+        .flat_map(|entry| entry.formats.values().copied())
+        .fold(format::FIRST, u32::max)
+}
+
+fn first() -> u32 {
+    format::FIRST
+}
+
+/// What a device has published. Full (`base` absent): all of it. A delta: what changed since
+/// its full manifest number `base`, which with it says all of it: the documents whose entries
+/// changed, whole, and those that went.
+#[derive(Serialize, Deserialize, Clone, Debug)]
 struct Manifest {
+    /// The format it's written in (absent: 1).
+    #[serde(default = "first")]
+    f: u32,
+    /// The newest format its device reads.
+    #[serde(default = "first")]
+    reads: u32,
     writer: String,
     /// The device's name, for pages it has that land beside another (`aside`).
     name: String,
     seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    base: Option<u64>,
     docs: BTreeMap<String, DocEntry>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    gone: BTreeSet<String>,
+}
+
+impl Manifest {
+    /// Everything but the documents.
+    fn header(&self) -> Manifest {
+        Manifest {
+            f: self.f,
+            reads: self.reads,
+            writer: self.writer.clone(),
+            name: self.name.clone(),
+            seq: self.seq,
+            base: None,
+            docs: BTreeMap::new(),
+            gone: BTreeSet::new(),
+        }
+    }
+
+    /// The full manifest a delta and its base make.
+    fn on(self, mut base: Manifest) -> Manifest {
+        for doc in &self.gone {
+            base.docs.remove(doc);
+        }
+        let mut full = self.header();
+        full.docs = base.docs;
+        full.docs.extend(self.docs);
+        full
+    }
+}
+
+/// What any format's manifest says first: enough to tell one this build can't read.
+#[derive(Deserialize)]
+struct Head {
+    #[serde(default = "first")]
+    f: u32,
+    #[serde(default = "first")]
+    reads: u32,
+    #[serde(default)]
+    writer: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    seq: u64,
+}
+
+/// A manifest read from the bucket.
+enum Got {
+    /// Opened and checked; the size of its plaintext and a digest of its sealed bytes.
+    Manifest(Manifest, usize, String),
+    /// In a format this build can't read.
+    Newer(Head),
+}
+
+/// A device's own full manifest that its deltas say what changed since.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct Base {
+    seq: u64,
+    /// Its plaintext's size: a delta past a quarter of it means a full one again.
+    size: usize,
+    /// BLAKE3 of its sealed bytes, as written: manifests aren't locked, so something else
+    /// written in its place (with a leaked token) is told from it.
+    #[serde(default)]
+    digest: String,
+    /// What the bucket's list says of it (`Store::list_tagged`) once it was seen to hold
+    /// `digest`: while the list says the same, it's still that.
+    #[serde(default)]
+    tag: Option<String>,
 }
 
 /// What this device remembers between syncs through one connection (`Sync::state_path`).
 #[derive(Serialize, Deserialize, Default)]
 struct State {
-    /// The manifest last published (its `seq` and docs).
+    /// What this device has published, all of it (its `seq` the latest manifest's).
     published: Option<Manifest>,
+    /// Its latest full manifest.
+    #[serde(default)]
+    base: Option<Base>,
+    /// Documents whose entries changed or went since then: the next delta's.
+    #[serde(default)]
+    since_base: BTreeSet<String>,
+    /// This device's manifests → the full one each builds on (itself, for a full one), so
+    /// pruning keeps what the kept ones need.
+    #[serde(default)]
+    own: BTreeMap<u64, u64>,
+    /// When growth that's only bookkeeping was first held back (Unix seconds).
+    #[serde(default)]
+    held_since: Option<i64>,
     /// Every page has a log v2 base (`prepare`).
     prepared: bool,
     /// The inode of each of this device's published segments (`<doc>/<segment>`) when it was
@@ -91,10 +234,78 @@ struct State {
     received: BTreeMap<String, BTreeMap<String, BTreeMap<String, u64>>>,
 }
 
-#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 struct Seen {
     seq: u64,
     name: String,
+    /// The full manifest it builds on (its own number, for a full one).
+    #[serde(default)]
+    base: u64,
+    /// Every document it names was taken whole: the same number again needn't be read.
+    #[serde(default)]
+    whole: bool,
+    /// Every document its base names that no delta since changed was taken whole: a delta on
+    /// the same base needs only itself.
+    #[serde(default)]
+    base_whole: bool,
+    /// The newest format the device reads.
+    #[serde(default = "first")]
+    reads: u32,
+    /// It's in a format this device can't read.
+    #[serde(default)]
+    newer: bool,
+    /// The format it's in.
+    #[serde(default = "first")]
+    f: u32,
+    /// What the bucket's list said of it, and of its base, when they were taken: something
+    /// written in their place is read again rather than taken as known.
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default)]
+    base_tag: Option<String>,
+}
+
+/// Whether what the list says of an object now is what it said when it was taken. A store that
+/// can't say (`None` now) leaves only the number to go by.
+fn same_tag(now: Option<&Option<String>>, then: &Option<String>) -> bool {
+    match now {
+        Some(None) => true,
+        Some(now) => now == then,
+        None => false,
+    }
+}
+
+/// What `latest_own` found: this device's publication, all of it, and its base.
+struct Found {
+    view: Manifest,
+    base: Base,
+    since_base: BTreeSet<String>,
+}
+
+/// One document's growth, read and checked, before it goes up.
+struct Grown {
+    doc: String,
+    path: String,
+    segments: Vec<GrownSegment>,
+    /// It holds writing (an edit, or text this device found), not just bookkeeping.
+    writing: bool,
+}
+
+struct GrownSegment {
+    name: String,
+    /// Where what was published of it ends.
+    end: u64,
+    ino: u64,
+    /// The whole records after `end`.
+    bytes: Vec<u8>,
+}
+
+/// One document's growth, sent.
+struct Sent {
+    doc: String,
+    entry: DocEntry,
+    files: Vec<(String, u64)>,
+    chunks: usize,
 }
 
 /// What a sync did.
@@ -102,6 +313,8 @@ struct Seen {
 pub struct Report {
     /// Chunks this device sent.
     pub sent: usize,
+    /// Documents whose growth was only bookkeeping, held back for a later push.
+    pub held: usize,
     /// Pages updated on disk with what other devices wrote.
     pub updated: Vec<PathBuf>,
     /// Pages open here, which their windows take the new writing into.
@@ -120,10 +333,17 @@ pub struct Sync<'a> {
     keys: &'a Keys,
     /// This device's name, for pages it moves aside.
     name: String,
+    formats: Formats,
 }
 
 /// Own manifests kept in the bucket: a device that finds the newest damaged takes an older one.
 const KEEP_MANIFESTS: usize = 10;
+/// A delta goes while it's at most 1/`DELTA_SHARE` of its base's size; past that, a full one.
+const DELTA_SHARE: usize = 4;
+/// How long growth that's only bookkeeping waits for a push with writing in it.
+const HOLD_SECS: i64 = 5 * 60;
+/// Requests in flight at once, when there are many.
+const PARALLEL: usize = 8;
 /// The most one chunk holds; a push sends more as several, split between records.
 const MAX_CHUNK: u64 = 32 << 20;
 /// Bounds on what a manifest may claim, far past any real pile.
@@ -140,7 +360,14 @@ impl<'a> Sync<'a> {
             store,
             keys,
             name: name.to_owned(),
+            formats: Formats::BUILD,
         }
+    }
+
+    /// Syncs as a build with other formats would: for tests playing an older or newer pile.
+    pub fn with_formats(mut self, formats: Formats) -> Self {
+        self.formats = formats;
+        self
     }
 
     fn writer(&self) -> &str {
@@ -185,6 +412,16 @@ impl<'a> Sync<'a> {
 
     fn manifest_prefix(&self, writer: &str) -> String {
         format!("m/{}/", self.keys.name(&format!("w/{writer}")))
+    }
+
+    /// The format this device writes: the newest it writes that every device seen reads.
+    fn writing(&self, state: &State) -> u32 {
+        state
+            .seen
+            .values()
+            .map(|seen| seen.reads)
+            .fold(self.formats.writes, u32::min)
+            .max(format::FIRST)
     }
 
     /// Pushes, then pulls.
@@ -237,102 +474,298 @@ impl<'a> Sync<'a> {
             state.prepared = true;
             save = true;
         }
+        let private = self.pile.private();
+        // After preparing, so the pages it opened are in it.
+        let dirty = dirty::take(&private)?;
+        match self.push_dirty(now, report, state, save, &dirty) {
+            Ok(held) => {
+                dirty::put_back(&private, held);
+                Ok(())
+            }
+            Err(e) => {
+                match dirty {
+                    Dirty::All => dirty::put_back_all(&private),
+                    Dirty::Docs(docs) => dirty::put_back(&private, docs),
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// `push`, looking at the documents in `dirty` (or every one, when it says so or when what
+    /// was published must be worked out again). The documents held back.
+    fn push_dirty(
+        &self,
+        now: &Zoned,
+        report: &mut Report,
+        mut state: State,
+        mut save: bool,
+        dirty: &Dirty,
+    ) -> io::Result<Vec<String>> {
+        let private = self.pile.private();
         let prefix = self.manifest_prefix(self.writer());
-        let own = manifest_names(self.store.list(&prefix)?, &prefix);
+        let listed = self.store.list_tagged(&prefix)?;
+        let tags: BTreeMap<String, Option<String>> = listed.iter().cloned().collect();
+        let own = manifest_names(listed.into_iter().map(|(name, _)| name).collect(), &prefix);
         let in_bucket = own.last().map_or(0, |(seq, _)| *seq);
-        let fresh = || Manifest {
-            writer: self.writer().to_owned(),
-            ..Manifest::default()
-        };
-        let (mut manifest, mut publish) = match state.published.take() {
+        let mut walk_all = matches!(dirty, Dirty::All);
+        let (mut view, mut publish) = match state.published.take() {
             Some(m) if m.seq == in_bucket => (m, false),
             // The bucket hasn't got what this device published (another bucket, or one rolled
             // back): it all goes again, landing on whichever chunks are still there.
-            Some(m) if m.seq > in_bucket => (
-                Manifest {
-                    seq: m.seq,
-                    ..fresh()
-                },
-                true,
-            ),
+            Some(m) if m.seq > in_bucket => {
+                walk_all = true;
+                state.base = None;
+                state.since_base.clear();
+                let mut fresh = self.fresh();
+                fresh.seq = m.seq;
+                (fresh, true)
+            }
             // No record of what was published, or the bucket has newer from this writer than
             // this device remembers: the bucket's says what was sent, once this device's history
             // is shown to hold it.
-            known => match self.latest_own(&own, &prefix, report)? {
-                Some(m) => {
-                    self.check_own(&m, known.as_ref(), &mut state.files)?;
-                    save = true;
-                    (m, true)
+            known => {
+                walk_all = true;
+                match self.latest_own(&own, &prefix, report)? {
+                    Some(found) => {
+                        self.check_own(&found.view, known.as_ref(), &mut state.files)?;
+                        save = true;
+                        state.base = Some(found.base);
+                        state.since_base = found.since_base;
+                        (found.view, true)
+                    }
+                    None => {
+                        state.base = None;
+                        state.since_base.clear();
+                        (self.fresh(), true)
+                    }
                 }
-                None => (fresh(), true),
-            },
+            }
         };
-        if manifest.name != self.name {
-            manifest.name = self.name.clone();
+        if view.name != self.name {
+            view.name = self.name.clone();
             publish = true;
         }
-        let log = self.pile.private().join("log");
-        for doc in list_dirs(&log)? {
-            publish |= self.push_doc(&doc, &mut manifest, &mut state.files, &mut save, report)?;
+        // The base, as this device wrote it: gone from the bucket, or something else in its
+        // place (manifests aren't locked: a leaked token can remove or write over one), and a
+        // full one goes again, so a device joining can read this one's.
+        if let Some(base) = &state.base {
+            let name = format!("{prefix}{:012}", base.seq);
+            let tag = tags.get(&name);
+            let known = tag.is_some_and(Option::is_some) && same_tag(tag, &base.tag);
+            if !known {
+                // Seen for the first time since it was written, or the list says another
+                // object: what's there must be what was written.
+                let holds = tag.is_some()
+                    && self
+                        .store
+                        .get(&name)?
+                        .is_some_and(|sealed| digest_hex(&sealed) == base.digest);
+                match (holds, &mut state.base) {
+                    (true, Some(base)) => base.tag = tag.cloned().flatten(),
+                    _ => {
+                        state.base = None;
+                        publish = true;
+                    }
+                }
+                save = true;
+            }
         }
-        if self.forget_gone(&log, &mut manifest) {
+
+        let log = private.join("log");
+        let docs: BTreeSet<String> = if walk_all {
+            list_dirs(&log)?.into_iter().collect()
+        } else {
+            dirty.docs()
+        };
+        let mut grown = Vec::new();
+        // Documents with growth this build can't send yet: looked at again next time.
+        let mut waiting = Vec::new();
+        for doc in &docs {
+            let (found, waits) = self.examine(doc, &view, &mut state.files, &mut save, report)?;
+            grown.extend(found);
+            if waits {
+                waiting.push(doc.clone());
+            }
+        }
+        let gone = self.forget_gone(&log, &mut view, (!walk_all).then_some(&docs));
+        if !gone.is_empty() {
             publish = true;
             state.files.retain(|key, _| {
                 key.split_once('/').is_some_and(|(doc, segment)| {
-                    manifest
-                        .docs
+                    view.docs
                         .get(doc)
                         .is_some_and(|e| e.segments.contains_key(segment))
                 })
             });
         }
-        if publish || manifest.seq == 0 {
-            manifest.seq = manifest.seq.max(in_bucket) + 1;
-            let name = format!("{prefix}{:012}", manifest.seq);
-            let json = serde_json::to_vec(&manifest).map_err(io::Error::other)?;
-            if !self.store.put_new(&name, &self.keys.seal(&name, &json)?)?
-                && self.taken(&name, &name)?.as_deref() != Some(&json[..])
-            {
-                return Err(forked(&format!(
-                    "this device's manifest {} is already in the bucket, different",
-                    manifest.seq
-                )));
+
+        // Growth that's only bookkeeping waits for writing to go with, or a few minutes
+        // (§3.7 item 3): a device taking in another's writing doesn't answer each time.
+        let mut held = waiting;
+        if !grown.is_empty() && !publish && !grown.iter().any(|g| g.writing) {
+            let at = now.timestamp().as_second();
+            let since = match state.held_since {
+                Some(since) => since,
+                None => {
+                    state.held_since = Some(at);
+                    save = true;
+                    at
+                }
+            };
+            if at - since < HOLD_SECS {
+                report.held = grown.len();
+                held.extend(grown.drain(..).map(|g| g.doc));
             }
-            state.published = Some(manifest);
-            self.save_state(&state)?;
-            self.prune_own(&own, report);
-            return Ok(());
         }
-        state.published = Some(manifest);
+        if !grown.is_empty() && state.held_since.take().is_some() {
+            save = true;
+        }
+
+        let changed = self.upload(&private, &mut view, grown, &mut state.files, report)?;
+        publish |= !changed.is_empty();
+        state.since_base.extend(changed);
+        state.since_base.extend(gone);
+        // The format it says, and its log writes: what every device seen reads, never less
+        // than the newest in what it has published (no way down from that, §5.8).
+        let f = self.writing(&state).max(history_format(&view));
+        format::agree(&private, f)?;
+        if (view.f, view.reads) != (f, self.formats.reads) {
+            (view.f, view.reads) = (f, self.formats.reads);
+            publish = true;
+        }
+        if publish || view.seq == 0 {
+            view.seq = view.seq.max(in_bucket) + 1;
+            let (json, mut base) = self.manifest_bytes(&view, &mut state, &own)?;
+            let name = format!("{prefix}{:012}", view.seq);
+            let sealed = self.keys.seal(&name, &json)?;
+            let digest = if self.store.put_new(&name, &sealed)? {
+                digest_hex(&sealed)
+            } else {
+                // Taken: this device's own earlier try, whose answer was lost, or not.
+                let there = self.store.get(&name)?.ok_or_else(|| {
+                    io::Error::other(format!("{name} is taken but can't be read yet; try again"))
+                })?;
+                if self.keys.open(&name, &there).ok().as_deref() != Some(&json[..]) {
+                    return Err(forked(&format!(
+                        "this device's manifest {} is already in the bucket, different",
+                        view.seq
+                    )));
+                }
+                digest_hex(&there)
+            };
+            if base.seq == view.seq {
+                base.digest = digest;
+            }
+            state.own.insert(view.seq, base.seq);
+            state.base = Some(base);
+            let prunable = prunable(&own, view.seq, &mut state.own);
+            state.published = Some(view);
+            self.save_state(&state)?;
+            self.prune(&prunable, report);
+            return Ok(held);
+        }
+        state.published = Some(view);
         if save {
             self.save_state(&state)?;
         }
-        Ok(())
+        Ok(held)
     }
 
-    /// Sends what one document's segments gained; whether its entry changed. Segments that
-    /// didn't grow cost a stat; those that did are read from where they were published to.
-    fn push_doc(
+    fn fresh(&self) -> Manifest {
+        Manifest {
+            f: format::FIRST,
+            reads: self.formats.reads,
+            writer: self.writer().to_owned(),
+            name: String::new(),
+            seq: 0,
+            base: None,
+            docs: BTreeMap::new(),
+            gone: BTreeSet::new(),
+        }
+    }
+
+    /// The plaintext of the manifest `view` (everything published) goes up as: a delta on the
+    /// latest full one while it's small, else a full one; and the full one it is or builds on.
+    fn manifest_bytes(
+        &self,
+        view: &Manifest,
+        state: &mut State,
+        own: &[(u64, String)],
+    ) -> io::Result<(Vec<u8>, Base)> {
+        let base = state
+            .base
+            .clone()
+            .filter(|base| own.iter().any(|(seq, _)| *seq == base.seq));
+        if let Some(base) = base {
+            let mut delta = view.header();
+            delta.base = Some(base.seq);
+            for doc in &state.since_base {
+                match view.docs.get(doc) {
+                    Some(entry) => {
+                        delta.docs.insert(doc.clone(), entry.clone());
+                    }
+                    None => {
+                        delta.gone.insert(doc.clone());
+                    }
+                }
+            }
+            let json = serde_json::to_vec(&delta).map_err(io::Error::other)?;
+            if json.len() * DELTA_SHARE <= base.size {
+                return Ok((json, base));
+            }
+        }
+        let json = serde_json::to_vec(view).map_err(io::Error::other)?;
+        state.since_base.clear();
+        let size = json.len();
+        Ok((
+            json,
+            Base {
+                seq: view.seq,
+                size,
+                digest: String::new(),
+                tag: None,
+            },
+        ))
+    }
+
+    /// What one document's segments gained, read and checked (`None` if nothing), and whether
+    /// some of it waits for a build that can read it. Segments that didn't grow cost a stat;
+    /// those that did are read from where they were published to.
+    fn examine(
         &self,
         doc: &str,
-        manifest: &mut Manifest,
+        view: &Manifest,
         files: &mut BTreeMap<String, u64>,
         save: &mut bool,
         report: &mut Report,
-    ) -> io::Result<bool> {
+    ) -> io::Result<(Option<Grown>, bool)> {
         let private = self.pile.private();
         let dir = private.join("log").join(doc).join(self.writer());
         if !dir.is_dir() {
-            return Ok(false);
+            return Ok((None, false));
         }
-        let mut grown = Vec::new();
+        // Any of it written by a newer pile on this device: this build can't say what those
+        // records name, nor send what came after them, so the page waits here for a pile that
+        // can (one that reads it would never write on after it).
+        for segment in list_files(&dir)? {
+            let path = dir.join(&segment);
+            if segment.ends_with(".log") && format::of_file(&path)? > self.formats.reads {
+                report.problems.push(format!(
+                    "{}: written by a newer version of pile; update pile on this device to send it",
+                    path.display()
+                ));
+                return Ok((None, true));
+            }
+        }
+        let entry = view.docs.get(doc);
+        let mut segments = Vec::new();
         for segment in list_files(&dir)? {
             if !segment.ends_with(".log") {
                 continue;
             }
             let path = dir.join(&segment);
             let meta = std::fs::metadata(&path)?;
-            let entry = manifest.docs.get(doc);
             let chunks = entry
                 .and_then(|e| e.segments.get(&segment))
                 .map_or(&[][..], Vec::as_slice);
@@ -353,65 +786,166 @@ impl<'a> Sync<'a> {
                     *save = true;
                 }
             }
-            if meta.len() > end {
-                grown.push((segment, end, meta.ino()));
+            if meta.len() <= end {
+                continue;
             }
-        }
-        if grown.is_empty() {
-            return Ok(false);
-        }
-        // Only pages in the pile travel: a file elsewhere on this Mac stays here.
-        let Some(seen) = log::last_seen(&private, self.writer(), doc)? else {
-            return Ok(false);
-        };
-        let Some(path) = relative(self.pile.root(), &seen.path) else {
-            return Ok(false);
-        };
-        let entry = manifest.docs.entry(doc.to_owned()).or_default();
-        let mut changed = entry.path != path;
-        entry.path = path;
-        for (segment, end, ino) in grown {
-            let file = dir.join(&segment);
-            let bytes = read_from(&file, end)?;
+            let mut bytes = read_from(&path, end)?;
             // Whole records only: the writer may be appending one now.
             let whole = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
             if whole == 0 {
                 continue;
             }
-            let chunks = entry.segments.entry(segment.clone()).or_default();
-            let mut digest = match entry.digests.get(&segment) {
+            bytes.truncate(whole);
+            segments.push(GrownSegment {
+                name: segment,
+                end,
+                ino: meta.ino(),
+                bytes,
+            });
+        }
+        if segments.is_empty() {
+            return Ok((None, false));
+        }
+        // Only pages in the pile travel: a file elsewhere on this Mac stays here.
+        let Some(seen) = log::last_seen(&private, self.writer(), doc)? else {
+            return Ok((None, false));
+        };
+        let Some(path) = relative(self.pile.root(), &seen.path) else {
+            return Ok((None, false));
+        };
+        let renamed = entry.is_some_and(|e| e.path != path);
+        let writing = renamed
+            || segments
+                .iter()
+                .any(|s| log::records_in(&s.bytes).iter().any(carries_writing));
+        let grown = Grown {
+            doc: doc.to_owned(),
+            path,
+            segments,
+            writing,
+        };
+        Ok((Some(grown), false))
+    }
+
+    /// Sends what grew, up to `PARALLEL` documents at once; snapshots before the manifest names
+    /// anything. The documents whose entries changed.
+    fn upload(
+        &self,
+        private: &Path,
+        view: &mut Manifest,
+        grown: Vec<Grown>,
+        files: &mut BTreeMap<String, u64>,
+        report: &mut Report,
+    ) -> io::Result<BTreeSet<String>> {
+        let uploaded = Mutex::new(BTreeSet::new());
+        let stop = AtomicBool::new(false);
+        let jobs: Vec<(Grown, DocEntry)> = grown
+            .into_iter()
+            .map(|g| {
+                let entry = view.docs.get(&g.doc).cloned().unwrap_or_default();
+                (g, entry)
+            })
+            .collect();
+        let results = parallel(jobs, |(grown, entry)| {
+            // One failed: the push stops; what went up is landed on next time.
+            if stop.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            let sent = self.upload_doc(private, grown, entry, &uploaded);
+            if sent.is_err() {
+                stop.store(true, Ordering::SeqCst);
+            }
+            sent.map(Some)
+        });
+        let mut changed = BTreeSet::new();
+        let mut failed = None;
+        for result in results {
+            match result {
+                Ok(Some(sent)) => {
+                    files.extend(sent.files);
+                    report.sent += sent.chunks;
+                    changed.insert(sent.doc.clone());
+                    view.docs.insert(sent.doc, sent.entry);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
+            }
+        }
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(changed),
+        }
+    }
+
+    /// Sends one document's growth: its segments' new bytes as chunks, after the snapshots they
+    /// name that haven't gone (`uploaded`: by any document in this push).
+    fn upload_doc(
+        &self,
+        private: &Path,
+        grown: Grown,
+        mut entry: DocEntry,
+        uploaded: &Mutex<BTreeSet<String>>,
+    ) -> io::Result<Sent> {
+        let dir = private.join("log").join(&grown.doc).join(self.writer());
+        entry.path = grown.path;
+        let mut files = Vec::new();
+        let mut sent = 0;
+        for segment in grown.segments {
+            let file = dir.join(&segment.name);
+            // Its format, from its first line, as it starts going up.
+            if segment.end == 0 {
+                let f = format::of_segment(&segment.bytes);
+                if f > format::FIRST {
+                    entry.formats.insert(segment.name.clone(), f);
+                }
+            }
+            let chunks = entry.segments.entry(segment.name.clone()).or_default();
+            let mut digest = match entry.digests.get(&segment.name) {
                 Some(hex) => blake3::Hash::from_hex(hex).map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "a published digest isn't one")
                 })?,
                 // Published before digests were: this device's history is what it sent.
-                None => digest_of(&read_prefix(&file, end)?, chunks),
+                None => digest_of(&read_prefix(&file, segment.end)?, chunks),
             };
+            let bytes = &segment.bytes;
             let mut at = 0;
-            while at < whole {
-                let piece = &bytes[at..at + chunk_len(&bytes[at..whole])?];
+            while at < bytes.len() {
+                let piece = &bytes[at..at + chunk_len(&bytes[at..])?];
                 // The snapshots these records name go up before anything points at them.
                 for record in log::records_in(piece) {
                     if let Record::Snap { obj, .. } = record
                         && !entry.objects.contains(&obj)
                     {
-                        self.put_object(&private, &obj)?;
+                        let first = uploaded
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(obj.clone());
+                        if first {
+                            self.put_object(private, &obj)?;
+                        }
                         entry.objects.insert(obj);
                     }
                 }
-                let offset = end + at as u64;
-                let n = self.put_chunk(doc, &segment, offset, piece)?;
+                let offset = segment.end + at as u64;
+                let n = self.put_chunk(&grown.doc, &segment.name, offset, piece)?;
                 chunks.push((offset, n as u64));
                 digest = chain(&digest, &piece[..n]);
                 at += n;
-                report.sent += 1;
+                sent += 1;
             }
             entry
                 .digests
-                .insert(segment.clone(), digest.to_hex().to_string());
-            files.insert(format!("{doc}/{segment}"), ino);
-            changed = true;
+                .insert(segment.name.clone(), digest.to_hex().to_string());
+            files.push((format!("{}/{}", grown.doc, segment.name), segment.ino));
         }
-        Ok(changed)
+        Ok(Sent {
+            doc: grown.doc,
+            entry,
+            files,
+            chunks: sent,
+        })
     }
 
     /// Writes a chunk of this device's segment at `offset`; how many of `bytes` the chunk there
@@ -534,44 +1068,115 @@ impl<'a> Sync<'a> {
     /// Leaves out of the manifest the segments gone from here since they were published (a
     /// page's history moved to another id goes again under that one; a segment set aside as
     /// damaged was followed by a fresh one), so it names only history this device has. Other
-    /// devices keep what they took. Whether anything went.
-    fn forget_gone(&self, log: &Path, manifest: &mut Manifest) -> bool {
+    /// devices keep what they took. Looks only at `only`, when given. The documents whose
+    /// entries changed or went.
+    fn forget_gone(
+        &self,
+        log: &Path,
+        manifest: &mut Manifest,
+        only: Option<&BTreeSet<String>>,
+    ) -> BTreeSet<String> {
+        let mut gone = BTreeSet::new();
         // No history here at all (the pile's folder not there just now): nothing is forgotten.
         if !log.is_dir() {
-            return false;
+            return gone;
         }
-        let mut gone = false;
         manifest.docs.retain(|doc, entry| {
+            if only.is_some_and(|only| !only.contains(doc)) {
+                return true;
+            }
             let dir = log.join(doc).join(self.writer());
-            entry.segments.retain(|segment, _| {
-                let here = dir.join(segment).try_exists().unwrap_or(true);
-                gone |= !here;
-                here
-            });
+            let before = entry.segments.len();
+            entry
+                .segments
+                .retain(|segment, _| dir.join(segment).try_exists().unwrap_or(true));
             entry
                 .digests
                 .retain(|segment, _| entry.segments.contains_key(segment));
+            entry
+                .formats
+                .retain(|segment, _| entry.segments.contains_key(segment));
             let keep = !entry.segments.is_empty() || dir.is_dir();
-            gone |= !keep;
+            if !keep || entry.segments.len() != before {
+                gone.insert(doc.clone());
+            }
             keep
         });
         gone
     }
 
-    /// This device's newest manifest in the bucket that opens and makes sense; damaged newer
-    /// ones are reported.
+    /// This device's newest manifest in the bucket that opens and makes sense, as everything it
+    /// says (a delta on its base); damaged newer ones are reported.
     fn latest_own(
         &self,
         own: &[(u64, String)],
         prefix: &str,
         report: &mut Report,
-    ) -> io::Result<Option<Manifest>> {
+    ) -> io::Result<Option<Found>> {
         for (seq, name) in own.iter().rev() {
-            match self.load_manifest(name, prefix, *seq) {
-                Ok(m) => return Ok(Some(m)),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            let (manifest, size, digest) = match self.load_manifest(name, prefix, *seq) {
+                Ok(Got::Manifest(manifest, size, digest)) => (manifest, size, digest),
+                Ok(Got::Newer(head)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!(
+                            "this device's own manifest {} is in a newer format of pile's sync \
+                             ({}); update pile on this device to sync again",
+                            head.seq, head.f
+                        ),
+                    ));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) if e.kind() == io::ErrorKind::InvalidData => {
                     report.problems.push(format!("skipped: {e}"));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let Some(base_seq) = manifest.base else {
+                let base = Base {
+                    seq: manifest.seq,
+                    size,
+                    digest,
+                    tag: None,
+                };
+                return Ok(Some(Found {
+                    view: manifest,
+                    base,
+                    since_base: BTreeSet::new(),
+                }));
+            };
+            match self.load_base(prefix, base_seq) {
+                Ok(Got::Manifest(base, size, digest)) => {
+                    let since_base = manifest
+                        .docs
+                        .keys()
+                        .chain(&manifest.gone)
+                        .cloned()
+                        .collect();
+                    return Ok(Some(Found {
+                        view: manifest.on(base),
+                        base: Base {
+                            seq: base_seq,
+                            size,
+                            digest,
+                            tag: None,
+                        },
+                        since_base,
+                    }));
+                }
+                Ok(Got::Newer(_)) => {
+                    report
+                        .problems
+                        .push(format!("skipped: {name}: its base is in a newer format"));
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                    ) =>
+                {
+                    report.problems.push(format!("skipped: {name}: its base: {e}"));
                 }
                 Err(e) => return Err(e),
             }
@@ -579,9 +1184,22 @@ impl<'a> Sync<'a> {
         Ok(None)
     }
 
+    /// The full manifest number `seq` under `prefix`, which a delta builds on.
+    fn load_base(&self, prefix: &str, seq: u64) -> io::Result<Got> {
+        let name = format!("{prefix}{seq:012}");
+        match self.load_manifest(&name, prefix, seq)? {
+            Got::Manifest(m, _, _) if m.base.is_some() => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{name}: a delta's base isn't a full manifest"),
+            )),
+            got => Ok(got),
+        }
+    }
+
     /// The manifest at `name` (listed under `prefix` as number `seq`), opened and checked.
-    /// `NotFound` if it went; `InvalidData`, saying why, if it doesn't open or make sense.
-    fn load_manifest(&self, name: &str, prefix: &str, seq: u64) -> io::Result<Manifest> {
+    /// `NotFound` if it went; `InvalidData`, saying why, if it doesn't open or make sense; one
+    /// in a format this device can't read is `Got::Newer`, its writer checked.
+    fn load_manifest(&self, name: &str, prefix: &str, seq: u64) -> io::Result<Got> {
         let bad = |why: &str| io::Error::new(io::ErrorKind::InvalidData, format!("{name}: {why}"));
         let sealed = self
             .store
@@ -591,10 +1209,22 @@ impl<'a> Sync<'a> {
             .keys
             .open(name, &sealed)
             .map_err(|_| bad("it doesn't open with this pile's key"))?;
+        let head: Head = serde_json::from_slice(&json).map_err(|_| bad("it isn't a manifest"))?;
+        if head.f > self.formats.reads {
+            if !pile_core::device::is_writer(&head.writer)
+                || self.manifest_prefix(&head.writer) != prefix
+            {
+                return Err(bad("it's under another device's name"));
+            }
+            if head.seq != seq {
+                return Err(bad("its number isn't its name's"));
+            }
+            return Ok(Got::Newer(head));
+        }
         let manifest: Manifest =
             serde_json::from_slice(&json).map_err(|_| bad("it isn't a manifest"))?;
         self.validate(&manifest, prefix, seq).map_err(bad)?;
-        Ok(manifest)
+        Ok(Got::Manifest(manifest, json.len(), digest_hex(&sealed)))
     }
 
     /// Whether a manifest's claims are ones its writer could make: its own name, numbers in
@@ -610,8 +1240,24 @@ impl<'a> Sync<'a> {
         if m.seq != seq {
             return Err("its number isn't its name's");
         }
-        if m.name.len() > MAX_TEXT || m.docs.len() > MAX_DOCS {
+        if m.f < format::FIRST || m.reads < m.f {
+            return Err("its formats don't make sense");
+        }
+        if history_format(m) > m.f {
+            return Err("it says an older format than the history it names");
+        }
+        match m.base {
+            Some(base) if base == 0 || base >= m.seq => return Err("its base isn't before it"),
+            None if !m.gone.is_empty() => return Err("a full manifest names pages gone"),
+            _ => {}
+        }
+        if m.name.len() > MAX_TEXT || m.docs.len() > MAX_DOCS || m.gone.len() > MAX_DOCS {
             return Err("it's too big");
+        }
+        for doc in &m.gone {
+            if !safe_id(doc) || doc.len() > MAX_TEXT || m.docs.contains_key(doc) {
+                return Err("a page gone isn't one");
+            }
         }
         for (doc, entry) in &m.docs {
             if !safe_id(doc) || doc.len() > MAX_TEXT {
@@ -646,6 +1292,11 @@ impl<'a> Sync<'a> {
                     return Err("a segment's digest isn't one");
                 }
             }
+            for (segment, &f) in &entry.formats {
+                if !entry.segments.contains_key(segment) || f <= format::FIRST {
+                    return Err("a segment's format isn't one");
+                }
+            }
             if !entry.objects.iter().all(|obj| is_object_id(obj)) {
                 return Err("a snapshot id isn't one");
             }
@@ -653,10 +1304,9 @@ impl<'a> Sync<'a> {
         Ok(())
     }
 
-    /// Removes this device's manifests older than the newest few (`own`: those listed before
-    /// this push wrote its own, which is newer than all of them and stays).
-    fn prune_own(&self, own: &[(u64, String)], report: &mut Report) {
-        for (_, name) in own.iter().rev().skip(KEEP_MANIFESTS - 1) {
+    /// Removes this device's old manifests (`prunable`), saying what couldn't be.
+    fn prune(&self, names: &[String], report: &mut Report) {
+        for name in names {
             if let Err(e) = self.store.delete(name) {
                 report
                     .problems
@@ -676,6 +1326,10 @@ impl<'a> Sync<'a> {
             self.save_state(&state)?;
         }
         pulled?;
+        // The format this pile's history is written in follows what every device reads, never
+        // below the newest in what it has published.
+        let published = state.published.as_ref().map_or(format::FIRST, history_format);
+        format::agree(&self.pile.private(), self.writing(&state).max(published))?;
         for (doc, (path, from)) in changed {
             if let Err(e) = self.land(&doc, &path, &from, now, report) {
                 report.problems.push(format!("{path}: {e}"));
@@ -695,88 +1349,306 @@ impl<'a> Sync<'a> {
     ) -> io::Result<()> {
         let own = self.manifest_prefix(self.writer());
         let mut listed: BTreeMap<String, Vec<(u64, String)>> = BTreeMap::new();
-        for name in self.store.list("m/")? {
+        // What the list says of each object (`Store::list_tagged`).
+        let mut tags = BTreeMap::new();
+        for (name, tag) in self.store.list_tagged("m/")? {
             if let Some((prefix, seq)) = manifest_name(&name)
                 && prefix != own
             {
                 listed
                     .entry(prefix.to_owned())
                     .or_default()
-                    .push((seq, name));
+                    .push((seq, name.clone()));
+                tags.insert(name, tag);
             }
         }
+        // Which remembered device each prefix is.
+        let mut known = BTreeMap::new();
         for (writer, seen) in &state.seen {
-            if !listed.contains_key(&self.manifest_prefix(writer)) {
+            let prefix = self.manifest_prefix(writer);
+            if !listed.contains_key(&prefix) {
                 report.problems.push(format!(
                     "{}: what it published is gone from the bucket",
                     seen.name
                 ));
             }
+            known.insert(prefix, writer.clone());
         }
-        let private = self.pile.private();
         for (prefix, mut names) in listed {
             names.sort();
-            let mut accepted = None;
-            for (seq, name) in names.iter().rev() {
-                match self.load_manifest(name, &prefix, *seq) {
-                    Ok(m) => {
-                        accepted = Some(m);
-                        break;
-                    }
-                    // Pruned between listing and reading: an older one will do until next time.
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                        report.problems.push(format!("skipped: {e}"));
-                    }
-                    Err(e) => return Err(e),
+            let mut before = known.get(&prefix).and_then(|w| state.seen.get(w)).cloned();
+            let newest = names.last().map_or(0, |(seq, _)| *seq);
+            if let Some(before) = &mut before {
+                // An older number than one taken is a rollback, as it would be read.
+                if newest < before.seq {
+                    report.problems.push(rolled_back(&before.name, newest, before.seq));
+                    continue;
+                }
+                // The same number, but something else in its place (manifests aren't locked):
+                // read again rather than taken as known.
+                let newest_name = names.last().map(|(_, name)| name.as_str()).unwrap_or("");
+                let same = same_tag(tags.get(newest_name), &before.tag);
+                // (Still newer than this build reads: one updated since reads it now.)
+                if newest == before.seq && before.newer && before.f > self.formats.reads && same {
+                    report.problems.push(update_to_get(&before.name));
+                    continue;
+                }
+                // This device's copy of their history changed outside sync (cut short, added
+                // to): everything they published is read again, which puts it right.
+                let writer = &known[&prefix];
+                if !self.copies_intact(writer, state.received.get(writer))? {
+                    before.whole = false;
+                    before.base_whole = false;
+                }
+                // The base taken whole, something else written in its place since: read again.
+                // (One gone from the bucket is no matter here: what it said is.)
+                let base_name = format!("{prefix}{:012}", before.base);
+                if let Some(tag) = tags.get(&base_name)
+                    && !same_tag(Some(tag), &before.base_tag)
+                {
+                    before.base_whole = false;
+                }
+                // Nothing new (§3.7 item 1): the list says so without reading anything.
+                if newest == before.seq && before.whole && same {
+                    continue;
                 }
             }
-            let Some(manifest) = accepted else {
+            let Some(got) = self.newest_usable(&prefix, &names, before.as_ref(), report)? else {
                 continue;
             };
-            let seen = Seen {
-                seq: manifest.seq,
-                name: manifest.name.clone(),
+            let tag_of = |seq: u64| {
+                names
+                    .iter()
+                    .find(|(s, _)| *s == seq)
+                    .and_then(|(_, name)| tags.get(name).cloned().flatten())
             };
-            match state.seen.get(&manifest.writer) {
-                Some(before) if before.seq > seen.seq => {
-                    report.problems.push(format!(
-                        "{}: the bucket's latest from it ({}) is older than one taken before ({}), \
-                         so it wasn't taken",
-                        manifest.name, seen.seq, before.seq
-                    ));
+            let (manifest, base) = match got {
+                (Got::Newer(head), _) => {
+                    if let Some(before) = &before
+                        && before.seq > head.seq
+                    {
+                        report.problems.push(rolled_back(&before.name, head.seq, before.seq));
+                        continue;
+                    }
+                    report.problems.push(update_to_get(&head.name));
+                    let seen = Seen {
+                        seq: head.seq,
+                        name: head.name,
+                        base: before.as_ref().map_or(0, |b| b.base),
+                        whole: false,
+                        base_whole: before.as_ref().is_some_and(|b| b.base_whole),
+                        reads: head.reads,
+                        newer: true,
+                        f: head.f,
+                        tag: tag_of(head.seq),
+                        base_tag: before.as_ref().and_then(|b| b.base_tag.clone()),
+                    };
+                    if before.as_ref() != Some(&seen) {
+                        state.seen.insert(head.writer, seen);
+                        *save = true;
+                    }
                     continue;
                 }
-                Some(before) if *before == seen => {}
-                _ => {
-                    state.seen.insert(manifest.writer.clone(), seen);
-                    *save = true;
+                (Got::Manifest(manifest, _, _), base) => (manifest, base),
+            };
+            let base_seq = manifest.base.unwrap_or(manifest.seq);
+            if let Some(before) = &before {
+                if before.seq > manifest.seq {
+                    report.problems.push(rolled_back(&manifest.name, manifest.seq, before.seq));
+                    continue;
+                }
+                if before.base > base_seq {
+                    report.problems.push(format!(
+                        "{}: the bucket's latest from it ({}) builds on an older one ({}) than \
+                         one taken before ({}), so it wasn't taken",
+                        manifest.name, manifest.seq, base_seq, before.base
+                    ));
+                    continue;
                 }
             }
-            let ledger = state.received.entry(manifest.writer.clone()).or_default();
-            for (doc, entry) in &manifest.docs {
-                if !safe_relative(&entry.path) {
-                    report.problems.push(format!(
-                        "{}: a page named {:?} was skipped",
-                        manifest.name, entry.path
-                    ));
-                    continue;
-                }
-                let segments = ledger.entry(doc.clone()).or_default();
-                match self.pull_doc(&private, &manifest.writer, doc, entry, segments, save) {
-                    Ok(true) => {
-                        changed.insert(doc.clone(), (entry.path.clone(), manifest.name.clone()));
-                    }
-                    Ok(false) => {}
-                    Err(e) => report.problems.push(format!("{}: {e}", entry.path)),
-                }
+            // What to look at: everything, or, on a base already taken whole, what changed since.
+            let delta: BTreeSet<String> = manifest.docs.keys().cloned().collect();
+            let writer = manifest.writer.clone();
+            let name = manifest.name.clone();
+            let (seq, reads, manifest_f) = (manifest.seq, manifest.reads, manifest.f);
+            let (docs, from_base) = match (manifest.base, base) {
+                (None, _) => (manifest.docs, true),
+                (Some(_), None) => (manifest.docs, false),
+                (Some(_), Some(base)) => (manifest.on(base).docs, true),
+            };
+            let (whole, base_whole) =
+                self.take_docs(&writer, &name, docs, &delta, state, save, changed, report);
+            let seen = Seen {
+                seq,
+                name,
+                base: base_seq,
+                whole,
+                base_whole: if from_base {
+                    base_whole
+                } else {
+                    before.as_ref().is_some_and(|b| b.base_whole)
+                },
+                reads,
+                newer: false,
+                f: manifest_f,
+                tag: tag_of(seq),
+                base_tag: if from_base {
+                    tag_of(base_seq)
+                } else {
+                    before.as_ref().and_then(|b| b.base_tag.clone())
+                },
+            };
+            if before.as_ref() != Some(&seen) {
+                state.seen.insert(writer, seen);
+                *save = true;
             }
         }
         Ok(())
     }
 
+    /// The newest of a device's manifests (`names`, oldest first) that can be taken, with the
+    /// base it builds on unless that was taken whole already (`before`); damaged ones are
+    /// skipped and said.
+    fn newest_usable(
+        &self,
+        prefix: &str,
+        names: &[(u64, String)],
+        before: Option<&Seen>,
+        report: &mut Report,
+    ) -> io::Result<Option<(Got, Option<Manifest>)>> {
+        for (seq, name) in names.iter().rev() {
+            let manifest = match self.load_manifest(name, prefix, *seq) {
+                Ok(Got::Manifest(manifest, size, digest)) => (manifest, size, digest),
+                Ok(newer) => return Ok(Some((newer, None))),
+                // Pruned between listing and reading: an older one will do until next time.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                    report.problems.push(format!("skipped: {e}"));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let Some(base_seq) = manifest.0.base else {
+                return Ok(Some((Got::Manifest(manifest.0, manifest.1, manifest.2), None)));
+            };
+            if before.is_some_and(|b| b.base == base_seq && b.base_whole && !b.newer) {
+                return Ok(Some((Got::Manifest(manifest.0, manifest.1, manifest.2), None)));
+            }
+            match self.load_base(prefix, base_seq) {
+                Ok(Got::Manifest(base, _, _)) => {
+                    return Ok(Some((
+                        Got::Manifest(manifest.0, manifest.1, manifest.2),
+                        Some(base),
+                    )));
+                }
+                Ok(newer) => return Ok(Some((newer, None))),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                    ) =>
+                {
+                    report.problems.push(format!("skipped: {name}: its base: {e}"));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether this device's copies of `writer`'s segments are as long as what was taken in of
+    /// them (`ledger`): a stat each, nothing read.
+    fn copies_intact(
+        &self,
+        writer: &str,
+        ledger: Option<&BTreeMap<String, BTreeMap<String, u64>>>,
+    ) -> io::Result<bool> {
+        let log = self.pile.private().join("log");
+        for (doc, segments) in ledger.into_iter().flatten() {
+            let dir = log.join(doc).join(writer);
+            for (segment, &taken) in segments {
+                let len = match std::fs::metadata(dir.join(segment)) {
+                    Ok(meta) => meta.len(),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+                    Err(e) => return Err(e),
+                };
+                if len != taken {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Brings `writer`'s chunks of `docs`, up to `PARALLEL` documents at once. Whether every
+    /// document was taken whole, and every one not in `delta` (what came from the base).
+    #[allow(clippy::too_many_arguments)]
+    fn take_docs(
+        &self,
+        writer: &str,
+        name: &str,
+        docs: BTreeMap<String, DocEntry>,
+        delta: &BTreeSet<String>,
+        state: &mut State,
+        save: &mut bool,
+        changed: &mut BTreeMap<String, (String, String)>,
+        report: &mut Report,
+    ) -> (bool, bool) {
+        let private = self.pile.private();
+        let ledger = state.received.entry(writer.to_owned()).or_default();
+        let mut jobs = Vec::new();
+        for (doc, entry) in docs {
+            if !safe_relative(&entry.path) {
+                report
+                    .problems
+                    .push(format!("{name}: a page named {:?} was skipped", entry.path));
+                continue;
+            }
+            let segments = ledger.remove(&doc).unwrap_or_default();
+            jobs.push((doc, entry, segments));
+        }
+        let results = parallel(jobs, |(doc, entry, mut segments)| {
+            let mut saved = false;
+            let took = self.pull_doc(&private, writer, &doc, &entry, &mut segments, &mut saved);
+            (doc, entry, segments, saved, took)
+        });
+        let (mut whole, mut base_whole, mut newer) = (true, true, false);
+        for (doc, entry, segments, saved, took) in results {
+            *save |= saved;
+            let complete = match took {
+                Ok((came, complete)) => {
+                    if came {
+                        changed.insert(doc.clone(), (entry.path.clone(), name.to_owned()));
+                    }
+                    complete
+                }
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                    newer = true;
+                    false
+                }
+                Err(e) => {
+                    report.problems.push(format!("{}: {e}", entry.path));
+                    false
+                }
+            };
+            if !complete {
+                whole = false;
+                if !delta.contains(&doc) {
+                    base_whole = false;
+                }
+            }
+            ledger.insert(doc, segments);
+        }
+        if newer {
+            report.problems.push(update_to_get(name));
+        }
+        (whole, base_whole)
+    }
+
     /// Brings `writer`'s chunks of a document this device hasn't got, whole, each after the
-    /// snapshots its records name. `ledger`: segment → bytes taken in. Whether anything came.
+    /// snapshots its records name. `ledger`: segment → bytes taken in. Whether anything came,
+    /// and whether all of it did (a chunk not in the bucket yet waits for next time). A segment
+    /// in a format this device can't read is `Unsupported`, and nothing of it is taken.
     fn pull_doc(
         &self,
         private: &Path,
@@ -785,9 +1657,10 @@ impl<'a> Sync<'a> {
         entry: &DocEntry,
         ledger: &mut BTreeMap<String, u64>,
         save: &mut bool,
-    ) -> io::Result<bool> {
+    ) -> io::Result<(bool, bool)> {
         let dir = private.join("log").join(doc).join(writer);
         let mut came = false;
+        let mut complete = true;
         for (segment, chunks) in &entry.segments {
             let path = dir.join(segment);
             let mut have =
@@ -808,8 +1681,15 @@ impl<'a> Sync<'a> {
                 }
                 let Some(bytes) = self.fetch_chunk(writer, doc, segment, offset, len)? else {
                     // Not in the bucket yet: next time.
+                    complete = false;
                     break;
                 };
+                if offset == 0 && format::of_segment(&bytes) > self.formats.reads {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!("{segment} is in a newer format"),
+                    ));
+                }
                 let records = log::records_in(&bytes);
                 for record in &records {
                     if let Record::Snap { obj, .. } = record {
@@ -827,7 +1707,7 @@ impl<'a> Sync<'a> {
         }
         // A page this device hasn't got yet is made here whatever came.
         let here = private.join("log").join(doc).join(self.writer());
-        Ok(came || !here.exists())
+        Ok((came || !here.exists(), complete))
     }
 
     /// How much of `writer`'s segment at `path` is theirs, whole chunks, having put it right:
@@ -1023,6 +1903,96 @@ impl<'a> Sync<'a> {
     }
 }
 
+/// Of this device's manifests listed before this push (`own`) and the one it just wrote
+/// (`newest`), those to remove: all but the newest `KEEP_MANIFESTS` and the full ones they build
+/// on (`bases`, which forgets the removed). None while a kept one's base isn't known (this
+/// device's record of them was lost): they go once newer ones say.
+fn prunable(own: &[(u64, String)], newest: u64, bases: &mut BTreeMap<u64, u64>) -> Vec<String> {
+    let kept: Vec<u64> = own
+        .iter()
+        .rev()
+        .take(KEEP_MANIFESTS - 1)
+        .map(|(seq, _)| *seq)
+        .chain([newest])
+        .collect();
+    let mut needed: BTreeSet<u64> = kept.iter().copied().collect();
+    for seq in &kept {
+        match bases.get(seq) {
+            Some(base) => {
+                needed.insert(*base);
+            }
+            None => return Vec::new(),
+        }
+    }
+    bases.retain(|seq, _| needed.contains(seq));
+    own.iter()
+        .filter(|(seq, _)| !needed.contains(seq))
+        .map(|(_, name)| name.clone())
+        .collect()
+}
+
+/// Whether a record of this device's own carries writing another device needs now: an edit, or
+/// the text a history starts from when this device found it (not when it came from others).
+fn carries_writing(record: &Record) -> bool {
+    match record {
+        Record::Edit { .. } => true,
+        Record::Snap { why, v, .. } => match why {
+            SnapWhy::Base => v.is_none(),
+            SnapWhy::First => true,
+            SnapWhy::Segment | SnapWhy::Every | SnapWhy::Ext | SnapWhy::Damaged => false,
+        },
+        Record::Merge { .. }
+        | Record::Save { .. }
+        | Record::Open { .. }
+        | Record::Close { .. }
+        | Record::Move { .. } => false,
+    }
+}
+
+fn rolled_back(name: &str, latest: u64, taken: u64) -> String {
+    format!(
+        "{name}: the bucket's latest from it ({latest}) is older than one taken before ({taken}), \
+         so it wasn't taken"
+    )
+}
+
+fn update_to_get(name: &str) -> String {
+    format!(
+        "{name} writes a newer format of pile's sync: update pile on this device to get its writing"
+    )
+}
+
+/// `work` on every item, up to `PARALLEL` at once (one thread when there's one item); the
+/// results in the items' order.
+fn parallel<T: Send, R: Send>(items: Vec<T>, work: impl Fn(T) -> R + std::marker::Sync) -> Vec<R> {
+    let n = items.len();
+    if n <= 1 {
+        return items.into_iter().map(work).collect();
+    }
+    let queue = Mutex::new(items.into_iter().enumerate());
+    let results: Mutex<Vec<Option<R>>> = Mutex::new((0..n).map(|_| None).collect());
+    std::thread::scope(|scope| {
+        for _ in 0..PARALLEL.min(n) {
+            scope.spawn(|| {
+                loop {
+                    let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+                    let Some((i, item)) = next else {
+                        break;
+                    };
+                    let result = work(item);
+                    results.lock().unwrap_or_else(|e| e.into_inner())[i] = Some(result);
+                }
+            });
+        }
+    });
+    results
+        .into_inner()
+        .unwrap_or_else(|e| e.into_inner())
+        .into_iter()
+        .map(|r| r.expect("every item was worked"))
+        .collect()
+}
+
 /// This device's history and what the bucket has from it disagree: sending more would publish
 /// two histories under one writer, which no device could take in. Sync stops instead.
 fn forked(what: &str) -> io::Error {
@@ -1107,6 +2077,11 @@ fn read_prefix(path: &Path, len: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)?.take(len).read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+/// BLAKE3 of an object's bytes as the bucket holds them, in hex.
+fn digest_hex(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
 }
 
 fn object_id(bytes: &[u8]) -> String {

@@ -1,8 +1,13 @@
 //! Which bucket a pile syncs through, with what keys: kept in the Keychain on each device, never
 //! in the pile (a copy of the pile mustn't carry them), and on the iPhone only on that phone (not
-//! in its backups). A device joins with a link another made (`pile sync link`), which holds all
-//! of it, the encryption key included: treat it as a password. A bucket is reached over HTTPS
-//! only, so the token never travels in the clear.
+//! in its backups). A device joins with a link another made, which holds all of it, the
+//! encryption key included: treat it as a password. A bucket is reached over HTTPS only, so the
+//! token never travels in the clear.
+//!
+//! On a bucket pile made by signing in with Cloudflare, each device has a token of its own
+//! (`Minted`): another device's link carries a token minted for it (`cloudflare::Session::invite`)
+//! and works once (`Connection::claim`), so removing one device removes only its token. A bucket
+//! entered by hand (the S3 section) has the one key its owner made, which every link shares.
 
 use std::io;
 
@@ -33,6 +38,54 @@ pub struct Connection {
     /// take.
     #[serde(default, skip_serializing_if = "is_false")]
     pub virtual_host: bool,
+    /// The token pile made for this device alone on a Cloudflare account (signing in, or
+    /// another device's Add a device): removing it removes this device only. `None`: a key
+    /// entered by hand (the S3 section), which every device joining by link shares. Links and
+    /// connections from before there was a choice have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minted: Option<Minted>,
+    /// The devices this one added (Add a device), by their tokens, so one that never joined
+    /// can be removed as well as one that did. Kept with this device's connection; never in a
+    /// link.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invites: Vec<Invite>,
+    /// Devices being added: kept before their token is made and dropped once the token is
+    /// remembered (`invites`) or removed again, so a key made just as pile quit is found later
+    /// (Settings → Clean up, `cloudflare::Session::clean_up`). Never in a link.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unfinished: Vec<Unfinished>,
+}
+
+/// A bucket token pile minted for one device on a Cloudflare account: its id is the
+/// connection's `key_id` (R2's access key id is the token's id).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct Minted {
+    /// The Cloudflare account the bucket and its tokens are in.
+    pub account: String,
+    /// The token's name in Cloudflare: `pile · <device> · <date> · <id>`.
+    pub name: String,
+}
+
+/// A device this one added: the token minted for it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct Invite {
+    /// The token's id.
+    pub token: String,
+    /// The token's name in Cloudflare: `pile · <device> · <date> · <id>`.
+    pub name: String,
+    /// The device, as it was named when it was added.
+    pub device: String,
+}
+
+/// A device being added whose token may exist without this device knowing its id: what it's
+/// named. The name carries an id no other of pile's tokens has (`cloudflare::token_name`), so
+/// the token is found by it alone.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct Unfinished {
+    /// The token's name in Cloudflare: `pile · <device> · <date> · <id>`.
+    pub name: String,
+    /// The device, as it's being added.
+    pub device: String,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -47,6 +100,9 @@ impl std::fmt::Debug for Connection {
             .field("key_id", &self.key_id)
             .field("region", &self.region)
             .field("virtual_host", &self.virtual_host)
+            .field("minted", &self.minted)
+            .field("invites", &self.invites)
+            .field("unfinished", &self.unfinished)
             .finish_non_exhaustive()
     }
 }
@@ -145,6 +201,9 @@ impl Connection {
             // AWS's wildcard certificate covers one label: a bucket with dots stays in the path.
             virtual_host: host_of(host).ends_with(".amazonaws.com") && !bucket.contains('.'),
             region,
+            minted: None,
+            invites: Vec::new(),
+            unfinished: Vec::new(),
         })
     }
 
@@ -207,9 +266,15 @@ impl Connection {
         Ok(Keys::new(&key))
     }
 
-    /// Everything another device needs to join, as one line.
+    /// Everything another device needs to join, as one line: this connection, but never the
+    /// devices this one added or is adding.
     pub fn link(&self) -> String {
-        let json = serde_json::to_vec(self).expect("a connection serializes");
+        let shared = Connection {
+            invites: Vec::new(),
+            unfinished: Vec::new(),
+            ..self.clone()
+        };
+        let json = serde_json::to_vec(&shared).expect("a connection serializes");
         format!("{LINK}{}", to_hex(&json))
     }
 
@@ -222,6 +287,67 @@ impl Connection {
             return Err(not_https());
         }
         Ok(connection)
+    }
+
+    /// Takes this connection's token for the device `writer` (named `device`), as it starts
+    /// syncing: a sealed, write-once note in the bucket (`j/…`, locked like the history on a
+    /// bucket pile made, so nothing removes it) saying which device took it. A link works
+    /// once: a token another device took already is refused (`AlreadyExists`, naming that
+    /// device), and the same device joining again is let through. A connection whose token
+    /// isn't pile's (`minted` is `None`) is shared by design and takes nothing. Never taken
+    /// back: a device that took a link and couldn't keep it has still used it.
+    pub fn claim(&self, writer: &str, device: &str, date: &str) -> io::Result<()> {
+        let Some(minted) = &self.minted else {
+            return Ok(());
+        };
+        let (store, keys) = (self.store()?, self.keys()?);
+        let name = claim_name(&keys, &self.key_id);
+        let claim = Claim {
+            token: self.key_id.clone(),
+            name: minted.name.clone(),
+            writer: writer.to_owned(),
+            device: device.to_owned(),
+            joined: date.to_owned(),
+            removed: None,
+        };
+        let json = serde_json::to_vec(&claim).map_err(io::Error::other)?;
+        if store.put_new(&name, &keys.seal(&name, &json)?)? {
+            return Ok(());
+        }
+        let sealed = store.get(&name)?.ok_or_else(|| {
+            io::Error::other("this link's note in the bucket can't be read yet; try again")
+        })?;
+        let taken = open_claim(&keys, &name, &sealed)?;
+        if taken.writer == writer {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "This link was used already, by {} on {}: each link adds one device. Make \
+                 another on your Mac (Settings → Add a device).",
+                taken.device, taken.joined
+            ),
+        ))
+    }
+
+    /// Says in the bucket that the token `token` (named `name`) was removed on `date`, so
+    /// every device's list of devices leaves its device out: a second write-once note beside
+    /// the device's own, never replacing it. Removed before already is fine.
+    pub fn removed(&self, token: &str, name: &str, date: &str) -> io::Result<()> {
+        let (store, keys) = (self.store()?, self.keys()?);
+        let stored = removal_name(&keys, token);
+        let note = Claim {
+            token: token.to_owned(),
+            name: name.to_owned(),
+            writer: String::new(),
+            device: String::new(),
+            joined: String::new(),
+            removed: Some(date.to_owned()),
+        };
+        let json = serde_json::to_vec(&note).map_err(io::Error::other)?;
+        store.put_new(&stored, &keys.seal(&stored, &json)?)?;
+        Ok(())
     }
 
     /// This device's connection for the pile whose id is `account` (its writer), from the
@@ -237,9 +363,117 @@ impl Connection {
         keychain::set(SERVICE, account, &json)
     }
 
+    /// Changes this device's connection for `account` as the Keychain holds it now: another
+    /// pile on this device (the app, `pile sync invite`) may have changed it since this one
+    /// read it. Every pile process takes the same lock around it (a file beside pile's state,
+    /// `sync-<account>.lock`), so neither's change is lost. The connection as kept; an error
+    /// if none is kept, `change` refused, or the Keychain did.
+    pub fn update(
+        account: &str,
+        change: impl FnOnce(&mut Connection) -> io::Result<()>,
+    ) -> io::Result<Connection> {
+        let dir = pile_core::device::state_dir()
+            .ok_or_else(|| io::Error::other("no home folder for pile's state"))?;
+        let file: String = account
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        locked_update(
+            &dir.join(format!("sync-{file}.lock")),
+            || Connection::load(account),
+            |c| c.save(account),
+            change,
+        )
+    }
+
+    /// Whether `other` is this same connection: the same bucket, through the same key, with
+    /// the same encryption key (what it remembers beside, like the devices it added, aside).
+    pub fn same_place(&self, other: &Connection) -> bool {
+        (&self.endpoint, &self.bucket, &self.key_id, &self.key)
+            == (&other.endpoint, &other.bucket, &other.key_id, &other.key)
+    }
+
     pub fn forget(account: &str) -> io::Result<()> {
         keychain::delete(SERVICE, account)
     }
+}
+
+/// Loads, changes and saves a connection holding an exclusive lock on the file `lock` (made if
+/// missing), which every pile process takes for this: `Connection::update`.
+fn locked_update(
+    lock: &std::path::Path,
+    load: impl FnOnce() -> io::Result<Option<Connection>>,
+    save: impl FnOnce(&Connection) -> io::Result<()>,
+    change: impl FnOnce(&mut Connection) -> io::Result<()>,
+) -> io::Result<Connection> {
+    if let Some(dir) = lock.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let held = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(lock)?;
+    held.lock()?;
+    let mut connection = load()?.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "this device doesn't sync any more")
+    })?;
+    change(&mut connection)?;
+    save(&connection)?;
+    // The lock goes with the file.
+    drop(held);
+    Ok(connection)
+}
+
+/// A note in the bucket about a token pile minted (`j/…`, sealed under its name): which device
+/// took it (`Connection::claim`, at `j/<keyed hash of "j/<token id>">`), or, beside that, that
+/// it was removed (`Connection::removed`, at `j/<keyed hash of "j/<token id>/removed">`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Claim {
+    /// The token's id.
+    pub token: String,
+    /// The token's name in Cloudflare.
+    pub name: String,
+    /// The device that took it, and its name then (empty in a removal).
+    pub writer: String,
+    pub device: String,
+    /// The day it joined, `YYYY-MM-DD` (empty in a removal).
+    pub joined: String,
+    /// The day it was removed: this note says only that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed: Option<String>,
+}
+
+/// Where in the bucket the claim on `token` is.
+pub(crate) fn claim_name(keys: &Keys, token: &str) -> String {
+    format!("j/{}", keys.name(&format!("j/{token}")))
+}
+
+/// Where in the bucket the note that `token` was removed is.
+pub(crate) fn removal_name(keys: &Keys, token: &str) -> String {
+    format!("j/{}", keys.name(&format!("j/{token}/removed")))
+}
+
+/// The note at `name`: it opens under that name, and is the note that name is for (that
+/// token's claim, or its removal).
+pub(crate) fn open_claim(keys: &Keys, name: &str, sealed: &[u8]) -> io::Result<Claim> {
+    let bad = |why: &str| io::Error::new(io::ErrorKind::InvalidData, format!("{name}: {why}"));
+    let claim: Claim = serde_json::from_slice(&keys.open(name, sealed)?)
+        .map_err(|_| bad("it isn't a device's note"))?;
+    let at = match claim.removed {
+        None => claim_name(keys, &claim.token),
+        Some(_) => removal_name(keys, &claim.token),
+    };
+    if at != name {
+        return Err(bad("it's another token's note"));
+    }
+    Ok(claim)
 }
 
 /// What pile needs of a bucket, in the order `check_store` tries them.
@@ -711,6 +945,192 @@ mod tests {
         let json =
             serde_json::to_string(&Connection::r2("acct", "pile", "k", "s").unwrap()).unwrap();
         assert!(!json.contains("virtual_host"), "{json}");
+    }
+
+    /// A device's own token and the devices it added: a link carries the first, never the
+    /// second; a link or connection from before either reads as a shared key.
+    #[test]
+    fn a_link_round_trips_a_minted_token_and_leaves_the_added_devices_behind() {
+        let mac = Connection {
+            endpoint: "https://acct.r2.cloudflarestorage.com".into(),
+            bucket: "pile-abcd1234".into(),
+            key_id: "mac-token".into(),
+            secret: "mac-secret".into(),
+            key: "00".repeat(32),
+            minted: Some(Minted {
+                account: "acct".into(),
+                name: "pile · Mac · 2026-10-25".into(),
+            }),
+            invites: vec![Invite {
+                token: "phone-token".into(),
+                name: "pile · iPhone · 2026-10-26".into(),
+                device: "iPhone".into(),
+            }],
+            unfinished: vec![Unfinished {
+                name: "pile · iPad · 2026-10-26 · k3f9".into(),
+                device: "iPad".into(),
+            }],
+            ..Connection::default()
+        };
+        let joined = Connection::from_link(&mac.link()).unwrap();
+        assert_eq!(joined.minted, mac.minted);
+        assert!(joined.invites.is_empty(), "the devices it added stay here");
+        assert!(joined.unfinished.is_empty(), "and those it's adding");
+        assert_eq!(
+            joined,
+            Connection {
+                invites: Vec::new(),
+                unfinished: Vec::new(),
+                ..mac.clone()
+            }
+        );
+        // Kept in the Keychain whole.
+        let kept: Connection = serde_json::from_slice(&serde_json::to_vec(&mac).unwrap()).unwrap();
+        assert_eq!(kept, mac);
+
+        // From before: none of either, and nothing new written for a connection without them.
+        let old = r#"{"endpoint":"https://acct.r2.cloudflarestorage.com","bucket":"pile","key_id":"id","secret":"s","key":"00"}"#;
+        let c: Connection = serde_json::from_str(old).unwrap();
+        assert_eq!((c.minted.as_ref(), c.invites.len()), (None, 0));
+        let link = format!("pile-sync:{}", to_hex(old.as_bytes()));
+        assert_eq!(Connection::from_link(&link).unwrap(), c);
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(
+            !json.contains("minted") && !json.contains("invites"),
+            "{json}"
+        );
+    }
+
+    /// A link pile minted a token for works once: the first device to join takes it; it
+    /// joining again is let through, another device isn't.
+    #[test]
+    fn a_minted_link_is_taken_by_the_first_device_and_refused_to_others() {
+        let bucket = tempfile::tempdir().unwrap();
+        let phone = Connection {
+            endpoint: format!("file://{}", bucket.path().display()),
+            key_id: "phone-token".into(),
+            key: "07".repeat(32),
+            minted: Some(Minted {
+                account: "acct".into(),
+                name: "pile · iPhone · 2026-10-26".into(),
+            }),
+            ..Connection::default()
+        };
+        const PHONE: &str = "01JA0000000000000000000001";
+        const OTHER: &str = "01JA0000000000000000000002";
+        phone.claim(PHONE, "iPhone", "2026-10-26").unwrap();
+        phone.claim(PHONE, "iPhone", "2026-10-27").unwrap();
+        let refused = phone.claim(OTHER, "iPad", "2026-10-27").unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+        assert!(
+            refused.to_string().contains("by iPhone on 2026-10-26"),
+            "{refused}"
+        );
+        // In the bucket: one sealed note under an opaque name.
+        let store = phone.store().unwrap();
+        let names = store.list("").unwrap();
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(names[0].starts_with("j/") && !names[0].contains("phone-token"));
+        let sealed = store.get(&names[0]).unwrap().unwrap();
+        assert!(!String::from_utf8_lossy(&sealed).contains(PHONE));
+        let claim = open_claim(&phone.keys().unwrap(), &names[0], &sealed).unwrap();
+        assert_eq!(
+            (claim.writer.as_str(), claim.name.as_str()),
+            (PHONE, "pile · iPhone · 2026-10-26")
+        );
+        // Moved to another token's name, it doesn't open as that token's.
+        let keys = phone.keys().unwrap();
+        let elsewhere = claim_name(&keys, "ipad-token");
+        assert!(open_claim(&keys, &elsewhere, &sealed).is_err());
+
+        // Removed: a second note beside it, opening as the removal; again is fine.
+        phone
+            .removed("phone-token", "pile · iPhone · 2026-10-26", "2026-10-28")
+            .unwrap();
+        phone
+            .removed("phone-token", "pile · iPhone · 2026-10-26", "2026-10-29")
+            .unwrap();
+        let names = store.list("j/").unwrap();
+        assert_eq!(names.len(), 2, "{names:?}");
+        let removal = removal_name(&keys, "phone-token");
+        let note = open_claim(&keys, &removal, &store.get(&removal).unwrap().unwrap()).unwrap();
+        assert_eq!(note.removed.as_deref(), Some("2026-10-28"));
+        // A claim moved to the removal's name doesn't open as one.
+        assert!(open_claim(&keys, &removal, &sealed).is_err());
+
+        // The device's note stays: nothing takes it back, so the link stays used.
+        assert!(
+            store
+                .list("j/")
+                .unwrap()
+                .contains(&claim_name(&keys, "phone-token"))
+        );
+        assert!(phone.claim(OTHER, "iPad", "2026-10-29").is_err());
+
+        // A key entered by hand is shared by design: nothing is written.
+        let elsewhere = tempfile::tempdir().unwrap();
+        let shared = Connection {
+            endpoint: format!("file://{}", elsewhere.path().display()),
+            minted: None,
+            ..phone.clone()
+        };
+        shared.claim(PHONE, "iPhone", "2026-10-26").unwrap();
+        shared.claim(OTHER, "iPad", "2026-10-26").unwrap();
+        assert!(shared.store().unwrap().list("").unwrap().is_empty());
+    }
+
+    /// Two pile processes changing the kept connection at once (the app adding one device,
+    /// `pile sync invite` another), each reading it, waiting, then writing it back: under the
+    /// lock, neither change is lost. A file stands in for the Keychain.
+    #[test]
+    fn changes_to_the_kept_connection_from_two_processes_both_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let (lock, kept) = (
+            dir.path().join("sync-default.lock"),
+            dir.path().join("kept.json"),
+        );
+        let start = Connection {
+            key: "07".repeat(32),
+            ..Connection::default()
+        };
+        std::fs::write(&kept, serde_json::to_vec(&start).unwrap()).unwrap();
+        let add = |device: &'static str| {
+            let (lock, kept) = (lock.clone(), kept.clone());
+            std::thread::spawn(move || {
+                locked_update(
+                    &lock,
+                    || {
+                        Ok(Some(
+                            serde_json::from_slice(&std::fs::read(&kept)?).unwrap(),
+                        ))
+                    },
+                    |c| std::fs::write(&kept, serde_json::to_vec(c).unwrap()),
+                    |c| {
+                        // Long enough for the other to read the same connection, were it
+                        // let in.
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        c.invites.push(Invite {
+                            token: format!("{device}-token"),
+                            name: format!("pile · {device} · 2026-10-26 · k3f9"),
+                            device: device.into(),
+                        });
+                        Ok(())
+                    },
+                )
+                .unwrap()
+            })
+        };
+        let (a, b) = (add("iPhone"), add("iPad"));
+        a.join().unwrap();
+        b.join().unwrap();
+        let after: Connection = serde_json::from_slice(&std::fs::read(&kept).unwrap()).unwrap();
+        let mut devices: Vec<&str> = after.invites.iter().map(|i| i.device.as_str()).collect();
+        devices.sort();
+        assert_eq!(devices, ["iPad", "iPhone"]);
+
+        // Nothing kept: refused, and nothing written.
+        let none = locked_update(&lock, || Ok(None), |_| panic!("saved"), |_| Ok(()));
+        assert_eq!(none.unwrap_err().kind(), io::ErrorKind::NotFound);
     }
 
     #[test]

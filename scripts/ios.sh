@@ -4,7 +4,8 @@
 #   scripts/ios.sh sim [--release] [--screenshot out.png] [--editor]
 #   scripts/ios.sh test                     # XCUITest on the simulator: tap, keyboard, typing reach the page
 #   scripts/ios.sh device [--debug] [--sync] [--editor] # release by default: a debug GPUI is slow on a phone.
-#                                           # --sync: the phone joins this Mac's sync (`pile sync link`)
+#                                           # --sync: the phone joins this Mac's sync (`pile sync invite iPhone`:
+#                                           # a key of its own, after Cloudflare asks in the browser)
 #                                           # --editor: opens the new editor's device-test page instead of
 #                                           # pile (PILE_EDITOR_DEMO=1; docs/research/editor-core/e4/device-test.md)
 #   scripts/ios.sh bench [N] [--pile DIR]   # N measured launches on the iPhone (default 20, after the
@@ -124,11 +125,12 @@ for x in json.load(sys.stdin)["result"]["devices"]:
   build -destination "id=$device"
   xcrun devicectl device install app --device "$device" "$app"
   if [[ -n $join_sync ]]; then
-    # The link holds the bucket's keys: it goes from this Mac's Keychain straight into the app's
-    # own folder, where the app moves it into the phone's Keychain on launch and deletes it.
+    # The link holds the phone's key and the encryption key: it goes from this Mac straight into
+    # the app's own folder, where the app joins with it on launch and deletes it. On a bucket
+    # pile made with Cloudflare the phone gets a key of its own (Cloudflare asks in the browser).
     link_file=$(mktemp)
     trap 'rm -f "$link_file"' EXIT
-    pile sync link >"$link_file"
+    pile sync invite iPhone >"$link_file"
     xcrun devicectl device copy to --device "$device" --domain-type appDataContainer \
       --domain-identifier quest.pile --source "$link_file" \
       --destination "Library/Application Support/pile/sync-link" >/dev/null

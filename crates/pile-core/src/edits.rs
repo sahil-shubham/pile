@@ -100,7 +100,12 @@ pub fn history(private: &Path, doc_id: &str) -> io::Result<History> {
     let mut writers = Vec::new();
     let mut problems = Vec::new();
     for name in writer_names(&doc)? {
-        let records = log::history(private, &name, doc_id)?;
+        let (records, newer) = log::history_read(private, &name, doc_id)?;
+        if newer {
+            problems.push(format!(
+                "{name}: writing from a newer version of pile is left out until pile is updated here"
+            ));
+        }
         if let Some(w) = writer_log(private, &name, &records, &mut problems) {
             writers.push(w);
         }
@@ -580,6 +585,7 @@ mod tests {
             why: SnapWhy::First,
             v: None,
             sv: None,
+            f: None,
         }];
         for (n, pair) in states.windows(2).enumerate() {
             let op = log::diff(pair[0], pair[1]).unwrap();
@@ -794,6 +800,7 @@ mod tests {
             why: SnapWhy::Base,
             v,
             sv: None,
+            f: None,
         };
         let write = |writer: &str, records: &[Record]| {
             let dir = private.join("log/doc").join(writer);
@@ -932,6 +939,7 @@ mod tests {
             why: SnapWhy::Base,
             v,
             sv: None,
+            f: None,
         }
     }
 

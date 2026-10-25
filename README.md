@@ -45,10 +45,13 @@ wasm crates too), and debug builds keep only line tables for pile's code and no 
 removes build files unused for a week and keeps `target/` under 30 GB (needs `cargo install cargo-sweep`).
 
 Settings: ⌘, on the Mac, Settings at the bottom of the panel on the iPhone. Sync (`docs/PLAN-sync.md`): every
-device writes offline and their writing merges. Make an R2 bucket and an R2 API token (Object Read & Write, that
-bucket) in the Cloudflare dashboard and give them to Settings on one device; on the others, paste that device's
-link (Settings → Copy link). Everything is encrypted on the device; the bucket, token and key live in each
-device's Keychain. pile syncs every 30 seconds while it's in front, and when you switch to or away from it.
+device writes offline and their writing merges. On the Mac, Sign in with Cloudflare makes the bucket and this
+Mac's key; then Settings → Devices → Add a device makes the other device a key of its own (Cloudflare asks in
+the browser each time) and copies its link, which you paste into Settings there, once; Remove deletes a
+device's key. Or make an R2 bucket and token in the dashboard and enter them under "Use any S3-compatible
+bucket"; the other devices then paste that device's link (Settings → Copy link) and share its key. Everything is
+encrypted on the device; the bucket, token and key live in each device's Keychain. pile syncs every 30 seconds
+while it's in front, and when you switch to or away from it.
 
 The first ⌘L asks for a model: OpenRouter (requests only go to providers that keep nothing), a model on this Mac
 (Ollama `http://localhost:11434/v1`, LM Studio `http://localhost:1234/v1`) or any OpenAI-compatible endpoint. The

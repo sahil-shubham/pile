@@ -11,6 +11,7 @@ use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext};
 use pile::settings_page::{CloudflareClient, Preset, SettingsPage};
 use pile_core::PileDir;
 use pile_sync::cloudflare::{Bucket, Cloudflare};
+use pile_sync::connection::Connection;
 
 const MAC: &str = "01J9ZK3Q6V8M2T4N7R1B5C0D9E";
 const ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
@@ -92,22 +93,26 @@ fn start_sign_in(
     cx.opened_url().expect("Cloudflare's page, in the browser")
 }
 
-/// A stand-in for Cloudflare: what it was asked, by path.
+/// A stand-in for Cloudflare: what it was asked, by path, and the account's tokens (id, name).
 struct StandIn {
     url: String,
     asked: Arc<Mutex<Vec<String>>>,
+    tokens: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 /// Answers OAuth and the API as Cloudflare does; `granted` is the scope the token comes with.
+/// Tokens are `token-id`, `token-id-2`, …, valued `token-value`, `token-value-2`, ….
 fn stand_in(granted: &'static str) -> StandIn {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let asked: Arc<Mutex<Vec<String>>> = Arc::default();
-    let kept = asked.clone();
+    let tokens: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let (kept, live) = (asked.clone(), tokens.clone());
     std::thread::spawn(move || {
+        let mut made = 0;
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
-            let (method, target, _body) = read_request(&mut stream);
+            let (method, target, body) = read_request(&mut stream);
             kept.lock().unwrap().push(format!("{method} {target}"));
             let path = target.split('?').next().unwrap_or("").to_owned();
             let ok = |result: &str| format!(r#"{{"success":true,"errors":[],"result":{result}}}"#);
@@ -130,10 +135,33 @@ fn stand_in(granted: &'static str) -> StandIn {
                 ("GET", p) if p.ends_with("/permission_groups") => {
                     ok(r#"[{"id":"group","name":"Workers R2 Storage Bucket Item Write"}]"#)
                 }
+                ("GET", p) if p.ends_with("/tokens") => ok(&serde_json::to_string(
+                    &live
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|(id, name)| serde_json::json!({ "id": id, "name": name }))
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap()),
                 ("POST", p) if p.ends_with("/tokens") => {
-                    ok(r#"{"id":"token-id","value":"token-value"}"#)
+                    made += 1;
+                    let (id, value) = if made == 1 {
+                        ("token-id".to_owned(), "token-value".to_owned())
+                    } else {
+                        (format!("token-id-{made}"), format!("token-value-{made}"))
+                    };
+                    let asked: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let name = asked["name"].as_str().unwrap().to_owned();
+                    live.lock().unwrap().push((id.clone(), name));
+                    ok(&format!(r#"{{"id":"{id}","value":"{value}"}}"#))
                 }
-                ("DELETE", p) if p.contains("/tokens/") || p.contains("/r2/buckets/") => ok("{}"),
+                ("DELETE", p) if p.contains("/tokens/") => {
+                    let id = p.rsplit('/').next().unwrap();
+                    live.lock().unwrap().retain(|(t, _)| t != id);
+                    ok("{}")
+                }
+                ("DELETE", p) if p.contains("/r2/buckets/") => ok("{}"),
                 _ => r#"{"success":false,"errors":[{"code":7003,"message":"No route"}]}"#.into(),
             };
             let _ = write!(
@@ -143,7 +171,7 @@ fn stand_in(granted: &'static str) -> StandIn {
             );
         }
     });
-    StandIn { url, asked }
+    StandIn { url, asked, tokens }
 }
 
 impl StandIn {
@@ -509,5 +537,584 @@ fn a_connection_the_keychain_wont_keep_takes_back_what_was_made(cx: &mut TestApp
     assert!(
         deleted < at("POST /oauth2/revoke"),
         "taken back while the sign-in still can"
+    );
+}
+
+// ---- Adding and removing devices ----------------------------------------------------------------
+
+const PHONE: &str = "01JA0000000000000000000001";
+
+/// Signs in on the Mac with the stand-in and connects to a new bucket (a folder), as
+/// `signing_in_with_cloudflare_makes_the_bucket_and_connects` does.
+fn connect_by_cloudflare(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    page: &Entity<SettingsPage>,
+) {
+    browser_allows(&start_sign_in(cx, window, page));
+    until_shown(cx, page, "Bucket: New bucket, photos");
+    on_page(cx, window, page, |page, _, cx| page.make_bucket(cx));
+    until_shown(cx, page, "Syncing through");
+}
+
+/// The browser, given Cloudflare's page: comes back to pile saying no.
+fn browser_refuses(page: &str) {
+    let query = page.split_once('?').unwrap().1;
+    let param = |name: &str| {
+        query
+            .split('&')
+            .find_map(|p| p.strip_prefix(&format!("{name}=")))
+            .unwrap()
+            .to_owned()
+    };
+    let (redirect, state) = (param("redirect_uri"), param("state"));
+    let redirect = redirect.replace("%3A", ":").replace("%2F", "/");
+    let host = redirect
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap()
+        .to_owned();
+    std::thread::spawn(move || {
+        let mut stream = TcpStream::connect(&host).unwrap();
+        write!(
+            stream,
+            "GET /pile/oauth/callback?error=access_denied&state={state} HTTP/1.1\r\nHost: {host}\r\n\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        let _ = stream.read_to_string(&mut answer);
+    });
+}
+
+/// Types `name` in the Device field, then Add a device, without running the page's work: the
+/// wait for the browser blocks the test's executor until it comes back, so the browser has to
+/// be on its way first. Cloudflare's page.
+fn add(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    page: &Entity<SettingsPage>,
+    name: &str,
+) -> String {
+    cx.simulate_keystrokes(window, "tab");
+    cx.simulate_input(window, name);
+    cx.update(|cx| page.update(cx, |page, cx| page.add_device(cx)));
+    cx.opened_url().expect("Cloudflare's page, in the browser")
+}
+
+#[gpui_kit::test]
+fn the_mac_adds_a_device_with_a_key_of_its_own_and_removes_it(cx: &mut TestAppContext) {
+    let bucket = tempfile::tempdir().unwrap();
+    let cloudflare = stand_in("account:read workers-r2.write account_api_tokens:create");
+    let (window, page, _dir) = launch(cx, Some(cloudflare.client(bucket.path())));
+    connect_by_cloudflare(cx, window, &page);
+    until_shown(cx, &page, "Mac — this device · its own key, pile · ");
+    let mac = cx.update(|cx| pile::sync::connection(cx)).unwrap();
+    assert_eq!(mac.key_id, "token-id");
+    let text = shown(cx, &page);
+    assert!(
+        text.contains("Add a device…") && !text.contains("Copy link"),
+        "the Mac's own key is never handed out: {text}"
+    );
+
+    // Add a device: Cloudflare asks again, for tokens (and R2, to lock the devices' notes).
+    let opened = add(cx, window, &page, "Sahil's iPhone");
+    assert!(
+        opened.contains("scope=account_api_tokens%3Acreate%20workers-r2.write&"),
+        "{opened}"
+    );
+    assert!(shown(cx, &page).contains("allow pile there to add Sahil's iPhone"));
+    browser_allows(&opened);
+    until_shown(cx, &page, "Copied Sahil's iPhone's link");
+    let link = cx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("the link, copied");
+    let phone = Connection::from_link(&link).unwrap();
+    assert_eq!(phone.key_id, "token-id-2", "a token of its own");
+    assert_ne!(phone.secret, mac.secret);
+    assert_eq!((&phone.bucket, &phone.key), (&mac.bucket, &mac.key));
+    assert!(!link.contains(&mac.secret));
+    let date = pile_core::time::now().strftime("%Y-%m-%d").to_string();
+    let token_name = phone.minted.as_ref().unwrap().name.clone();
+    let id = token_name
+        .strip_prefix(&format!("pile · Sahil's iPhone · {date} · "))
+        .unwrap_or_else(|| panic!("{token_name}"));
+    assert!(
+        id.len() == 4 && id.bytes().all(|b| b.is_ascii_alphanumeric()),
+        "{id}"
+    );
+    assert_eq!(
+        cloudflare
+            .tokens
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        ["token-id", "token-id-2"]
+    );
+    // The Mac remembers it, and lists it until it joins.
+    let kept = cx.update(|cx| pile::sync::connection(cx)).unwrap();
+    assert_eq!(kept.invites.len(), 1);
+    assert!(kept.unfinished.is_empty(), "its note gave way to it");
+    assert_eq!(kept.invites[0].token, "token-id-2");
+    until_shown(
+        cx,
+        &page,
+        &format!("Sahil's iPhone — added, not joined yet · {token_name} [Remove]"),
+    );
+    assert!(
+        cloudflare.asked("POST /oauth2/revoke"),
+        "nothing kept after"
+    );
+
+    // The phone joins with it; a second device with the same link is refused.
+    phone.claim(PHONE, "Sahil's iPhone", &date).unwrap();
+    assert!(
+        phone
+            .claim("01JA0000000000000000000002", "iPad", &date)
+            .is_err()
+    );
+
+    // Remove: Cloudflare asks again, then that token alone is deleted.
+    cx.update_window(window, |_, window, cx| {
+        page.update(cx, |page, cx| page.remove_device("token-id-2", window, cx))
+    })
+    .unwrap();
+    let opened = cx.opened_url().unwrap();
+    assert!(shown(cx, &page).contains("allow pile there to remove Sahil's iPhone"));
+    browser_allows(&opened);
+    until_shown(cx, &page, "Removed Sahil's iPhone's key");
+    let text = shown(cx, &page);
+    assert!(
+        text.contains("keeps its copy of the pile and the encryption key"),
+        "{text}"
+    );
+    assert!(cloudflare.asked(&format!(
+        "DELETE /client/v4/accounts/{ACCOUNT}/tokens/token-id-2"
+    )));
+    let mac_deleted = format!("DELETE /client/v4/accounts/{ACCOUNT}/tokens/token-id");
+    assert!(!cloudflare.asked.lock().unwrap().contains(&mac_deleted));
+    assert_eq!(
+        cloudflare
+            .tokens
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        ["token-id"],
+        "the Mac's own key is untouched"
+    );
+    assert!(
+        cx.update(|cx| pile::sync::connection(cx))
+            .unwrap()
+            .invites
+            .is_empty()
+    );
+    for _ in 0..200 {
+        cx.run_until_parked();
+        if !shown(cx, &page).contains("Sahil's iPhone —") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        !shown(cx, &page).contains("Sahil's iPhone —"),
+        "{}",
+        shown(cx, &page)
+    );
+    // The Mac still syncs.
+    assert_eq!(
+        cx.update(|cx| pile::sync::status(cx)).place.as_deref(),
+        Some(bucket.path().to_str().unwrap())
+    );
+}
+
+#[gpui_kit::test]
+fn adding_a_device_refused_or_abandoned_makes_no_key(cx: &mut TestAppContext) {
+    let bucket = tempfile::tempdir().unwrap();
+    let cloudflare = stand_in("account:read workers-r2.write account_api_tokens:create");
+    let (window, page, _dir) = launch(cx, Some(cloudflare.client(bucket.path())));
+    connect_by_cloudflare(cx, window, &page);
+    let tokens = || cloudflare.tokens.lock().unwrap().len();
+    assert_eq!(tokens(), 1, "the Mac's");
+
+    // No on Cloudflare's page.
+    browser_refuses(&add(cx, window, &page, "iPad"));
+    until_shown(cx, &page, "Cloudflare didn't give pile access");
+    assert_eq!(tokens(), 1);
+    assert!(
+        cx.update(|cx| pile::sync::connection(cx))
+            .unwrap()
+            .invites
+            .is_empty()
+    );
+
+    // A name is needed: nothing is asked.
+    cx.simulate_keystrokes(window, "cmd-a backspace enter");
+    cx.run_until_parked();
+    assert!(shown(cx, &page).contains("Name the device first"));
+
+    // Cancelled while Cloudflare's page is open: the listener stops, nothing is made.
+    cx.simulate_input(window, "iPad");
+    cx.update_window(window, |_, _, cx| {
+        page.update(cx, |page, cx| {
+            page.add_device(cx);
+            page.cancel_asking(cx);
+        })
+    })
+    .unwrap();
+    let opened = cx.opened_url().unwrap();
+    until_shown(cx, &page, "Cancelled: nothing changed.");
+    assert!(std::net::TcpStream::connect(loopback(&opened)).is_err());
+    assert_eq!(tokens(), 1);
+}
+
+#[gpui_kit::test]
+fn a_bucket_entered_by_hand_shares_its_link_and_says_so(cx: &mut TestAppContext) {
+    let bucket = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(pile::sync::InMemory::default());
+    use pile::sync::Secrets as _;
+    secrets
+        .save(&Connection {
+            endpoint: format!("file://{}", bucket.path().display()),
+            key_id: "dashboard-key".into(),
+            key: "07".repeat(32),
+            ..Connection::default()
+        })
+        .unwrap();
+    let cloudflare = stand_in("account:read workers-r2.write account_api_tokens:create");
+    let (_window, page, _dir) = launch_with(cx, Some(cloudflare.client(bucket.path())), secrets);
+    until_shown(cx, &page, "Mac — this device · the bucket's one key");
+    let text = shown(cx, &page);
+    assert!(
+        text.contains("Copy link")
+            && text.contains(
+                "This bucket's key was entered by hand, so pile can't make one for each device"
+            )
+            && !text.contains("Add a device…")
+            && !text.contains("[Remove]"),
+        "{text}"
+    );
+    assert!(cx.update(|cx| pile::sync::link(cx)).is_some());
+    assert!(
+        cloudflare.asked.lock().unwrap().is_empty(),
+        "Cloudflare isn't asked"
+    );
+}
+
+#[gpui_kit::test]
+fn closing_settings_once_cloudflare_said_yes_removes_the_key_it_made(cx: &mut TestAppContext) {
+    let bucket = tempfile::tempdir().unwrap();
+    let cloudflare = stand_in("account:read workers-r2.write account_api_tokens:create");
+    let (window, page, _dir) = launch(cx, Some(cloudflare.client(bucket.path())));
+    connect_by_cloudflare(cx, window, &page);
+    until_shown(cx, &page, "Mac — this device · its own key");
+    let tokens = || cloudflare.tokens.lock().unwrap().len();
+    assert_eq!(tokens(), 1, "the Mac's");
+
+    browser_allows(&add(cx, window, &page, "Sahil's iPhone"));
+    // The page's work a step at a time, until Cloudflare said yes and the key is about to be
+    // made: then Settings closes.
+    let mut making = false;
+    for _ in 0..10_000 {
+        if shown(cx, &page).contains("Making Sahil's iPhone's key") {
+            making = true;
+            break;
+        }
+        if !cx.executor().tick() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    assert!(making, "{}", shown(cx, &page));
+    assert_eq!(tokens(), 1, "not made yet");
+    close(cx, window, page);
+    for _ in 0..200 {
+        cx.run_until_parked();
+        if cloudflare.asked("DELETE /client/v4/accounts/") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    // It was made, then removed: nobody would ever see its link.
+    assert!(
+        cloudflare.asked(&format!(
+            "DELETE /client/v4/accounts/{ACCOUNT}/tokens/token-id-2"
+        )),
+        "{:#?}",
+        cloudflare.asked.lock().unwrap()
+    );
+    assert_eq!(
+        cloudflare
+            .tokens
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        ["token-id"],
+        "only the Mac's key is left"
+    );
+    let kept = cx.update(|cx| pile::sync::connection(cx)).unwrap();
+    assert!(
+        kept.invites.is_empty() && kept.unfinished.is_empty(),
+        "{kept:?}"
+    );
+    // No note in the bucket but the Mac's own: no device ever took it.
+    assert_eq!(
+        std::fs::read_dir(bucket.path().join("j")).unwrap().count(),
+        1
+    );
+    assert!(cloudflare.asked("POST /oauth2/revoke"));
+}
+
+#[gpui_kit::test]
+fn a_key_an_add_left_as_pile_quit_is_cleaned_up_next_time(cx: &mut TestAppContext) {
+    let bucket = tempfile::tempdir().unwrap();
+    let cloudflare = stand_in("account:read workers-r2.write account_api_tokens:create");
+    let name = "pile · iPad · 2026-10-26 · k3f9";
+    let joined = "pile · iPad · 2026-10-26 · e1e1";
+    let theirs = "pile · iPad · 2026-10-26 · b7x2";
+    // An iPad added earlier the same day, which joined; another Mac on the bucket adding an
+    // iPad the same day, not joined yet (nothing here knows of it); then this Mac adding an
+    // iPad, noted, its key made, and pile quit before it was remembered.
+    for (id, token) in [
+        ("token-id", "pile · Mac · 2026-10-25 · m4c0"),
+        ("ipad-earlier", joined),
+        ("other-macs-ipad", theirs),
+        ("ipad-orphan", name),
+    ] {
+        cloudflare
+            .tokens
+            .lock()
+            .unwrap()
+            .push((id.to_owned(), token.to_owned()));
+    }
+    let minted = |token: &str, name: &str| Connection {
+        endpoint: format!("file://{}", bucket.path().display()),
+        bucket: "made".into(),
+        key_id: token.into(),
+        key: "07".repeat(32),
+        minted: Some(pile_sync::connection::Minted {
+            account: ACCOUNT.into(),
+            name: name.into(),
+        }),
+        ..Connection::default()
+    };
+    minted("ipad-earlier", joined)
+        .claim("01JA0000000000000000000003", "iPad", "2026-10-26")
+        .unwrap();
+    let mac = Connection {
+        unfinished: vec![pile_sync::connection::Unfinished {
+            name: name.into(),
+            device: "iPad".into(),
+        }],
+        ..minted("token-id", "pile · Mac · 2026-10-25 · m4c0")
+    };
+    let secrets = Arc::new(pile::sync::InMemory::default());
+    use pile::sync::Secrets as _;
+    secrets.save(&mac).unwrap();
+    let (_window, page, _dir) = launch_with(cx, Some(cloudflare.client(bucket.path())), secrets);
+    until_shown(
+        cx,
+        &page,
+        &format!(
+            "iPad — adding it didn't finish: a key named \"{name}\" may be left in Cloudflare [Clean up]"
+        ),
+    );
+    assert!(shown(cx, &page).contains(&format!("iPad — its own key, {joined} [Remove]")));
+
+    cx.update(|cx| page.update(cx, |page, cx| page.clean_up(name, cx)));
+    let opened = cx.opened_url().unwrap();
+    assert!(shown(cx, &page).contains("allow pile there to clean up after adding iPad"));
+    browser_allows(&opened);
+    until_shown(cx, &page, "Removed the key adding iPad left behind");
+    assert_eq!(
+        cloudflare
+            .tokens
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        ["token-id", "ipad-earlier", "other-macs-ipad"],
+        "the key nobody held went; the Mac's, the joined iPad's and the other Mac's new iPad's stayed"
+    );
+    assert!(
+        cx.update(|cx| pile::sync::connection(cx))
+            .unwrap()
+            .unfinished
+            .is_empty()
+    );
+    assert!(!shown(cx, &page).contains("adding it didn't finish"));
+}
+
+/// Runs `task` and the page's work to the end: its result.
+fn finish<T: 'static>(cx: &mut TestAppContext, task: gpui_kit::Task<T>) -> T {
+    let done = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let into = done.clone();
+    cx.update(|cx| cx.spawn(async move |_| *into.borrow_mut() = Some(task.await)))
+        .detach();
+    for _ in 0..200 {
+        cx.run_until_parked();
+        if let Some(result) = done.borrow_mut().take() {
+            return result;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("never finished");
+}
+
+#[gpui_kit::test]
+fn a_link_taken_by_a_device_that_couldnt_keep_it_stays_used(cx: &mut TestAppContext) {
+    let bucket = tempfile::tempdir().unwrap();
+    let link = Connection {
+        endpoint: format!("file://{}", bucket.path().display()),
+        key_id: "phone-token".into(),
+        key: "07".repeat(32),
+        minted: Some(pile_sync::connection::Minted {
+            account: ACCOUNT.into(),
+            name: "pile · Mac · 2026-10-26 · p0n3".into(),
+        }),
+        ..Connection::default()
+    };
+    // A keychain that won't keep it.
+    let (_window, _page, _dir) = launch_with(cx, None, Arc::new(Refusing));
+    let joining = cx.update(|cx| pile::sync::connect(link.clone(), pile::sync::Joining::Link, cx));
+    let error = finish(cx, joining).unwrap_err();
+    assert!(
+        error.contains("Couldn't keep the connection")
+            && error.contains("The link is this device's now"),
+        "{error}"
+    );
+    assert_eq!(cx.update(|cx| pile::sync::status(cx)).place, None);
+    // Used: its note stays in the bucket, another device is refused, this one may try again.
+    assert_eq!(
+        std::fs::read_dir(bucket.path().join("j")).unwrap().count(),
+        1
+    );
+    assert!(
+        link.claim("01JA0000000000000000000002", "iPad", "2026-10-26")
+            .is_err()
+    );
+    link.claim(MAC, "Mac", "2026-10-26").unwrap();
+}
+
+#[gpui_kit::test]
+fn a_key_made_for_a_connection_left_meanwhile_is_removed_not_kept_elsewhere(
+    cx: &mut TestAppContext,
+) {
+    let bucket = tempfile::tempdir().unwrap();
+    let cloudflare = stand_in("account:read workers-r2.write account_api_tokens:create");
+    let (window, page, _dir) = launch(cx, Some(cloudflare.client(bucket.path())));
+    connect_by_cloudflare(cx, window, &page);
+    until_shown(cx, &page, "Mac — this device · its own key");
+    let tokens = || cloudflare.tokens.lock().unwrap().len();
+
+    browser_allows(&add(cx, window, &page, "Sahil's iPhone"));
+    // The page's work a step at a time, until the key is made for this bucket...
+    for _ in 0..10_000 {
+        if tokens() == 2 {
+            break;
+        }
+        if !cx.executor().tick() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    assert_eq!(tokens(), 2, "{}", shown(cx, &page));
+    // ... then this Mac disconnects and connects to another bucket before it's remembered.
+    cx.update(pile::sync::disconnect).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let other = Connection {
+        endpoint: format!("file://{}", elsewhere.path().display()),
+        key_id: "other-key".into(),
+        key: "09".repeat(32),
+        ..Connection::default()
+    };
+    let connecting =
+        cx.update(|cx| pile::sync::connect(other.clone(), pile::sync::Joining::Own, cx));
+    finish(cx, connecting).unwrap();
+    until_shown(cx, &page, "doesn't sync through that bucket any more");
+    for _ in 0..200 {
+        cx.run_until_parked();
+        if tokens() == 1 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(
+        cloudflare
+            .tokens
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>(),
+        ["token-id"],
+        "the key made for the bucket left is removed"
+    );
+    let now = cx.update(|cx| pile::sync::connection(cx)).unwrap();
+    assert!(now.same_place(&other));
+    assert!(
+        now.invites.is_empty() && now.unfinished.is_empty(),
+        "nothing of the other bucket's add is kept here: {now:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn what_pile_sync_invite_kept_meanwhile_stays_when_settings_adds_a_device(cx: &mut TestAppContext) {
+    use pile::sync::Secrets as _;
+    let bucket = tempfile::tempdir().unwrap();
+    let cloudflare = stand_in("account:read workers-r2.write account_api_tokens:create");
+    let secrets = Arc::new(pile::sync::InMemory::default());
+    let (window, page, _dir) =
+        launch_with(cx, Some(cloudflare.client(bucket.path())), secrets.clone());
+    connect_by_cloudflare(cx, window, &page);
+    // `pile sync invite iPad` in a terminal, while the app runs: the kept connection gains a
+    // device the app's copy hasn't heard of.
+    secrets
+        .update(&mut |c| {
+            c.invites.push(pile_sync::connection::Invite {
+                token: "cli-token".into(),
+                name: "pile · iPad · 2026-10-26 · c1i0".into(),
+                device: "iPad".into(),
+            });
+            Ok(())
+        })
+        .unwrap();
+
+    browser_allows(&add(cx, window, &page, "Sahil's iPhone"));
+    until_shown(cx, &page, "Copied Sahil's iPhone's link");
+    let kept = secrets.load().unwrap().unwrap();
+    let tokens: Vec<&str> = kept.invites.iter().map(|i| i.token.as_str()).collect();
+    assert_eq!(tokens, ["cli-token", "token-id-2"], "neither add is lost");
+    assert_eq!(cx.update(|cx| pile::sync::connection(cx)), Some(kept));
+}
+
+#[gpui_kit::test]
+fn a_device_name_too_long_for_its_keys_name_is_refused_before_cloudflare(cx: &mut TestAppContext) {
+    let bucket = tempfile::tempdir().unwrap();
+    let cloudflare = stand_in("account:read workers-r2.write account_api_tokens:create");
+    let (window, page, _dir) = launch(cx, Some(cloudflare.client(bucket.path())));
+    connect_by_cloudflare(cx, window, &page);
+    let signed_in = cx.opened_url();
+    let date = pile_core::time::now().strftime("%Y-%m-%d").to_string();
+    let room = pile_sync::cloudflare::device_name_room(&date);
+    cx.simulate_keystrokes(window, "tab");
+    cx.simulate_input(window, &"i".repeat(room + 1));
+    cx.simulate_keystrokes(window, "enter");
+    cx.run_until_parked();
+    let text = shown(cx, &page);
+    assert!(
+        text.contains("That name is too long") && text.contains(&format!("leaves {room} for")),
+        "{text}"
+    );
+    assert_eq!(cx.opened_url(), signed_in, "Cloudflare isn't asked");
+    assert_eq!(
+        cloudflare.tokens.lock().unwrap().len(),
+        1,
+        "the Mac's alone"
     );
 }

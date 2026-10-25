@@ -71,6 +71,14 @@ impl Store for Faulty<'_> {
     }
 
     fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
+        Ok(self
+            .list_tagged(prefix)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect())
+    }
+
+    fn list_tagged(&self, prefix: &str) -> io::Result<Vec<(String, Option<String>)>> {
         let hook = {
             let mut on_list = self.on_list.lock().unwrap();
             match on_list.take() {
@@ -81,7 +89,7 @@ impl Store for Faulty<'_> {
                 }
             }
         };
-        let names = self.inner.list(prefix)?;
+        let names = self.inner.list_tagged(prefix)?;
         if let Some(hook) = hook {
             hook();
         }

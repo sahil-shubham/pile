@@ -2,7 +2,8 @@
 //! in one window, on GPUI through `gpui-mobile`. The pile lives in the app's Documents folder, so
 //! the Files app shows it and can put notes in. It syncs as the Mac does (`pile::sync`): coming to
 //! the front, every 30 seconds there, and once going to the back, which `gpui-mobile` reports as
-//! the window becoming active or not.
+//! the window becoming active or not; that last one runs in a background task (`main.m`,
+//! `pile_ios_set_background_task`), so iOS lets it finish before suspending the app.
 //!
 //! The Xcode app in `ios/` calls `pile_ios_register` and then `gpui_ios_run_demo` (from
 //! `gpui-mobile`, which starts GPUI's run loop with what was registered); `scripts/ios.sh` builds
@@ -20,11 +21,26 @@
 mod editor_demo;
 
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::App;
 use pile_core::PileDir;
 use pile_core::perf::mark;
+
+/// How the app keeps running in the back (`UIApplication.beginBackgroundTask` and its end), as
+/// `main.m` hands them over.
+static BACKGROUND_TASK: OnceLock<(extern "C" fn() -> u64, extern "C" fn(u64))> = OnceLock::new();
+
+/// Called by the app before `pile_ios_register`: how to keep running in the back, so the sync
+/// pile starts going there finishes (`pile::sync::keep_running_with`).
+#[unsafe(no_mangle)]
+pub extern "C" fn pile_ios_set_background_task(
+    begin: extern "C" fn() -> u64,
+    end: extern "C" fn(u64),
+) {
+    let _ = BACKGROUND_TASK.set((begin, end));
+}
 
 /// Registers pile as the app GPUI runs. Called once, before `gpui_ios_run_demo`, when UIKit has
 /// launched and loaded the app's view: the iOS counterpart of the Mac's `main`.
@@ -82,11 +98,26 @@ pub extern "C" fn pile_ios_register() {
         pile::windows::init(pile, cx);
         if !bench {
             pile::sync::start(Some("iPhone".into()), cx);
-            // A sync link the Mac left here (`scripts/ios.sh device --sync`) goes to the Keychain.
+            if let Some(&(begin, end)) = BACKGROUND_TASK.get() {
+                pile::sync::keep_running_with(
+                    Arc::new(move || {
+                        let task = begin();
+                        Box::new(move || end(task))
+                    }),
+                    cx,
+                );
+            }
+            // A sync link the Mac left here (`scripts/ios.sh device --sync`) joins as one pasted
+            // in Settings does: checked, taken for this phone, then kept in the Keychain.
             if let Some(state) = pile_core::device::state_dir() {
                 match pile::sync::take_link_file(&state.join("sync-link"), cx) {
-                    Ok(true) => nslog("pile: joined the Mac's sync"),
-                    Ok(false) => {}
+                    Ok(Some(joining)) => cx
+                        .spawn(async move |_| match joining.await {
+                            Ok(()) => nslog("pile: joined the Mac's sync"),
+                            Err(error) => nslog(&format!("pile: couldn't join the sync: {error}")),
+                        })
+                        .detach(),
+                    Ok(None) => {}
                     Err(error) => nslog(&format!("pile: couldn't take the sync link: {error}")),
                 }
             }

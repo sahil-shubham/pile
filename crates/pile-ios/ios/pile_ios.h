@@ -4,9 +4,13 @@
 #define PILE_IOS_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
 // pile: registers the page as the app GPUI runs. Call once, before gpui_ios_run_demo.
 void pile_ios_register(void);
+// pile: how to keep running in the back (begin returns a UIBackgroundTaskIdentifier, end takes
+// it), so the sync started going there finishes. Call before pile_ios_register.
+void pile_ios_set_background_task(uint64_t (*begin)(void), void (*end)(uint64_t task));
 
 // gpui-mobile: GPUI draws into a view controller the app places, instead of its own window.
 // Call before gpui_ios_run_demo.

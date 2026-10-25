@@ -519,6 +519,49 @@ fn files_that_are_not_text_or_not_pile_pages(cx: &mut TestAppContext) {
     app.quit();
 }
 
+/// A log line as pile writes one: CRC-32C of the JSON, in hex, then the JSON.
+fn log_line(json: &str) -> Vec<u8> {
+    let mut crc = !0u32;
+    for &byte in json.as_bytes() {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 { (crc >> 1) ^ 0x82F6_3B78 } else { crc >> 1 };
+        }
+    }
+    format!("{:08x} {json}\n", !crc).into_bytes()
+}
+
+#[gpui_kit::test]
+fn a_page_a_newer_pile_wrote_opens_read_only_and_its_history_stays_as_it_was(
+    cx: &mut TestAppContext,
+) {
+    let disk = Disk::new();
+    let note = disk.write(&disk.pile.root().join("notes/plan.md"), "# Plan\n\nShip it.\n");
+    // This device wrote it, then a newer pile on this device went on in a format of its own
+    // (`pile_core::format`), with records this build has never seen.
+    let (doc, _) = pile_core::Doc::open(note.clone(), &disk.pile, &now()).unwrap();
+    doc.close(&now()).unwrap();
+    let log = disk.pile.private().join("log");
+    let doc_dir = std::fs::read_dir(&log).unwrap().next().unwrap().unwrap().path();
+    let newer = doc_dir.join(disk.pile.writer()).join("2099-01-01.log");
+    let mut bytes = log_line(r#"{"k":"snap","s":0,"t":"2099-01-01T00:00:00Z","f":2}"#);
+    bytes.extend(log_line(r#"{"k":"mark","s":0,"what":"something new"}"#));
+    std::fs::write(&newer, &bytes).unwrap();
+
+    let mut app = launch(cx, &disk.pile);
+    let main = app.main();
+    app.open(&note, None);
+    assert_eq!(app.body(&main), "# Plan\n\nShip it.\n", "the file, as it is");
+    let notice = app.notice(&main).unwrap_or_default();
+    assert!(notice.contains("newer version of pile"), "{notice:?}");
+    assert!(app.cx.update(|cx| main.pad.read(cx).read_only()));
+    app.type_text(&main, "typing goes nowhere");
+    app.wait(1_000);
+    assert_eq!(disk.read(&note), "# Plan\n\nShip it.\n");
+    assert_eq!(std::fs::read(&newer).unwrap(), bytes, "nothing cut or added");
+    app.quit();
+}
+
 #[gpui_kit::test]
 fn a_narrow_window_folds_the_sidebar(cx: &mut TestAppContext) {
     let disk = Disk::new();
