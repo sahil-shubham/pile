@@ -12,6 +12,15 @@ printed; I only checked that such files exist (§6).
 > their existing Claude / Codex subscription, which requires us to take a look at how oh-my-pi handles Claude proxy /
 > Codex and its auth."
 
+**Decided with Sahil, 2026-10-26:**
+- Pile should let people sign in easily with whatever they already pay for, eventually: Claude Code, ChatGPT,
+  OpenRouter and others.
+- **ChatGPT first** (through SIWC, §5), **Claude later**. Sahil uses omp with Claude himself and isn't worried about
+  that route for his own use; revisit it then.
+- **Deferred for now:** building ChatGPT sign-in (started and stopped the same day; no code kept).
+- **Later:** using existing harnesses such as Claude Code as the backend for threads.
+- Pile stays open source (Sahil: "I think"); a LICENSE file is still to be added once he confirms.
+
 ## Summary
 
 | Question | Answer |
