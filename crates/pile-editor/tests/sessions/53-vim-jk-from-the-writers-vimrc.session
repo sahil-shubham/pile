@@ -1,0 +1,12 @@
+title: Vim: the writer's `inoremap jk <Esc>` leaves Insert mode and takes its j back; slower than timeoutlen, jk is typed
+setups: line paragraph
+vim: normal
+vimrc: "\" Use 'jk' in insert mode as ESC to switch to normal mode\ninoremap jk <Esc>\nset number"
+start: "Het is"
+expect both: "Het is donejk"
+---
+// Typed at speed, `jk` leaves Insert mode with its `j` taken back: `x` then deletes, as a command, the
+// space the caret stepped back onto.
+A done jkx
+// A pause between them longer than `timeoutlen` (Vim's 1000 ms; the file sets none): both are typed.
+Aj<pause>k<escape>

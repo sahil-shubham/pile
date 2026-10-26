@@ -21,6 +21,9 @@
 //! start: "text already there"    (optional; the caret at its end)
 //! vim: normal                    (optional; the keys go to pile's Vim first, from Normal mode, as the pad
 //!                                 sends them: what it doesn't take is typed or pressed as usual)
+//! vimrc: "inoremap jk <Esc>"     (optional, with `vim:`; the writer's Vim config, Vimscript in Rust string
+//!                                 escapes: its Insert-mode escapes; without it none, as with no config found)
+//! said: "pile's Vim doesn't …"   (each notice Vim gives, in order; a `vim:` session with none expects none)
 //! expect line: "bytes a writer expects"       (Rust string escapes)
 //! unsure line: why the expectation is open    (the bytes are reported, not checked)
 //! allow both: <violation signature> // why it is the design
@@ -31,7 +34,7 @@
 //! <enter> <s-enter> <bs> <del> <tab> <s-tab> <left> <right> <up> <down> <sp> (a space) <lt> (a `<`),
 //! any keystroke such as <cmd-b> <cmd-left> <alt-bs> <ctrl-x>, <pause> (three seconds),
 //! <paste:text with \n escapes>, <click:text> (a click right after the first `text`), <click-box> (the caret
-//! line's checkbox)
+//! line's checkbox), the find bar: <find:query> <find-next> <find-prev> <replace-all:text> <find-close>
 //! ```
 //!
 //! A violation's signature is its check, its key and the line it concerns (`echo # line="#"`). An `allow` names
@@ -119,6 +122,10 @@ enum Step {
     ClickBox,
     /// A click right after the first occurrence of the text.
     Click(String),
+    /// The find bar (`e7/modes-find.md` §3.8): `<find:query>` opens it with the query, as typing it there does;
+    /// `<find-next>` and `<find-prev>` are Enter and ⇧Enter in it (⌘G, ⇧⌘G); `<replace-all:text>` is its All
+    /// button; `<find-close>` is Esc in it.
+    Find(Find),
 }
 
 impl Step {
@@ -131,8 +138,22 @@ impl Step {
             Step::Pause => "<pause>".into(),
             Step::ClickBox => "<click-box>".into(),
             Step::Click(t) => format!("<click:{t}>"),
+            Step::Find(Find::Open(q)) => format!("<find:{q}>"),
+            Step::Find(Find::Next) => "<find-next>".into(),
+            Step::Find(Find::Previous) => "<find-prev>".into(),
+            Step::Find(Find::ReplaceAll(t)) => format!("<replace-all:{t}>"),
+            Step::Find(Find::Close) => "<find-close>".into(),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Find {
+    Open(String),
+    Next,
+    Previous,
+    ReplaceAll(String),
+    Close,
 }
 
 #[derive(Clone, Debug)]
@@ -169,6 +190,10 @@ struct Session {
     steps: Vec<(Setup, Vec<Step>)>,
     /// The keys go to pile's Vim first, starting in Normal mode (`vim: normal`).
     vim: bool,
+    /// The writer's Vim config (`vimrc:`).
+    vimrc: Option<String>,
+    /// What Vim says, in order (`said:`).
+    said: Vec<String>,
 }
 
 fn sessions_dir() -> PathBuf {
@@ -232,6 +257,11 @@ fn parse_script(script: &str) -> Vec<Step> {
                     "del" => Step::Key("delete".into()),
                     t if t.starts_with("paste:") => Step::Paste(unescape(&format!("\"{}\"", &t[6..]))),
                     t if t.starts_with("click:") => Step::Click(unescape(&format!("\"{}\"", &t[6..]))),
+                    t if t.starts_with("find:") => Step::Find(Find::Open(unescape(&format!("\"{}\"", &t[5..])))),
+                    t if t.starts_with("replace-all:") => Step::Find(Find::ReplaceAll(unescape(&format!("\"{}\"", &t[12..])))),
+                    "find-next" => Step::Find(Find::Next),
+                    "find-prev" => Step::Find(Find::Previous),
+                    "find-close" => Step::Find(Find::Close),
                     t => {
                         let key = t.strip_prefix("s-").map_or_else(|| t.to_string(), |k| format!("shift-{k}"));
                         let key = key.replace("-bs", "-backspace");
@@ -262,6 +292,8 @@ fn load(name: &str) -> Session {
         allow: Vec::new(),
         steps: Vec::new(),
         vim: false,
+        vimrc: None,
+        said: Vec::new(),
     };
     // A line `---` starts the keys for every setup, `--- line` the keys for one.
     let mut sections: Vec<(Option<Vec<Setup>>, String)> = Vec::new();
@@ -292,6 +324,8 @@ fn load(name: &str) -> Session {
                 assert_eq!(value.trim(), "normal", "{name}: `vim:` starts in Normal mode");
                 session.vim = true;
             }
+            "vimrc" => session.vimrc = Some(unescape(value)),
+            "said" => session.said.push(unescape(value)),
             "expect" => session.expect.extend(setups().into_iter().map(|s| (s, Expect::Bytes(unescape(value))))),
             "unsure" => session.expect.extend(setups().into_iter().map(|s| (s, Expect::Unsure(value.trim().to_string())))),
             "allow" | "known" => {
@@ -302,6 +336,7 @@ fn load(name: &str) -> Session {
             _ => panic!("{name}: unknown field {field:?}"),
         }
     }
+    assert!(session.vimrc.is_none() || session.vim, "{name}: `vimrc:` is for `vim:` sessions");
     for &setup in &session.setups {
         assert!(session.expect.iter().any(|(s, _)| *s == setup), "{name}: no expectation for {}", setup.name());
         let script: String = sections.iter().filter(|(s, _)| s.as_ref().is_none_or(|s| s.contains(&setup))).map(|(_, k)| k.as_str()).collect();
@@ -540,12 +575,16 @@ struct Run {
     end: Shot,
     /// Each key, with the bytes and the page after it.
     trace: Vec<(String, String, String)>,
+    /// What Vim said (its notices), in order.
+    said: Vec<String>,
 }
 
 /// A key a writer presses to restructure: the lines it moves are its purpose.
 fn restructures(step: &Step, before: &Shot) -> Restructure {
     match step {
         Step::ClickBox => Restructure::All,
+        // Replace All writes wherever the query matched: every line it changes is its purpose.
+        Step::Find(Find::ReplaceAll(_)) => Restructure::All,
         Step::Key(k) if k.starts_with("cmd-") || k == "ctrl-x" => Restructure::All,
         Step::Key(k) if matches!(k.as_str(), "tab" | "shift-tab" | "enter" | "shift-enter" | "backspace") => {
             match before.caret_row() {
@@ -612,20 +651,25 @@ fn run(session: &Session, setup: Setup) -> Run {
 
     let mut violations = Vec::new();
     let mut trace = Vec::new();
-    let mut vim = session.vim.then(VimKeys::default);
+    let mut vim = session.vim.then(|| VimKeys::new(session.vimrc.as_deref()));
+    // When each key is pressed, for Vim's timeouts (`jk` within `timeoutlen`).
+    let started = std::time::Instant::now();
+    let mut elapsed = 0;
     // The shot before the last typed character, for undo symmetry.
     let mut before_typed: Option<Shot> = None;
     for (n, step) in session.steps(setup).iter().enumerate() {
         // The time between keys passes for the editor's timers too (the pointer freeze's tail ends before the next
         // key, as it does for a writer), not only for the history's clock.
         let ms = if *step == Step::Pause { PAUSE_MS } else { KEY_MS };
+        elapsed += ms;
         clock.advance(ms);
         h.cx.advance_clock(Duration::from_millis(ms));
         h.frame();
         let before = shot(&mut h);
         changes.borrow_mut().clear();
         // A key Vim takes is a command, not typing: no echo, no undo symmetry.
-        let took = vim.as_mut().is_some_and(|v| v.press(&mut h, step));
+        let at = started + Duration::from_millis(elapsed);
+        let took = vim.as_mut().is_some_and(|v| v.press(&mut h, step, at));
         if !took {
             perform(&mut h, step);
         }
@@ -746,7 +790,8 @@ fn run(session: &Session, setup: Setup) -> Run {
         trace.push((key, after.text.clone(), after.render()));
     }
     let end = shot(&mut h);
-    Run { setup, violations, text: end.text.clone(), end, trace }
+    let said = vim.map(|v| v.notices).unwrap_or_default();
+    Run { setup, violations, text: end.text.clone(), end, trace, said }
 }
 
 fn perform(h: &mut Harness, step: &Step) {
@@ -769,6 +814,19 @@ fn perform(h: &mut Harness, step: &Step) {
             ed.paste(t, false, cx);
         }),
         Step::Pause => h.frame(),
+        Step::Find(find) => h.update(|ed, cx| match find {
+            Find::Open(query) => ed.set_search(pile_markdown::search::SearchQuery::new(query.as_str()), cx),
+            Find::Next => {
+                ed.select_match(crate::Direction::Next, cx);
+            }
+            Find::Previous => {
+                ed.select_match(crate::Direction::Previous, cx);
+            }
+            Find::ReplaceAll(text) => {
+                ed.replace_all(text, cx);
+            }
+            Find::Close => ed.close_search(cx),
+        }),
         Step::Click(needle) => {
             let text = h.text();
             let pos = text.find(needle.as_str()).unwrap_or_else(|| panic!("<click:{needle}>: not in {text:?}")) + needle.len();
@@ -795,16 +853,29 @@ fn perform(h: &mut Harness, step: &Step) {
 
 /// pile's Vim keys (`pile_vim`), fed as the pad feeds them and their effects applied as the pad applies them to
 /// the editor (`pile::pad::Pad::apply_vim`): edits as typing, carets and selections, Tab and ⇧Tab on list items,
-/// undo, the yank register. A session can't use what needs the window (leader keys, saving, links).
-#[derive(Default)]
+/// undo, the yank register, notices (refused commands). A session can't use what needs the window (leader keys,
+/// saving, links).
 struct VimKeys {
     vim: pile_vim::Vim,
     clipboard: Option<String>,
+    /// What Vim said (`Effect::Notice`).
+    notices: Vec<String>,
 }
 
 impl VimKeys {
-    /// Gives `step` to Vim; whether it took it (else the editor gets it as usual: typing in Insert mode).
-    fn press(&mut self, h: &mut Harness, step: &Step) -> bool {
+    /// With the writer's Vim config (`vimrc:`), or none.
+    fn new(vimrc: Option<&str>) -> Self {
+        let mut vim = pile_vim::Vim::new();
+        if let Some(vimrc) = vimrc {
+            let config = pile_vim::config::Config::parse(pile_vim::config::Syntax::Vimscript, vimrc, Path::new("vimrc"));
+            vim.set_config(&config);
+        }
+        VimKeys { vim, clipboard: None, notices: Vec::new() }
+    }
+
+    /// Gives `step`, pressed `at`, to Vim; whether it took it (else the editor gets it as usual: typing in Insert
+    /// mode).
+    fn press(&mut self, h: &mut Harness, step: &Step, at: std::time::Instant) -> bool {
         let key = match step {
             Step::Char(c) => pile_vim::Key::char(*c),
             Step::Key(k) => match k.strip_prefix("ctrl-") {
@@ -815,6 +886,7 @@ impl VimKeys {
             },
             _ => return false,
         };
+        let key = key.at(at);
         let state = h.read(|ed| ed.state().clone());
         let text = state.doc().to_string();
         let main = state.selection().main();
@@ -824,6 +896,9 @@ impl VimKeys {
             let line = state.doc().line_at(at.min(state.doc().len()));
             (pile_markdown::commands::marker_floor(&state, &line), pile_markdown::commands::caret_floor(&state, &line))
         };
+        // `/` and `n` on the page's matcher, as the pad gives it (`e7/modes-find.md` §3.8).
+        let search = h.read(|ed| ed.page_search());
+        let find = |pattern: &str, case: bool, from: usize, forward: bool| search.find(pattern, case, from, forward);
         let cx = pile_vim::Ctx {
             text: &text,
             selection: main.from()..main.to(),
@@ -831,8 +906,12 @@ impl VimKeys {
             page_lines: 30,
             page_start: state.fold().map_or(0, |fold| fold.end),
             page: (!state.config().shows_source()).then_some(&stops as &dyn Fn(usize) -> (usize, usize)),
+            search: Some(&find),
         };
-        let Some(effects) = self.vim.key(&key, &cx) else { return false };
+        let effects = self.vim.key(&key, &cx);
+        let editor = h.editor.clone();
+        h.cx.update(|cx| editor.update(cx, |ed, cx| ed.keep_page_search(search, cx)));
+        let Some(effects) = effects else { return false };
         for effect in effects {
             self.apply(h, effect);
         }
@@ -881,6 +960,7 @@ impl VimKeys {
             }
             Effect::RowDown => h.press("down"),
             Effect::RowUp => h.press("up"),
+            Effect::Notice(text) => self.notices.push(text),
             other => panic!("{other:?} needs pile's window: a session can't replay it"),
         }
     }
@@ -901,6 +981,9 @@ fn verdict(session: &Session, run: &Run) -> Vec<String> {
         if !run.violations.iter().any(|v| v.signature == a.signature) {
             failures.push(format!("expected but didn't happen: {} ({})", a.signature, a.label()));
         }
+    }
+    if run.said != session.said {
+        failures.push(format!("Vim said {:?}, the writer expects {:?}", run.said, session.said));
     }
     if let Expect::Bytes(want) = session.expectation(run.setup)
         && *want != run.text
@@ -985,6 +1068,12 @@ sessions! {
     vim_tab_in_normal_mode => "49-vim-tab-in-normal-mode";
     vim_counted_shift_tab_over_a_selection => "50-vim-counted-shift-tab";
     vim_line_motions_on_the_page => "51-vim-line-motions-on-the-page";
+    vim_jk_is_typed_without_config => "52-vim-jk-is-typed-without-config";
+    vim_jk_from_the_writers_vimrc => "53-vim-jk-from-the-writers-vimrc";
+    vim_refuses_what_it_lacks => "54-vim-refuses-what-it-lacks";
+    vim_q_bang_keeps_the_writing => "55-vim-q-bang-keeps-the-writing";
+    find_through_bold_replace_all_undo => "80-find-through-bold-replace-all-undo";
+    vim_search_through_bold => "81-vim-search-through-bold";
 }
 
 #[test]

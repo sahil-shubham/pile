@@ -12,7 +12,8 @@ use gpui::{
     AnyWindowHandle, AppContext, AssetSource, Entity, EntityInputHandler, Focusable, HeadlessAppContext, Keystroke, SharedString, Window, px,
     size,
 };
-use pile_editor::{CodeClass, EditorStyle, Highlighter, ImageSource, MarkdownEditor, ViewConfig};
+use pile_editor::{CodeClass, Direction, EditorStyle, Highlighter, ImageSource, MarkdownEditor, ViewConfig};
+use pile_markdown::search::SearchQuery;
 use pile_markdown::{Config, Selection, Text};
 
 #[path = "support/fixture_images.rs"]
@@ -301,6 +302,71 @@ fn run_with(
     (first, frames, composing)
 }
 
+/// What the find bar costs on a big page (`e7/modes-find.md` §3.6, row 114).
+struct FindCosts {
+    /// The UI thread's part of each query key: `set_search` and the frame after it.
+    keys: Vec<Duration>,
+    /// The first query's search, from the key to the matches landing: the search text made for every block.
+    cold: Duration,
+    /// A later query's, over the cached search text.
+    warm: Duration,
+    /// ⌘G steps through "e" (thousands of matches painted), each with its frame.
+    steps: Vec<Duration>,
+    /// The count the densest query showed.
+    label: String,
+}
+
+/// Opens `text`, types a five-letter query into the find bar one key at a time (a frame after each, the search off
+/// the UI thread), then searches "e" and steps through it with ⌘G.
+fn find_bench(text: &str) -> FindCosts {
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_platform::current_platform(true).text_system(),
+        Arc::new(NoAssets),
+        gpui_platform::current_headless_renderer,
+    );
+    let mut editor: Option<Entity<MarkdownEditor>> = None;
+    let handle = cx
+        .open_window(size(px(900.), px(820.)), |window, cx| {
+            let entity = cx.new(|cx| MarkdownEditor::new(Text::from(text), Arc::new(Config::default()), EditorStyle::default(), window, cx));
+            editor = Some(entity.clone());
+            entity
+        })
+        .expect("open the window");
+    let editor = editor.expect("the editor was made");
+    let window: AnyWindowHandle = handle.into();
+    let frame = |cx: &mut HeadlessAppContext| cx.update_window(window, |_, window, cx| render(window, cx)).expect("a frame");
+    frame(&mut cx);
+    cx.run_until_parked();
+    let search = |cx: &mut HeadlessAppContext, query: &str| {
+        let start = Instant::now();
+        cx.update(|cx| editor.update(cx, |ed, cx| ed.set_search(SearchQuery::new(query), cx)));
+        frame(cx);
+        let key = start.elapsed();
+        cx.run_until_parked();
+        (key, start.elapsed())
+    };
+    let mut keys = Vec::new();
+    let mut landed = Vec::new();
+    for n in 1..=5 {
+        let (key, all) = search(&mut cx, &"morni"[..n]);
+        keys.push(key);
+        landed.push(all);
+    }
+    assert!(cx.update(|cx| editor.read(cx).search_status().count) > 0, "the query found nothing");
+    let (_, warm) = search(&mut cx, "pages");
+    let (_, _) = search(&mut cx, "e");
+    let label = cx.update(|cx| editor.read(cx).search_status().label());
+    let mut steps = Vec::new();
+    for _ in 0..60 {
+        let start = Instant::now();
+        cx.update(|cx| editor.update(cx, |ed, cx| ed.select_match(Direction::Next, cx)));
+        frame(&mut cx);
+        steps.push(start.elapsed());
+        cx.run_until_parked();
+    }
+    FindCosts { keys, cold: landed[0], warm, steps, label }
+}
+
 fn main() {
     let mut failed = false;
     let mut report = |name: &str, value: Duration, budget_ms: Option<f64>| {
@@ -428,6 +494,22 @@ fn main() {
         let (_, mut frames, _) = run_with(both, &text, middle, &downs, None, None, |_| {});
         report("scroll_frame_p50_1mb_focus_typewriter", pct(&mut frames, 0.5), None);
         report("scroll_frame_p99_1mb_focus_typewriter", pct(&mut frames, 0.99), Some(4.0));
+    }
+    // The find bar (`e7/modes-find.md` §3.6, row 114) on 1 MB and 5 MB: each query key's UI-thread share on the
+    // keystroke's budget at 1 MB (the search runs in the background, so the page's size mustn't show here); the
+    // search itself, cold and over the cached search text, reported; ⌘G through thousands of painted matches on
+    // the scroll budget.
+    if on("find") {
+        for (label, bytes) in [("1mb", 1024 * 1024), ("5mb", 5 * 1024 * 1024)] {
+            let mut costs = find_bench(&document(bytes));
+            println!(r#"{{"bench":"find_count_e_{label}","value":"{}"}}"#, costs.label);
+            report(&format!("find_key_frame_p50_{label}"), pct(&mut costs.keys, 0.5), None);
+            report(&format!("find_key_frame_worst_{label}"), *costs.keys.last().expect("keys"), Some(4.0));
+            report(&format!("find_search_cold_{label}"), costs.cold, None);
+            report(&format!("find_search_warm_{label}"), costs.warm, None);
+            report(&format!("find_step_frame_p50_{label}"), pct(&mut costs.steps, 0.5), None);
+            report(&format!("find_step_frame_p99_{label}"), pct(&mut costs.steps, 0.99), Some(4.0));
+        }
     }
     std::process::exit(i32::from(failed));
 }

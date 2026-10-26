@@ -408,6 +408,28 @@ impl Phone<'_> {
     }
 }
 
+/// The iPhone reaches the find bar from the edit menu: Find opens it seeded from the word the long
+/// press selected (`e7/modes-find.md` §3.8).
+#[gpui_kit::test]
+fn find_in_the_touch_menu_opens_the_find_bar_on_the_selected_word(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let pile = PileDir::new(dir.path(), "01J9ZK3Q6V8M2T4N7R1B5C0D9E");
+    pile.ensure().unwrap();
+    let mut phone = launch(cx, &pile, true);
+    let pad = phone.pad.clone();
+    phone.type_in(&pad, "Slept badly, slept late");
+    phone.long_press(&pad, 2);
+    phone.tap_on("touch-find");
+    phone.bounds("find-bar");
+    let (open, text, label) = phone.cx.update(|cx| {
+        let pad = pad.read(cx);
+        (pad.find_open(), pad.find_text(cx), pad.find_label(cx))
+    });
+    assert!(open);
+    assert_eq!(text.as_deref(), Some("Slept"));
+    assert_eq!(label, "1 of 2", "case-insensitive: both");
+}
+
 /// The edit menu's Paste with a screenshot on the clipboard pastes the image, as ⌘V does on a Mac.
 #[gpui_kit::test]
 fn pasting_a_screenshot_from_the_touch_menu_keeps_it_in_the_pile(cx: &mut TestAppContext) {

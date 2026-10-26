@@ -363,3 +363,37 @@ fn a_key_is_saved_only_once_the_keychain_has_it(cx: &mut TestAppContext) {
         "the model stays"
     );
 }
+
+/// A server on this Mac named in `.pile/settings.json` (a proxy to the cloud, perhaps: a sign-in
+/// gateway on 127.0.0.1:4000): Settings says where threads go as far as pile knows, never that
+/// they go to OpenRouter or stay on this Mac.
+#[gpui_kit::test]
+fn settings_promise_nothing_for_a_server_on_this_mac(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let pile = PileDir::new(dir.path().canonicalize().unwrap().join("Pile"), MAC);
+    pile.ensure().unwrap();
+    Settings {
+        agent: Some(pile::settings::AgentSettings {
+            base_url: "http://127.0.0.1:4000/v1".into(),
+            model: "claude-sonnet".into(),
+        }),
+        ..Default::default()
+    }
+    .save(&pile)
+    .unwrap();
+    let _keychain = credentials(cx);
+    let (main, _) = launch(cx, &pile, false);
+    cx.simulate_keystrokes(main, "cmd-,");
+    cx.run_until_parked();
+    let (window, _) = settings(cx);
+    let shown = text_of(cx, window);
+    assert!(
+        shown.contains(
+            "Threads go to a program on this Mac at 127.0.0.1:4000; pile can't tell where it \
+             sends your words"
+        ),
+        "{shown}"
+    );
+    assert!(!shown.contains("Threads go to OpenRouter"), "{shown}");
+    assert!(!shown.to_lowercase().contains("never leaves"), "{shown}");
+}

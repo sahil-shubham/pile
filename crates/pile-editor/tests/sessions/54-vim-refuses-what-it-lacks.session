@@ -1,0 +1,21 @@
+title: Vim: a command pile's Vim lacks is refused by name, and its letters never run as other commands
+setups: line paragraph
+vim: normal
+start: "one\ntwo"
+expect both: "one\ntwo"
+said: "pile's Vim doesn't have registers (\"a) yet"
+said: "pile's Vim doesn't have marks (ma) yet"
+said: "pile's Vim doesn't have case operators (gU) yet"
+said: "pile's Vim doesn't have substitute (:s/two/2/) yet"
+said: "pile's Vim doesn't have writing to another file (:'<,'>w part.md) yet"
+---
+// `"ayy` used to start Insert mode at `a` and type `yy`: the register is refused, and the yank it was for
+// runs on nothing.
+"ayy
+// `ma` used to do the same.
+ma
+// `gU` and the word it would have uppercased.
+gUiw
+:s/two/2/<enter>
+// In Visual mode, `:w part.md` used to run as `w`, Space and the `d` of `md`, deleting the selection.
+vh:w part.md<enter>

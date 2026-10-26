@@ -327,30 +327,33 @@ impl Pad {
         }
     }
 
-    /// `gd`: opens what the link under the caret leads to; `gD`: in a new window (`new_window`).
+    /// `gd`, ⌥↩: opens what the link under the caret leads to; `gD`, ⌥⇧↩: in a new window
+    /// (`new_window`). Whether there was a link there.
     pub(super) fn follow_link(
         &mut self,
         new_window: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let head = self.editor.read(cx).selection().main().head();
-        self.follow_link_at(head, new_window, window, cx);
+        self.follow_link_at(head, new_window, window, cx)
     }
 
     /// ⌘-click, ⌘⇧-click (`pile_editor::EditorEvent::LinkClicked`), `gd`: opens what the link at
-    /// byte `at` of the editor's text leads to, here or in a new window.
+    /// byte `at` of the editor's text leads to, here or in a new window. Whether there was one.
     pub(super) fn follow_link_at(
         &mut self,
         at: usize,
         new_window: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let target = links::link_at(&self.editor.read(cx).text().to_string(), at);
+        let found = target.is_some();
         if let Some(target) = target {
             self.follow(target, new_window, false, window, cx);
         }
+        found
     }
 
     /// Opens what `target` leads to, here or in a new window. A link that only its name could

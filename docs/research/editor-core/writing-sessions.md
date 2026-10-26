@@ -27,6 +27,9 @@ complete runs), 09, 17, 20, 23, 37, 42, 44, each `page.md` equal to the headless
 keys to a window it had just launched (blank frames, no `page.md`): 43's headful run is one of those. W10's
 sessions 45, 46 and 48 replayed headful after a warm-up run of 01 (keys only: 45 and 46 reach their lines with ↑ and
 ↓, 47 keeps its clicks for the headless run), each `page.md` the expected bytes; 49 is a `vim:` session, headless only.
+52–55 (2026-10-26) are `vim:` sessions too: `jk` typed as letters with no escape in the writer's Vim config (52) and
+leaving Insert mode with one given as `vimrc:` (53, with a `<pause>` longer than `timeoutlen` typing both), commands
+pile's Vim refuses by name, their notices checked with `said:` (54), and `:q!` keeping the page (55).
 
 **Where things are.**
 - Sessions: `crates/pile-editor/tests/sessions/*.session`, one per file, data only (format in the module doc of

@@ -23,12 +23,12 @@ fn layout_at(h: &mut Harness, pos: usize) -> Rc<BlockLayout> {
 }
 
 /// The grid of the table holding `pos` (the first in its block).
-fn grid_at(h: &mut Harness, pos: usize) -> GridFrame {
+pub(super) fn grid_at(h: &mut Harness, pos: usize) -> GridFrame {
     layout_at(h, pos).grids.first().cloned().expect("a grid")
 }
 
 /// Column `c`'s left and right edges in window x, as scrolled now.
-fn column_x(h: &mut Harness, pos: usize, c: usize) -> (f32, f32) {
+pub(super) fn column_x(h: &mut Harness, pos: usize, c: usize) -> (f32, f32) {
     let g = grid_at(h, pos);
     let left = h.read(|ed| ed.view.placement.unwrap().column_left) + g.left - g.scroll;
     (left + g.geometry.xs[c], left + g.geometry.xs[c + 1])
@@ -376,7 +376,7 @@ fn width_change_relays_only_rows_on_screen() {
 
 // --- Horizontal scroll (row 71, §4.6). ---
 
-fn thirty_columns() -> String {
+pub(super) fn thirty_columns() -> String {
     let header: String = (1..=30).map(|i| format!("| c{i} ")).collect::<String>() + "|";
     let delimiter = "| --- ".repeat(30) + "|";
     let row = "| word ".repeat(30) + "|";

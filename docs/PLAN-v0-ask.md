@@ -112,14 +112,17 @@ comparison in `research/agent-engine.md`):
   setting `agent.base_url` in `.pile/settings.json`; offering them in the setup (and detecting Ollama / LM Studio)
   comes back later.
 
-The key goes into the macOS keychain; endpoint and model go into `settings.json`.
+The key goes into the macOS keychain; endpoint and model go into `settings.json`. One keychain item per macOS user,
+under the endpoint's URL, read by every pile they open (the key is their account's, and a moved pile keeps it); a
+scratch pile named by `PILE_DIR` somewhere other than `~/Pile` keeps its own, named for its folder, so trying pile on
+someone's Mac never replaces their key (`crates/pile/src/agent.rs`, `key_item`).
 
 **Privacy, stated per endpoint on the model chip**:
 
 | Endpoint | Promise |
 |---|---|
 | OpenRouter (`ZDR`) | Every request carries `provider: {zdr: true, data_collection: "deny", require_parameters: true}` and never uses OpenRouter's server tools |
-| Local (loopback) | Never leaves this Mac |
+| Local (loopback) | Goes to a program on this Mac at that port, named as such (`localhost:11434 on this Mac; pile can't tell where it sends your words`). No promise that it stays here: a proxy on loopback (LiteLLM, a sign-in gateway) forwards to the cloud (`research/agent-subscriptions.md` §7). Until pile can tell a known local server, it says only that |
 | Custom remote | Goes to that host under its terms. `http://` is refused unless the host is loopback |
 
 **Model picker** (click the chip):

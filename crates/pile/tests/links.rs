@@ -450,6 +450,37 @@ fn in_vim_the_list_is_for_insert_mode_and_gd_follows(cx: &mut TestAppContext) {
     assert!(matches!(app.shown(), Some(Shown::Day(_))));
 }
 
+/// ⌥↩ (Obsidian's key; Edit → Open Link) follows the link at the caret without Vim, and ⌥⇧↩ opens
+/// it in a new window. Off a link ⌥↩ is still the Mac's plain line break.
+#[gpui_kit::test]
+fn option_return_follows_the_link_at_the_caret(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(cx, dir.path());
+    app.input("a [Reading](../notes/Reading.md) b");
+    let body = app.body();
+    assert_eq!(body, "a [Reading](../notes/Reading.md) b");
+
+    app.caret_to(body.len());
+    app.keys("alt-enter");
+    assert_eq!(app.body(), format!("{body}\n"), "off a link, a line break");
+    assert!(matches!(app.shown(), Some(Shown::Day(_))));
+
+    app.caret_to(body.find("Reading]").unwrap() + 2);
+    app.keys("alt-enter");
+    assert_eq!(app.shown(), Some(Shown::File(app.path("notes/Reading.md"))));
+    assert_eq!(app.windows().len(), 1);
+
+    app.keys("cmd-[");
+    assert!(matches!(app.shown(), Some(Shown::Day(_))));
+    app.caret_to(body.find("Reading]").unwrap() + 2);
+    app.keys("alt-shift-enter");
+    let windows = app.windows();
+    assert_eq!(windows.len(), 2);
+    assert!(windows.iter().any(|(w, shown)| {
+        *w != app.window && *shown == Some(Shown::File(app.path("notes/Reading.md")))
+    }));
+}
+
 #[gpui_kit::test]
 fn command_click_follows_markdown_wiki_and_day_links(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();

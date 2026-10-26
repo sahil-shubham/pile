@@ -10,6 +10,7 @@
 //! The agent's events arrive over a channel taken in once a frame while an answer streams, and not
 //! at all otherwise (as `ask` did).
 
+use std::cell::Cell;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -90,7 +91,18 @@ pub(super) struct ThreadCard {
     /// The thread it shows.
     id: String,
     open: bool,
+    /// Where its line was the last time the page had it laid out (`render_thread_card`).
+    placed: Cell<Placed>,
     _events: Subscription,
+}
+
+/// Where a card's line was when last looked for.
+#[derive(Clone, Copy)]
+enum Placed {
+    /// Laid out and in view there (`None`: not looked for yet).
+    Here(Option<gpui_kit::Bounds<gpui_kit::Pixels>>),
+    /// Off screen, or not laid out twice in a row.
+    Lost,
 }
 
 /// What an embedded page (a card's) tells the page it's in.
@@ -505,11 +517,13 @@ impl Pad {
                 pad,
                 id: id.to_owned(),
                 open: true,
+                placed: Cell::new(Placed::Here(None)),
                 _events: events,
             });
         }
         if let Some(card) = self.thread_card.as_mut() {
             card.open = true;
+            card.placed.set(Placed::Here(None));
             let pad = card.pad.clone();
             pad.update(cx, |pad, cx| pad.focus_editor(window, cx));
         }
@@ -593,11 +607,14 @@ impl Pad {
     }
 
     /// Esc in the card, or a click in the page: it closes and the caret is in the page. ⌘L on
-    /// the thread opens it again.
+    /// the thread opens it again, with the note as it was and no setup (⌘↩ asks for that again).
     pub(super) fn close_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(card) = self.thread_card.as_mut() {
             card.open = false;
-            card.pad.update(cx, |pad, cx| pad.flush_and_save(cx));
+            card.pad.update(cx, |pad, cx| {
+                pad.drop_setup(cx);
+                pad.flush_and_save(cx);
+            });
         }
         self.focus_editor(window, cx);
         cx.notify();
@@ -722,13 +739,10 @@ impl Pad {
         let pile = self.pile.clone();
         let setup = cx.new(|cx| Setup::new(pile, window, cx));
         let sub = cx.subscribe_in(&setup, window, |this, _, event, window, cx| match event {
-            // Back to the note; ⌘↩ sends it.
-            SetupEvent::Connected => {
-                if let Some(thread) = this.thread.as_mut() {
-                    thread.setup = None;
-                }
+            // Back to the note; ⌘↩ sends it. Esc: back to the note too, the question as it was.
+            SetupEvent::Connected | SetupEvent::Closed => {
+                this.drop_setup(cx);
                 this.focus_page(window, cx);
-                cx.notify();
             }
         });
         setup.update(cx, |setup, cx| setup.focus_in(window, cx));
@@ -736,6 +750,15 @@ impl Pad {
             thread.setup = Some((setup, sub));
         }
         cx.notify();
+    }
+
+    /// The setup goes, if it's shown; only ⌘↩ shows it again.
+    fn drop_setup(&mut self, cx: &mut Context<Self>) {
+        if let Some(thread) = self.thread.as_mut()
+            && thread.setup.take().is_some()
+        {
+            cx.notify();
+        }
     }
 
     fn poll_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1148,8 +1171,30 @@ impl Pad {
         let anchor = place
             .map_or(editor.selection().main().head(), |p| p.end)
             .min(editor.text().len());
-        let at = self.visible_bounds(anchor, cx)?;
-        let left = editor.bounds()?.left();
+        let view = editor.bounds()?;
+        let at = match editor.bounds_for_offset(anchor, Assoc::After) {
+            Some(at) if in_view(at, view) => {
+                card.placed.set(Placed::Here(Some(at)));
+                at
+            }
+            Some(_) => {
+                card.placed.set(Placed::Lost);
+                return None;
+            }
+            // The page's rows are being laid out again (a click, an edit, the window coming
+            // forward drops them until this frame's paint): the card stays where it was for this
+            // frame, and the next places it from the new rows. Left out, it stayed out until
+            // something drew again, and seemed to close and come back on its own. Once only: a
+            // line still not laid out on the next frame is off screen.
+            None => match card.placed.replace(Placed::Lost) {
+                Placed::Here(last) => {
+                    window.request_animation_frame();
+                    last?
+                }
+                Placed::Lost => return None,
+            },
+        };
+        let left = view.left();
         let style = Style::get(cx);
         let p = style.palette;
         let most = (window.viewport_size().height * 0.45).max(px(220.));
@@ -1161,6 +1206,7 @@ impl Pad {
         }
         let card = div()
             .id("thread-card")
+            .debug_selector(|| "thread-card".to_owned())
             .w(width)
             .max_h(most)
             .flex()

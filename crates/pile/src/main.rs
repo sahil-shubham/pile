@@ -86,9 +86,14 @@ fn main() {
         cx.activate(true);
         // Measured launches (PILE_BENCH) behave exactly like real ones: focused, in front.
         let private = pile_dir.private();
+        let root = pile_dir.root().to_path_buf();
         windows::init(pile_dir, cx);
         pile::backup::start(cx);
         pile::sync::start(None, cx);
+        // The writer's own Vim config: the Insert-mode escapes their Vim keys follow (`jk`).
+        if let Some(places) = pile_vim::config::Places::from_env(Some(root)) {
+            pile::vim_config::start(places, cx);
+        }
         // Started to open something (`pile .`, Finder, the Dock): open just that. Otherwise, or if
         // it opened nothing, today's page.
         let mut requests: Vec<routes::Request> = request.into_iter().collect();

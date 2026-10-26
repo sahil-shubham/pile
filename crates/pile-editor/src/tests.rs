@@ -35,6 +35,8 @@ mod math;
 mod caret;
 /// Focus and typewriter modes (D25, E7).
 mod modes;
+/// Find and replace in the view (E7).
+mod find;
 /// Writing sessions replayed key by key, with what a writer relies on checked after each.
 mod sessions;
 /// Writing feel: block markers shown in the line as their source, the line being typed and its commit

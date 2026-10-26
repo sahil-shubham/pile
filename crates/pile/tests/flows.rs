@@ -469,6 +469,7 @@ fn vim_keys_edit_the_page_through_the_log(cx: &mut TestAppContext) {
     use pile_vim::Mode;
     let disk = Disk::new();
     let mut app = launch(cx, &disk.pile);
+    let _home = vim_home(&mut app, Some("\" Leave Insert mode\ninoremap jk <Esc>\n"));
     let mode = |app: &mut App| app.cx.update(|cx| app.pad.read(cx).vim_mode());
     assert_eq!(mode(&mut app), None, "off until asked for");
     app.cx.dispatch_action(app.window, pile::ToggleVim);
@@ -498,7 +499,8 @@ fn vim_keys_edit_the_page_through_the_log(cx: &mut TestAppContext) {
     app.keys("u");
     assert_eq!(app.body(), "one two three");
 
-    // `jk` leaves Insert mode and takes its `j` back.
+    // The writer's `jk` (their `.vimrc`'s `inoremap jk <Esc>`) leaves Insert mode and takes its
+    // `j` back.
     app.keys("A space f o j k");
     assert_eq!(app.body(), "one two three fo");
     assert_eq!(mode(&mut app), Some(Mode::Normal));
@@ -524,6 +526,76 @@ fn vim_keys_edit_the_page_through_the_log(cx: &mut TestAppContext) {
         app.body(),
         "xone two three fo",
         "typed where `dd` left the caret"
+    );
+}
+
+/// A home of the writer's own, with this `.vimrc` (or none), read as the app reads one
+/// (`vim_config::start`). Kept while it's in use.
+fn vim_home(app: &mut App, vimrc: Option<&str>) -> tempfile::TempDir {
+    let home = tempfile::tempdir().unwrap();
+    if let Some(vimrc) = vimrc {
+        std::fs::write(home.path().join(".vimrc"), vimrc).unwrap();
+    }
+    let places = pile_vim::config::Places {
+        home: home.path().to_path_buf(),
+        config_home: home.path().join(".config"),
+        pile: None,
+    };
+    app.cx.update(|cx| pile::vim_config::start(places, cx));
+    home
+}
+
+/// With no escape in the writer's Vim config, `jk` is typed (a Dutch `-lijk` word stays whole);
+/// one added to their `.vimrc` while pile runs is followed from the next check on.
+#[gpui_kit::test]
+fn vim_leaves_insert_mode_with_the_writers_own_escape_only(cx: &mut TestAppContext) {
+    use pile_vim::Mode;
+    let disk = Disk::new();
+    let mut app = launch(cx, &disk.pile);
+    let home = vim_home(&mut app, Some("set number\n"));
+    let mode = |app: &mut App| app.cx.update(|cx| app.pad.read(cx).vim_mode());
+    app.cx.dispatch_action(app.window, pile::ToggleVim);
+    app.wait(16);
+    app.keys("i n a t u u r l i j k");
+    assert_eq!(app.body(), "natuurlijk");
+    assert_eq!(mode(&mut app), Some(Mode::Insert));
+    app.keys("escape");
+
+    std::fs::write(home.path().join(".vimrc"), "set number\ninoremap jk <Esc>\n").unwrap();
+    app.wait(2_100);
+    app.keys("A space j k");
+    assert_eq!(app.body(), "natuurlijk ");
+    assert_eq!(mode(&mut app), Some(Mode::Normal));
+
+    // Gone from the file again: gone from pile.
+    std::fs::remove_file(home.path().join(".vimrc")).unwrap();
+    app.wait(2_100);
+    app.keys("A j k");
+    assert_eq!(app.body(), "natuurlijk jk");
+    assert_eq!(mode(&mut app), Some(Mode::Insert));
+}
+
+/// A Vim command pile lacks says so under the title bar and does nothing; `:q!` says why it
+/// throws nothing away and leaves the window open, with what was written in it.
+#[gpui_kit::test]
+fn vim_refuses_what_it_lacks_and_q_bang_keeps_the_page(cx: &mut TestAppContext) {
+    use pile_vim::Mode;
+    let disk = Disk::new();
+    let mut app = launch(cx, &disk.pile);
+    app.cx.dispatch_action(app.window, pile::ToggleVim);
+    app.wait(16);
+    app.keys("i o n e escape");
+    app.keys("m a");
+    assert_eq!(app.body(), "one");
+    assert_eq!(app.cx.update(|cx| app.pad.read(cx).vim_mode()), Some(Mode::Normal));
+    assert_eq!(app.notice().as_deref(), Some("pile's Vim doesn't have marks (ma) yet"));
+
+    app.keys(": q ! enter");
+    assert_eq!(app.notice().as_deref(), Some(pile_vim::KEEPS_EVERYTHING));
+    assert_eq!(app.body(), "one");
+    assert!(
+        app.cx.update(|cx| pile::windows::pads(cx).iter().any(|w| w.window == app.window)),
+        "the window stays open"
     );
 }
 

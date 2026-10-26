@@ -112,7 +112,7 @@ serves later for changes made outside pile while a page is open, and for proposa
 | ⌘. | Stops the answer and keeps what arrived |
 | Esc in the card | Back to the page (in Vim: from Normal mode, nothing pending). The card closes; the thread stays, and an answer still coming in keeps coming in |
 | ⌘⌫ in the card | Deletes the thread: its note goes to the Trash (it can be put back from there), its place and record in `.pile/` go, the mark and dot go, and the caret is back in the page. The page's text is untouched. (In the card this replaces the editor's ⌘⌫, delete to the line's start) |
-| A click in the page | The card closes |
+| A click in the page | The card closes, the setup with it: anything that puts the caret in the page does (the page's editor takes its own clicks, so this hangs on its focus, not on the click; until 2026-10-26 it never closed, `research/onboarding.md` §1.2 row 7) |
 | The caret onto a thread's text, or its spot's line | Nothing opens by itself (tried 2026-10-14: a card appearing as you move reads as noise); ⌘L there opens it |
 | ⌃⌘3, or the Threads tab | The page's threads, newest first: what each is about and when; ones whose text is gone say "text removed". Enter or a click opens its card |
 
@@ -127,8 +127,11 @@ serves later for changes made outside pile while a page is open, and for proposa
 
 - **Files:** `threads/2026-10-14 1502.md` in the pile (the day and time it started; no dots, which would make it a
   stem), made by ⌘L with its opening. ⌘P finds thread notes.
-- **The first ⌘↩ without a model set up** shows the setup (OpenRouter key, model) under the note. Enter connects and
-  puts the caret back in the note; ⌘↩ then sends.
+- **The first ⌘↩ without a model set up** shows the setup (OpenRouter key with a link to openrouter.ai/keys, model)
+  under the note. Enter connects and puts the caret back in the note; ⌘↩ then sends. Esc leaves the setup for the
+  note, the question as it was (a second Esc closes the card); closing the card drops it too, and only ⌘↩ shows it
+  again. An open card is in every frame, even one where the page's rows are being laid out again (the window
+  coming forward, a click): left out, it vanished until the next redraw and seemed to come and go by itself.
 - The card is as wide as the column and as tall as its note plus two empty rows to write in, measured from the
   note's rows as wrapped on the frame the text changes, up to 45 % of the window. It grows as you write instead of
   scrolling; at its cap the line you write on stays two rows above the footer and the text above it moves up. It

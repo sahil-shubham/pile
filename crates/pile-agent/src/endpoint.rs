@@ -4,7 +4,9 @@
 //! - OpenRouter: every request carries `provider: {zdr: true, data_collection: "deny",
 //!   require_parameters: true}`, so it is routed only to zero-data-retention endpoints that support
 //!   the tools it sends. No plugins, no server tools, no identifiers.
-//! - A local endpoint (loopback): nothing leaves the machine.
+//! - A local endpoint (loopback): goes to a program on this Mac at that port. Where it goes from
+//!   there is up to that program (a proxy such as LiteLLM forwards it to the cloud), so nothing
+//!   here promises it stays on this Mac.
 //! - Any other OpenAI-compatible endpoint: goes to that host under its terms; plain `http://` is
 //!   refused unless the host is loopback.
 
@@ -123,14 +125,38 @@ impl Endpoint {
         Ok(Request { url, headers, body })
     }
 
-    /// A short label for the model chip: the model and what the endpoint promises.
+    /// A short label for the model chip: the model and what the endpoint promises. A loopback
+    /// endpoint promises nothing: pile knows only the port a program on this Mac listens on.
     pub fn label(&self) -> String {
         let promise = match self.kind() {
             Kind::OpenRouter => "zero retention".to_owned(),
-            Kind::Local => "on this Mac".to_owned(),
+            Kind::Local => format!(
+                "{} on this Mac; pile can't tell where it sends your words",
+                self.authority().unwrap_or("?")
+            ),
             Kind::Custom => self.host().unwrap_or("?").to_owned(),
         };
         format!("{} · {promise}", self.model)
+    }
+
+    /// Where threads go, as a sentence's end ("Threads go to …"): what the endpoint promises and
+    /// no more.
+    pub fn destination(&self) -> String {
+        match self.kind() {
+            Kind::OpenRouter => {
+                "OpenRouter, and only to providers that keep nothing (zero data retention)".into()
+            }
+            Kind::Local => format!(
+                "a program on this Mac at {}; pile can't tell where it sends your words",
+                self.authority().unwrap_or("?")
+            ),
+            Kind::Custom => format!("{}, under its terms", self.host().unwrap_or("?")),
+        }
+    }
+
+    /// `host:port` (or the host alone) as the URL names it.
+    fn authority(&self) -> Option<&str> {
+        self.base_url.split_once("://")?.1.split('/').next()
     }
 }
 
@@ -165,6 +191,31 @@ mod tests {
         assert_eq!(
             endpoint("https://openrouter.ai.evil.com/v1", None).kind(),
             Kind::Custom
+        );
+    }
+
+    #[test]
+    fn a_loopback_endpoint_is_named_by_its_port_and_promised_nothing() {
+        // A proxy on this Mac (LiteLLM, a sign-in gateway) forwards to the cloud: pile says only
+        // what it knows.
+        let label = endpoint("http://127.0.0.1:4000/v1", None).label();
+        assert_eq!(
+            label,
+            "m · 127.0.0.1:4000 on this Mac; pile can't tell where it sends your words"
+        );
+        assert!(!label.to_lowercase().contains("never leaves"));
+        assert_eq!(
+            endpoint("http://localhost:11434/v1", None).label(),
+            "m · localhost:11434 on this Mac; pile can't tell where it sends your words"
+        );
+        assert_eq!(endpoint(OPENROUTER, None).label(), "m · zero retention");
+        assert_eq!(
+            endpoint("http://127.0.0.1:4000/v1", None).destination(),
+            "a program on this Mac at 127.0.0.1:4000; pile can't tell where it sends your words"
+        );
+        assert_eq!(
+            endpoint("https://llm.example.com/v1", None).destination(),
+            "llm.example.com, under its terms"
         );
     }
 

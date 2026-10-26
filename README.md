@@ -53,17 +53,22 @@ bucket"; the other devices then paste that device's link (Settings → Copy link
 encrypted on the device; the bucket, token and key live in each device's Keychain. pile syncs every 30 seconds
 while it's in front, and when you switch to or away from it.
 
-The first ⌘L asks for a model: OpenRouter (requests only go to providers that keep nothing), a model on this Mac
-(Ollama `http://localhost:11434/v1`, LM Studio `http://localhost:1234/v1`) or any OpenAI-compatible endpoint. The
-key goes to the keychain. ⌘↩ sends, ⌘. stops, Esc goes back to the page.
+The first ⌘↩ in a thread asks for an OpenRouter key (made at openrouter.ai/keys; OpenRouter is prepaid) and a
+model; requests only go to providers that keep nothing. The key goes to the keychain, one for all your piles (a
+scratch pile named by `PILE_DIR` keeps its own, so trying pile never replaces yours). Esc leaves the setup, the
+question kept. A server on this Mac, such as Ollama (`http://localhost:11434/v1`) or LM Studio
+(`http://localhost:1234/v1`), needs no key but isn't in the setup or Settings yet: put its `base_url` and `model`
+under `agent` in `.pile/settings.json`. pile can't tell where such a server sends your words (a proxy on this Mac
+forwards them to the cloud). ⌘↩ sends, ⌘. stops, Esc goes back to the page.
 
 Any markdown or text file opens in pile: Finder's Open With, a drop on the Dock icon, ⌘O, or `pile path[:line]` in a
 terminal. `pile .` opens the current folder (only that window, if pile wasn't running), and a bare `pile` brings pile
 forward; both hand off to the one running pile. Files in `~/Pile`
 open in place in the main window; anything else gets a window for its folder. ⌘P (Vim: `Space Space`) finds a file,
 ⌘⇧F (Vim: `Space /`) searches the text of every file in the folder, ⌘⇧L shows the folder and the outline, ⌘[ / ⌘]
-go back and forward, ⌥⌘[ / ⌥⌘] step through days. ⌘-click (Vim: `gd`) follows a link (a web address, bare `https://…`
-too, opens in the browser); ⌘⇧-click (Vim: `gD`), or ⌘↩ instead of ↩ in ⌘P / ⌘⇧F, opens it in a new window. A file
+go back and forward, ⌥⌘[ / ⌥⌘] step through days. ⌘-click or ⌥↩ (Vim: `gd`) follows a link (a web address, bare
+`https://…` too, opens in the browser); ⌘⇧-click or ⌥⇧↩ (Vim: `gD`), or ⌘↩ instead of ↩ in ⌘P / ⌘⇧F, opens it in a
+new window. A file
 is shown in one window at a time: opening it again brings that window forward.
 
 The menu bar has every command with its key, and Help → Keyboard Shortcuts lists them all, read from the keymap.
@@ -89,9 +94,13 @@ change from outside pile or another device. ↓ previews the page as it was then
 takes back. The notices after a crash or an outside change point here.
 
 **Vim keys**: pile → Vim Keys (saved as `editor.vim` in `.pile/settings.json`). Normal, Insert, Visual and Visual
-Line; counts, motions, `d c y > <` with motions and text objects, `.`, `/ ? n N * #`, `:w :q :N`, Tab and ⇧Tab on
-list items, and `jk` to leave Insert mode. Yanks go to the system clipboard. The full list is at the top of
-`crates/pile-vim/src/lib.rs`.
+Line; counts, motions, `d c y > <` with motions and text objects, `.`, `/ ? n N * #`, `:w :q :wq :x :N`, `ZZ`, Tab and
+⇧Tab on list items. Esc leaves Insert mode, and so do your own escapes: an `inoremap jk <Esc>` (and `timeoutlen`) in
+`~/.vimrc`, Neovim's `init.lua`/`init.vim`, `~/.ideavimrc`, the pile's `.obsidian.vimrc`, VS Code's
+`vim.insertModeKeyBindings` or Zed's keymap, read when Vim keys turn on and again when those files change; pile has no
+`jk` of its own. Yanks go to the system clipboard. A Vim command pile lacks (registers, marks, macros, `gU`, `:s`, …)
+is refused by name and does nothing; `:q!` says pile keeps every keystroke instead of closing. The full list is at
+the top of `crates/pile-vim/src/lib.rs`.
 
 **Snapshots**: pile → Backup Folder… picks a folder (an external disk, iCloud Drive, a NAS; saved as `backup.folder`
 in `.pile/settings.json`) and pile backs up the whole pile there, `.pile/` included: 60 s after launch, every hour,

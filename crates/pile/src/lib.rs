@@ -23,6 +23,7 @@ pub mod style;
 pub mod sync;
 pub mod thread;
 pub mod touch;
+pub mod vim_config;
 pub mod windows;
 
 use gpui_kit::base::input as editor;
@@ -100,7 +101,8 @@ actions!(
         HighlightPurple,
         /// The highlight the selection or caret is in, taken away.
         RemoveHighlight,
-        /// The right-click menu on a link: open it here, in a new window, or copy a web address.
+        /// The link at the caret: open it here (Edit → Open Link, ⌥↩, Obsidian's key), in a new
+        /// window (⌥⇧↩), or copy a web address; the right-click menu on a link has all three.
         OpenLink,
         OpenLinkInNewWindow,
         CopyLinkAddress,
@@ -173,6 +175,9 @@ pub fn init(cx: &mut App) {
             shortcuts::CloseShortcuts,
             Some(shortcuts::CONTEXT),
         ),
+        // The agent's setup, the same way: Esc from either field, back to the question.
+        KeyBinding::new("escape", agent::CloseSetup, Some(agent::CONTEXT)),
+        KeyBinding::new("escape", agent::CloseSetup, Some("AgentSetup > Input")),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-shift-l", ToggleSidebar, None),
         KeyBinding::new("ctrl-cmd-1", ShowFiles, None),
@@ -218,11 +223,15 @@ pub fn init(cx: &mut App) {
             pile_editor::keymap::MoveToRightEndOfLineAndModifySelection,
             Some(PAGE),
         ),
+        // Over pile-editor's ⌥↩ (a plain line break), which it falls back to off a link.
+        KeyBinding::new("alt-enter", OpenLink, Some(PAGE)),
+        KeyBinding::new("alt-shift-enter", OpenLinkInNewWindow, Some(PAGE)),
     ]);
     // The image viewer's (Esc, ⌘+ ⌘− ⌘0 ⌘9, ← →), bound last: in its context they tie in depth
     // with pile's context-free ⌘= ⌘- ⌘0 (text size), and the later binding wins the tie.
     cx.bind_keys(pile_editor::viewer::key_bindings());
     quick_open::init(cx);
+    pad::find::init(cx);
     sidebar::init(cx);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &ToggleVim, cx| toggle_vim(cx));
@@ -478,7 +487,21 @@ pub fn menus(
             MenuItem::separator(),
             MenuItem::os_action("Select All", editor::SelectAll, OsAction::SelectAll),
             MenuItem::separator(),
+            // The Mac's Edit → Find (`e7/modes-find.md` §3.8), so Help → Keyboard Shortcuts lists its keys.
+            MenuItem::submenu(Menu::new("Find").items([
+                MenuItem::action("Find…", pad::find::Find),
+                MenuItem::action("Find and Replace…", pad::find::FindAndReplace),
+                MenuItem::action("Find Next", pad::find::FindNext),
+                MenuItem::action("Find Previous", pad::find::FindPrevious),
+                MenuItem::action("Use Selection for Find", pad::find::UseSelectionForFind),
+            ])),
+            MenuItem::separator(),
             MenuItem::submenu(Menu::new("Highlight").items(highlight_items())),
+            MenuItem::separator(),
+            // Obsidian's ⌥↩, so a link is followed from the keys without Vim's `gd`; off a link
+            // ⌥↩ is still the Mac's plain line break.
+            MenuItem::action("Open Link", OpenLink),
+            MenuItem::action("Open Link in New Window", OpenLinkInNewWindow),
         ]),
         Menu::new("Go").items([
             MenuItem::action("Open a File…", QuickOpenFile),

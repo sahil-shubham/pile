@@ -109,17 +109,30 @@ pub fn sections(cx: &App) -> Vec<Section> {
     )
         .into_iter()
         .filter_map(|menu| {
-            let rows = menu
-                .items
-                .iter()
-                .map(|item| match item {
-                    MenuItem::Action { name, action, .. } => row(name, action.as_ref()),
-                    _ => None,
-                })
-                .collect();
-            section(&menu.name, rows)
+            // A submenu's items list under the menu holding it (Edit → Find).
+            fn rows_of(items: &[MenuItem], row: &dyn Fn(&str, &dyn Action) -> Option<Row>) -> Vec<Option<Row>> {
+                items
+                    .iter()
+                    .flat_map(|item| match item {
+                        MenuItem::Action { name, action, .. } => vec![row(name, action.as_ref())],
+                        MenuItem::Submenu(menu) => rows_of(&menu.items, row),
+                        _ => Vec::new(),
+                    })
+                    .collect()
+            }
+            section(&menu.name, rows_of(&menu.items, &row))
         })
         .collect();
+    sections.extend(section(
+        "Find bar",
+        vec![
+            row("Next match", &crate::pad::find::FindBarEnter),
+            row("Previous match", &crate::pad::find::FindBarShiftEnter),
+            row("Replace every match", &crate::pad::find::ReplaceAll),
+            row("The other field", &crate::pad::find::FindBarNextField),
+            row("Close, the match selected", &crate::pad::find::CloseFind),
+        ],
+    ));
     sections.extend(section(
         "Writing",
         vec![

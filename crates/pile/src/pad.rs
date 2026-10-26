@@ -61,6 +61,7 @@ mod highlights;
 mod link_menu;
 mod picker;
 mod thread;
+pub mod find;
 
 pub use link_menu::MenuShown;
 pub use thread::{PadEvent, ThreadStatus};
@@ -71,8 +72,6 @@ const SYNC_EVERY: Duration = Duration::from_secs(2);
 /// How long the page is still (no typing, the caret and scroll at rest) before the caret's line
 /// shows its age.
 const IDLE: Duration = Duration::from_secs(1);
-/// `jk` leaves Vim's Insert mode when the `k` follows within this (Vim's default `timeoutlen`).
-const JK_WITHIN: Duration = Duration::from_millis(1000);
 /// Files larger than this open read-only, without styling.
 const LARGE: u64 = 10 * 1024 * 1024;
 /// How often the main window checks the wall clock for a new day. A check rather than a timer set
@@ -280,8 +279,6 @@ pub struct Pad {
     background: Vec<Entity<Pad>>,
     /// Vim keys in the page, when they're on (`crate::VimKeys`).
     vim: Option<Vim>,
-    /// When `j` was last typed in Insert mode and where the caret went, for `jk` to leave it.
-    jk: Option<(Instant, usize)>,
     /// The `[[` list and what following links needs (`link_menu`).
     links: link_menu::Links,
     /// The right-click menu, while it's open (`context`).
@@ -293,6 +290,8 @@ pub struct Pad {
     image_viewer: Option<(Entity<ImageViewer>, Subscription)>,
     /// The paper and ink last handed to the editor (`sync_caret`).
     page_colours: (gpui_kit::Hsla, gpui_kit::Hsla),
+    /// The find bar under the title bar (`find`), while it is open.
+    find: Option<find::FindBar>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -381,9 +380,16 @@ impl Pad {
                     EditorEvent::ParserFault(fault) => this.record_fault(fault, cx),
                     // A click on an image, in its row or under the caret's line, opens it.
                     EditorEvent::OpenImage { at, .. } => this.open_image(at.clone(), window, cx),
+                    // The caret into the page (a click in it, wherever it lands) closes an open
+                    // card: the page's editor takes its own clicks, so nothing around it sees them.
+                    EditorEvent::Focused => {
+                        if this.thread_card().is_some() {
+                            this.close_card(window, cx);
+                        }
+                    }
                     EditorEvent::SelectionChanged
                     | EditorEvent::Scrolled
-                    | EditorEvent::Focused => {}
+                    | EditorEvent::SearchChanged => {}
                 },
             ),
             // Anything that moves on the page (typing, the caret, scrolling) hides the line's age
@@ -498,10 +504,17 @@ impl Pad {
             cx.observe_global::<crate::VimKeys>(|this, cx| {
                 let on = crate::vim_keys(cx);
                 if on != this.vim.is_some() {
-                    this.vim = on.then(Vim::new);
+                    this.vim = on.then(|| crate::vim_config::new_vim(cx));
                     this.hold_history(false, cx);
                     this.sync_caret(cx);
                     cx.notify();
+                }
+            }),
+            // The writer's Vim config, read again: their Insert-mode escapes (`jk`).
+            cx.observe_global::<crate::vim_config::VimConfig>(|this, cx| {
+                let config = crate::vim_config::config(cx);
+                if let Some(vim) = this.vim.as_mut() {
+                    vim.set_config(&config);
                 }
             }),
             cx.on_app_quit(|this, cx| {
@@ -592,14 +605,14 @@ impl Pad {
             take_in_again: false,
             take_in_polling: false,
             paint_probe: Rc::default(),
+            find: None,
             page_colours: (style.palette.paper, style.palette.ink),
             embedded,
             thread: None,
             thread_card: None,
             page_threads: Default::default(),
             background: Vec::new(),
-            vim: crate::vim_keys(cx).then(Vim::new),
-            jk: None,
+            vim: crate::vim_keys(cx).then(|| crate::vim_config::new_vim(cx)),
             links: Default::default(),
             context_menu: None,
             image_source: None,
@@ -1171,7 +1184,6 @@ impl Pad {
         // A page just shown is a move: its caret's line shows its age once the page is still.
         self.stirred(cx);
         self.context_menu = None;
-        self.jk = None;
         self.sync_caret(cx);
         self.back_to_page(window, cx);
         if !self.embedded {
@@ -2358,6 +2370,7 @@ impl Pad {
             name,
             ch: typed,
             ctrl: mods.control,
+            at: Some(cx.background_executor().now()),
         };
         let (text, selection, rows, page_start, state) = {
             let editor = self.editor.read(cx);
@@ -2376,7 +2389,6 @@ impl Pad {
                 editor.state().clone(),
             )
         };
-        let now = cx.background_executor().now();
         let clipboard = || cx.read_from_clipboard().and_then(|item| item.text());
         // The page's stops on a line: its block marker's start and where its text starts (W10).
         let stops = |at: usize| {
@@ -2387,6 +2399,11 @@ impl Pad {
             )
         };
         let page = (!state.config().shows_source()).then_some(&stops as &dyn Fn(usize) -> (usize, usize));
+        // `/`, `?`, `n`, `N` on the page's matcher, as ⌘F finds (`e7/modes-find.md` §3.8).
+        let search = self.editor.read(cx).page_search();
+        let find = |pattern: &str, case: bool, from: usize, forward: bool| {
+            search.find(pattern, case, from, forward)
+        };
         let ctx = vim::Ctx {
             text: &text,
             selection: selection.clone(),
@@ -2394,52 +2411,18 @@ impl Pad {
             page_lines: rows,
             page_start,
             page,
+            search: Some(&find),
         };
         let Some(vim) = self.vim.as_mut() else {
             return false;
         };
         let was = vim.mode();
-        let effects = if was == Mode::Insert {
-            // `jk` typed quickly leaves Insert mode, taking the `j` back.
-            let jk = self.jk.take();
-            if typed == Some('j') && selection.is_empty() {
-                self.jk = Some((now, selection.start + 1));
-            }
-            match jk {
-                Some((at, caret))
-                    if typed == Some('k')
-                        && now.duration_since(at) <= JK_WITHIN
-                        && selection == (caret..caret)
-                        && text[..caret].ends_with('j') =>
-                {
-                    let mut without = text.clone();
-                    without.remove(caret - 1);
-                    let ctx = vim::Ctx {
-                        text: &without,
-                        selection: caret - 1..caret - 1,
-                        clipboard: &clipboard,
-                        page_lines: rows,
-                        page_start,
-                        page: None,
-                    };
-                    let mut effects = vec![vim::Effect::Edit {
-                        range: caret - 1..caret,
-                        text: String::new(),
-                    }];
-                    effects.extend(vim.escape_insert(&ctx));
-                    effects
-                }
-                _ => match vim.key(&key, &ctx) {
-                    Some(effects) => effects,
-                    None => return false,
-                },
-            }
-        } else {
-            match vim.key(&key, &ctx) {
-                Some(effects) => effects,
-                None => return false,
-            }
+        // In Insert mode Vim takes Esc and the writer's own escapes (`jk`); the rest is typing.
+        let Some(effects) = vim.key(&key, &ctx) else {
+            return false;
         };
+        self.editor
+            .update(cx, |editor, cx| editor.keep_page_search(search, cx));
         // One undo step per Vim change: an Insert session from the command that entered it (`o`,
         // `cw`, `A`) to Esc, and any command that edits in several places (`.`, `J`).
         let now_mode = self.vim.as_ref().map_or(Mode::Normal, Vim::mode);
@@ -2534,8 +2517,13 @@ impl Pad {
                 vim::Effect::Save => self.flush_and_save(cx),
                 vim::Effect::Close => window.dispatch_action(Box::new(CloseWindow), cx),
                 vim::Effect::Leader(leader) => self.lead(leader, window, cx),
-                vim::Effect::FollowLink => self.follow_link(false, window, cx),
-                vim::Effect::FollowLinkInNewWindow => self.follow_link(true, window, cx),
+                vim::Effect::FollowLink => {
+                    self.follow_link(false, window, cx);
+                }
+                vim::Effect::FollowLinkInNewWindow => {
+                    self.follow_link(true, window, cx);
+                }
+                vim::Effect::Notice(text) => self.say(text, Lasts::Briefly, cx),
             }
         }
     }
@@ -2960,6 +2948,24 @@ impl Pad {
             row = row.child(item("touch-paste", "Paste", TouchMenuItem::Paste));
         }
         row = row.child(item("touch-select-all", "Select All", TouchMenuItem::SelectAll));
+        // The iPhone's way to the find bar (`e7/modes-find.md` §3.8): from the edit menu, seeded from the
+        // selection as ⌘F is.
+        let find_pad = pad.clone();
+        row = row.child(
+            div()
+                .id("touch-find")
+                .debug_selector(|| "touch-find".to_owned())
+                .px_3()
+                .py_2()
+                .text_color(p.paper)
+                .child("Find")
+                .on_click(move |_, window, cx| {
+                    let _ = find_pad.update(cx, |pad, cx| {
+                        pad.editor.update(cx, |editor, cx| editor.close_touch_menu(cx));
+                        pad.open_find(false, window, cx);
+                    });
+                }),
+        );
         let height = px(40.);
         let above = menu.anchor.top() - height - px(4.);
         let y = if above > px(0.) {
@@ -3005,6 +3011,7 @@ impl Render for Pad {
         let link_menu = self.render_link_menu(&style, window, cx);
         let context_menu = self.render_context_menu(&style, window, cx);
         let footer = self.thread_footer(&style);
+        let find_bar = self.render_find_bar(&style, cx);
         let touch = touch::enabled(cx);
         // Touch mode: the panel over the page, and how far a pull has moved the page down.
         let panel = self.render_panel(window, cx);
@@ -3034,7 +3041,8 @@ impl Render for Pad {
                 .line_height(relative(style.type_.line_height)),
             cx,
         );
-        self.thread_actions(pad, cx)
+        let pad = self.thread_actions(pad, cx);
+        self.find_actions(pad, cx)
             .on_action(cx.listener(|this, _: &Today, window, cx| this.go_today(window, cx)))
             .on_action(cx.listener(|this, _: &AskAbout, window, cx| this.start_thread(window, cx)))
             .on_action(cx.listener(|this, _: &QuickOpenFile, window, cx| {
@@ -3067,11 +3075,16 @@ impl Render for Pad {
             .on_action(cx.listener(|this, _: &crate::RemoveHighlight, window, cx| {
                 this.highlight(None, window, cx)
             }))
+            // ⌥↩ off a link falls through to the editor's ⌥↩, the Mac's plain line break.
             .on_action(cx.listener(|this, _: &crate::OpenLink, window, cx| {
-                this.follow_link(false, window, cx)
+                if !this.follow_link(false, window, cx) {
+                    cx.propagate();
+                }
             }))
             .on_action(cx.listener(|this, _: &crate::OpenLinkInNewWindow, window, cx| {
-                this.follow_link(true, window, cx)
+                if !this.follow_link(true, window, cx) {
+                    cx.propagate();
+                }
             }))
             .on_action(cx.listener(|this, _: &crate::CopyLinkAddress, window, cx| {
                 this.copy_link_address(window, cx)
@@ -3115,6 +3128,7 @@ impl Render for Pad {
                 this.open_sidebar(View::Threads, true, window, cx)
             }))
             .child(self.titlebar(&style, cx))
+            .children(find_bar)
             .children(notice)
             .child(
                 div()
@@ -3156,10 +3170,8 @@ impl Render for Pad {
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, window, cx| {
-                                        // A click in the page closes an open card.
-                                        if this.thread_card().is_some() {
-                                            this.close_card(window, cx);
-                                        }
+                                        // A click beside the column: the caret into the page,
+                                        // which closes an open card (`EditorEvent::Focused`).
                                         this.focus_page(window, cx);
                                     }),
                                 )

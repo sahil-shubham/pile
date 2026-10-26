@@ -217,6 +217,8 @@ fn keyboard_shortcuts_lists_the_keys_the_keymap_has(cx: &mut TestAppContext) {
     assert_eq!(keys(app.cx, "View", "Files"), ["⌃⌘1"]);
     assert_eq!(keys(app.cx, "View", "Bigger"), ["⌘=", "⌘+"]);
     assert_eq!(keys(app.cx, "Edit", "Copy"), ["⌘C"]);
+    assert_eq!(keys(app.cx, "Edit", "Open Link"), ["⌥↩"]);
+    assert_eq!(keys(app.cx, "Edit", "Open Link in New Window"), ["⌥⇧↩"]);
     assert_eq!(keys(app.cx, "Thread notes", "Send the note"), ["⌘↩"]);
     assert_eq!(keys(app.cx, "Picker", "Open in a new window"), ["⌘↩"]);
     assert_eq!(

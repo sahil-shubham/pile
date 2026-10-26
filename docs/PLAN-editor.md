@@ -1395,8 +1395,16 @@ first-use explanation of focus and typewriter modes (123); view modes keep the s
   changes no byte outside its matches. Measured at load ~50: a 1 MB index in 17 ms, plain queries under 1 ms per MB.
 - **Caret** (`caret.md`, measured in TextEdit, Typora, Obsidian and Zed): the bar stays 2 px and as tall as the
   line's letters; Vim's block is the next character's own cell, or the line's own `0` at its end and on empty lines.
-- **Not yet:** the find bar and its editor half (highlight layer, jumps, ⌘F/⌘G/⌥⌘F); Vim's `/` on the shared
-  matcher; export, waiting on Sahil's choices (`pdf.md`, `export.md`: profiles in `~/Pile/export/<name>/` with CSS,
+- **Built (2026-10-26): the find bar.** pile-editor `find.rs`: a search session off the UI thread over a cached
+  per-block index, matches painted where host marks go (current one stronger), mapped through edits, capped at
+  5000 with ⌘G searching on past it, jumps by `Autoscroll::Jump` (centre only when off screen; typewriter always
+  centres), replace / replace all as one undo step, focus lifted while the bar shows matches. pile `pad/find.rs`:
+  the bar under the title bar (query, Aa / W / .* / é, "n of m", ‹ ›, ⌥⌘F replace row with Replace and All),
+  ⌘F ⌥⌘F ⌘G ⇧⌘G ⌘E and Edit → Find, the Mac's find pasteboard, Esc selecting the match; the iPhone opens it from
+  the edit menu's Find. Vim's `/ ? n N` on the same matcher (`pile_editor::PageSearch`). Bench (`FRAME_BENCH_ONLY=
+  find`, load 15–126): a query key's UI-thread frame ≤ 3 ms at 1 MB and 5 MB; search 92 ms cold / 3.7 ms warm at
+  1 MB, 573 ms / 7.7 ms at 5 MB; a ⌘G frame through "e" (5000+ painted) ≤ 3.7 ms p99.
+- **Not yet:** export, waiting on Sahil's choices (`pdf.md`, `export.md`: profiles in `~/Pile/export/<name>/` with CSS,
   minijinja templates and declarative transforms as the one control surface for HTML and PDF; PDF printed by a
   WebKit view that lives only for the export, or Typst at +27 MB).
 - Choices Sahil will try (`modes-find.md` §5): the focus unit and veil strength, scrolling lifting focus, which

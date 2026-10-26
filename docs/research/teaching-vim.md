@@ -478,6 +478,30 @@ Each lesson a few minutes; none pushed; the counts in Help → Vim show which yo
 | 6 Paragraphs and quotes | `dap cip yap`, `ci" di(`, `p P` (the system clipboard) | Whole thoughts at once | Triple click |
 | 7 pile's own | Space keys, `gd gD`, Tab ⇧Tab on items, counts, `J`, `~` | What no other Vim has | §2's ⌘ keys |
 
+### 6.6 Where to send someone learning Vim (added 2026-10-26)
+
+Until pile teaches Vim itself (the Learn page waits on Sahil), Settings → Vim keys can point to one outside
+resource. Judged against what pile's Vim has (§1.3, §2) and refuses by name (`MISSING`, `MISSING_EX` in
+`crates/pile-vim/src/lib.rs`):
+
+| Resource | What it is | What of it works in pile | Verdict |
+|---|---|---|---|
+| [openvim.com](https://www.openvim.com/) | An interactive tutorial in the browser, free, no install: 18 short lessons, each with text to try the key on (`js/tutorial/sections.js`) | 16 of 18 as taught: modes, `hjkl`, `w e b`, counts, `f F`, `%`, `0 $`, `* #`, `gg G`, `/ n N`, `x X`, `r`, `o O`, `d` with motions, `.`, `v`. `3iYes` types `Yes` once (pile has no count on `i`); Ctrl-V is refused by name. Its last page names `:q!`, which pile refuses with why | **Recommend, first.** Every lesson is something pile has, it takes minutes [INFERENCE: 18 short screens], and nothing to install |
+| vimtutor (`vimtutor` in Terminal; Vim 9.1 ships with macOS) | 7 lessons in chapter 1, ~30 minutes, checks itself (✓/✗ beside each exercise, `vim-01-beginner.tutor.json`) | 18 of 33 lessons as taught, 5 partly (§3.5). What pile lacks (`U`, `:s`, `:!`, `:w FILE`, `:r`, `R`, `:set`, `:help`, chapter 2's registers and marks) is now refused by name instead of running as other keys | **Recommend, second**, for whoever wants more: it's already on every Mac. Lessons 1–3 and 6 are the ones that carry over |
+| Neovim's `:Tutor` | The same lessons, self-checking | The same as vimtutor | Needs Neovim installed: vimtutor is the same thing already there |
+| [Vim Adventures](https://vim-adventures.com/) | A game, 13 levels; the full game is $35 for six months | Its early levels are motions, which pile has | No: paid, and a game is a detour for a writer |
+| *Practical Vim* (Drew Neil, Pragmatic Bookshelf) | A book of tips for people past the basics | Heavy on registers, macros, Ex commands and `:s`, which pile refuses | No: paid, and mostly what pile lacks |
+| The Vim user manual (`:help user-manual`) | 36 chapters inside Vim (`usr_*.txt` in Vim 9.1) | Chapters 1–4 match; the rest is Vim-the-program | No: long, and read inside Vim, not pile |
+| [Learn Vim (the Smart Way)](https://learnvim.irian.to/) | A free online book, 30 chapters | Ch 4 (Vim grammar: operator + motion or text object), 5, 6, 7, 10, 11 match pile; the rest (buffers, registers, macros, `:g`, folds, Vimscript) doesn't | Good for "why `ciw` works", but 6 of 30 chapters; not the first link |
+| Helix's tutor | Helix's own, plain text | Teaches selection first (`w` selects, then `d`), the opposite of Vim's verb-then-motion | No: it trains the order pile's Vim doesn't use |
+
+What Settings → Vim keys would show, one line under the toggle:
+
+> New to Vim keys? [openvim.com](https://www.openvim.com/) teaches the ones pile has in a few minutes; after that,
+> `vimtutor` in Terminal goes further.
+
+No Help page for now (Sahil wants to think more on that); the Learn page (§6.4) would replace the link.
+
 ## 7. Measurement plan
 
 pile has no telemetry and shouldn't get any for this (`docs/PLAN-roadmap.md:57`). So:

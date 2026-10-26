@@ -1,0 +1,9 @@
+title: Vim: with no escape in the writer's Vim config, jk is two letters and a Dutch -lijk word stays whole
+setups: line paragraph
+vim: normal
+start: "Het is"
+expect both: "Het is natuurlijk niet zo erg."
+---
+// No `inoremap jk <Esc>` anywhere: only Esc leaves Insert mode, so `natuurlijk` and the ` n` after it are
+// typing, not Insert mode ending and `Space n` opening a new note.
+A natuurlijk niet zo erg.<escape>

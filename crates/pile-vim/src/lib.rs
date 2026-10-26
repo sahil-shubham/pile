@@ -7,16 +7,30 @@
 //! the operators `d c y > <` with any motion or text object (`iw aw iW aW` quotes, brackets, `ip
 //! ap`); `x X s S r D C Y p P J ~ u` Ctrl-R; `i a I A o O`; `.`; Tab and Shift-Tab on list items
 //! (as the page's own Tab and Shift-Tab); search with `/ ? n N * #`; a
-//! small command line (`:w`, `:q`, `:wq`, `:x`, `:N`); `gd` / `gD` to follow the link under the
-//! caret here or in a new window; and Space as the leader (`Leader`). Yanks and deletes go to the
-//! system clipboard (as `clipboard=unnamed`), and `p` pastes whatever is on it.
+//! small command line (`:w`, `:q`, `:wq`, `:x`, `:N`, and `ZZ`); `gd` / `gD` to follow the link
+//! under the caret here or in a new window; and Space as the leader (`Leader`). Yanks and deletes
+//! go to the system clipboard (as `clipboard=unnamed`, so `"+` and `"*` are that clipboard), and
+//! `p` pastes whatever is on it. Insert mode is left with Esc, Ctrl-[, and the key sequences the
+//! writer's own Vim config maps to Esc (`config`: `inoremap jk <Esc>`), never with any of pile's
+//! choosing.
+//!
+//! A Vim command pile's Vim lacks (registers, marks, macros, Replace mode, `gU`, `:s`, … the
+//! families in [`MISSING`] and [`MISSING_EX`]) is refused by name: an [`Effect::Notice`] says so,
+//! the keys it takes (a register's name, a mark's, the motion after `gU`, the command after `"a`)
+//! are swallowed with it, and nothing runs, where its letters used to run as other commands
+//! (`"ayy` typed `yy` in Insert mode). `:q!` and `ZQ` are refused too, with why: pile keeps every
+//! keystroke, so there is nothing unsaved to throw away, and closing the window would keep what
+//! `:q!` promises to drop; `u` (or ⌘Z) takes changes back, `:q` closes.
 //!
 //! Positions are byte offsets into the text, always on character boundaries. In Normal mode the
 //! caret sits on a character (never past the last one of a non-empty line). On the page a line's
 //! block marker hides until the caret steps into it (`Ctx::page`): `0` goes to the marker's start,
 //! `^` and `I` to where the line's text starts, `h` stops at the marker's start.
 
+pub mod config;
+
 use std::ops::Range;
+use std::time::Instant;
 
 /// One keystroke, as Vim sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,6 +41,9 @@ pub struct Key {
     /// The character it types, if any.
     pub ch: Option<char>,
     pub ctrl: bool,
+    /// When it was pressed, for the writer's Insert-mode escapes (`jk`) and how long their keys
+    /// may wait for each other; `None` (a key built in a test) waits as long as it likes.
+    pub at: Option<Instant>,
 }
 
 impl Key {
@@ -35,6 +52,7 @@ impl Key {
             name: c.to_string(),
             ch: Some(c),
             ctrl: false,
+            at: None,
         }
     }
 
@@ -43,6 +61,7 @@ impl Key {
             name: name.to_owned(),
             ch: None,
             ctrl: false,
+            at: None,
         }
     }
 
@@ -51,7 +70,14 @@ impl Key {
             name: c.to_string(),
             ch: None,
             ctrl: true,
+            at: None,
         }
+    }
+
+    /// The key, pressed at `at`.
+    pub fn at(mut self, at: Instant) -> Self {
+        self.at = Some(at);
+        self
     }
 
     fn is_escape(&self) -> bool {
@@ -99,6 +125,8 @@ pub enum Effect {
     FollowLink,
     /// `gD`: open the link under the caret in a new window.
     FollowLinkInNewWindow,
+    /// Say this in the page's one-line notice: a command pile's Vim refuses, and why.
+    Notice(String),
 }
 
 /// What `Space` and the next key open.
@@ -134,6 +162,152 @@ pub const LEADER_KEYS: [(char, Leader); 8] = [
     ('n', Leader::NewNote),
 ];
 
+/// A family of Vim commands pile's Vim lacks, refused by name (`Effect::Notice`) instead of
+/// letting its letters run as other commands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Missing {
+    /// The keys that start it, as Vim's docs write them (`m`, `gU`, `Ctrl-V`).
+    pub keys: &'static str,
+    /// What it is, as the notice names it.
+    pub what: &'static str,
+    /// What it takes after its keys, swallowed with it.
+    pub takes: Takes,
+}
+
+/// What a missing command takes after its keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Takes {
+    Nothing,
+    /// One key, a name: a mark's (`ma`), a register's (`qa`), `zz`'s `z`.
+    Name,
+    /// A register's name, then the command it's for (`"ayy`); `"+` and `"*` are the clipboard,
+    /// which every yank and put already uses, so they're taken and do nothing.
+    Register,
+    /// A motion or text object, as an operator does (`gUiw`).
+    Motion,
+}
+
+const fn missing(keys: &'static str, what: &'static str, takes: Takes) -> Missing {
+    Missing { keys, what, takes }
+}
+
+/// Normal and Visual mode commands pile's Vim lacks. `Ctrl-` keys are written as Vim's docs do;
+/// an unknown `g`, `z`, `Z`, `[`, `]` or `Ctrl-W` command is refused by its keys alone.
+pub const MISSING: &[Missing] = &[
+    missing("\"", "registers", Takes::Register),
+    missing("m", "marks", Takes::Name),
+    missing("'", "marks", Takes::Name),
+    missing("`", "marks", Takes::Name),
+    missing("q", "macros", Takes::Name),
+    missing("@", "macros", Takes::Name),
+    missing("R", "Replace mode", Takes::Nothing),
+    missing("U", "undoing a whole line", Takes::Nothing),
+    missing("H", "screen-line motions", Takes::Nothing),
+    missing("M", "screen-line motions", Takes::Nothing),
+    missing("L", "screen-line motions", Takes::Nothing),
+    missing("(", "sentence motions", Takes::Nothing),
+    missing(")", "sentence motions", Takes::Nothing),
+    missing("K", "looking up the word", Takes::Nothing),
+    missing("Q", "Ex mode", Takes::Nothing),
+    missing("&", "repeating :s", Takes::Nothing),
+    missing("|", "the column motion", Takes::Nothing),
+    missing("=", "reindenting", Takes::Motion),
+    missing("!", "filtering through a command", Takes::Motion),
+    missing("z", "scrolling and folds", Takes::Name),
+    missing("[", "bracket motions", Takes::Name),
+    missing("]", "bracket motions", Takes::Name),
+    missing("gu", "case operators", Takes::Motion),
+    missing("gU", "case operators", Takes::Motion),
+    missing("g~", "case operators", Takes::Motion),
+    missing("g?", "rot13", Takes::Motion),
+    missing("gq", "formatting", Takes::Motion),
+    missing("gw", "formatting", Takes::Motion),
+    missing("gv", "reselecting", Takes::Nothing),
+    missing("gi", "inserting where Insert mode last stopped", Takes::Nothing),
+    missing("ge", "backward word ends", Takes::Nothing),
+    missing("gE", "backward word ends", Takes::Nothing),
+    missing("gJ", "joining without spaces", Takes::Nothing),
+    missing("g;", "the change list", Takes::Nothing),
+    missing("g,", "the change list", Takes::Nothing),
+    missing("gn", "selecting matches", Takes::Nothing),
+    missing("gN", "selecting matches", Takes::Nothing),
+    missing("g*", "searching inside words", Takes::Nothing),
+    missing("g#", "searching inside words", Takes::Nothing),
+    missing("g&", "repeating :s", Takes::Nothing),
+    missing("gf", "opening the file under the caret", Takes::Nothing),
+    missing("gx", "opening the address under the caret", Takes::Nothing),
+    missing("Ctrl-V", "Visual Block mode", Takes::Nothing),
+    missing("Ctrl-A", "adding to numbers", Takes::Nothing),
+    missing("Ctrl-X", "adding to numbers", Takes::Nothing),
+    missing("Ctrl-O", "the jump list", Takes::Nothing),
+    missing("Ctrl-I", "the jump list", Takes::Nothing),
+    missing("Ctrl-F", "scrolling by pages", Takes::Nothing),
+    missing("Ctrl-B", "scrolling by pages", Takes::Nothing),
+    missing("Ctrl-E", "scrolling by lines", Takes::Nothing),
+    missing("Ctrl-Y", "scrolling by lines", Takes::Nothing),
+    missing("Ctrl-G", "file information", Takes::Nothing),
+    missing("Ctrl-]", "tags", Takes::Nothing),
+    missing("Ctrl-^", "the alternate file", Takes::Nothing),
+    missing("Ctrl-W", "windows", Takes::Name),
+    missing("is", "sentence objects", Takes::Nothing),
+    missing("as", "sentence objects", Takes::Nothing),
+    missing("it", "tag objects", Takes::Nothing),
+    missing("at", "tag objects", Takes::Nothing),
+];
+
+/// Ex commands pile's Vim lacks: (the name, the shortest abbreviation Vim takes, what it is).
+/// Any other command pile doesn't run is refused by its name alone.
+pub const MISSING_EX: &[(&str, usize, &str)] = &[
+    ("substitute", 1, "substitute"),
+    ("&&", 1, "substitute"),
+    ("~", 1, "substitute"),
+    ("global", 1, "global commands"),
+    ("vglobal", 1, "global commands"),
+    ("!", 1, "shell commands"),
+    ("read", 1, "reading files in"),
+    ("edit", 1, "opening files by name"),
+    ("enew", 3, "opening files by name"),
+    ("split", 2, "split windows"),
+    ("vsplit", 2, "split windows"),
+    ("new", 3, "split windows"),
+    ("vnew", 3, "split windows"),
+    ("tabedit", 4, "tabs"),
+    ("tabnew", 6, "tabs"),
+    ("buffer", 1, "buffers"),
+    ("bnext", 2, "buffers"),
+    ("bprevious", 2, "buffers"),
+    ("ls", 2, "buffers"),
+    ("set", 2, "options"),
+    ("setlocal", 4, "options"),
+    ("help", 1, "help"),
+    ("nohlsearch", 3, "search highlighting"),
+    ("delete", 1, "line commands"),
+    ("yank", 1, "line commands"),
+    ("move", 1, "line commands"),
+    ("copy", 2, "line commands"),
+    ("t", 1, "line commands"),
+    ("join", 1, "line commands"),
+    ("normal", 4, "running Normal commands"),
+    ("sort", 3, "sorting lines"),
+    ("undo", 1, "the undo commands"),
+    ("redo", 3, "the undo commands"),
+    ("registers", 3, "registers"),
+    ("display", 2, "registers"),
+    ("marks", 5, "marks"),
+    ("mark", 2, "marks"),
+    ("k", 1, "marks"),
+    ("map", 3, "mappings"),
+    ("noremap", 2, "mappings"),
+    ("nnoremap", 2, "mappings"),
+    ("inoremap", 3, "mappings"),
+    ("source", 2, "sourcing scripts"),
+    ("qall", 2, "quitting every window"),
+    ("quitall", 5, "quitting every window"),
+    ("wqall", 3, "quitting every window"),
+    ("xall", 2, "quitting every window"),
+    ("cquit", 2, "quitting every window"),
+];
+
 /// What the page is showing, as Vim needs it.
 pub struct Ctx<'a> {
     pub text: &'a str,
@@ -151,7 +325,17 @@ pub struct Ctx<'a> {
     /// in source, and for text Vim edits on its own (a `.` being replayed), where every byte is
     /// a stop.
     pub page: Option<&'a dyn Fn(usize) -> (usize, usize)>,
+    /// The page's own matcher (pile's find, `pile_markdown::search`), so `/bold text` finds what
+    /// the page shows (`**bold** text`) and `n` walks the matches ⌘G does: given the pattern,
+    /// whether case matters, an offset and the direction, the start of the next match after the
+    /// offset (or the last before it), wrapping, never inside the folded frontmatter. `None`:
+    /// Vim searches the bytes itself (text it edits on its own, a `.` being replayed).
+    pub search: Option<PageSearch<'a>>,
 }
+
+/// The page's matcher a host gives Vim ([`Ctx::search`]): pattern, whether case matters, offset,
+/// forward; the start of the match found.
+pub type PageSearch<'a> = &'a dyn Fn(&str, bool, usize, bool) -> Option<usize>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {
@@ -211,6 +395,19 @@ enum Wait {
     Replace,
     /// After `i` or `a` with an operator pending, or in Visual mode.
     Object { inner: bool },
+    /// After the keys of a missing command that takes a name (`MISSING[n]`).
+    Missing(usize),
+    /// After `Z`.
+    Z,
+}
+
+/// A key typed in Insert mode, for the writer's escapes (`jk`): what, when, and where the caret
+/// went after it.
+#[derive(Clone, Debug)]
+struct Typed {
+    c: char,
+    at: Option<Instant>,
+    caret: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -228,6 +425,7 @@ struct InsertStart {
     keys: Vec<Key>,
 }
 
+#[derive(Clone)]
 pub struct Vim {
     mode: Mode,
     /// Visual mode's ends: where it started and where the caret is.
@@ -250,6 +448,15 @@ pub struct Vim {
     last_change: Option<Change>,
     insert: Option<InsertStart>,
     replaying: bool,
+    /// Insert-mode key sequences that leave Insert mode, from the writer's own Vim config.
+    escapes: Vec<config::Escape>,
+    /// The keys typed in a row in Insert mode, as long as the longest escape needs.
+    typed: Vec<Typed>,
+    /// The command a refused one was for (`"a` then `yy`), played on a copy whose effects are
+    /// dropped, until it ends.
+    discard: Option<Box<Vim>>,
+    /// `q` and a register were refused: the next `q` would have ended the recording.
+    recording: bool,
 }
 
 impl Default for Vim {
@@ -277,6 +484,10 @@ impl Vim {
             last_change: None,
             insert: None,
             replaying: false,
+            escapes: Vec::new(),
+            typed: Vec::new(),
+            discard: None,
+            recording: false,
         }
     }
 
@@ -284,16 +495,41 @@ impl Vim {
         self.mode
     }
 
+    /// Takes the writer's config: the Insert-mode sequences that leave Insert mode.
+    pub fn set_config(&mut self, config: &config::Config) {
+        self.escapes = config.escapes.clone();
+        self.typed.clear();
+    }
+
     /// Back to Normal mode with nothing pending (a new document).
     pub fn reset_mode(&mut self) {
         self.mode = Mode::Normal;
         self.insert = None;
         self.cmdline = None;
+        self.typed.clear();
+        self.discard = None;
+        self.recording = false;
         self.reset();
+    }
+
+    /// The pattern `n` and `N` look for, set from elsewhere: the find bar's query, so `n` after
+    /// ⌘F walks the same matches (forward, as after `/`).
+    pub fn set_search(&mut self, pattern: &str) {
+        if !pattern.is_empty() {
+            self.search = Some((pattern.to_owned(), true));
+        }
+    }
+
+    /// The pattern `n` and `N` look for: what `/`, `?`, `*` or `#` last searched.
+    pub fn last_search(&self) -> Option<&str> {
+        self.search.as_ref().map(|(p, _)| p.as_str())
     }
 
     /// What to show while keys are pending: the command line, a partial command, or the mode.
     pub fn status(&self) -> Option<String> {
+        if let Some(probe) = &self.discard {
+            return probe.status();
+        }
         if let Some((c, text)) = &self.cmdline {
             return Some(format!("{c}{text}"));
         }
@@ -320,17 +556,79 @@ impl Vim {
     /// (typing in Insert mode, ⌘ shortcuts anywhere).
     pub fn key(&mut self, key: &Key, cx: &Ctx) -> Option<Vec<Effect>> {
         match self.mode {
-            Mode::Insert if key.is_escape() => Some(self.escape_insert(cx)),
-            Mode::Insert => None,
+            Mode::Insert if key.is_escape() => {
+                self.typed.clear();
+                Some(self.escape_insert(cx))
+            }
+            Mode::Insert => self.insert_key(key, cx),
             _ => Some(self.command(key, cx)),
         }
     }
 
-    /// Leaves Insert mode: the caret steps back onto the last character typed, and what was
-    /// typed is kept for `.`.
-    pub fn escape_insert(&mut self, cx: &Ctx) -> Vec<Effect> {
+    /// A key in Insert mode: the editor types it, unless it ends one of the writer's escapes
+    /// (`jk`) typed in a row, each key within the escape's timeout of the one before. Then the keys
+    /// before it, already typed, are taken back, and Insert mode ends.
+    fn insert_key(&mut self, key: &Key, cx: &Ctx) -> Option<Vec<Effect>> {
+        let Some(c) = key.ch.filter(|_| !key.ctrl && !self.escapes.is_empty()) else {
+            self.typed.clear();
+            return None;
+        };
         let t = cx.text;
         let caret = cx.selection.start.min(t.len());
+        // A run goes on only from where the last key left the caret, with nothing selected.
+        if !cx.selection.is_empty() || self.typed.last().is_none_or(|last| last.caret != caret) {
+            self.typed.clear();
+        }
+        let ended = self.escapes.iter().find(|escape| {
+            let keys: Vec<char> = escape.keys.chars().collect();
+            let Some((&last, before)) = keys.split_last() else { return false };
+            if last != c || before.len() > self.typed.len() {
+                return false;
+            }
+            let run = &self.typed[self.typed.len() - before.len()..];
+            let in_time = |a: Option<Instant>, b: Option<Instant>| match (escape.timeout, a, b) {
+                (Some(timeout), Some(a), Some(b)) => b.saturating_duration_since(a) <= timeout,
+                _ => true,
+            };
+            let start = run.first().map_or(caret, |r| r.caret - r.c.len_utf8());
+            run.iter().map(|r| r.c).eq(before.iter().copied())
+                && run.windows(2).all(|w| in_time(w[0].at, w[1].at))
+                && run.last().is_none_or(|r| in_time(r.at, key.at))
+                && t.get(start..caret).is_some_and(|s| s.chars().eq(before.iter().copied()))
+        });
+        if let Some(escape) = ended {
+            let start = caret + c.len_utf8() - escape.keys.len();
+            self.typed.clear();
+            let without = splice(t, start..caret, "");
+            let mut effects = vec![Effect::Edit {
+                range: start..caret,
+                text: String::new(),
+            }];
+            effects.extend(self.leave_insert(&without, start));
+            return Some(effects);
+        }
+        let longest = self.escapes.iter().map(|e| e.keys.chars().count()).max().unwrap_or(1);
+        self.typed.push(Typed {
+            c,
+            at: key.at,
+            caret: cx.selection.start.min(t.len()) + c.len_utf8(),
+        });
+        let keep = longest.saturating_sub(1);
+        if self.typed.len() > keep {
+            self.typed.drain(..self.typed.len() - keep);
+        }
+        None
+    }
+
+    /// Leaves Insert mode: the caret steps back onto the last character typed, and what was
+    /// typed is kept for `.`.
+    fn escape_insert(&mut self, cx: &Ctx) -> Vec<Effect> {
+        self.leave_insert(cx.text, cx.selection.start)
+    }
+
+    /// Leaves Insert mode in `t` with the caret at `caret`.
+    fn leave_insert(&mut self, t: &str, caret: usize) -> Vec<Effect> {
+        let caret = caret.min(t.len());
         if let Some(start) = self.insert.take()
             && !self.replaying
         {
@@ -394,6 +692,14 @@ impl Vim {
 
     fn command(&mut self, key: &Key, cx: &Ctx) -> Vec<Effect> {
         let t = cx.text;
+        // The command a refused one was for runs on a copy, and nothing it does happens.
+        if let Some(probe) = self.discard.as_mut() {
+            probe.command(key, cx);
+            if probe.idle() {
+                self.discard = None;
+            }
+            return Vec::new();
+        }
         if self.cmdline.is_some() {
             return self.cmdline_key(key, cx);
         }
@@ -421,7 +727,8 @@ impl Vim {
                     Some('D') if self.op.is_none() && !self.visual() => {
                         self.finish_with(Effect::FollowLinkInNewWindow)
                     }
-                    _ => self.cancel(),
+                    Some(c) => self.refuse(&format!("g{c}")),
+                    None => self.cancel(),
                 };
             }
             Wait::Leader => {
@@ -447,8 +754,45 @@ impl Vim {
                 };
             }
             Wait::Object { inner } => {
+                let i = if inner { 'i' } else { 'a' };
                 return match key.ch {
-                    Some(c) => self.object(c, inner, cx),
+                    Some(c @ ('p' | 'w' | 'W' | '"' | '\'' | '`' | '(' | ')' | 'b' | '[' | ']' | '{' | '}' | 'B' | '<' | '>')) => {
+                        self.object(c, inner, cx)
+                    }
+                    Some(c) => self.refuse(&format!("{i}{c}")),
+                    None => self.cancel(),
+                };
+            }
+            Wait::Missing(n) => {
+                let missing = MISSING[n];
+                if key.is_escape() {
+                    return self.cancel();
+                }
+                // `"+` and `"*` are the clipboard every yank and put uses: the command goes on.
+                if missing.takes == Takes::Register && matches!(key.ch, Some('+' | '*')) {
+                    return Vec::new();
+                }
+                let name = key.ch.map_or_else(|| format!("<{}>", key.name), String::from);
+                let notice = notice(&format!("{}{name}", missing.keys), Some(missing.what));
+                self.reset();
+                match missing.takes {
+                    Takes::Register => self.discard_next(None),
+                    _ if missing.keys == "q" => self.recording = true,
+                    _ => {}
+                }
+                return vec![notice];
+            }
+            Wait::Z => {
+                return match key.ch {
+                    Some('Z') => {
+                        self.finish(false);
+                        vec![Effect::Save, Effect::Close]
+                    }
+                    Some('Q') => {
+                        self.reset();
+                        vec![Effect::Notice(KEEPS_EVERYTHING.replace(":q!", "ZQ"))]
+                    }
+                    Some(c) => self.refuse(&format!("Z{c}")),
                     None => self.cancel(),
                 };
             }
@@ -466,6 +810,10 @@ impl Vim {
                 }
                 "d" => self.motion(Motion::HalfDown, cx),
                 "u" => self.motion(Motion::HalfUp, cx),
+                "v" | "a" | "x" | "o" | "i" | "f" | "b" | "e" | "y" | "g" | "]" | "w" => {
+                    self.refuse(&format!("Ctrl-{}", key.name.to_uppercase()))
+                }
+                "^" | "6" => self.refuse("Ctrl-^"),
                 _ => self.cancel(),
             };
         }
@@ -498,6 +846,22 @@ impl Vim {
         // a selection), as in LazyVim.
         if c == ' ' && self.op.is_none() && self.count.is_none() {
             self.wait = Wait::Leader;
+            return Vec::new();
+        }
+        // `q` again after a refused `qa`: the end of a recording that never began.
+        if c == 'q' && self.recording && self.op.is_none() && !self.visual() {
+            self.recording = false;
+            self.reset();
+            return vec![notice("q", Some("macros"))];
+        }
+        // Visual mode's U uppercases, which pile has.
+        if let Some(missing) = MISSING.iter().find(|m| m.keys.len() == c.len_utf8() && m.keys.starts_with(c))
+            && !(c == 'U' && self.visual())
+        {
+            return self.refuse(missing.keys);
+        }
+        if c == 'Z' && self.op.is_none() && !self.visual() {
+            self.wait = Wait::Z;
             return Vec::new();
         }
 
@@ -545,6 +909,18 @@ impl Vim {
             _ => {}
         }
 
+        // `/` and `?` move Visual mode's caret; `:` takes the selection's lines as its range, as
+        // Vim does.
+        if self.visual() && matches!(c, '/' | '?' | ':') {
+            self.reset();
+            if c == ':' {
+                self.mode = Mode::Normal;
+                self.cmdline = Some((':', "'<,'>".to_owned()));
+                return vec![Effect::Cursor(clamp_normal(t, self.head))];
+            }
+            self.cmdline = Some((c, String::new()));
+            return Vec::new();
+        }
         if self.visual() {
             return self.visual_command(c, cx);
         }
@@ -570,6 +946,50 @@ impl Vim {
     fn cancel(&mut self) -> Vec<Effect> {
         self.reset();
         Vec::new()
+    }
+
+    /// Whether nothing is pending: a command has ended.
+    fn idle(&self) -> bool {
+        self.keys.is_empty()
+            && self.cmdline.is_none()
+            && self.wait == Wait::None
+            && self.op.is_none()
+            && self.count.is_none()
+            && self.discard.is_none()
+    }
+
+    /// Refuses the missing command `keys`, by its family's name when [`MISSING`] has it, else by
+    /// its keys. What it takes after its keys is swallowed with it: a name (the notice waits for
+    /// it), or a motion (played on a copy whose effects are dropped).
+    fn refuse(&mut self, keys: &str) -> Vec<Effect> {
+        let Some(n) = MISSING.iter().position(|m| m.keys == keys) else {
+            self.reset();
+            return vec![notice(keys, None)];
+        };
+        let missing = MISSING[n];
+        let motion = missing.takes == Takes::Motion && self.op.is_none() && !self.visual();
+        if matches!(missing.takes, Takes::Name | Takes::Register) {
+            // The keys so far stay pending (the title bar shows `"`), waiting for the name.
+            self.wait = Wait::Missing(n);
+            return Vec::new();
+        }
+        self.reset();
+        if motion {
+            self.discard_next(Some(Op::Yank));
+        }
+        vec![notice(keys, Some(missing.what))]
+    }
+
+    /// Plays the next command on a copy and drops what it does: the command a refused register
+    /// was for, or the motion after a refused operator (`op`, an operator with no effect on the
+    /// text, so the copy takes a motion or text object as the real one would).
+    fn discard_next(&mut self, op: Option<Op>) {
+        let mut probe = self.clone();
+        probe.reset();
+        probe.discard = None;
+        probe.replaying = true;
+        probe.op = op;
+        self.discard = Some(Box::new(probe));
     }
 
     /// Ends a command that isn't a change, with one effect.
@@ -854,9 +1274,15 @@ impl Vim {
             }
             Motion::SearchNext { reverse } => {
                 let (pattern, forward) = self.search.clone()?;
+                let forward = forward != reverse;
+                // Smartcase: case matters once the pattern has a capital.
+                let match_case = pattern.chars().any(char::is_uppercase);
                 let mut i = from;
                 for _ in 0..n {
-                    i = search(t, &pattern, i, forward != reverse, cx.page_start)?;
+                    i = match cx.search {
+                        Some(find) => find(&pattern, match_case, i, forward)?,
+                        None => search(t, &pattern, i, forward, cx.page_start)?,
+                    };
                 }
                 (i, Kind::Exclusive)
             }
@@ -1501,6 +1927,7 @@ impl Vim {
                         page_lines: cx.page_lines,
                         page_start: cx.page_start,
                         page: None,
+                        search: None,
                     };
                     self.command(key, &cx)
                 };
@@ -1525,6 +1952,7 @@ impl Vim {
                         page_lines: cx.page_lines,
                         page_start: cx.page_start,
                         page: None,
+                        search: None,
                     };
                     self.escape_insert(&cx)
                 };
@@ -1573,19 +2001,89 @@ impl Vim {
                 }
                 self.motion(Motion::SearchNext { reverse: false }, cx)
             }
-            _ => match text.trim() {
-                "w" => vec![Effect::Save],
-                "q" | "q!" | "wq" | "x" => vec![Effect::Save, Effect::Close],
-                line => match line.parse::<usize>() {
-                    Ok(n) => {
-                        self.count = Some(n.max(1));
-                        self.motion(Motion::FileEnd, cx)
-                    }
-                    Err(_) => Vec::new(),
-                },
-            },
+            _ => self.ex(&text, cx),
         }
     }
+
+    /// An Ex command line: `:w`, `:q`, `:wq`, `:x` (with or without `!`), `:wa`, `:up`, `:N` and
+    /// `:$`. `:q!` is refused with why ([`KEEPS_EVERYTHING`]); anything else is refused by name.
+    fn ex(&mut self, line: &str, cx: &Ctx) -> Vec<Effect> {
+        let line = line.trim().trim_start_matches(':').trim_start();
+        if line.is_empty() {
+            return Vec::new();
+        }
+        // The range: line numbers, `.`, `$`, `%`, marks, and what joins them.
+        let mut range_len = 0;
+        let mut chars = line.char_indices();
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '0'..='9' | '.' | '$' | '%' | ',' | ';' | '+' | '-' | ' ' => range_len = i + 1,
+                '\'' => range_len = chars.next().map_or(line.len(), |(i, c)| i + c.len_utf8()),
+                _ => break,
+            }
+        }
+        let (range, rest) = line.split_at(range_len);
+        let range = range.trim();
+        let name_len = match rest.find(|c: char| !c.is_ascii_alphabetic()) {
+            Some(0) if rest.starts_with("&&") => 2,
+            Some(0) => rest.chars().next().map_or(0, char::len_utf8),
+            Some(n) => n,
+            None => rest.len(),
+        };
+        let (name, after) = rest.split_at(name_len);
+        let bang = name != "!" && after.starts_with('!');
+        let args = after.strip_prefix('!').filter(|_| bang).unwrap_or(after).trim();
+        let shown: String = line.chars().take(40).collect();
+        let refuse = |what: Option<&str>| vec![notice(&format!(":{shown}"), what)];
+        if name.is_empty() {
+            // A line: `:12`, `:$`.
+            if range == "$" {
+                return self.motion(Motion::FileEnd, cx);
+            }
+            return match range.parse::<usize>() {
+                Ok(n) => {
+                    self.count = Some(n.max(1));
+                    self.motion(Motion::FileEnd, cx)
+                }
+                Err(_) => refuse(Some("ranges")),
+            };
+        }
+        let is = |full: &str, min: usize| abbrev(name, full, min);
+        let file = !args.is_empty() || !range.is_empty();
+        if is("write", 1) || name == "wq" || is("xit", 1) || is("exit", 3) {
+            if file {
+                return refuse(Some("writing to another file"));
+            }
+            return if is("write", 1) { vec![Effect::Save] } else { vec![Effect::Save, Effect::Close] };
+        }
+        if (is("update", 2) || is("wall", 2)) && !file {
+            return vec![Effect::Save];
+        }
+        if (is("quit", 1) || is("close", 3)) && range.is_empty() {
+            if bang {
+                return vec![Effect::Notice(KEEPS_EVERYTHING.to_owned())];
+            }
+            return vec![Effect::Save, Effect::Close];
+        }
+        let what = MISSING_EX.iter().find(|(full, min, _)| is(full, *min)).map(|(_, _, what)| *what);
+        refuse(what)
+    }
+}
+
+/// Why `:q!` and `ZQ` are refused.
+pub const KEEPS_EVERYTHING: &str = "pile keeps every keystroke, so :q! has nothing to throw away: u takes changes back, :q closes";
+
+/// The notice refusing a missing command.
+fn notice(keys: &str, what: Option<&str>) -> Effect {
+    Effect::Notice(match what {
+        Some(what) => format!("pile's Vim doesn't have {what} ({keys}) yet"),
+        None => format!("pile's Vim doesn't have {keys} yet"),
+    })
+}
+
+/// Whether `word` is the Ex command `full`, or an abbreviation of it at least `min` long.
+fn abbrev(word: &str, full: &str, min: usize) -> bool {
+    word.len() >= min && full.starts_with(word)
 }
 
 fn operator(c: char) -> Option<Op> {
@@ -2127,6 +2625,11 @@ mod tests {
         undo: Vec<String>,
         /// The page's caret stops for a line (`Ctx::page`), from the text; `None` is source.
         page: Option<Stops>,
+        /// When the next key is pressed (`timed`), each 100 ms after the one before; `None`: keys
+        /// without a time.
+        clock: Option<Instant>,
+        /// What Vim asked of the window: notices, saving, closing.
+        said: Vec<Effect>,
     }
 
     impl Page {
@@ -2139,11 +2642,40 @@ mod tests {
                 clipboard: RefCell::new(None),
                 undo: Vec::new(),
                 page: None,
+                clock: None,
+                said: Vec::new(),
             }
+        }
+
+        /// With the writer's Vim config (Vimscript).
+        fn vimrc(mut self, vimrc: &str) -> Self {
+            self.vim.set_config(&config::Config::parse(config::Syntax::Vimscript, vimrc, std::path::Path::new("/vimrc")));
+            self
+        }
+
+        /// Keys pressed with times, 100 ms apart.
+        fn timed(mut self) -> Self {
+            self.clock = Some(Instant::now());
+            self
+        }
+
+        /// A pause before the next key.
+        fn wait(&mut self, ms: u64) -> &mut Self {
+            if let Some(clock) = &mut self.clock {
+                *clock += std::time::Duration::from_millis(ms);
+            }
+            self
         }
 
         fn keys(&mut self, keys: &str) -> &mut Self {
             for key in parse(keys) {
+                let key = match self.clock {
+                    Some(at) => {
+                        self.clock = Some(at + std::time::Duration::from_millis(100));
+                        key.at(at)
+                    }
+                    None => key,
+                };
                 let clip = self.clipboard.borrow().clone();
                 let read = move || clip.clone();
                 let effects = {
@@ -2156,6 +2688,7 @@ mod tests {
                         page_lines: 20,
                         page_start: 0,
                         page: page.as_ref().map(|p| p as &dyn Fn(usize) -> (usize, usize)),
+                        search: None,
                     };
                     self.vim.key(&key, &cx)
                 };
@@ -2181,6 +2714,7 @@ mod tests {
                                         self.selection = 0..0;
                                     }
                                 }
+                                Effect::Notice(_) | Effect::Save | Effect::Close => self.said.push(effect.clone()),
                                 _ => {}
                             }
                             apply(&mut self.text, &mut self.selection, &[effect]);
@@ -2387,6 +2921,7 @@ mod tests {
             page_lines: 20,
             page_start: 0,
             page: None,
+            search: None,
         };
         assert_eq!(
             page.vim.key(&Key::char('d'), &cx),
@@ -2428,6 +2963,7 @@ mod tests {
             page_lines: 20,
             page_start: 0,
             page: None,
+            search: None,
         };
         assert_eq!(
             page.vim.key(&Key::named("enter"), &cx),
@@ -2447,6 +2983,7 @@ mod tests {
             page_lines: 20,
             page_start: start,
             page: None,
+            search: None,
         };
         let mut vim = Vim::new();
         vim.key(&Key::char('g'), &cx(text.len() - 1));
@@ -2476,6 +3013,58 @@ mod tests {
         assert_eq!(search(text, "id", start, true, start), None);
     }
 
+    /// `/` and `n` go through the page's matcher when the host gives one: what it finds is
+    /// where the caret goes, with smartcase deciding whether case matters (§3.8).
+    #[test]
+    fn search_uses_the_pages_matcher() {
+        let text = "Some **bold** text, more bold text";
+        let clip = || None;
+        let asked = RefCell::new(Vec::new());
+        // A page matcher that finds "bold text" through the markers, as pile's does.
+        let starts = [7usize, 25];
+        let find = |pattern: &str, case: bool, from: usize, forward: bool| {
+            asked.borrow_mut().push((pattern.to_owned(), case));
+            if forward {
+                starts.iter().copied().find(|&s| s > from).or(Some(starts[0]))
+            } else {
+                starts.iter().copied().rev().find(|&s| s < from).or(Some(starts[1]))
+            }
+        };
+        let mut vim = Vim::new();
+        let mut at = 0;
+        let press = |vim: &mut Vim, key: Key, at: &mut usize| {
+            let cx = Ctx {
+                text,
+                selection: *at..*at,
+                clipboard: &clip,
+                page_lines: 20,
+                page_start: 0,
+                page: None,
+                search: Some(&find),
+            };
+            for e in vim.key(&key, &cx).unwrap_or_default() {
+                if let Effect::Cursor(c) = e {
+                    *at = c;
+                }
+            }
+        };
+        for key in parse("/bold text") {
+            press(&mut vim, key, &mut at);
+        }
+        press(&mut vim, Key::named("enter"), &mut at);
+        assert_eq!(at, 7, "the bold word's text, past its markers");
+        press(&mut vim, Key::char('n'), &mut at);
+        assert_eq!(at, 25);
+        press(&mut vim, Key::char('n'), &mut at);
+        assert_eq!(at, 7, "wraps");
+        press(&mut vim, Key::char('N'), &mut at);
+        assert_eq!(at, 25);
+        assert!(asked.borrow().iter().all(|(p, case)| p == "bold text" && !case), "smartcase: lower case ignores case");
+        vim.set_search("Bold");
+        press(&mut vim, Key::char('n'), &mut at);
+        assert_eq!(asked.borrow().last(), Some(&("Bold".to_owned(), true)), "a capital makes case matter");
+    }
+
     #[test]
     fn o_continues_lists_numbers_tasks_and_quotes() {
         assert_eq!(run("- o|ne", "oa"), "- one\n- a|");
@@ -2501,6 +3090,7 @@ mod tests {
             page_lines: 20,
             page_start: 0,
             page: None,
+            search: None,
         };
         let leads = [
             (' ', Leader::FindFile),
@@ -2629,7 +3219,7 @@ mod tests {
     #[test]
     fn tab_and_shift_tab_nest_list_items_in_normal_and_visual_mode() {
         let clip = || None;
-        let cx = Ctx { text: "- a\n- b", selection: 4..4, clipboard: &clip, page_lines: 20, page_start: 0, page: None };
+        let cx = Ctx { text: "- a\n- b", selection: 4..4, clipboard: &clip, page_lines: 20, page_start: 0, page: None, search: None };
         let mut vim = Vim::new();
         assert_eq!(vim.key(&Key::named("tab"), &cx), Some(vec![Effect::Nest { out: false, count: 1 }]));
         assert_eq!(vim.key(&Key::named("shift-tab"), &cx), Some(vec![Effect::Nest { out: true, count: 1 }]));
@@ -2647,5 +3237,175 @@ mod tests {
         vim.key(&Key::char('d'), &cx);
         assert_eq!(vim.key(&Key::named("tab"), &cx), Some(Vec::new()));
         assert_eq!(vim.status(), None);
+    }
+
+    fn notices(page: &Page) -> Vec<String> {
+        page.said
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Notice(n) => Some(n.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn without_an_escape_in_the_writers_config_jk_is_typed() {
+        let mut page = Page::new("Het i|s").timed();
+        page.keys("A natuurlijk niet");
+        assert_eq!(page.shown(), "Het is natuurlijk niet|");
+        assert_eq!(page.vim.mode(), Mode::Insert);
+    }
+
+    #[test]
+    fn the_writers_escape_leaves_insert_mode_taking_back_its_first_keys() {
+        let mut page = Page::new("on|e").vimrc("inoremap jk <Esc>").timed();
+        page.keys("A twojk");
+        assert_eq!(page.shown(), "one tw|o");
+        assert_eq!(page.vim.mode(), Mode::Normal);
+        // `.` repeats what was typed, without the `j`.
+        page.keys(".");
+        assert_eq!(page.shown(), "one two tw|o");
+        // Three keys, and two escapes at once.
+        let mut page = Page::new("|").vimrc("inoremap jj <Esc>\ninoremap kjl <Esc>").timed();
+        page.keys("ikj okjl");
+        assert_eq!(page.shown(), "kj |o");
+        assert_eq!(page.vim.mode(), Mode::Normal);
+        page.keys("ajj");
+        assert_eq!(page.shown(), "kj |o");
+        assert_eq!(page.vim.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn the_escapes_keys_must_come_in_time_and_in_a_row() {
+        // Slower than `timeoutlen`, the `k` is typed.
+        let mut page = Page::new("|").vimrc("set timeoutlen=500\ninoremap jk <Esc>").timed();
+        page.keys("ij");
+        page.wait(600).keys("k");
+        assert_eq!(page.shown(), "jk|");
+        assert_eq!(page.vim.mode(), Mode::Insert);
+        // Within it, they leave.
+        page.wait(450).keys("jk");
+        assert_eq!(page.shown(), "j|k");
+        assert_eq!(page.vim.mode(), Mode::Normal);
+        // `notimeout`: as long as it takes.
+        let mut page = Page::new("|").vimrc("set notimeout\ninoremap jk <Esc>").timed();
+        page.keys("ij");
+        page.wait(60_000).keys("k");
+        assert_eq!(page.vim.mode(), Mode::Normal);
+        // The caret moved between the keys (a click): the `k` is typed.
+        let mut page = Page::new("|").vimrc("inoremap jk <Esc>").timed();
+        page.keys("iaj");
+        page.selection = 1..1;
+        page.keys("k");
+        assert_eq!(page.shown(), "ak|j");
+        assert_eq!(page.vim.mode(), Mode::Insert);
+    }
+
+    #[test]
+    fn missing_commands_are_refused_by_name_and_run_nothing() {
+        let refused = |marked: &str, keys: &str| {
+            let mut page = Page::new(marked);
+            page.keys(keys);
+            assert_eq!(page.vim.mode(), Mode::Normal, "{keys}");
+            assert_eq!(page.vim.status(), None, "{keys}: nothing pending");
+            (page.shown(), notices(&page))
+        };
+        let says = |what: &str| format!("pile's Vim doesn't have {what} yet");
+        // A register and the command it was for: `"ayy` used to type `yy` in Insert mode.
+        assert_eq!(
+            refused("|one\ntwo", "\"ayyj\"ap"),
+            ("one\n|two".into(), vec![says("registers (\"a)"), says("registers (\"a)")])
+        );
+        assert_eq!(refused("|one\ntwo", "\"_dd"), ("|one\ntwo".into(), vec![says("registers (\"_)")]));
+        assert_eq!(refused("one |two", "ma'a`a"), ("one |two".into(), vec![says("marks (ma)"), says("marks ('a)"), says("marks (`a)")]));
+        assert_eq!(refused("one |two", "@a"), ("one |two".into(), vec![says("macros (@a)")]));
+        // Recording would have run the keys anyway; the `q` that ends it is no new recording.
+        assert_eq!(refused("|abc", "qaxq"), ("|bc".into(), vec![says("macros (qa)"), says("macros (q)")]));
+        // An operator pile lacks swallows its motion or object.
+        assert_eq!(refused("|one two", "gUiw"), ("|one two".into(), vec![says("case operators (gU)")]));
+        assert_eq!(refused("|one two", "=apx"), ("|ne two".into(), vec![says("reindenting (=)")]));
+        assert_eq!(refused("|one two", "dis"), ("|one two".into(), vec![says("sentence objects (is)")]));
+        for (keys, what) in [
+            ("R", "Replace mode (R)"),
+            ("U", "undoing a whole line (U)"),
+            ("H", "screen-line motions (H)"),
+            (")", "sentence motions ())"),
+            ("zz", "scrolling and folds (zz)"),
+            ("<c-v>", "Visual Block mode (Ctrl-V)"),
+            ("<c-a>", "adding to numbers (Ctrl-A)"),
+            ("<c-o>", "the jump list (Ctrl-O)"),
+            ("gv", "reselecting (gv)"),
+            ("gp", "gp"),
+            ("Zx", "Zx"),
+        ] {
+            assert_eq!(refused("one |two", keys), ("one |two".into(), vec![says(what)]), "{keys}");
+        }
+        // In Visual mode, `:w part.md` used to run as `w`, Space and `d` (deleting the selection).
+        assert_eq!(
+            refused("|one two", "vl:w part.md<enter>"),
+            ("o|ne two".into(), vec![says("writing to another file (:'<,'>w part.md)")])
+        );
+        // Ex commands, by name; one pile doesn't know, by its own.
+        for (line, what) in [
+            ("s/a/b/", "substitute (:s/a/b/)"),
+            ("%s/one/1/g", "substitute (:%s/one/1/g)"),
+            ("g/x/d", "global commands (:g/x/d)"),
+            ("w part.md", "writing to another file (:w part.md)"),
+            ("set nu", "options (:set nu)"),
+            ("!ls", "shell commands (:!ls)"),
+            ("qa", "quitting every window (:qa)"),
+            ("frobnicate", ":frobnicate"),
+        ] {
+            assert_eq!(refused("one |two", &format!(":{line}<enter>")), ("one |two".into(), vec![says(what)]), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_clipboards_registers_are_the_clipboard() {
+        let mut page = Page::new("|one");
+        page.keys("\"+yy\"*p");
+        assert_eq!(page.shown(), "one\n|one");
+        assert!(page.said.is_empty());
+    }
+
+    #[test]
+    fn quitting_saves_and_closes_and_q_bang_says_why_it_does_nothing() {
+        let said = |keys: &str| {
+            let mut page = Page::new("|one");
+            page.keys(keys);
+            assert_eq!(page.shown(), "|one", "{keys}");
+            page.said
+        };
+        let close = vec![Effect::Save, Effect::Close];
+        for keys in [":q<enter>", ":wq<enter>", ":x<enter>", ":wq!<enter>", ":quit<enter>", "ZZ"] {
+            assert_eq!(said(keys), close, "{keys}");
+        }
+        for keys in [":w<enter>", ":w!<enter>", ":up<enter>", ":wa<enter>"] {
+            assert_eq!(said(keys), [Effect::Save], "{keys}");
+        }
+        assert_eq!(said(":q!<enter>"), [Effect::Notice(KEEPS_EVERYTHING.into())]);
+        assert_eq!(
+            said("ZQ"),
+            [Effect::Notice("pile keeps every keystroke, so ZQ has nothing to throw away: u takes changes back, :q closes".into())]
+        );
+    }
+
+    /// Every missing family's keys are refused, none of them run as another command.
+    #[test]
+    fn every_missing_family_is_refused() {
+        for missing in MISSING {
+            let keys = match missing.keys.strip_prefix("Ctrl-") {
+                Some(k) => format!("<c-{}>", k.to_lowercase()),
+                None if missing.keys.len() == 2 && missing.keys.starts_with(['i', 'a']) => format!("d{}", missing.keys),
+                None => missing.keys.replace('<', "<lt>"),
+            };
+            let name = if missing.takes == Takes::Nothing || missing.takes == Takes::Motion { "" } else { "x" };
+            let mut page = Page::new("one |two");
+            page.keys(&format!("{keys}{name}"));
+            let shown = format!("{}{name}", missing.keys);
+            assert_eq!(page.shown(), "one |two", "{}", missing.keys);
+            assert_eq!(notices(&page), [format!("pile's Vim doesn't have {} ({shown}) yet", missing.what)], "{}", missing.keys);
+        }
     }
 }

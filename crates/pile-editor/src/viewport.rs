@@ -200,6 +200,9 @@ pub enum Autoscroll {
     Center,
     /// Put the target at the top, below the margin.
     Top,
+    /// Leave the view alone when the target is inside it with the margin around it, otherwise centre it: a find
+    /// jump, which shows the most context around a match it had to scroll to (`e7/modes-find.md` §3.5).
+    Jump,
     /// Put the target's row `dy` below the view's top (negative: partly above it), whatever the margin: a
     /// relayout that must not move what the user is reading (the source-mode toggle, Typora row 13).
     Keep { dy: f32 },
@@ -232,6 +235,12 @@ pub fn resolve_autoscroll(
             }
         }
         Autoscroll::Center => (target_top + target_bottom) / 2.0 - view_height / 2.0,
+        Autoscroll::Jump => {
+            if target_top - margin >= scroll_top && target_bottom + margin <= scroll_top + view_height {
+                return None;
+            }
+            (target_top + target_bottom) / 2.0 - view_height / 2.0
+        }
         Autoscroll::Top => target_top - margin,
         Autoscroll::Keep { dy } => target_top - dy,
     }

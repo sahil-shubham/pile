@@ -361,6 +361,10 @@ impl Style {
             // The paper at 70 %: ink over it comes out near `faint` in both appearances
             // (`e7/modes-find.md` §1.3).
             focus_veil: p.paper.opacity(0.7),
+            // Typora's amber for every match, a stronger orange for the current one
+            // (`e7/modes-find.md` §3.5); both read on paper and on the dark page.
+            find_match: pile_editor::EditorStyle::default().find_match,
+            find_current: pile_editor::EditorStyle::default().find_current,
             caret: CaretStyle {
                 color: p.accent,
                 width: self.caret.thin,

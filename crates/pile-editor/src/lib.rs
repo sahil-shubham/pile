@@ -9,6 +9,7 @@ pub mod conceal;
 pub mod editor;
 pub mod element;
 pub mod figure;
+pub mod find;
 mod fold;
 pub mod heights;
 pub mod highlight;
@@ -26,6 +27,7 @@ mod tests;
 
 pub use editor::{EditorEvent, HostMark, MarkdownEditor, ViewConfig};
 pub use element::EditorElement;
+pub use find::{Direction, FindStatus, FoundMatch, MATCH_CAP, PageSearch};
 pub use highlight::{CodeClass, CodeSpans, Highlighter, code_colours};
 pub use figure::{ImagePlacement, PageImage};
 pub use image::{ImageInfo, ImageSize, ImageSource, Images, Length};

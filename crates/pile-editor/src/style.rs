@@ -96,6 +96,10 @@ pub struct EditorStyle {
     /// Focus mode's veil (D25, `e7/modes-find.md` §1.3): painted over everything outside the caret's block, so it
     /// all fades toward the page in proportion, images and bullets with the text. The page's colour at about 70 %.
     pub focus_veil: Hsla,
+    /// Behind every find match on screen (`e7/modes-find.md` §3.5): Typora's amber at about a third.
+    pub find_match: Hsla,
+    /// Behind the current find match, over [`Self::find_match`]: stronger, so it reads as the one ⌘G is at.
+    pub find_current: Hsla,
     pub caret: CaretStyle,
 
     /// Space left and right of the text column, and above the first line unless
@@ -157,6 +161,8 @@ impl Default for EditorStyle {
             rule: faint,
             selection: accent.opacity(0.18),
             focus_veil: hex(0xFBFAF7).opacity(0.7),
+            find_match: hex(0xF8C074).opacity(0.35),
+            find_current: hex(0xF59E0B).opacity(0.55),
             caret: CaretStyle { color: accent, width: px(2.), width_scales: false, shape: CaretShape::Bar, blink: None },
             padding: px(32.),
             padding_top: None,

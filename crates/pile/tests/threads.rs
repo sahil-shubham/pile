@@ -7,7 +7,10 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext};
+use gpui_kit::{
+    AnyWindowHandle, AppContext, Bounds, Entity, Modifiers, Pixels, Point, TestAppContext,
+    VisualTestContext, point, px,
+};
 use pile::pad::{Pad, Shown, ThreadStatus};
 use pile::settings::{AgentSettings, Settings};
 use pile_agent::fake::{FakeModel, Reply};
@@ -117,6 +120,40 @@ impl App<'_> {
 
     fn places(&mut self) -> Vec<Option<std::ops::Range<usize>>> {
         self.cx.update(|cx| self.pad.read(cx).thread_places(cx))
+    }
+
+    /// The setup under the card's note, while it's shown.
+    fn setup(&mut self, note: &Entity<Pad>) -> Option<Entity<pile::agent::Setup>> {
+        self.cx.update(|cx| note.read(cx).agent_setup().cloned())
+    }
+
+    /// Where the card is on screen in the frame drawn last, if it's in it.
+    fn card_on_screen(&mut self) -> Option<Bounds<Pixels>> {
+        VisualTestContext::from_window(self.window, self.cx).debug_bounds("thread-card")
+    }
+
+    fn click(&mut self, at: Point<Pixels>) {
+        VisualTestContext::from_window(self.window, self.cx).simulate_click(at, Modifiers::none());
+        self.wait(16);
+    }
+
+    fn go_away(&mut self) {
+        VisualTestContext::from_window(self.window, self.cx).deactivate_window();
+        self.wait(16);
+    }
+
+    fn come_forward(&mut self) {
+        self.cx
+            .update_window(self.window, |_, window, _| window.activate_window())
+            .unwrap();
+        self.wait(16);
+    }
+
+    /// Draws a frame, as the window does after an event.
+    fn frame(&mut self) {
+        self.cx
+            .update_window(self.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
     }
 }
 
@@ -814,4 +851,212 @@ fn command_backspace_in_the_card_deletes_the_thread(cx: &mut TestAppContext) {
         .unwrap();
     app.wait(50);
     assert_eq!(app.places(), [Some(0..4)]);
+}
+
+/// `research/onboarding.md` §1.2 rows 6-7: ⌘L, a question, ⌘↩ on a pile with no agent: the
+/// setup. Esc leaves it (it bound none, so two did nothing), the question kept; the next Esc
+/// closes the card; the setup is back only when asked for again with ⌘↩.
+#[gpui_kit::test]
+fn esc_leaves_the_setup_and_the_question_stays(cx: &mut TestAppContext) {
+    let disk = Disk::empty();
+    let mut app = launch(cx, &disk.pile);
+    app.type_text("Trying pile for the first time. What is this?");
+    app.keys("cmd-l");
+    let note = app.note();
+    app.type_text("What did I write today?");
+    app.keys("cmd-enter");
+    assert!(app.setup(&note).is_some(), "no agent yet: the setup");
+    app.type_text("sk-or-half");
+
+    app.keys("escape");
+    assert!(app.setup(&note).is_none(), "Esc leaves the setup");
+    assert!(app.card().is_some(), "back in the card, not out of it");
+    assert!(app.focused(&note), "the caret is back in the question");
+    assert!(
+        app.body(&note).ends_with("What did I write today?"),
+        "the question is kept, and nothing typed in the setup reached it: {:?}",
+        app.body(&note)
+    );
+    assert_eq!(Settings::load(&disk.pile).agent, None, "nothing connected");
+
+    app.keys("escape");
+    assert!(app.card().is_none(), "the next Esc closes the card");
+    assert!(app.focused(&app.pad.clone()));
+    let path = app.path(&note);
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .ends_with("What did I write today?"),
+        "the question is in its note on disk"
+    );
+
+    // Nothing brings it back but asking: the window going and coming, a key in the page.
+    app.go_away();
+    app.come_forward();
+    app.keys("left");
+    assert!(app.card().is_none());
+    // ⌘L on the thread's line: the same note, without the setup; ⌘↩ asks for it again.
+    app.keys("end cmd-l");
+    let again = app.note();
+    assert_eq!(app.path(&again), path);
+    assert!(app.setup(&again).is_none(), "the setup stays closed");
+    app.keys("cmd-enter");
+    assert!(app.setup(&again).is_some(), "⌘↩ asks for it again");
+}
+
+/// Row 7 again: a click in the page left the card open (the page's editor takes its clicks, so
+/// the close never ran), and it seemed to close and come back as the page was drawn: when the
+/// window lost focus, on a second click below the text, after a key in the page. A click in the
+/// page closes it, and it stays closed through all of those.
+#[gpui_kit::test]
+fn a_click_in_the_page_closes_the_setup_card_for_good(cx: &mut TestAppContext) {
+    let disk = Disk::empty();
+    let mut app = launch(cx, &disk.pile);
+    app.come_forward();
+    let page = app.pad.clone();
+    app.type_text("Trying pile for the first time. What is this?\nSome bold\nmake this bold");
+    app.select(10..10);
+    app.keys("cmd-l");
+    let note = app.note();
+    app.type_text("What did I write today?");
+    app.keys("cmd-enter");
+    assert!(app.setup(&note).is_some());
+    app.frame();
+    let card = app.card_on_screen().expect("the card is drawn");
+    let view = app.cx.update(|cx| page.read(cx).view_bounds(cx));
+    // Under the card, in the page: below its text.
+    let below = point(view.left() + px(20.), card.bottom() + px(40.));
+    assert!(view.contains(&below), "{below:?} in {view:?}");
+
+    let shut = |app: &mut App, after: &str| {
+        app.frame();
+        assert!(app.card().is_none(), "{after}: the card is closed");
+        assert!(app.card_on_screen().is_none(), "{after}: and not drawn");
+    };
+    app.click(below);
+    shut(&mut app, "a click in the page");
+    assert!(app.focused(&page), "the caret is in the page");
+    app.go_away();
+    shut(&mut app, "the window losing focus");
+    app.come_forward();
+    shut(&mut app, "the window coming forward");
+    app.click(below);
+    shut(&mut app, "a click below the text");
+    app.click(below);
+    shut(&mut app, "the same click again");
+    app.keys("cmd-backspace");
+    shut(&mut app, "⌘⌫ on a page line");
+    let body = app.body(&page);
+    assert!(
+        body.starts_with("Trying pile for the first time. What is this?\nSome bold")
+            && !body.contains("make this bold"),
+        "⌘⌫ went to the page: {body:?}"
+    );
+    assert!(
+        app.body(&note).ends_with("What did I write today?"),
+        "the question is kept"
+    );
+}
+
+/// A card stays on screen while the page lays its rows out again (the window coming forward
+/// drops them until the frame's paint). It used to be left out of that frame, and of the screen
+/// until the window drew again: the card the walk saw "shut" and "come back" by itself.
+#[gpui_kit::test]
+fn an_open_card_is_in_every_frame(cx: &mut TestAppContext) {
+    let disk = Disk::empty();
+    let mut app = launch(cx, &disk.pile);
+    app.come_forward();
+    app.type_text("Trying pile for the first time.");
+    app.keys("cmd-l");
+    app.type_text("What is this?");
+    app.frame();
+    let drawn = app.card_on_screen().expect("the card is drawn");
+    app.go_away();
+    app.come_forward();
+    assert_eq!(
+        app.card_on_screen(),
+        Some(drawn),
+        "the first frame after the window comes forward has the card, where it was"
+    );
+    app.frame();
+    assert_eq!(app.card_on_screen(), Some(drawn));
+}
+
+#[gpui_kit::test]
+fn the_setup_links_to_where_keys_are_made(cx: &mut TestAppContext) {
+    let disk = Disk::empty();
+    let mut app = launch(cx, &disk.pile);
+    app.keys("cmd-l");
+    app.type_text("hello");
+    app.keys("cmd-enter");
+    app.frame();
+    let link = VisualTestContext::from_window(app.window, app.cx)
+        .debug_bounds("openrouter-keys")
+        .expect("the link is drawn");
+    assert_eq!(app.cx.opened_url(), None);
+    app.click(link.center());
+    assert_eq!(app.cx.opened_url().as_deref(), Some(pile::agent::KEYS_URL));
+    assert!(app.card().is_some(), "the card stays open");
+}
+
+/// Enter in the setup, then Esc (or the card closing) while the keychain is still writing the key:
+/// nothing is kept, saved or connected, and ⌘↩ asks for the setup again.
+#[gpui_kit::test]
+fn leaving_the_setup_while_the_key_is_being_kept_keeps_nothing(cx: &mut TestAppContext) {
+    let disk = Disk::empty();
+    let keychain = std::rc::Rc::new(pile::agent::MemoryCredentials::default());
+    keychain.hold.set(true);
+    let store = keychain.clone();
+    cx.update(|cx| pile::agent::use_credentials(store, cx));
+    let mut app = launch(cx, &disk.pile);
+    app.come_forward();
+    let page = app.pad.clone();
+    app.type_text("Trying pile for the first time.");
+    app.keys("cmd-l");
+    let note = app.note();
+    app.type_text("What did I write today?");
+    let nothing_kept = |app: &mut App, after: &str| {
+        while keychain.release() > 0 {
+            app.wait(16);
+        }
+        let openrouter = pile_agent::endpoint::OPENROUTER;
+        assert_eq!(keychain.kept(openrouter), None, "{after}: no key kept");
+        assert_eq!(
+            Settings::load(&disk.pile).agent,
+            None,
+            "{after}: no model saved"
+        );
+        assert!(
+            app.cx.update(|cx| pile::agent::endpoint(cx)).is_none(),
+            "{after}: nothing connected"
+        );
+    };
+
+    app.keys("cmd-enter");
+    app.type_text("sk-or-test");
+    app.keys("enter");
+    assert!(
+        app.setup(&note).is_some(),
+        "the keychain is still taking the key"
+    );
+    app.keys("enter");
+    app.keys("escape");
+    assert!(app.setup(&note).is_none());
+    nothing_kept(&mut app, "Esc");
+    assert!(app.body(&note).ends_with("What did I write today?"));
+
+    // The setup again, Enter, and the caret into the page before the keychain is done.
+    app.keys("cmd-enter");
+    assert!(app.setup(&note).is_some(), "⌘↩ asks again");
+    app.type_text("sk-or-test");
+    app.keys("enter");
+    app.select(0..0);
+    assert!(app.focused(&page), "the caret is in the page");
+    assert!(app.card().is_none(), "so the card closed");
+    nothing_kept(&mut app, "the card closing");
+    assert_eq!(
+        app.status(&note),
+        Some(ThreadStatus::Idle),
+        "nothing was sent"
+    );
 }

@@ -56,6 +56,8 @@ pub enum EditorEvent {
     /// A window of the document failed to parse and shows as plain paragraphs until an edit there parses (D23
     /// layer 4). Sent when a syntax with a fault replaces one without; pile writes it to `.pile/faults/`.
     ParserFault(ParserFault),
+    /// The find session's matches, current match or error changed (`find.rs`): the host's bar shows the count.
+    SearchChanged,
 }
 
 /// A mark the host draws over text (thread anchors behind it, pile's own quoted text in a colour), mapped through
@@ -298,6 +300,8 @@ pub struct MarkdownEditor {
     pub(crate) bindings: Rc<Vec<(std::any::TypeId, Bound)>>,
     /// Focus and typewriter modes' state (`modes.rs`).
     pub(crate) modes: crate::modes::Modes,
+    /// The find session (`find.rs`).
+    pub(crate) find: crate::find::Find,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -380,6 +384,7 @@ impl MarkdownEditor {
             parse_task: None,
             bindings: Rc::new(crate::keymap::action_table()),
             modes: Default::default(),
+            find: Default::default(),
             _subscriptions: subscriptions,
         };
         editor.sync_fold();
@@ -621,6 +626,7 @@ impl MarkdownEditor {
         self.host_text.clear();
         self.highlights.clear();
         self.reset_modes();
+        self.find_reset(cx);
         self.reveal = self.compute_reveal(&Reveal::default(), ChangeSet::empty(self.state.doc().len()).desc());
         self.sync_fold();
         self.parse_in_background(cx);
@@ -733,6 +739,7 @@ impl MarkdownEditor {
         }
         self.modes.ranges = None;
         self.sync_fold();
+        self.find_reconfigured(cx);
         cx.notify();
     }
 
@@ -1023,6 +1030,11 @@ impl MarkdownEditor {
         }
         let selected = !old.selection().eq_with(self.state.selection(), true);
         self.modes_after(tr.user_event(), tr.origin().remote, tr.doc_changed() || selected, cx);
+        if tr.doc_changed() {
+            self.find_after(Some(&changes), cx);
+        } else if !Arc::ptr_eq(old.syntax(), self.state.syntax()) || old.fold() != self.state.fold() {
+            self.find_after(None, cx);
+        }
         if tr.doc_changed() {
             cx.emit(EditorEvent::Changed { changes: tr.changes().clone(), origin: tr.origin(), version: self.state.version() });
             self.parse_in_background(cx);
@@ -2102,7 +2114,7 @@ fn fractions(widths: impl Iterator<Item = f32>) -> Vec<f64> {
 }
 
 /// Whether `changes` replace or insert anything strictly inside `range` (an insertion at its edges doesn't).
-fn edits_inside(changes: &pile_markdown::ChangeDesc, range: &Range<usize>) -> bool {
+pub(crate) fn edits_inside(changes: &pile_markdown::ChangeDesc, range: &Range<usize>) -> bool {
     changes.changed_ranges(true).iter().any(|&(from, to, _, _)| {
         if from == to { from > range.start && from < range.end } else { from < range.end && to > range.start }
     })

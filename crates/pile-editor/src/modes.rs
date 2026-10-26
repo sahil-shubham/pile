@@ -64,9 +64,10 @@ impl MarkdownEditor {
         }
     }
 
-    /// Whether focus mode's veil is painted: the mode is on and nothing lifted it.
+    /// Whether focus mode's veil is painted: the mode is on and nothing lifted it, and no find bar is showing
+    /// matches (§3.5: the veil comes back on the match's block when the bar closes).
     pub fn focus_veiled(&self) -> bool {
-        self.view_config().focus && !self.modes.lifted
+        self.view_config().focus && !self.modes.lifted && !self.find_lifts_focus()
     }
 
     /// The ranges focus mode keeps lit for the current state, computed once per state while the mode is on.
@@ -123,7 +124,8 @@ impl MarkdownEditor {
     /// (opening the frontmatter centres a frame later).
     pub(crate) fn caret_scroll(&mut self, event: Option<UserEvent>) -> Option<Autoscroll> {
         if !self.view_config().typewriter {
-            return Some(Autoscroll::Fit);
+            // A find jump centres a match it has to scroll to (§3.5); everything else fits.
+            return Some(if event == Some(UserEvent::Select(Select::Search)) { Autoscroll::Jump } else { Autoscroll::Fit });
         }
         match event {
             Some(UserEvent::Select(Select::Unfold)) => {

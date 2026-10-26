@@ -1,0 +1,11 @@
+title: Vim: :q! neither throws away what was written nor closes the page, and says why
+setups: line paragraph
+vim: normal
+start: "Dear diary"
+expect both: "Dear diary, today"
+said: "pile keeps every keystroke, so :q! has nothing to throw away: u takes changes back, :q closes"
+---
+// pile kept every key as it was typed: there's nothing unsaved for `:q!` to drop, and closing the window
+// would keep what it promises to throw away. (A Save or Close here would stop the session: it has no window.)
+A, today<escape>
+:q!<enter>

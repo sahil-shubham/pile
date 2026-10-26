@@ -1,0 +1,12 @@
+title: Find "bold text" through a bold word's markers, replace every match at once, undo it in one step, redo it
+setups: line paragraph
+start: "Some **bold** text here, and bold text there."
+expect both: "Some **brave words** here, and brave words there."
+---
+// The query matches what the page shows: the first hit starts inside `**bold**` and runs past its closing markers.
+<find:bold text><find-next><find-next><find-prev>
+// Replace All: both matches in one transaction, the bold one keeping its style (the first character's).
+<replace-all:brave words>
+// One ⌘Z gives back both, one ⇧⌘Z writes both again.
+<cmd-z><cmd-shift-z>
+<find-close>

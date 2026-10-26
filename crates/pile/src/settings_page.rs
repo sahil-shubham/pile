@@ -1236,7 +1236,14 @@ impl SettingsPage {
         let model = self.model.read(cx).value().to_string();
         let key = Some(self.key.read(cx).value().to_string()).filter(|k| !k.trim().is_empty());
         let had_key = agent::has_key(cx);
-        let saving = agent::set(&self.pile, &model, key.clone(), cx);
+        // Settings never calls a save off: it lands whether or not the window stays open.
+        let saving = agent::set(
+            &self.pile,
+            &model,
+            key.clone(),
+            &agent::Cancel::default(),
+            cx,
+        );
         self.agent_note = Some(Note::Busy("Saving…".into()));
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
@@ -1505,6 +1512,21 @@ fn capitalized(text: &str) -> String {
         .unwrap_or_default()
 }
 
+/// What the Agent section says of where threads go: OpenRouter's promise, or, for an endpoint set
+/// in `.pile/settings.json` by hand (a server on this Mac, say), what pile knows of it and no more.
+fn agent_about(cx: &App) -> String {
+    match agent::endpoint(cx).filter(|e| e.kind() != pile_agent::endpoint::Kind::OpenRouter) {
+        Some(endpoint) => format!(
+            "Threads go to {} (`agent.base_url` in .pile/settings.json). Saving here sends them to \
+             OpenRouter instead.",
+            endpoint.destination()
+        ),
+        None => "Threads go to OpenRouter, and only to providers that keep nothing (zero data \
+                 retention)."
+            .into(),
+    }
+}
+
 /// What's known of whether a zero-retention provider runs `model`: (text, whether it's a
 /// problem).
 fn verdict_line(model: &str, cx: &App) -> Option<(String, bool)> {
@@ -1676,6 +1698,7 @@ impl SettingsPage {
             }
         }
         out.push("Agent".into());
+        out.push(agent_about(cx));
         out.extend(verdict_line(self.model.read(cx).value().trim(), cx).map(|v| v.0));
         out.extend(note_line(self.agent_note.as_ref()).map(|n| n.0.to_string()));
         if !touch::enabled(cx) {
@@ -2017,7 +2040,7 @@ impl SettingsPage {
         let verdict = verdict_line(self.model.read(cx).value().trim(), cx)
             .map(|(text, problem)| (text, if problem { p.danger } else { p.muted }));
         let has_key = agent::has_key(cx);
-        section(style, "Agent", "Threads go to OpenRouter, and only to providers that keep nothing (zero data retention).")
+        section(style, "Agent", agent_about(cx))
             .child(label(style, "Model"))
             .child(hint(style, "Any OpenRouter model id, like z-ai/glm-5.3-flash."))
             .child(field(&self.model, style))
@@ -2108,7 +2131,7 @@ impl SettingsPage {
 
 // ---- Pieces -----------------------------------------------------------------------------------
 
-fn section(style: &Style, title: &'static str, about: &'static str) -> gpui_kit::Div {
+fn section(style: &Style, title: &'static str, about: impl Into<SharedString>) -> gpui_kit::Div {
     div()
         .flex()
         .flex_col()
@@ -2121,7 +2144,8 @@ fn label(style: &Style, text: &'static str) -> gpui_kit::Div {
     div().pt(px(4.)).text_color(style.palette.ink).child(text)
 }
 
-fn hint(style: &Style, text: &'static str) -> gpui_kit::Div {
+fn hint(style: &Style, text: impl Into<SharedString>) -> gpui_kit::Div {
+    let text: SharedString = text.into();
     div()
         .text_size(style.type_.small_size)
         .text_color(style.palette.muted)

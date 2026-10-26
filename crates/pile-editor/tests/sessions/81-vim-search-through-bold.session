@@ -1,0 +1,11 @@
+title: Vim: / finds "bold text" through a bold word's markers, n and N walk the matches, and cw changes the word found
+setups: line paragraph
+vim: normal
+start: "Some **bold** text here.\n\nThen more bold text."
+expect both: "Some **brave** text here.\n\nThen more bold text."
+---
+// From the end, `/` wraps to the first match: the caret lands on the `b`, past the hidden `**`.
+/bold text<enter>
+// `n` to the plain match, `N` back.
+nN
+cwbrave<escape>

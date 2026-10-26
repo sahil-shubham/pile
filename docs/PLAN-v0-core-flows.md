@@ -212,7 +212,7 @@ window widens; focus moves to the page if it was in the sidebar), then the Ask p
 
 pile → Vim Keys turns them on in every window; `editor.vim` in `.pile/settings.json` remembers it.
 
-- **How:** the `pile-vim` crate (`crates/pile-vim`, no dependencies) is a state machine with no GPUI in it: a key and the page's text go in, effects
+- **How:** the `pile-vim` crate (`crates/pile-vim`, no GPUI; serde_json for VS Code's and Zed's settings) is a state machine: a key and the page's text go in, effects
   come out (edits, caret moves, selections, the clipboard, undo/redo). The pad sees every key first through a
   keystroke interceptor while the page has the caret, and applies the effects through the editor. Vim's edits are
   ordinary editor changes: one undo step each, logged as `key` like typing, attributed and in the line's age.
@@ -220,8 +220,24 @@ pile → Vim Keys turns them on in every window; `editor.vim` in `.pile/settings
   + -`, `gj`/`gk` by displayed row, Ctrl-D/U; the operators `d c y > <` with any motion or text object (`iw aw iW
   aW`, quotes, brackets, `ip ap`), doubled for whole lines; `x X s S r D C Y p P J ~ u` Ctrl-R; `i a I A o O`
   (`o` on a list item continues the list, like Enter); `.`; `/ ? n N * #` (plain text, smartcase); `:w :q :wq :x
-  :N`; `jk` within a second leaves Insert mode (your Obsidian `imap jk <Esc>`); Tab and ⇧Tab in Normal and Visual
-  mode nest list items and move them out, as the page's own keys (a count repeats them), and change nothing else.
+  :N :$`, `ZZ`; Tab and ⇧Tab in Normal and Visual mode nest list items and move them out, as the page's own keys (a
+  count repeats them), and change nothing else.
+- **Leaving Insert mode:** Esc, Ctrl-[, and the writer's own escapes, never pile's: the Insert-mode mappings of two
+  or three plain keys to Esc (`inoremap jk <Esc>`, `vim.keymap.set('i', 'jk', '<Esc>')`) and `timeoutlen`, read from
+  Vim's, Neovim's (with LazyVim's 300 ms), IdeaVim's, the pile's `.obsidian.vimrc`, VS Code's and Zed's config
+  (`pile_vim::config`) when Vim keys turn on and again when a file changes (a `stat` every 2 s while they're on,
+  `crates/pile/src/vim_config.rs`). The first keys are typed and taken back when the last comes in time, so a
+  `natuurlijk` without such a mapping stays a word. Other mappings (normal-mode remaps, a leader of one's own) aren't
+  followed yet.
+- **Refused by name:** a Vim command pile's Vim lacks (`MISSING`, `MISSING_EX` in `crates/pile-vim/src/lib.rs`:
+  registers, marks, macros, Replace mode, `gu gU g~ gq`, `=`, `!`, `z…`, `[ ]`, `H M L`, `( )`, sentence and tag
+  objects, Visual Block, the jump list, `:s :g :! :r :e :set` …) says "pile's Vim doesn't have marks (ma) yet" in the
+  page's notice and runs nothing: the keys it takes are swallowed (a mark's name; the motion after `gU`; the whole
+  command after `"a`), where they used to run as other commands. `"+` and `"*` are the clipboard and work.
+- **`:q!` and `ZQ`:** refused, with why ("pile keeps every keystroke, so :q! has nothing to throw away: u takes
+  changes back, :q closes"). There's no unsaved state to drop; closing would keep what `:q!` promises to throw away,
+  and going back to the page as it opened could take a whole day of writing with one habit. `:q`, `:wq`, `:x`, `ZZ`
+  save and close.
 - **Undo:** `u` and Ctrl-R take back one Vim change at a time, as Vim does: an Insert session together with the
   command that started it (`o`, `cw`, `A`…) up to Esc, and a command that edits in several places (`3J`, `.`).
   This holds an undo group open in the editor (a gpui-base patch, `vendor/README.md`); ⌘Z, a new page or turning
@@ -234,9 +250,11 @@ pile → Vim Keys turns them on in every window; `editor.vim` in `.pile/settings
   the selection shows the extent); the command being typed, the `/` or `:` line, or VISUAL on the right of the
   title bar.
 - **Choices:** yanks and deletes go to the system clipboard and `p` pastes from it (`clipboard=unnamed`); a mouse
-  selection is Visual mode; each page opens in Normal mode; ⌘ shortcuts are always pile's.
-- **Not yet:** registers, marks, macros, Replace mode, Visual Block, `.` after a Visual-mode change, regex search,
-  and keys typed through an input method (Japanese, Chinese, Korean), which go to the input method first.
+  selection is Visual mode; each page opens in Normal mode; ⌘ shortcuts are always pile's. ⌥↩ (Edit → Open Link, as
+  Obsidian) follows a link for everyone, as `gd` does in Vim.
+- **Not yet** (refused by name, above): registers, marks, macros, Replace mode, Visual Block, `.` after a Visual-mode
+  change, regex search; and keys typed through an input method (Japanese, Chinese, Korean), which go to the input
+  method first.
 
 ### 4.4 Images *(built: `crates/pile/src/images.rs`)*
 
