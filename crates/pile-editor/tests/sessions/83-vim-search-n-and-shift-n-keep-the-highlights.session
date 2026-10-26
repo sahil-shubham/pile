@@ -1,0 +1,18 @@
+title: Vim: after / and Enter the matches stay highlighted, n and N move the current one, and they stay through an edit
+setups: line paragraph
+vim: normal
+start: "The sun rose. A sun hat.\nMore sun later, sunny."
+expect both: "The sun rose. A sun hat.\nMore Xsun later, sunny."
+---
+/sun<enter>
+<lit:1 of 4>
+n
+<lit:2 of 4>
+n
+<lit:3 of 4>
+N
+<lit:2 of 4>
+n
+// Typing before the current match: the matches move with their text and stay.
+iX<escape>
+<lit:3 of 4>

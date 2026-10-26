@@ -294,3 +294,50 @@ fn candidates_name_every_file_that_could_appear() {
         assert!(candidates.contains(&home.dir.path().join(file)), "{file}");
     }
 }
+
+/// `hlsearch` and `incsearch` as `text` sets them: `None` where it says nothing.
+fn search_options(syntax: Syntax, text: &str) -> (Option<bool>, Option<bool>) {
+    let config = Config::parse(syntax, text, Path::new("/fixture"));
+    (config.hlsearch, config.incsearch)
+}
+
+#[test]
+fn vimscript_search_options_in_their_forms() {
+    assert_eq!(search_options(Syntax::Vimscript, "set number\n"), (None, None), "nothing said");
+    assert_eq!(search_options(Syntax::Vimscript, "set hlsearch\nset incsearch\n"), (Some(true), Some(true)));
+    assert_eq!(search_options(Syntax::Vimscript, "set nohlsearch noincsearch\n"), (Some(false), Some(false)));
+    assert_eq!(search_options(Syntax::Vimscript, "se hls is"), (Some(true), Some(true)), "short names");
+    assert_eq!(search_options(Syntax::Vimscript, "set nohls nois"), (Some(false), Some(false)));
+    assert_eq!(search_options(Syntax::Vimscript, "set hlsearch\nset nohlsearch\n"), (Some(false), None), "the last word wins");
+    assert_eq!(search_options(Syntax::Vimscript, "set invhlsearch"), (Some(!HLSEARCH), None), "the other way from pile's default");
+    assert_eq!(search_options(Syntax::Vimscript, "set nohls\nset hls!"), (Some(true), None));
+    assert_eq!(search_options(Syntax::Vimscript, "set nu hls | set tm=500 nois \" comment hls"), (Some(true), Some(false)));
+    assert_eq!(search_options(Syntax::Vimscript, "lua vim.opt.hlsearch = false"), (Some(false), None), "Lua in a vimrc");
+    // The timeout beside them still counts.
+    let config = Config::parse(Syntax::Vimscript, "set hls tm=500\ninoremap jk <Esc>", Path::new("/fixture"));
+    assert_eq!(config.escapes[0].timeout, ms(500));
+}
+
+#[test]
+fn lua_vscode_and_zed_search_options() {
+    assert_eq!(search_options(Syntax::Lua, "vim.opt.hlsearch = false\nvim.o.incsearch = true"), (Some(false), Some(true)));
+    assert_eq!(search_options(Syntax::Lua, "local opt = vim.opt\nopt.hlsearch = true\nopt.is = false"), (Some(true), Some(false)));
+    assert_eq!(search_options(Syntax::Lua, "vim.cmd('set nohlsearch')"), (Some(false), None));
+    assert_eq!(search_options(Syntax::Lua, "vim.opt.hlsearch = os.getenv('X')"), (None, None), "not a constant");
+    assert_eq!(search_options(Syntax::VsCode, r#"{"vim.hlsearch": true, "vim.incsearch": false}"#), (Some(true), Some(false)));
+    assert_eq!(search_options(Syntax::VsCode, r#"{"vim.hlsearch": "yes"}"#), (None, None));
+    assert_eq!(search_options(Syntax::Zed, "[]"), (None, None), "Zed has no such options");
+}
+
+#[test]
+fn search_options_default_on_and_on_wins_between_editors() {
+    let home = Home::new();
+    let config = Config::load(&home.places());
+    assert_eq!((config.hlsearch(), config.incsearch()), (HLSEARCH, INCSEARCH));
+    const { assert!(HLSEARCH && INCSEARCH, "with nothing said, pile highlights as ⌘F does") };
+    home.write(".vimrc", "set nohlsearch\n");
+    let config = Config::load(&home.places());
+    assert_eq!((config.hlsearch(), config.incsearch()), (false, INCSEARCH), "a vimrc turns it off");
+    home.write(".config/nvim/init.lua", "vim.opt.hlsearch = true\n");
+    assert!(Config::load(&home.places()).hlsearch(), "Neovim's on wins over Vim's off");
+}

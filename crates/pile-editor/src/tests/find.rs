@@ -12,7 +12,7 @@ use pile_markdown::{Assoc, SelRange, Selection};
 
 use super::tables::{column_x, grid_at, thirty_columns};
 use super::{Harness, caret_y};
-use crate::find::{Direction, MATCH_CAP};
+use crate::find::{Direction, MATCH_CAP, Painted};
 use crate::{DisplayTransform, ViewConfig};
 
 fn search(h: &mut Harness, text: &str) {
@@ -315,7 +315,8 @@ fn the_window_keeps_the_matches_just_before_a_late_origin() {
 }
 
 /// ⌘G before any search text exists (after ⌘E, or a query from the find pasteboard) doesn't make it on the UI
-/// thread: it is made in the background and the jump lands with it (review P1). The same for Vim's first `/`.
+/// thread: it is made in the background and the jump lands with it (review P1). Vim's first `/` the same: the search
+/// says it isn't made, and the host hears when it is, to run the search that waited (with its operator).
 #[test]
 fn a_jump_before_the_search_text_exists_waits_for_the_background() {
     let doc = "one two one two one";
@@ -336,16 +337,162 @@ fn a_jump_before_the_search_text_exists_waits_for_the_background() {
     let mut h = Harness::new(doc, 600., 400.);
     h.select(Selection::cursor(0));
     let editor = h.editor.clone();
+    let ready = Rc::new(std::cell::Cell::new(0));
+    let heard = ready.clone();
+    h.cx.update(|cx| {
+        cx.subscribe(&editor, move |_, e: &crate::EditorEvent, _| {
+            if matches!(e, crate::EditorEvent::PageSearchReady) {
+                heard.set(heard.get() + 1);
+            }
+        })
+        .detach()
+    });
     h.cx.update(|cx| {
         editor.update(cx, |ed, cx| {
             let search = ed.page_search();
-            assert_eq!(search.find("two", false, 0, true), None, "no search text yet: no answer now");
+            assert_eq!(search.find("two", false, 0, true), Err(crate::NotMade), "no search text yet: no answer now");
             ed.keep_page_search(search, cx);
             assert!(ed.find.index.is_none());
         })
     });
     h.frame();
-    assert_eq!(h.main(), SelRange::cursor(4), "Vim's caret goes to the match when it lands");
+    assert_eq!(ready.get(), 1, "the host hears the search text is made");
+    assert_eq!(h.main(), SelRange::cursor(0), "the host moves the caret, not the editor");
     let found = h.read(|ed| ed.page_search().find("two", false, 4, true));
-    assert_eq!(found, Some(12), "and the next search answers at once");
+    assert_eq!(found, Ok(Some(12)), "and the next search answers at once");
+    assert_eq!(h.read(|ed| ed.page_search().find("six", false, 4, true)), Ok(None));
+}
+
+/// A Vim search waits for one background build at most: the page changing before it lands makes the search text again
+/// as it lands, and the host hears once (review P2). The host's `make_page_search_text` makes it at once when
+/// something else is about to reach the page, a ⌘G asked for earlier jumping first (review P1).
+#[test]
+fn a_waiting_vim_search_waits_for_one_build_at_most() {
+    let mut h = Harness::new("one two one two one", 600., 400.);
+    h.select(Selection::cursor(0));
+    let editor = h.editor.clone();
+    let ready = Rc::new(std::cell::Cell::new(0));
+    let heard = ready.clone();
+    h.cx.update(|cx| {
+        cx.subscribe(&editor, move |_, e: &crate::EditorEvent, _| {
+            if matches!(e, crate::EditorEvent::PageSearchReady) {
+                heard.set(heard.get() + 1);
+            }
+        })
+        .detach()
+    });
+    h.cx.update(|cx| {
+        editor.update(cx, |ed, cx| {
+            let search = ed.page_search();
+            assert_eq!(search.find("two", false, 0, true), Err(crate::NotMade));
+            ed.keep_page_search(search, cx);
+            // The page changes while it's made.
+            ed.type_text("A ", cx);
+        })
+    });
+    h.frame();
+    assert_eq!(ready.get(), 1, "heard once, after one background build");
+    assert_eq!(h.read(|ed| ed.page_search().find("two", false, 2, true)), Ok(Some(6)), "made for the page as it is");
+
+    let mut h = Harness::new("one two one two one", 600., 400.);
+    h.select(Selection::cursor(0));
+    let editor = h.editor.clone();
+    h.cx.update(|cx| {
+        editor.update(cx, |ed, cx| {
+            ed.set_search_query(SearchQuery::new("two"));
+            assert!(ed.select_match(Direction::Next, cx), "⌘G waits");
+            let search = ed.page_search();
+            assert_eq!(search.find("one", false, 0, true), Err(crate::NotMade));
+            ed.keep_page_search(search, cx);
+            ed.make_page_search_text(cx);
+            assert_eq!(ed.page_search().find("one", false, 0, true), Ok(Some(8)), "made now");
+            let main = ed.state().selection().main();
+            assert_eq!((main.from(), main.to()), (4, 7), "the ⌘G asked for first has jumped");
+        })
+    });
+}
+
+/// Vim's `/` being typed (`incsearch`): every match of the pattern so far highlights as ⌘F's do, the one the search
+/// would land on (after the caret, or before it for `?`) current and the caret not moving; with `nohlsearch` only
+/// that one shows.
+#[test]
+fn vim_typing_a_search_highlights_like_the_bar_and_keeps_the_caret() {
+    let doc = "one sun two sun three sun";
+    let mut h = Harness::new(doc, 600., 400.);
+    h.select(Selection::cursor(5));
+    h.update(|ed, cx| ed.vim_search_typing(SearchQuery::new("su"), 5, true, true, cx));
+    assert_eq!(matches(&mut h), vec![4..6, 12..14, 22..24]);
+    assert_eq!(h.read(|ed| ed.search_status().label()), "2 of 3", "the first after the caret");
+    assert_eq!(h.main(), SelRange::cursor(5), "the caret stays");
+    assert_eq!(h.read(|ed| ed.search_painted()), Painted::All);
+    assert_eq!(current_quads(&mut h).len(), 1);
+    assert!(!match_quads(&mut h).is_empty());
+    assert!(!h.read(|ed| ed.search_open()), "the bar isn't open");
+    h.update(|ed, cx| ed.vim_search_typing(SearchQuery::new("sun"), 5, true, true, cx));
+    assert_eq!(matches(&mut h), vec![4..7, 12..15, 22..25], "incremental: each key searches again");
+    // `?` lands on the last before the caret, wrapping.
+    h.update(|ed, cx| ed.vim_search_typing(SearchQuery::new("sun"), 5, false, true, cx));
+    assert_eq!(h.read(|ed| ed.search_status().label()), "1 of 3");
+    h.update(|ed, cx| ed.vim_search_typing(SearchQuery::new("sun"), 4, false, true, cx));
+    assert_eq!(h.read(|ed| ed.search_status().label()), "3 of 3");
+    // `nohlsearch`: only the current one.
+    h.update(|ed, cx| ed.vim_search_typing(SearchQuery::new("sun"), 5, true, false, cx));
+    assert_eq!(h.read(|ed| ed.search_painted()), Painted::Current);
+    assert_eq!(current_quads(&mut h).len(), 1);
+    assert!(match_quads(&mut h).is_empty());
+    // An empty pattern shows nothing.
+    h.update(|ed, cx| ed.vim_search_typing(SearchQuery::new(""), 5, true, true, cx));
+    assert_eq!(h.read(|ed| ed.search_painted()), Painted::None);
+    assert!(matches(&mut h).is_empty());
+}
+
+/// After Vim's Enter, `n` or `N`: the matches stay (`hlsearch`) with the one at the caret current, through edits,
+/// until `:noh`; Esc while typing puts back the query it typed over; focus mode lifts only while typing; ⌘F's bar
+/// takes the session over.
+#[test]
+fn vim_search_keeps_its_matches_until_noh() {
+    let doc = format!("{}\n\nThe sun paragraph.\n\nAnother sun here.", paragraphs(3, "Lead"));
+    let first = doc.find("sun").unwrap();
+    let second = doc.rfind("sun").unwrap();
+    let mut h = Harness::new(&doc, 600., 800.);
+    h.select(Selection::cursor(0));
+    h.update(|ed, cx| ed.set_view_config(ViewConfig { focus: true, ..ed.view_config().clone() }, cx));
+    let veil = h.read(|ed| ed.style.focus_veil);
+    h.update(|ed, cx| ed.vim_search_typing(SearchQuery::new("sun"), 0, true, true, cx));
+    assert!(h.quads_with(veil).is_empty(), "lifted while the pattern is typed");
+    h.select(Selection::cursor(first));
+    h.update(|ed, cx| ed.vim_searched(SearchQuery::new("sun"), first, true, cx));
+    assert!(h.read(|ed| ed.focus_veiled()), "back after Enter");
+    assert_eq!(h.read(|ed| (ed.search_status().label(), ed.search_painted())), ("1 of 2".to_owned(), Painted::All));
+    assert!(h.read(|ed| ed.vim_search_shown()));
+    // `n`.
+    h.select(Selection::cursor(second));
+    h.update(|ed, cx| ed.vim_searched(SearchQuery::new("sun"), second, true, cx));
+    assert_eq!(h.read(|ed| ed.search_status().label()), "2 of 2");
+    assert_eq!(h.read(|ed| ed.current_match()), Some(second..second + 3));
+    // Through an edit, as the bar's do.
+    h.select(Selection::cursor(0));
+    h.update(|ed, cx| {
+        ed.type_text("A ", cx);
+    });
+    assert_eq!(matches(&mut h), vec![first + 2..first + 5, second + 2..second + 5]);
+    assert_eq!(h.read(|ed| ed.search_painted()), Painted::All, "still shown");
+    // `:noh`: gone, the query kept for `n`, ⌘G and ⌘F.
+    h.update(|ed, cx| ed.clear_vim_search(false, cx));
+    assert_eq!(h.read(|ed| ed.search_painted()), Painted::None);
+    assert!(matches(&mut h).is_empty());
+    assert_eq!(h.read(|ed| ed.search_query().map(|q| q.text.clone())).as_deref(), Some("sun"));
+    // Esc while typing over it: the typed pattern goes, the query before it comes back.
+    h.update(|ed, cx| ed.vim_search_typing(SearchQuery::new("Lea"), 0, true, true, cx));
+    h.update(|ed, cx| ed.clear_vim_search(true, cx));
+    assert_eq!(h.read(|ed| ed.search_query().map(|q| q.text.clone())).as_deref(), Some("sun"));
+    // `nohlsearch`: after Enter nothing is painted, and the count is there.
+    h.update(|ed, cx| ed.vim_searched(SearchQuery::new("sun"), second + 2, false, cx));
+    assert_eq!(h.read(|ed| (ed.search_status().label(), ed.search_painted())), ("2 of 2".to_owned(), Painted::None));
+    // ⌘F opens over it: the bar's session, painted, closed by Esc as ever.
+    search(&mut h, "sun");
+    assert!(h.read(|ed| ed.search_open() && !ed.vim_search_shown()));
+    assert_eq!(h.read(|ed| ed.search_painted()), Painted::All);
+    h.update(|ed, cx| ed.clear_vim_search(false, cx));
+    assert!(h.read(|ed| ed.search_open()), "`:noh` leaves the bar's matches alone");
 }

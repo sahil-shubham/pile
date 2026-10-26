@@ -34,7 +34,9 @@
 //! <enter> <s-enter> <bs> <del> <tab> <s-tab> <left> <right> <up> <down> <sp> (a space) <lt> (a `<`),
 //! any keystroke such as <cmd-b> <cmd-left> <alt-bs> <ctrl-x>, <pause> (three seconds),
 //! <paste:text with \n escapes>, <click:text> (a click right after the first `text`), <click-box> (the caret
-//! line's checkbox), the find bar: <find:query> <find-next> <find-prev> <replace-all:text> <find-close>
+//! line's checkbox), the find bar: <find:query> <find-next> <find-prev> <replace-all:text> <find-close>;
+//! <lit:2 of 3> (no key: what the page's search highlights now, checked: `none`, every match with the count, or
+//! `only 2 of 3` when only the current one shows)
 //! ```
 //!
 //! A violation's signature is its check, its key and the line it concerns (`echo # line="#"`). An `allow` names
@@ -126,6 +128,8 @@ enum Step {
     /// `<find-next>` and `<find-prev>` are Enter and ⇧Enter in it (⌘G, ⇧⌘G); `<replace-all:text>` is its All
     /// button; `<find-close>` is Esc in it.
     Find(Find),
+    /// No key: what the page's search highlights now must be this (`<lit:…>`, [`lit`]).
+    Lit(String),
 }
 
 impl Step {
@@ -143,6 +147,7 @@ impl Step {
             Step::Find(Find::Previous) => "<find-prev>".into(),
             Step::Find(Find::ReplaceAll(t)) => format!("<replace-all:{t}>"),
             Step::Find(Find::Close) => "<find-close>".into(),
+            Step::Lit(t) => format!("<lit:{t}>"),
         }
     }
 }
@@ -262,6 +267,7 @@ fn parse_script(script: &str) -> Vec<Step> {
                     "find-next" => Step::Find(Find::Next),
                     "find-prev" => Step::Find(Find::Previous),
                     "find-close" => Step::Find(Find::Close),
+                    t if t.starts_with("lit:") => Step::Lit(t[4..].to_string()),
                     t => {
                         let key = t.strip_prefix("s-").map_or_else(|| t.to_string(), |k| format!("shift-{k}"));
                         let key = key.replace("-bs", "-backspace");
@@ -577,6 +583,18 @@ struct Run {
     trace: Vec<(String, String, String)>,
     /// What Vim said (its notices), in order.
     said: Vec<String>,
+    /// `<lit:…>` steps the page didn't match: the step, what it expected, what it showed.
+    unlit: Vec<String>,
+}
+
+/// What the page's search highlights now (`<lit:…>`): `none`, the count when every match is painted (`2 of 3`), or
+/// `only 2 of 3` when only the current one is.
+fn lit(h: &mut Harness) -> String {
+    h.read(|ed| match ed.search_painted() {
+        crate::Painted::None => "none".to_owned(),
+        crate::Painted::All => ed.search_status().label(),
+        crate::Painted::Current => format!("only {}", ed.search_status().label()),
+    })
 }
 
 /// A key a writer presses to restructure: the lines it moves are its purpose.
@@ -651,13 +669,23 @@ fn run(session: &Session, setup: Setup) -> Run {
 
     let mut violations = Vec::new();
     let mut trace = Vec::new();
-    let mut vim = session.vim.then(|| VimKeys::new(session.vimrc.as_deref()));
+    let mut vim = session.vim.then(|| VimKeys::new(session.vimrc.as_deref(), &mut h));
+    let mut unlit = Vec::new();
     // When each key is pressed, for Vim's timeouts (`jk` within `timeoutlen`).
     let started = std::time::Instant::now();
     let mut elapsed = 0;
     // The shot before the last typed character, for undo symmetry.
     let mut before_typed: Option<Shot> = None;
     for (n, step) in session.steps(setup).iter().enumerate() {
+        // A check, not a key: no time passes, only what's running lands.
+        if let Step::Lit(want) = step {
+            h.frame();
+            let shows = lit(&mut h);
+            if shows != *want {
+                unlit.push(format!("step {n} <lit:{want}>: the page highlights {shows:?}"));
+            }
+            continue;
+        }
         // The time between keys passes for the editor's timers too (the pointer freeze's tail ends before the next
         // key, as it does for a writer), not only for the history's clock.
         let ms = if *step == Step::Pause { PAUSE_MS } else { KEY_MS };
@@ -791,7 +819,7 @@ fn run(session: &Session, setup: Setup) -> Run {
     }
     let end = shot(&mut h);
     let said = vim.map(|v| v.notices).unwrap_or_default();
-    Run { setup, violations, text: end.text.clone(), end, trace, said }
+    Run { setup, violations, text: end.text.clone(), end, trace, said, unlit }
 }
 
 fn perform(h: &mut Harness, step: &Step) {
@@ -814,6 +842,7 @@ fn perform(h: &mut Harness, step: &Step) {
             ed.paste(t, false, cx);
         }),
         Step::Pause => h.frame(),
+        Step::Lit(_) => unreachable!("a check, not a key"),
         Step::Find(find) => h.update(|ed, cx| match find {
             Find::Open(query) => ed.set_search(pile_markdown::search::SearchQuery::new(query.as_str()), cx),
             Find::Next => {
@@ -853,24 +882,38 @@ fn perform(h: &mut Harness, step: &Step) {
 
 /// pile's Vim keys (`pile_vim`), fed as the pad feeds them and their effects applied as the pad applies them to
 /// the editor (`pile::pad::Pad::apply_vim`): edits as typing, carets and selections, Tab and ⇧Tab on list items,
-/// undo, the yank register, notices (refused commands). A session can't use what needs the window (leader keys,
+/// undo, the yank register, notices (refused commands), the search's highlights; a search waiting for the page's
+/// search text runs when the editor says it's made. A session can't use what needs the window (leader keys,
 /// saving, links).
 struct VimKeys {
     vim: pile_vim::Vim,
     clipboard: Option<String>,
     /// What Vim said (`Effect::Notice`).
     notices: Vec<String>,
+    /// The editor said the search text a Vim search waited for is made (`EditorEvent::PageSearchReady`).
+    ready: Rc<std::cell::Cell<bool>>,
 }
 
 impl VimKeys {
     /// With the writer's Vim config (`vimrc:`), or none.
-    fn new(vimrc: Option<&str>) -> Self {
+    fn new(vimrc: Option<&str>, h: &mut Harness) -> Self {
         let mut vim = pile_vim::Vim::new();
         if let Some(vimrc) = vimrc {
             let config = pile_vim::config::Config::parse(pile_vim::config::Syntax::Vimscript, vimrc, Path::new("vimrc"));
             vim.set_config(&config);
         }
-        VimKeys { vim, clipboard: None, notices: Vec::new() }
+        let ready: Rc<std::cell::Cell<bool>> = Rc::default();
+        let heard = ready.clone();
+        let editor = h.editor.clone();
+        h.cx.update(|cx| {
+            cx.subscribe(&editor, move |_, e: &EditorEvent, _| {
+                if matches!(e, EditorEvent::PageSearchReady) {
+                    heard.set(true);
+                }
+            })
+            .detach()
+        });
+        VimKeys { vim, clipboard: None, notices: Vec::new(), ready }
     }
 
     /// Gives `step`, pressed `at`, to Vim; whether it took it (else the editor gets it as usual: typing in Insert
@@ -887,6 +930,28 @@ impl VimKeys {
             _ => return false,
         };
         let key = key.at(at);
+        let Some(effects) = self.run(h, |vim, cx| vim.key(&key, cx)) else { return false };
+        for effect in effects {
+            self.apply(h, effect);
+        }
+        // A search waiting for the page's search text (`dn` on a page not searched yet): the pad runs it when the
+        // editor says it's made, or makes it at once when another key comes first. Here it lands before the next key.
+        if self.vim.waiting() {
+            h.frame();
+            assert!(self.ready.take(), "the search text a Vim search waits for is made in the background");
+            for effect in self.run(h, |vim, cx| Some(vim.resume(cx))).unwrap_or_default() {
+                self.apply(h, effect);
+            }
+        }
+        true
+    }
+
+    /// Runs `f` with the page as the pad gives it to Vim.
+    fn run(
+        &mut self,
+        h: &mut Harness,
+        f: impl FnOnce(&mut pile_vim::Vim, &pile_vim::Ctx) -> Option<Vec<pile_vim::Effect>>,
+    ) -> Option<Vec<pile_vim::Effect>> {
         let state = h.read(|ed| ed.state().clone());
         let text = state.doc().to_string();
         let main = state.selection().main();
@@ -898,7 +963,11 @@ impl VimKeys {
         };
         // `/` and `n` on the page's matcher, as the pad gives it (`e7/modes-find.md` §3.8).
         let search = h.read(|ed| ed.page_search());
-        let find = |pattern: &str, case: bool, from: usize, forward: bool| search.find(pattern, case, from, forward);
+        let find = |pattern: &str, case: bool, from: usize, forward: bool| match search.find(pattern, case, from, forward) {
+            Ok(Some(at)) => pile_vim::Found::At(at),
+            Ok(None) => pile_vim::Found::Nothing,
+            Err(crate::NotMade) => pile_vim::Found::NotYet,
+        };
         let cx = pile_vim::Ctx {
             text: &text,
             selection: main.from()..main.to(),
@@ -908,17 +977,14 @@ impl VimKeys {
             page: (!state.config().shows_source()).then_some(&stops as &dyn Fn(usize) -> (usize, usize)),
             search: Some(&find),
         };
-        let effects = self.vim.key(&key, &cx);
+        let effects = f(&mut self.vim, &cx);
         let editor = h.editor.clone();
         h.cx.update(|cx| editor.update(cx, |ed, cx| ed.keep_page_search(search, cx)));
-        let Some(effects) = effects else { return false };
-        for effect in effects {
-            self.apply(h, effect);
-        }
-        true
+        effects
     }
 
     fn apply(&mut self, h: &mut Harness, effect: pile_vim::Effect) {
+        use pile_markdown::search::SearchQuery;
         use pile_markdown::{Input, Selection, TransactionSpec, UserEvent};
         use pile_vim::Effect;
         match effect {
@@ -961,6 +1027,17 @@ impl VimKeys {
             Effect::RowDown => h.press("down"),
             Effect::RowUp => h.press("up"),
             Effect::Notice(text) => self.notices.push(text),
+            // The search's highlights, as the pad shows them.
+            Effect::SearchTyping { pattern, match_case, from, forward, all } => {
+                let query = SearchQuery { match_case, ..SearchQuery::new(pattern) };
+                h.update(|ed, cx| ed.vim_search_typing(query, from, forward, all, cx));
+            }
+            Effect::Searched { pattern, match_case, all } => {
+                let query = SearchQuery { match_case, ..SearchQuery::new(pattern) };
+                let at = h.main().head();
+                h.update(|ed, cx| ed.vim_searched(query, at, all, cx));
+            }
+            Effect::SearchCleared { back } => h.update(|ed, cx| ed.clear_vim_search(back, cx)),
             other => panic!("{other:?} needs pile's window: a session can't replay it"),
         }
     }
@@ -985,6 +1062,7 @@ fn verdict(session: &Session, run: &Run) -> Vec<String> {
     if run.said != session.said {
         failures.push(format!("Vim said {:?}, the writer expects {:?}", run.said, session.said));
     }
+    failures.extend(run.unlit.iter().cloned());
     if let Expect::Bytes(want) = session.expectation(run.setup)
         && *want != run.text
     {
@@ -1074,6 +1152,10 @@ sessions! {
     vim_q_bang_keeps_the_writing => "55-vim-q-bang-keeps-the-writing";
     find_through_bold_replace_all_undo => "80-find-through-bold-replace-all-undo";
     vim_search_through_bold => "81-vim-search-through-bold";
+    vim_search_highlights_as_it_is_typed => "82-vim-search-highlights-as-it-is-typed";
+    vim_search_n_and_shift_n_keep_the_highlights => "83-vim-search-n-and-shift-n-keep-the-highlights";
+    vim_noh_clears_the_search => "84-vim-noh-clears-the-search";
+    vim_operator_waits_for_the_search_text => "85-vim-operator-waits-for-the-search-text";
 }
 
 #[test]

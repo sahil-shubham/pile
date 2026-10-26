@@ -15,7 +15,13 @@
 //!   with no match scrolls back to the selection.
 //! - **Focus mode** is lifted while the bar shows matches (§3.5): when it closes, the match is the selection and
 //!   its block is the lit one.
-//! - **Vim's `/`** searches with the same matcher over the same cached search text ([`PageSearch`]).
+//! - **Vim's search** shares the session (§3.8): `/` and `?` search with the same matcher over the same cached
+//!   search text ([`PageSearch`]), and show their matches with the same highlights. While the pattern is typed
+//!   (`incsearch`, [`MarkdownEditor::vim_search_typing`]) every match highlights and the one the search would land on
+//!   is current and in view, the caret staying; after Enter, `n` or `N` ([`MarkdownEditor::vim_searched`]) the
+//!   matches stay (`hlsearch`), the one at the caret current, until `:noh` or Esc
+//!   ([`MarkdownEditor::clear_vim_search`]). Focus mode lifts only while the pattern is typed, as while the bar is
+//!   open. The bar opened after shows Vim's query, and Vim's `n` after the bar walks the bar's.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -32,36 +38,51 @@ pub const MATCH_CAP: usize = 5000;
 
 /// Vim's `/`, `?`, `n` and `N` on the page's matcher (§3.8): what the page shows is searched, as ⌘F does, over
 /// the editor's cached search text. The UI thread never builds it: when it isn't there for the page as it is now,
-/// the search is remembered and handed back with [`MarkdownEditor::keep_page_search`], which makes the search
-/// text in the background and moves the caret when it lands.
+/// the answer is [`NotMade`], and [`MarkdownEditor::keep_page_search`] makes it in the background and sends
+/// [`EditorEvent::PageSearchReady`] when it lands, for the host to run the search that waited.
 pub struct PageSearch {
     state: EditorState,
     index: Option<Arc<SearchIndex>>,
-    missed: std::cell::RefCell<Option<Pending>>,
+    missed: std::cell::Cell<bool>,
 }
+
+/// The page's search text isn't made yet ([`PageSearch::find`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotMade;
 
 impl PageSearch {
     /// The start of the next match of `pattern` after `from` (forward) or the last before it, wrapping; a literal
     /// query, case-insensitive unless `match_case`, accents folded as ⌘F folds them. Never in a folded frontmatter.
-    /// `None` without a match, or while the search text isn't made yet (the jump then waits for it).
-    pub fn find(&self, pattern: &str, match_case: bool, from: usize, forward: bool) -> Option<usize> {
+    /// `Ok(None)` without a match; [`NotMade`] while the search text isn't made yet.
+    pub fn find(&self, pattern: &str, match_case: bool, from: usize, forward: bool) -> Result<Option<usize>, NotMade> {
         let query = SearchQuery { match_case, ..SearchQuery::new(pattern) };
-        let matcher = Matcher::for_state(&query, &self.state).ok()?;
+        let Ok(matcher) = Matcher::for_state(&query, &self.state) else { return Ok(None) };
         let Some(index) = &self.index else {
-            *self.missed.borrow_mut() = Some(Pending::Vim { matcher: Arc::new(matcher), from, forward });
-            return None;
+            self.missed.set(true);
+            return Err(NotMade);
         };
         let direction = if forward { Direction::Next } else { Direction::Previous };
-        next_match(index, &matcher, from, from + 1, direction).map(|m| m.range.start)
+        Ok(next_match(index, &matcher, from, from + 1, direction).map(|m| m.range.start))
     }
 }
 
-/// A jump asked for before the search text was made: it runs when it lands.
-enum Pending {
-    /// ⌘G or ⇧⌘G.
-    Step(Direction),
-    /// Vim's `/`, `n`, `N`: the caret to the match's start.
-    Vim { matcher: Arc<Matcher>, from: usize, forward: bool },
+/// How Vim's search shows the session's matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VimView {
+    /// The pattern is being typed (`incsearch`): focus mode lifts, as while the bar is open.
+    typing: bool,
+    /// Every match is painted (`hlsearch`); otherwise the current one while the pattern is typed, and none after.
+    all: bool,
+}
+
+/// Which of the session's matches the page paints ([`MarkdownEditor::search_painted`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Painted {
+    None,
+    /// Only the current match: Vim's pattern being typed with `nohlsearch`.
+    Current,
+    /// Every match, the current one in its own colour.
+    All,
 }
 
 /// The first match at or after `after` (Next), or the last starting before `before` (Previous), wrapping.
@@ -155,23 +176,34 @@ impl IndexKey {
 /// The session's state between frames.
 #[derive(Default)]
 pub(crate) struct Find {
-    /// The bar is open: matches are kept and painted.
+    /// The session shows its matches (the bar is open, or Vim's search shows them, [`Find::vim`]): they are kept
+    /// and painted.
     open: bool,
+    /// Vim's search shows the matches, not the bar.
+    vim: Option<VimView>,
+    /// The query before Vim's pattern was typed over it, back on Esc.
+    before_typing: Option<SearchQuery>,
     matcher: Option<Arc<Matcher>>,
     error: Option<SearchError>,
     pub matches: Vec<FoundMatch>,
     pub current: Option<usize>,
     capped: bool,
-    /// Where the kept window starts: the selection when the bar opened, the current match after an edit.
+    /// Where the kept window starts: the selection when the bar opened, the current match after an edit, the
+    /// caret for Vim's search.
     origin: usize,
+    /// The current match is the last before the origin, not the first at or after it (Vim's `?` being typed).
+    backward: bool,
     /// The search text of the last state searched, kept across searches (§3.6).
     pub(crate) index: Option<(IndexKey, Arc<SearchIndex>)>,
     task: Option<Task<()>>,
     /// The search that lands next scrolls to its current match (a new query, not an edit).
     scroll: bool,
-    /// Making the search text for a jump asked for before it existed ([`Pending`]).
+    /// Making the search text for a step or a Vim search asked for before it existed.
     index_task: Option<Task<()>>,
-    pending: Option<Pending>,
+    /// ⌘G or ⇧⌘G asked for before the search text was made: it runs when it lands.
+    pending: Option<Direction>,
+    /// A Vim search waits for the search text: [`EditorEvent::PageSearchReady`] goes out when it lands.
+    page_waiting: bool,
 }
 
 /// The matches kept for a search from `origin`: up to [`MATCH_CAP`] from there, then the ones just before it
@@ -219,7 +251,7 @@ impl MarkdownEditor {
         FindStatus { count: f.matches.len(), capped: f.capped, current: f.current, error: f.error.clone(), searching: f.task.is_some() }
     }
 
-    /// The matches kept, in document order (painted while the bar is open).
+    /// The matches kept, in document order (painted while the bar is open, or as Vim's search shows them).
     pub fn search_matches(&self) -> &[FoundMatch] {
         &self.find.matches
     }
@@ -229,14 +261,30 @@ impl MarkdownEditor {
         Some(self.find.matches.get(self.find.current?)?.range.clone())
     }
 
-    /// Whether the find bar is open.
+    /// Whether the find bar's session is open (not Vim's search showing its matches).
     pub fn search_open(&self) -> bool {
-        self.find.open
+        self.find.open && self.find.vim.is_none()
     }
 
-    /// Whether the open bar's matches lift focus mode's veil.
+    /// Whether Vim's search shows the session's matches (typed, or kept with `hlsearch`).
+    pub fn vim_search_shown(&self) -> bool {
+        self.find.open && self.find.vim.is_some()
+    }
+
+    /// Which matches the page paints: every one while the bar is open or as Vim's `hlsearch` keeps them, only the
+    /// current one while Vim's pattern is typed with `nohlsearch`.
+    pub fn search_painted(&self) -> Painted {
+        match (self.find.open, self.find.vim) {
+            (false, _) => Painted::None,
+            (true, None | Some(VimView { all: true, .. })) => Painted::All,
+            (true, Some(VimView { typing: true, all: false })) => Painted::Current,
+            (true, Some(VimView { typing: false, all: false })) => Painted::None,
+        }
+    }
+
+    /// Whether the matches lift focus mode's veil: the bar's, or Vim's while its pattern is typed.
     pub(crate) fn find_lifts_focus(&self) -> bool {
-        self.find.open && !self.find.matches.is_empty()
+        self.find.open && !self.find.matches.is_empty() && self.find.vim.is_none_or(|v| v.typing)
     }
 
     // --- The session. ---
@@ -245,8 +293,10 @@ impl MarkdownEditor {
     /// open starts from the selection; while open, a new query starts again from there, so the current match moves
     /// as the query grows (Typora). The search runs in the background; the selection doesn't move.
     pub fn set_search(&mut self, query: SearchQuery, cx: &mut Context<Self>) {
-        if !self.find.open {
+        if !self.find.open || self.find.vim.is_some() {
             self.find.open = true;
+            self.find.vim = None;
+            self.find.backward = false;
             self.find.origin = self.state().selection().main().from();
         }
         let same = self.find.matcher.as_ref().is_some_and(|m| *m.query() == query);
@@ -254,11 +304,83 @@ impl MarkdownEditor {
             cx.notify();
             return;
         }
+        self.search_for(query, true, cx);
+        cx.notify();
+    }
+
+    /// Vim's `/` or `?` being typed with `incsearch`: the session shows the matches of `query` (every one with
+    /// `all`, `hlsearch`; else only the current one), the current one the first after `from` (`forward`) or the
+    /// last before it, scrolled to; the selection stays and focus mode lifts. The bar, if open, gives way. An empty
+    /// query shows nothing, the view back on the caret.
+    pub fn vim_search_typing(&mut self, query: SearchQuery, from: usize, forward: bool, all: bool, cx: &mut Context<Self>) {
+        if query.text.is_empty() {
+            self.clear_vim_search(true, cx);
+            return;
+        }
+        if !self.find.vim.is_some_and(|v| v.typing) {
+            self.find.before_typing = self.search_query().cloned();
+        }
+        self.find.open = true;
+        self.find.vim = Some(VimView { typing: true, all });
+        // Vim's search starts after the caret, or before it backwards.
+        self.find.origin = if forward { from + 1 } else { from };
+        self.find.backward = !forward;
+        self.search_for(query, true, cx);
+        cx.notify();
+    }
+
+    /// A Vim search moved the caret to `at` (`/` and Enter, `n`, `N`, `*`, `#`) or found nothing: the session keeps
+    /// the matches of `query`, the one at `at` current, painted with `all` (`hlsearch`), through edits, until
+    /// [`MarkdownEditor::clear_vim_search`]. Focus mode comes back. The count is [`MarkdownEditor::search_status`].
+    pub fn vim_searched(&mut self, query: SearchQuery, at: usize, all: bool, cx: &mut Context<Self>) {
+        let same = self.find.open
+            && self.find.matcher.as_ref().is_some_and(|m| *m.query() == query)
+            && (self.find.task.is_some() || !self.find.matches.is_empty());
+        self.find.open = true;
+        self.find.vim = Some(VimView { typing: false, all });
+        self.find.before_typing = None;
+        self.find.origin = at;
+        self.find.backward = false;
+        if same {
+            // The matches are the query's: the current one is the caret's (a search still running lands from it).
+            self.find.current = self.current_from_origin();
+            cx.emit(EditorEvent::SearchChanged);
+        } else {
+            self.search_for(query, false, cx);
+        }
+        cx.notify();
+    }
+
+    /// Vim's search stops showing its matches: `:noh`, or Esc while its pattern is typed (`back`: the view goes
+    /// back to the caret, and the query typed over goes back to what it was). The bar's own session stays.
+    pub fn clear_vim_search(&mut self, back: bool, cx: &mut Context<Self>) {
+        if let Some(view) = self.find.vim.take() {
+            self.find.open = false;
+            self.find.task = None;
+            self.clear_matches();
+            if back && view.typing {
+                match self.find.before_typing.take() {
+                    Some(query) => self.set_search_query(query),
+                    None => self.find.matcher = None,
+                }
+            }
+            cx.emit(EditorEvent::SearchChanged);
+        }
+        if back {
+            let main = self.state().selection().main();
+            self.view.autoscroll = Some(AutoscrollRequest { pos: main.head(), assoc: main.assoc().unwrap_or(Assoc::After), strategy: Autoscroll::Jump });
+        }
+        cx.notify();
+    }
+
+    /// Searches for `query` from the origin in the background (`scroll`: to its current match when it lands); a
+    /// query that can't search clears the matches.
+    fn search_for(&mut self, query: SearchQuery, scroll: bool, cx: &mut Context<Self>) {
         match Matcher::for_state(&query, self.state()) {
             Ok(matcher) => {
                 self.find.matcher = Some(Arc::new(matcher));
                 self.find.error = None;
-                self.find.scroll = true;
+                self.find.scroll = scroll;
                 self.search_in_background(cx);
             }
             Err(error) => {
@@ -269,7 +391,6 @@ impl MarkdownEditor {
                 cx.emit(EditorEvent::SearchChanged);
             }
         }
-        cx.notify();
     }
 
     /// Sets the query ⌘G uses with the bar closed (⌘E, the find pasteboard), without searching.
@@ -294,7 +415,7 @@ impl MarkdownEditor {
     /// Closes the bar (Esc): the current match becomes the selection, or with no match the view goes back to the
     /// selection. The highlights go; the query stays for ⌘G.
     pub fn close_search(&mut self, cx: &mut Context<Self>) {
-        if !self.find.open {
+        if !self.search_open() {
             return;
         }
         let current = self.current_match();
@@ -322,7 +443,7 @@ impl MarkdownEditor {
             let Some(index) = self.find.index.as_ref().filter(|(k, _)| *k == IndexKey::of(self.state())).map(|(_, i)| i.clone()) else {
                 // No search text for the page as it is: make it off the UI thread, and jump when it lands (the
                 // open bar's own search lands it too).
-                self.find.pending = Some(Pending::Step(direction));
+                self.find.pending = Some(direction);
                 if self.find.task.is_none() {
                     self.index_in_background(cx);
                 }
@@ -456,16 +577,18 @@ impl MarkdownEditor {
         PageSearch { state: self.state().clone(), index, missed: Default::default() }
     }
 
-    /// After a Vim key: a search that found no search text makes it in the background and moves the caret to
-    /// the match when it lands.
+    /// After a Vim key: a search that found no search text ([`NotMade`]) makes it in the background (unless a search
+    /// running already does) and sends [`EditorEvent::PageSearchReady`] when it lands.
     pub fn keep_page_search(&mut self, search: PageSearch, cx: &mut Context<Self>) {
-        if let Some(pending) = search.missed.into_inner() {
-            self.find.pending = Some(pending);
-            self.index_in_background(cx);
+        if search.missed.get() {
+            self.find.page_waiting = true;
+            if self.find.task.is_none() && self.find.index_task.is_none() {
+                self.index_in_background(cx);
+            }
         }
     }
 
-    /// Makes the current state's search text on the background executor, then runs the pending jump.
+    /// Makes the current state's search text on the background executor, then runs what waited for it.
     fn index_in_background(&mut self, cx: &mut Context<Self>) {
         let state = self.state().clone();
         let old = self.find.index.clone();
@@ -482,28 +605,41 @@ impl MarkdownEditor {
         }));
     }
 
-    /// The jump asked for while there was no search text, now that there is (made again if the page moved on).
+    /// What waited for the search text, now that there is some: ⌘G's jump, and the host's Vim search. When the page
+    /// moved on while it was made, ⌘G's waits for the next one; a Vim search's is made again now, on this thread, so
+    /// it waits for one background build at most however often the page changes meanwhile.
     fn run_pending(&mut self, cx: &mut Context<Self>) {
-        let Some(pending) = self.find.pending.take() else { return };
-        let fresh = self.find.index.as_ref().filter(|(k, _)| *k == IndexKey::of(self.state())).map(|(_, i)| i.clone());
-        let Some(index) = fresh else {
-            self.find.pending = Some(pending);
-            self.index_in_background(cx);
+        if self.find.pending.is_none() && !self.find.page_waiting {
             return;
-        };
-        match pending {
-            Pending::Step(direction) => {
-                self.select_match(direction, cx);
-            }
-            Pending::Vim { matcher, from, forward } => {
-                let direction = if forward { Direction::Next } else { Direction::Previous };
-                if let Some(m) = next_match(&index, &matcher, from, from + 1, direction) {
-                    let spec = TransactionSpec::select(Selection::cursor(m.range.start))
-                        .with_user_event(UserEvent::Select(Select::Search))
-                        .scrolled();
-                    self.dispatch(Some(spec), cx);
+        }
+        if !self.find.index.as_ref().is_some_and(|(k, _)| *k == IndexKey::of(self.state())) {
+            if !self.find.page_waiting {
+                if self.find.index_task.is_none() {
+                    self.index_in_background(cx);
                 }
+                return;
             }
+            self.fresh_index();
+        }
+        if let Some(direction) = self.find.pending.take() {
+            self.select_match(direction, cx);
+        }
+        if std::mem::take(&mut self.find.page_waiting) {
+            cx.emit(EditorEvent::PageSearchReady);
+        }
+    }
+
+    /// A Vim search waits for the search text and something else is about to reach the page (the next key, ⌘G):
+    /// the search text is made now, on this thread (as Replace All's is), and a ⌘G asked for before the Vim search
+    /// jumps first, so the host runs the Vim search next and everything lands in the order it was asked for.
+    pub fn make_page_search_text(&mut self, cx: &mut Context<Self>) {
+        if !self.find.index.as_ref().is_some_and(|(k, _)| *k == IndexKey::of(self.state())) {
+            self.fresh_index();
+        }
+        self.find.index_task = None;
+        self.find.page_waiting = false;
+        if let Some(direction) = self.find.pending.take() {
+            self.select_match(direction, cx);
         }
     }
 
@@ -550,14 +686,13 @@ impl MarkdownEditor {
         }));
     }
 
-    /// A search's matches arrive: the current match is the first at or after the origin, scrolled to when the
-    /// query changed.
+    /// A search's matches arrive: the current match is the first at or after the origin (the last before it for
+    /// Vim's `?`), scrolled to when the query changed.
     fn land(&mut self, matches: Vec<FoundMatch>, capped: bool, cx: &mut Context<Self>) {
-        let origin = self.find.origin;
-        let current = (!matches.is_empty()).then(|| matches.partition_point(|m| m.range.start < origin) % matches.len());
         self.find.matches = matches;
         self.find.capped = capped;
-        self.find.current = current;
+        self.find.current = self.current_from_origin();
+        let current = self.find.current;
         if std::mem::take(&mut self.find.scroll)
             && let Some(m) = current.map(|i| &self.find.matches[i])
         {
@@ -566,13 +701,20 @@ impl MarkdownEditor {
         }
         cx.emit(EditorEvent::SearchChanged);
         cx.notify();
-        if matches!(self.find.pending, Some(Pending::Step(_))) {
-            self.run_pending(cx);
-        }
+        self.run_pending(cx);
+    }
+
+    /// The kept match the origin makes current: the first at or after it, or the last before it for Vim's `?`,
+    /// wrapping.
+    fn current_from_origin(&self) -> Option<usize> {
+        let (matches, origin) = (&self.find.matches, self.find.origin);
+        let n = matches.len();
+        let at = matches.partition_point(|m| m.range.start < origin);
+        (n > 0).then(|| if self.find.backward { at.checked_sub(1).unwrap_or(n - 1) } else { at % n })
     }
 
     /// A change landed: the kept matches move with their text now, a match an edit went through goes, and while
-    /// the bar is open the page is searched again from the current match.
+    /// they show (the bar, Vim's search) the page is searched again from the current match.
     pub(crate) fn find_after(&mut self, changes: Option<&ChangeDesc>, cx: &mut Context<Self>) {
         if let Some(changes) = changes {
             let current = self.find.current.and_then(|i| self.find.matches.get(i)).map(|m| m.range.start);
@@ -592,8 +734,10 @@ impl MarkdownEditor {
             }
             self.find.matches = kept;
             self.find.origin = changes.map_pos(current.unwrap_or(self.find.origin), Assoc::Before);
-            self.find.current =
-                (!self.find.matches.is_empty()).then(|| self.find.matches.partition_point(|m| m.range.start < self.find.origin) % self.find.matches.len());
+            if current.is_some() {
+                self.find.backward = false;
+            }
+            self.find.current = self.current_from_origin();
         }
         if self.find.open && self.find.matcher.is_some() {
             self.search_in_background(cx);
@@ -612,6 +756,7 @@ impl MarkdownEditor {
     pub(crate) fn find_reset(&mut self, cx: &mut Context<Self>) {
         self.find.index = None;
         self.find.pending = None;
+        self.find.page_waiting = false;
         self.find.index_task = None;
         self.clear_matches();
         self.find.origin = 0;

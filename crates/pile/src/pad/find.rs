@@ -7,11 +7,12 @@
 //! query as it is typed (an input method's marked text waits for its commit) and steps, replaces and closes it.
 //!
 //! Keys: ⌘F opens it with the query field's text selected, seeded from a one-line selection of at most 100
-//! characters or else the last query; ⌥⌘F with the replace row; ⌘G and ⇧⌘G step, with the bar closed too; ⌘E uses
-//! the selection for find without opening it. In the bar: Enter and ⇧Enter step (Enter in the replace field
-//! replaces and goes on), ⌥⌘Enter replaces all, Tab moves between the fields, Esc closes it, selects the current
-//! match and focuses the page. The query goes to the Mac's find pasteboard (⌘E in another app, then ⌘G here, as
-//! Zed does), and to Vim's `n`.
+//! characters or else the session's query (Vim's last search, with its case) or the last query; ⌥⌘F with the
+//! replace row; ⌘G and ⇧⌘G step, with the bar closed too; ⌘E uses the selection for find without opening it. In the
+//! bar: Enter and ⇧Enter step (Enter in the replace field replaces and goes on), ⌥⌘Enter replaces all, Tab moves
+//! between the fields, Esc closes it, selects the current match and focuses the page. The query goes to the Mac's
+//! find pasteboard (⌘E in another app, then ⌘G here, as Zed does), and to Vim's `n`. Vim's `/` closes the bar and
+//! shows its matches with the same highlights (`pile_editor::find`).
 //!
 //! Private mode: the fields are disguised as every pile field is (gpui-base's display transform); the search runs
 //! over the real text and the count is real (§3.7).
@@ -131,6 +132,11 @@ impl Pad {
         self.editor.read(cx).search_status().label()
     }
 
+    /// Which of the search's matches the page highlights: the bar's, or Vim's search's.
+    pub fn search_painted(&self, cx: &App) -> pile_editor::Painted {
+        self.editor.read(cx).search_painted()
+    }
+
     /// The one-line selection of at most [`SEED_MAX`] characters, the query ⌘F and ⌘E take.
     fn seed(&self, cx: &App) -> Option<String> {
         let editor = self.editor.read(cx);
@@ -150,18 +156,35 @@ impl Pad {
         }
     }
 
-    /// ⌘F (and ⌥⌘F with `replace`): opens the bar, its query field focused with its text selected.
+    /// ⌘F (and ⌥⌘F with `replace`): opens the bar, its query field focused with its text selected. The query is a
+    /// one-line selection's, else the session's when it isn't the bar's (Vim's search, with its case, or ⌘E's): one
+    /// session, whichever key searched last. A bar opened the first time with neither takes the find pasteboard's.
     pub fn open_find(&mut self, replace: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.embedded || self.shown.is_none() {
             return;
         }
-        let seed = self.seed(cx).or_else(|| if self.find.is_some() { None } else { self.last_query(cx) });
-        if self.find.is_none() {
+        let selection = self.seed(cx);
+        let session = self.editor.read(cx).search_query().cloned();
+        let fresh = self.find.is_none();
+        if fresh {
             self.find = Some(self.make_find_bar(window, cx));
         }
         let bar = self.find.as_mut().expect("made");
         bar.open = true;
         bar.replacing |= replace;
+        let shown = bar.search_query(cx);
+        let seed = match (selection, session) {
+            (Some(text), _) => Some(text),
+            (None, Some(query)) if query != shown => {
+                bar.match_case = query.match_case;
+                bar.whole_word = query.whole_word;
+                bar.regex = query.regex;
+                bar.match_accents = query.accents == Accents::Exact;
+                Some(query.text)
+            }
+            (None, None) if fresh => cx.read_from_find_pasteboard().and_then(|item| item.text()).filter(|t| !t.is_empty()),
+            _ => None,
+        };
         let query = bar.query.clone();
         if let Some(text) = seed {
             query.update(cx, |input, cx| input.set_value(text, window, cx));
@@ -209,8 +232,10 @@ impl Pad {
     }
 
     /// ⌘G and ⇧⌘G, and Enter and ⇧Enter in the query: the next or previous match, selected. With the bar closed,
-    /// the last query, or the Mac's find pasteboard's.
-    pub fn find_step(&mut self, direction: Direction, cx: &mut Context<Self>) {
+    /// the last query, or the Mac's find pasteboard's. A Vim search still waiting for the page's search text (`dn`)
+    /// runs first, from the menu too.
+    pub fn find_step(&mut self, direction: Direction, window: &mut Window, cx: &mut Context<Self>) {
+        self.settle_vim(window, cx);
         if self.editor.read(cx).search_query().is_none()
             && let Some(text) = self.last_query(cx)
         {
@@ -224,8 +249,10 @@ impl Pad {
         cx.notify();
     }
 
-    /// ⌘E: the selection becomes the query (the bar's too, if open), without opening the bar.
+    /// ⌘E: the selection becomes the query (the bar's too, if open), without opening the bar; after a Vim search still
+    /// waiting for the page's search text has run, as it was asked for first.
     pub fn use_selection_for_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settle_vim(window, cx);
         let Some(text) = self.seed(cx) else { return };
         cx.write_to_find_pasteboard(ClipboardItem::new_string(text.clone()));
         if let Some(vim) = self.vim.as_mut() {
@@ -263,7 +290,7 @@ impl Pad {
             self.editor.update(cx, |editor, cx| editor.replace_current(&text, cx));
             cx.notify();
         } else {
-            self.find_step(Direction::Next, cx);
+            self.find_step(Direction::Next, window, cx);
         }
     }
 
@@ -310,14 +337,14 @@ impl Pad {
                     this.open_find(true, window, cx)
                 }
             }))
-            .on_action(cx.listener(|this, _: &FindNext, _, cx| {
+            .on_action(cx.listener(|this, _: &FindNext, window, cx| {
                 if !this.find_blocked() {
-                    this.find_step(Direction::Next, cx)
+                    this.find_step(Direction::Next, window, cx)
                 }
             }))
-            .on_action(cx.listener(|this, _: &FindPrevious, _, cx| {
+            .on_action(cx.listener(|this, _: &FindPrevious, window, cx| {
                 if !this.find_blocked() {
-                    this.find_step(Direction::Previous, cx)
+                    this.find_step(Direction::Previous, window, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &UseSelectionForFind, window, cx| {
@@ -367,8 +394,8 @@ impl Pad {
                     .text_color(if none { p.danger } else { p.muted })
                     .child(label),
             )
-            .child(button("find-previous", "‹").on_click(cx.listener(|this, _, _, cx| this.find_step(Direction::Previous, cx))))
-            .child(button("find-next", "›").on_click(cx.listener(|this, _, _, cx| this.find_step(Direction::Next, cx))))
+            .child(button("find-previous", "‹").on_click(cx.listener(|this, _, window, cx| this.find_step(Direction::Previous, window, cx))))
+            .child(button("find-next", "›").on_click(cx.listener(|this, _, window, cx| this.find_step(Direction::Next, window, cx))))
             // A visible close, for a finger (no Esc on the iPhone's keyboard) and the mouse.
             .child(button("find-close", "✕").on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))));
         let replace_row = bar.replacing.then(|| {
@@ -404,7 +431,7 @@ impl Pad {
                 .font_family(style.type_.body_family.clone())
                 .on_action(cx.listener(|this, _: &CloseFind, window, cx| this.close_find(window, cx)))
                 .on_action(cx.listener(|this, _: &FindBarEnter, window, cx| this.find_enter(window, cx)))
-                .on_action(cx.listener(|this, _: &FindBarShiftEnter, _, cx| this.find_step(Direction::Previous, cx)))
+                .on_action(cx.listener(|this, _: &FindBarShiftEnter, window, cx| this.find_step(Direction::Previous, window, cx)))
                 .on_action(cx.listener(|this, _: &ReplaceAll, _, cx| this.replace_all(cx)))
                 .on_action(cx.listener(|this, _: &FindBarNextField, window, cx| this.find_next_field(window, cx)))
                 .child(query_row)

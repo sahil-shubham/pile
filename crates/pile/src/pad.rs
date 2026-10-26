@@ -38,6 +38,7 @@ use pile_markdown::{
     Assoc, ChangeSet, Config, Edit, HistoryPolicy, Input, Isolate, Origin, Selection, Text,
     TransactionSpec, UserEvent,
 };
+use pile_markdown::search::SearchQuery;
 use pile_vim::{self as vim, Mode, Vim};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -279,6 +280,9 @@ pub struct Pad {
     background: Vec<Entity<Pad>>,
     /// Vim keys in the page, when they're on (`crate::VimKeys`).
     vim: Option<Vim>,
+    /// The title bar shows the Vim search's count ("/sun  2 of 4") until the next key that isn't
+    /// a search.
+    vim_count: bool,
     /// The `[[` list and what following links needs (`link_menu`).
     links: link_menu::Links,
     /// The right-click menu, while it's open (`context`).
@@ -387,9 +391,18 @@ impl Pad {
                             this.close_card(window, cx);
                         }
                     }
-                    EditorEvent::SelectionChanged
-                    | EditorEvent::Scrolled
-                    | EditorEvent::SearchChanged => {}
+                    // The search text a Vim search waited for is made: it runs.
+                    EditorEvent::PageSearchReady => this.resume_vim(window, cx),
+                    // The caret moved elsewhere (a click) while a Vim search waited: it goes, its
+                    // operator with it, as a click ends Vim's pending operator. Everything else
+                    // that moves it runs the search first (`settle_vim`).
+                    EditorEvent::SelectionChanged => {
+                        if let Some(vim) = this.vim.as_mut().filter(|vim| vim.waiting()) {
+                            vim.cancel_waiting();
+                            cx.notify();
+                        }
+                    }
+                    EditorEvent::Scrolled | EditorEvent::SearchChanged => {}
                 },
             ),
             // Anything that moves on the page (typing, the caret, scrolling) hides the line's age
@@ -505,12 +518,18 @@ impl Pad {
                 let on = crate::vim_keys(cx);
                 if on != this.vim.is_some() {
                     this.vim = on.then(|| crate::vim_config::new_vim(cx));
+                    this.vim_count = false;
+                    if !on {
+                        // Vim's search highlights go with Vim.
+                        this.editor.update(cx, |editor, cx| editor.clear_vim_search(false, cx));
+                    }
                     this.hold_history(false, cx);
                     this.sync_caret(cx);
                     cx.notify();
                 }
             }),
-            // The writer's Vim config, read again: their Insert-mode escapes (`jk`).
+            // The writer's Vim config, read again: their Insert-mode escapes (`jk`), `hlsearch`,
+            // `incsearch`.
             cx.observe_global::<crate::vim_config::VimConfig>(|this, cx| {
                 let config = crate::vim_config::config(cx);
                 if let Some(vim) = this.vim.as_mut() {
@@ -536,6 +555,9 @@ impl Pad {
                 return;
             };
             let taken = pad.update(cx, |pad, cx| {
+                // A Vim search waiting for the page's search text runs before anything else
+                // this key does, wherever it goes.
+                pad.settle_vim(window, cx);
                 pad.context_menu_key(event, window, cx)
                     || pad.link_key(event, window, cx)
                     || pad.fold_key(event, window, cx)
@@ -613,6 +635,7 @@ impl Pad {
             page_threads: Default::default(),
             background: Vec::new(),
             vim: crate::vim_keys(cx).then(|| crate::vim_config::new_vim(cx)),
+            vim_count: false,
             links: Default::default(),
             context_menu: None,
             image_source: None,
@@ -1180,6 +1203,7 @@ impl Pad {
         if let Some(vim) = self.vim.as_mut() {
             vim.reset_mode();
         }
+        self.vim_count = false;
         self.close_link_menu_for_load();
         // A page just shown is a move: its caret's line shows its age once the page is still.
         self.stirred(cx);
@@ -2315,7 +2339,8 @@ impl Pad {
     }
 
     /// The title bar's right side: a failed save until it's resolved, then a failed backup until
-    /// one succeeds; otherwise, with Vim keys, the command being typed or the Visual mode.
+    /// one succeeds; otherwise, with Vim keys, the command being typed or the Visual mode, and
+    /// after a search its count ([`Pad::vim_line`]).
     fn indicator(&self, style: &Style, cx: &App) -> Option<impl IntoElement> {
         let backup = crate::backup::status(cx).and_then(|s| s.error.as_ref());
         let (text, color): (SharedString, _) = match (&self.save_state, backup) {
@@ -2324,9 +2349,33 @@ impl Pad {
                 format!("Not backed up: {error}").into(),
                 style.palette.danger,
             ),
-            _ => (self.vim.as_ref()?.status()?.into(), style.palette.muted),
+            _ => {
+                let (line, found) = self.vim_line(cx)?;
+                let color = if found { style.palette.muted } else { style.palette.danger };
+                (line.into(), color)
+            }
         };
         Some(div().id("save-state").text_color(color).child(text))
+    }
+
+    /// What the title bar says for Vim, where Vim shows its command line: the command being
+    /// typed or the Visual mode, and while a search is typed and after it (until the next key
+    /// that isn't one) the pattern with its count, "/sun  2 of 4", as ⌘F's bar counts. `false`
+    /// when the search found nothing ("No results", in the danger colour as the bar's is).
+    pub fn vim_line(&self, cx: &App) -> Option<(String, bool)> {
+        let vim = self.vim.as_ref()?;
+        let status = vim.status();
+        if !self.vim_count {
+            return status.map(|s| (s, true));
+        }
+        let search = self.editor.read(cx).search_status();
+        let label = search.label();
+        let found = label.is_empty() || search.count > 0;
+        let line = status.or_else(|| {
+            vim.last_search()
+                .map(|(pattern, forward)| format!("{}{pattern}", if forward { '/' } else { '?' }))
+        })?;
+        Some((if label.is_empty() { line } else { format!("{line}  {label}") }, found))
     }
 
     pub fn vim_mode(&self) -> Option<Mode> {
@@ -2372,6 +2421,32 @@ impl Pad {
             ctrl: mods.control,
             at: Some(cx.background_executor().now()),
         };
+        self.run_vim(Some(&key), window, cx)
+    }
+
+    /// The search text a Vim search waited for is made: the search runs (with its operator, `dn`).
+    fn resume_vim(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vim.as_ref().is_some_and(Vim::waiting) {
+            self.run_vim(None, window, cx);
+        }
+    }
+
+    /// A Vim search waits for the page's search text and something else is about to happen (a
+    /// key, ⌘G from the menu): the search text is made now, on this thread, and the search runs
+    /// first, so everything happens in the order it was asked for, each key at its own time and
+    /// wherever the focus is when it's typed. It makes the search text once at most: only a key
+    /// typed before the background build lands (`EditorEvent::PageSearchReady`) waits for it.
+    pub(super) fn settle_vim(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.vim.as_ref().is_some_and(Vim::waiting) {
+            return;
+        }
+        self.editor.update(cx, |editor, cx| editor.make_page_search_text(cx));
+        self.run_vim(None, window, cx);
+    }
+
+    /// Gives Vim `key` (or, with `None`, runs the search that waited for the page's search text)
+    /// with the page as it is, and carries out what it asks. Whether Vim took the key.
+    fn run_vim(&mut self, key: Option<&vim::Key>, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let (text, selection, rows, page_start, state) = {
             let editor = self.editor.read(cx);
             let main = editor.selection().main();
@@ -2402,7 +2477,11 @@ impl Pad {
         // `/`, `?`, `n`, `N` on the page's matcher, as ⌘F finds (`e7/modes-find.md` §3.8).
         let search = self.editor.read(cx).page_search();
         let find = |pattern: &str, case: bool, from: usize, forward: bool| {
-            search.find(pattern, case, from, forward)
+            match search.find(pattern, case, from, forward) {
+                Ok(Some(at)) => vim::Found::At(at),
+                Ok(None) => vim::Found::Nothing,
+                Err(pile_editor::NotMade) => vim::Found::NotYet,
+            }
         };
         let ctx = vim::Ctx {
             text: &text,
@@ -2418,11 +2497,17 @@ impl Pad {
         };
         let was = vim.mode();
         // In Insert mode Vim takes Esc and the writer's own escapes (`jk`); the rest is typing.
-        let Some(effects) = vim.key(&key, &ctx) else {
+        let effects = match key {
+            Some(key) => vim.key(key, &ctx),
+            None => Some(vim.resume(&ctx)),
+        };
+        let Some(effects) = effects else {
             return false;
         };
         self.editor
             .update(cx, |editor, cx| editor.keep_page_search(search, cx));
+        // The search's count shows until a key that isn't a search.
+        self.vim_count = false;
         // One undo step per Vim change: an Insert session from the command that entered it (`o`,
         // `cw`, `A`) to Esc, and any command that edits in several places (`.`, `J`).
         let now_mode = self.vim.as_ref().map_or(Mode::Normal, Vim::mode);
@@ -2524,6 +2609,34 @@ impl Pad {
                     self.follow_link(true, window, cx);
                 }
                 vim::Effect::Notice(text) => self.say(text, Lasts::Briefly, cx),
+                // Vim's search on the page's own highlights (`pile_editor::find`), as ⌘F's: while
+                // the pattern is typed the find bar gives way, the matches show and the count with
+                // them in the title bar.
+                vim::Effect::SearchTyping { pattern, match_case, from, forward, all } => {
+                    if let Some(bar) = self.find.as_mut() {
+                        bar.open = false;
+                    }
+                    let query = SearchQuery { match_case, ..SearchQuery::new(pattern) };
+                    self.editor.update(cx, |editor, cx| {
+                        editor.vim_search_typing(query, from, forward, all, cx)
+                    });
+                    self.vim_count = true;
+                }
+                vim::Effect::Searched { pattern, match_case, all } => {
+                    if let Some(bar) = self.find.as_mut() {
+                        bar.open = false;
+                    }
+                    let query = SearchQuery { match_case, ..SearchQuery::new(pattern) };
+                    let at = self.editor.read(cx).selection().main().head();
+                    self.editor
+                        .update(cx, |editor, cx| editor.vim_searched(query, at, all, cx));
+                    self.vim_count = true;
+                }
+                vim::Effect::SearchCleared { back } => {
+                    self.editor
+                        .update(cx, |editor, cx| editor.clear_vim_search(back, cx));
+                    self.vim_count = false;
+                }
             }
         }
     }

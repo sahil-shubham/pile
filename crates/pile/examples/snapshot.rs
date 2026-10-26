@@ -7,7 +7,9 @@
 //! thread (⌘L, type, ⌘↩) with a fake model and shows its card. `PILE_SNAPSHOT_KEYS="cmd-p g u i"`
 //! presses keys (space-separated, gpui syntax) before the screenshot. `PILE_SNAPSHOT_SCROLL=130`
 //! then scrolls the page down that many points with the wheel. `PILE_SNAPSHOT_MENU=12` opens the
-//! right-click menu on the page's 12th byte, after the keys.
+//! right-click menu on the page's 12th byte, after the keys. `PILE_SNAPSHOT_VIM=1` turns Vim keys
+//! on (with no Vim config read), so the keys go to pile's Vim first; give the page's text with
+//! `PILE_SNAPSHOT_OPEN` then, as typed text would be Vim's commands.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -73,6 +75,9 @@ fn main() {
     );
     cx.update(pile::init);
     cx.update(|cx| pile::windows::init(pile.clone(), cx));
+    if std::env::var_os("PILE_SNAPSHOT_VIM").is_some() {
+        cx.update(|cx| cx.set_global(pile::VimKeys(true)));
+    }
     let (handle, pad) = cx
         .update(|cx| {
             let mut options = pile::window_options(true, cx);

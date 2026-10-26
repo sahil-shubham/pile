@@ -1,0 +1,16 @@
+title: Vim: / highlights every match while the pattern is typed, the one it would land on current, and Esc clears them with the caret where it was
+setups: line paragraph
+vim: normal
+start: "The sun rose. A sun hat.\nMore sun later, sunny."
+expect both: "The sun rose. A sun hat.\nMore sun later, sunny"
+---
+// The caret is on the last `.`: the search goes on past it and wraps, so the first match is the current one, and
+// every match shows as ⌘F's do (the defaults with no Vim config: incsearch and hlsearch on).
+/s
+<lit:1 of 5>
+u
+<lit:1 of 4>
+// Esc: the highlights go and the caret never moved (`x` deletes the `.`).
+<escape>
+<lit:none>
+x

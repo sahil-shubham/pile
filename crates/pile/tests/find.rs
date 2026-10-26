@@ -1,8 +1,10 @@
 //! The find bar through a real (headless) window and the real key bindings (`e7/modes-find.md` §3.10 #18–#23):
 //! ⌘F seeds from the selection; Enter, ⇧Enter, ⌘G and ⇧⌘G cycle and wrap; ⌥⌘F shows the replace field, ⌥⌘Enter
 //! replaces every match in one undo step; Esc closes and the page has the caret on the match; ⌘E then ⌘G with the
-//! bar closed; the find pasteboard both ways; Vim's `/bold text` finds `**bold** text`; private mode counts the
-//! real text; Help → Keyboard Shortcuts lists Edit → Find's keys.
+//! bar closed; the find pasteboard both ways; Vim's `/bold text` finds `**bold** text`; Vim's search highlights as
+//! ⌘F's does (while typed, after Enter, `n`/`N`, `:noh`, Esc) with its count in the title bar, and ⌘F shows its
+//! query; `dn` before the search text is made keeps its operator; private mode counts the real text; Help →
+//! Keyboard Shortcuts lists Edit → Find's keys.
 
 use std::time::Duration;
 
@@ -197,6 +199,196 @@ fn vim_slash_finds_what_the_page_shows(cx: &mut TestAppContext) {
     app.select(0..0);
     app.keys("n");
     assert_eq!(app.selection().start, nth(&body, "again", 0));
+}
+
+impl App<'_> {
+    /// What the title bar says for Vim (`Pad::vim_line`).
+    fn vim_line(&mut self) -> Option<String> {
+        self.cx.update(|cx| self.pad.read(cx).vim_line(cx).map(|(line, _)| line))
+    }
+
+    fn painted(&mut self) -> pile_editor::Painted {
+        self.cx.update(|cx| self.pad.read(cx).search_painted(cx))
+    }
+
+    /// Vim keys on, in Normal mode.
+    fn vim(&mut self) {
+        self.cx.dispatch_action(self.window, pile::ToggleVim);
+        self.wait();
+        self.keys("escape");
+    }
+}
+
+const SUN: &str = "The sun rose. A sun hat.\nMore sun later, sunny.";
+
+/// Vim's `/` highlights as ⌘F does (Sahil: "the vim search doesn't have the same highlight feeling that cmd F
+/// does"): every match while the pattern is typed, the one it would land on current, the caret staying, the count
+/// where Vim shows its command line; after Enter they stay, `n` and `N` move the current one, `:noh` clears them,
+/// and Esc while typing clears them with the caret where it was.
+#[gpui_kit::test]
+fn vim_search_highlights_as_cmd_f_does(cx: &mut TestAppContext) {
+    use pile_editor::Painted;
+    let mut app = launch(cx);
+    app.page(SUN);
+    app.vim();
+    app.keys("/ s u");
+    assert_eq!(app.painted(), Painted::All, "every match while the pattern is typed");
+    assert_eq!(app.vim_line().as_deref(), Some("/su  1 of 4"));
+    assert_eq!(app.selection(), 0..0, "the caret stays");
+    assert!(!app.open(), "no find bar: the page shows it");
+    app.keys("n enter");
+    let body = app.body();
+    assert_eq!(app.selection().start, nth(&body, "sun", 0));
+    assert_eq!(app.painted(), Painted::All, "they stay after Enter (hlsearch)");
+    assert_eq!(app.vim_line().as_deref(), Some("/sun  1 of 4"));
+    app.keys("n");
+    assert_eq!(app.selection().start, nth(&body, "sun", 1));
+    assert_eq!(app.vim_line().as_deref(), Some("/sun  2 of 4"));
+    app.keys("N");
+    assert_eq!(app.vim_line().as_deref(), Some("/sun  1 of 4"));
+    app.keys("j");
+    assert_eq!(app.vim_line(), None, "the count goes with the next key that isn't a search");
+    assert_eq!(app.painted(), Painted::All, "the highlights don't");
+    app.keys(": n o h enter");
+    assert_eq!(app.painted(), Painted::None, "`:noh` clears them");
+    assert_eq!(app.vim_line(), None);
+    app.keys("n");
+    assert_eq!(app.painted(), Painted::All, "`n` shows them again");
+    let at = app.selection();
+    app.keys("/ l a t");
+    assert_eq!(app.vim_line().as_deref(), Some("/lat  1 of 1"));
+    app.keys("escape");
+    assert_eq!(app.painted(), Painted::None, "Esc clears them");
+    assert_eq!(app.selection(), at, "and the caret is where it was");
+    app.keys("/ m o o n enter");
+    assert_eq!(app.vim_line().as_deref(), Some("/moon  No results"));
+    let found = app.cx.update(|cx| app.pad.read(cx).vim_line(cx).unwrap().1);
+    assert!(!found, "said in the danger colour, as the bar's");
+    assert_eq!(app.selection(), at);
+}
+
+/// One session: ⌘F after a Vim search shows its pattern, with its smartcase (a capital makes case matter), and the
+/// same count; back on the page, Vim's `/` takes the page's highlights again.
+#[gpui_kit::test]
+fn cmd_f_shows_vims_search(cx: &mut TestAppContext) {
+    let mut app = launch(cx);
+    app.page("Sun and sun, sun.");
+    app.vim();
+    app.keys("/ S u n enter");
+    assert_eq!(app.label(), "1 of 1", "a capital: case matters");
+    app.keys("cmd-f");
+    assert!(app.open());
+    assert_eq!(app.cx.update(|cx| app.pad.read(cx).find_text(cx)).as_deref(), Some("Sun"));
+    assert_eq!(app.label(), "1 of 1", "the bar takes Vim's case too");
+    app.input("x");
+    app.keys("escape");
+    assert!(!app.open());
+    // Back on the page, Vim's `/` searches from the caret with the page's highlights.
+    app.select(0..0);
+    app.keys("/ s u");
+    assert_eq!(app.painted(), pile_editor::Painted::All);
+    assert_eq!(app.vim_line().as_deref(), Some("/su  2 of 3"), "from the caret: the first after it");
+}
+
+impl App<'_> {
+    /// A page whose search text is stale, with `two` as Vim's search: `ne two three two`, the caret at its start.
+    /// The edit made the search text stale, and nothing searches the page again with the highlights cleared.
+    fn stale_page(&mut self) {
+        self.page("one two three two");
+        self.vim();
+        self.keys("/ t w o enter : n o h enter 0 x");
+        assert_eq!(self.body(), "ne two three two");
+    }
+
+    /// Keys pressed with nothing run in between: the background's work waits for `wait`.
+    fn press(&mut self, keys: &[&str]) {
+        for key in keys {
+            self.cx.dispatch_keystroke(self.window, gpui_kit::Keystroke::parse(key).unwrap());
+        }
+    }
+}
+
+/// `dn` (or `d/word`) before the page's search text is made: the operator waits for it and applies when it lands (it
+/// used to move the caret and drop the `d`).
+#[gpui_kit::test]
+fn dn_before_the_search_text_is_made_keeps_its_operator(cx: &mut TestAppContext) {
+    let mut app = launch(cx);
+    app.stale_page();
+    app.press(&["d", "n"]);
+    assert_eq!(app.body(), "ne two three two", "the delete waits for the search text");
+    app.wait();
+    assert_eq!(app.body(), "two three two", "and runs when it lands");
+    assert_eq!(app.selection(), 0..0);
+}
+
+/// A key typed before the search text lands makes it at once (review P2: nothing queued, nothing to bound): `dn`
+/// runs, then the key.
+#[gpui_kit::test]
+fn a_key_while_dn_waits_runs_after_it(cx: &mut TestAppContext) {
+    let mut app = launch(cx);
+    app.stale_page();
+    app.press(&["d", "n", "x"]);
+    assert_eq!(app.body(), "wo three two", "`dn`, then `x`, before anything in the background ran");
+}
+
+/// ⌘G pressed while `dn` waits runs after it (review P1): `dn` deletes from where the caret was, then ⌘G steps the
+/// session `dn` left: its first ⌘G selects the current match (the one at the caret, as with the bar), the next goes on.
+#[gpui_kit::test]
+fn cmd_g_while_dn_waits_runs_after_it(cx: &mut TestAppContext) {
+    let mut app = launch(cx);
+    app.stale_page();
+    app.press(&["d", "n", "cmd-g"]);
+    app.wait();
+    let body = app.body();
+    assert_eq!(body, "two three two", "deleted from the caret's place, not from where ⌘G went");
+    assert_eq!(app.selection(), 0..3, "then ⌘G selected the match `dn` landed on");
+    app.keys("cmd-g");
+    let next = nth(&body, "two", 1);
+    assert_eq!(app.selection(), next..next + 3, "and the next");
+}
+
+/// A key typed into another field while `dn` waits (⌘F's query here) goes to that field, after `dn` has run on the
+/// page (review P1): nothing typed is replayed later into whatever has the focus then.
+#[gpui_kit::test]
+fn a_key_into_another_field_while_dn_waits_stays_there(cx: &mut TestAppContext) {
+    let mut app = launch(cx);
+    app.stale_page();
+    app.press(&["d", "n"]);
+    app.keys("cmd-f");
+    app.input("x");
+    assert_eq!(app.body(), "two three two", "`dn` ran on the page");
+    assert!(app.open());
+    assert_eq!(app.cx.update(|cx| app.pad.read(cx).find_text(cx)).as_deref(), Some("x"), "`x` is the bar's");
+}
+
+/// Keys after a waiting `cn` keep their own times (review P2): `j`, then `k` seconds later, is typed, not the
+/// writer's `jk` escape.
+#[gpui_kit::test]
+fn keys_after_a_waiting_search_keep_their_times(cx: &mut TestAppContext) {
+    let mut app = launch(cx);
+    let config = pile_vim::config::Config::parse(pile_vim::config::Syntax::Vimscript, "inoremap jk <Esc>", std::path::Path::new("/vimrc"));
+    app.cx.update(|cx| cx.set_global(pile::vim_config::VimConfig(std::sync::Arc::new(config))));
+    app.stale_page();
+    app.press(&["c", "n", "j"]);
+    app.cx.executor().advance_clock(Duration::from_secs(3));
+    app.press(&["k"]);
+    app.wait();
+    assert_eq!(app.body(), "jktwo three two", "slower than timeoutlen: typed");
+    assert_eq!(app.cx.update(|cx| app.pad.read(cx).vim_mode()), Some(pile_vim::Mode::Insert));
+}
+
+/// A click elsewhere while `dn` waits ends it, as a click ends Vim's pending operator: nothing is deleted when the
+/// search text lands.
+#[gpui_kit::test]
+fn a_click_while_dn_waits_ends_it(cx: &mut TestAppContext) {
+    let mut app = launch(cx);
+    app.stale_page();
+    app.press(&["d", "n"]);
+    app.select(7..7);
+    assert_eq!(app.body(), "ne two three two");
+    assert_eq!(app.vim_line(), None, "`dn` no longer pending");
+    app.keys("x");
+    assert_eq!(app.body(), "ne two hree two", "the next key is a command of its own");
 }
 
 #[gpui_kit::test]

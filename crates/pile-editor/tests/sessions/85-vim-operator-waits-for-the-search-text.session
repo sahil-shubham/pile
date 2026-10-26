@@ -1,0 +1,15 @@
+title: Vim: d/word and dn before the page's search text is made wait for it, and the operator applies when it lands
+setups: line paragraph
+vim: normal
+vimrc: "set noincsearch"
+start: "One two three four."
+expect both: "four."
+---
+// Nothing was searched on this page yet, and with noincsearch typing the pattern searches nothing: Enter asks
+// for the search text, which is made in the background. The delete waits for it instead of the caret moving
+// alone.
+0d/four<enter>
+<lit:1 of 1>
+// Highlights gone and the text changed back: the search text is stale again, and `dn` waits the same way.
+:noh<enter>
+u0dn

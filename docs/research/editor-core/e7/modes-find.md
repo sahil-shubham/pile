@@ -725,6 +725,26 @@ and black/white for the current one; CM6 uses yellow and orange at about 33 % al
 - **Vim:** `/` and `?` keep their own command line and smartcase. Their matcher should be the shared one
   (`P/vim.rs:1829-1866` today does a byte search of the source), so `/bold text` finds what the page shows and `n`
   after ⌘F walks the same matches. See §5.
+  Done since (2026-10-26): Vim's search also shows its matches with the bar's highlights (`pile_editor::find`'s
+  Vim view). Before, ⌘F painted every match, the current one in its own colour, while the query was typed, with
+  "1 of 4" in the bar; Vim's `/` painted nothing while typed or after Enter (only the block caret on the match),
+  showed no count, and refused `:noh`. Now, as Vim's `incsearch` and `hlsearch` (from the writer's config, both on
+  when it says nothing, as Neovim's defaults and Sahil's vimrc; `set nohls` paints only the current match while
+  typing and none after): while the pattern is typed every match highlights, the one it would land on (after the
+  caret; before it for `?`) current and scrolled to, the caret staying, focus mode lifted as for the bar; after
+  Enter, `n`, `N`, `*`, `#` the matches stay, through edits, the one at the caret current, focus mode back; `:noh`
+  clears them until the next search or `n`; Esc while typing clears them, the view and the query back as before.
+  The count shows where Vim shows its command line, the title bar's right side ("/sun  2 of 4", "No results" in the
+  danger colour), until the next key that isn't a search. One session: ⌘F opened after shows Vim's pattern with its
+  case, the bar's query goes to Vim's `n`, Vim's `/` closes the bar. `d/word` and `dn` before the search text is made
+  wait for it (`pile_vim::Found::NotYet`, `EditorEvent::PageSearchReady`) with their operator. Nothing is queued: a
+  key (or ⌘G, ⌘E from the menu) that comes before it lands makes the search text at once on the UI thread, as Replace
+  All does, and the waiting search runs first, so commands run in the order typed, each key at its own time and into
+  whatever has the focus when it's typed; a click elsewhere ends it, as it ends Vim's pending operator; the page
+  changing while it's made costs one more build, made at once. Measured (debug build, `SearchIndex::new`): 7 ms for
+  17 KB, 255 ms for 740 KB, 1.08 s for 3.8 MB; that wait only falls on a key typed before the background build lands.
+  Building at once below a size and deferring above it was judged and not taken: the deferred path stays for large
+  pages anyway, and small pages' builds land before the next key.
 - **Not in v1:** search in selection (Zed; Typora and CM6 have none), select all matches (Zed alt-enter;
   multi-cursor editing is not pile's), and preserve case (no reference has it).
 

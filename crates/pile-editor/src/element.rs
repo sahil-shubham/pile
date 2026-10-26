@@ -227,8 +227,10 @@ impl Element for EditorElement {
             }
         }
         // Find matches (`find.rs`), where host marks go: behind the text and the selection. Only those in the blocks
-        // on screen: a binary search into the sorted matches, then one `range_rects` each, as a selection costs.
-        if ed.search_open()
+        // on screen: a binary search into the sorted matches, then one `range_rects` each, as a selection costs. The
+        // bar's and Vim's `hlsearch` paint every match; Vim's pattern typed with `nohlsearch` only the current one.
+        let painted = ed.search_painted();
+        if painted != crate::find::Painted::None
             && let (Some(&lo), Some((last, &start))) = (starts.first(), blocks.last().zip(starts.last()))
         {
             let hi = start + last.len;
@@ -236,7 +238,13 @@ impl Element for EditorElement {
             let current = ed.search_status().current;
             let first = found.partition_point(|m| m.range.end < lo);
             for (i, m) in found.iter().enumerate().skip(first).take_while(|(_, m)| m.range.start <= hi) {
-                let color = if Some(i) == current { ed.style.find_current } else { ed.style.find_match };
+                let color = if Some(i) == current {
+                    ed.style.find_current
+                } else if painted == crate::find::Painted::All {
+                    ed.style.find_match
+                } else {
+                    continue;
+                };
                 let r = m.painted();
                 in_blocks(r.start, r.end, false, &mut |r, y| marks.push((window_rect(r, y), color)));
             }

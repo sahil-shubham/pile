@@ -1,8 +1,16 @@
 //! The writer's own Vim config, as far as pile's Vim follows it: the Insert-mode mappings that leave
 //! Insert mode (`inoremap jk <Esc>`) and how long their keys may wait for each other
-//! (`timeoutlen`). pile has no setting of its own for these: whoever leaves Insert mode with `jk`
-//! has said so in their editor's config already, and whoever hasn't can type `jk` inside a word
-//! ("natuurlijk") without leaving it.
+//! (`timeoutlen`), and whether a search's matches stay highlighted (`hlsearch`) and highlight while
+//! the pattern is typed (`incsearch`). pile has no setting of its own for these: whoever leaves
+//! Insert mode with `jk` has said so in their editor's config already, and whoever hasn't can type
+//! `jk` inside a word ("natuurlijk") without leaving it.
+//!
+//! `hlsearch` and `incsearch` are taken only where a config says them: a `set nohlsearch` (or
+//! `vim.opt.hlsearch = false`, VSCodeVim's `"vim.hlsearch": false`) turns the highlights off, and
+//! with nothing said both are on ([`HLSEARCH`], [`INCSEARCH`]), as in Neovim and as ⌘F highlights
+//! every match while its query is typed. Vim's own defaults (both off, with a vimrc) aren't taken
+//! from a vimrc that doesn't mention them: pile's search shows its matches the one way whichever
+//! key opened it. Two editors that disagree: on wins, as every editor's escapes count.
 //!
 //! Read in this order, each editor's files as that editor finds them (the first candidate that
 //! exists):
@@ -31,6 +39,11 @@ use crate::abbrev;
 
 /// Vim's default `timeoutlen`.
 pub const TIMEOUTLEN: u64 = 1000;
+/// Whether a search's matches stay highlighted when no config says (`hlsearch`).
+pub const HLSEARCH: bool = true;
+/// Whether a search's matches highlight while its pattern is typed when no config says
+/// (`incsearch`).
+pub const INCSEARCH: bool = true;
 /// LazyVim's `timeoutlen` (`opt.timeoutlen = vim.g.vscode and 1000 or 300`, its `options.lua`).
 const LAZYVIM_TIMEOUTLEN: u64 = 300;
 /// Files larger than this aren't config.
@@ -46,6 +59,22 @@ pub struct Config {
     /// Every file read, and every file a `source` or `require` (or LazyVim) names, there or not:
     /// to notice one changing, appearing or going.
     pub files: Vec<PathBuf>,
+    /// `hlsearch`, where a config sets it.
+    pub hlsearch: Option<bool>,
+    /// `incsearch`, where a config sets it.
+    pub incsearch: Option<bool>,
+}
+
+impl Config {
+    /// Whether a search's matches stay highlighted after it (`hlsearch`).
+    pub fn hlsearch(&self) -> bool {
+        self.hlsearch.unwrap_or(HLSEARCH)
+    }
+
+    /// Whether a search's matches highlight while its pattern is typed (`incsearch`).
+    pub fn incsearch(&self) -> bool {
+        self.incsearch.unwrap_or(INCSEARCH)
+    }
 }
 
 /// Keys typed in Insert mode that leave it, as `inoremap jk <Esc>`.
@@ -152,8 +181,8 @@ impl Config {
         config
     }
 
-    /// The escapes in one file's text, read as `syntax` (a file it sources or requires isn't
-    /// followed): for tests, and for a writing session's `vimrc:`.
+    /// The escapes and options in one file's text, read as `syntax` (a file it sources or
+    /// requires isn't followed): for tests, and for a writing session's `vimrc:`.
     pub fn parse(syntax: Syntax, text: &str, from: &Path) -> Config {
         let mut reading = Reading::new(TIMEOUTLEN, None);
         reading.text(syntax, text, from, None, &mut Vec::new(), DEPTH);
@@ -162,7 +191,7 @@ impl Config {
         config
     }
 
-    /// Takes one editor's escapes, as it ended up.
+    /// Takes one editor's escapes and options, as it ended up.
     fn add(&mut self, reading: Reading) {
         let timeout = reading.timeout.then(|| Duration::from_millis(reading.timeoutlen));
         for (keys, from) in reading.escapes {
@@ -176,10 +205,18 @@ impl Config {
                 None => self.escapes.push(Escape { keys, timeout, from }),
             }
         }
+        // On wins between editors.
+        let either = |a: Option<bool>, b: Option<bool>| match (a, b) {
+            (Some(a), Some(b)) => Some(a || b),
+            (a, b) => a.or(b),
+        };
+        self.hlsearch = either(self.hlsearch, reading.hlsearch);
+        self.incsearch = either(self.incsearch, reading.incsearch);
     }
 }
 
-/// One editor's config being read: its Insert-mode escapes so far and its timeout.
+/// One editor's config being read: its Insert-mode escapes so far, its timeout and the search
+/// options it set.
 struct Reading {
     escapes: Vec<(String, PathBuf)>,
     timeoutlen: u64,
@@ -188,6 +225,8 @@ struct Reading {
     home: Option<PathBuf>,
     /// The files read so far, each once.
     read: Vec<PathBuf>,
+    hlsearch: Option<bool>,
+    incsearch: Option<bool>,
 }
 
 /// Notes `path` among the files to watch.
@@ -197,7 +236,7 @@ fn watch(files: &mut Vec<PathBuf>, path: &Path) {
     }
 }
 
-/// What a line or a call of config says, as far as escapes go.
+/// What a line or a call of config says, as far as escapes and search options go.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Item {
     /// An Insert-mode mapping of plain keys: to Esc, or to anything else.
@@ -207,15 +246,32 @@ enum Item {
     Clear,
     TimeoutLen(u64),
     Timeout(bool),
+    /// `set hlsearch`, `set noincsearch`; `None`: `set invhlsearch`, `set hlsearch!` (the other way).
+    Search(Flag, Option<bool>),
     /// `source path`, as written.
     Source(String),
     /// `require("module")`.
     Require(String),
 }
 
+/// A search option ([`Item::Search`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flag {
+    HlSearch,
+    IncSearch,
+}
+
 impl Reading {
     fn new(timeoutlen: u64, home: Option<&Path>) -> Self {
-        Reading { escapes: Vec::new(), timeoutlen, timeout: true, home: home.map(Path::to_path_buf), read: Vec::new() }
+        Reading {
+            escapes: Vec::new(),
+            timeoutlen,
+            timeout: true,
+            hlsearch: None,
+            incsearch: None,
+            home: home.map(Path::to_path_buf),
+            read: Vec::new(),
+        }
     }
 
     /// Reads `path` once per editor (`read`), and notes it in `files`, there or not, so its
@@ -262,6 +318,13 @@ impl Reading {
                 Item::Clear => self.escapes.clear(),
                 Item::TimeoutLen(ms) => self.timeoutlen = ms,
                 Item::Timeout(on) => self.timeout = on,
+                Item::Search(flag, on) => {
+                    let (slot, default) = match flag {
+                        Flag::HlSearch => (&mut self.hlsearch, HLSEARCH),
+                        Flag::IncSearch => (&mut self.incsearch, INCSEARCH),
+                    };
+                    *slot = Some(on.unwrap_or(!slot.unwrap_or(default)));
+                }
                 Item::Source(path) => {
                     let Some(path) = expand(&path, dir, self.home.as_deref()) else { continue };
                     let syntax = if path.extension().is_some_and(|e| e == "lua") { Syntax::Lua } else { Syntax::Vimscript };
@@ -284,12 +347,16 @@ impl Reading {
     }
 
     /// VSCodeVim's `vim.insertModeKeyBindings` (and `…NonRecursive`): `{"before": ["j", "k"],
-    /// "after": ["<Esc>"]}`, or `"commands": ["extension.vim_escape"]`; `vim.timeout`.
+    /// "after": ["<Esc>"]}`, or `"commands": ["extension.vim_escape"]`; `vim.timeout`;
+    /// `vim.hlsearch` and `vim.incsearch`.
     fn vscode(&mut self, text: &str, from: &Path) {
         let Some(settings) = jsonc(text) else { return };
         if let Some(ms) = settings.get("vim.timeout").and_then(serde_json::Value::as_u64) {
             self.timeoutlen = ms;
         }
+        let flag = |key: &str| settings.get(key).and_then(serde_json::Value::as_bool);
+        self.hlsearch = flag("vim.hlsearch").or(self.hlsearch);
+        self.incsearch = flag("vim.incsearch").or(self.incsearch);
         for key in ["vim.insertModeKeyBindings", "vim.insertModeKeyBindingsNonRecursive"] {
             for binding in settings.get(key).and_then(|b| b.as_array()).into_iter().flatten() {
                 let strings = |field: &str| -> Option<Vec<String>> {
@@ -430,9 +497,16 @@ fn split_bar(line: &str) -> Vec<&str> {
     parts
 }
 
-fn vim_command(command: &str) -> Option<Item> {
+fn vim_command(command: &str) -> Vec<Item> {
     let (name, rest) = command.split_once(char::is_whitespace).unwrap_or((command, ""));
-    let rest = rest.trim_start();
+    if abbrev(name, "set", 2) || abbrev(name, "setglobal", 4) {
+        return set(rest.trim_start());
+    }
+    one_command(name, rest.trim_start()).into_iter().collect()
+}
+
+/// A command that says one thing (any but `set`).
+fn one_command(name: &str, rest: &str) -> Option<Item> {
     let bang = name.strip_suffix('!');
     let insert_map = abbrev(name, "imap", 2)
         || abbrev(name, "inoremap", 3)
@@ -446,9 +520,6 @@ fn vim_command(command: &str) -> Option<Item> {
     }
     if abbrev(name, "imapclear", 5) || bang.is_some_and(|b| abbrev(b, "mapclear", 4)) {
         return Some(Item::Clear);
-    }
-    if abbrev(name, "set", 2) || abbrev(name, "setglobal", 4) {
-        return set(rest);
     }
     if name == "let" {
         let assignment: String = rest.split('"').next().unwrap_or_default().split_whitespace().collect();
@@ -493,22 +564,38 @@ fn mapping(rest: &str) -> Option<Item> {
     Some(Item::Map { keys, escape: !expr && escape_rhs(rhs) })
 }
 
-/// `set timeoutlen=500`, `set tm=500 notimeout`: the last word on the timeout.
-fn set(rest: &str) -> Option<Item> {
-    let mut item = None;
+/// `set timeoutlen=500`, `set tm=500 notimeout`: the last word on the timeout; `set hlsearch
+/// noincsearch`, `set nohls is`, `set invhlsearch`, `set hlsearch!`: the search options.
+fn set(rest: &str) -> Vec<Item> {
+    let mut timeout = None;
+    let mut items = Vec::new();
     for word in rest.split_whitespace() {
         if word.starts_with('"') {
             break;
         }
         let (option, value) = word.split_once(['=', ':']).unwrap_or((word, ""));
-        item = match option {
-            "timeoutlen" | "tm" => value.parse().ok().map(Item::TimeoutLen).or(item),
+        timeout = match option {
+            "timeoutlen" | "tm" => value.parse().ok().map(Item::TimeoutLen).or(timeout),
             "timeout" | "to" => Some(Item::Timeout(true)),
             "notimeout" | "noto" => Some(Item::Timeout(false)),
-            _ => item,
+            _ => timeout,
         };
+        // `hls`, `nohls`, `invhls`, `hls!`: on, off, the other way.
+        let (name, on) = match option.strip_suffix('!').or_else(|| option.strip_prefix("inv")) {
+            Some(name) => (name, None),
+            None => match option.strip_prefix("no") {
+                Some(name) => (name, Some(false)),
+                None => (option, Some(true)),
+            },
+        };
+        match name {
+            "hlsearch" | "hls" => items.push(Item::Search(Flag::HlSearch, on)),
+            "incsearch" | "is" => items.push(Item::Search(Flag::IncSearch, on)),
+            _ => {}
+        }
     }
-    item
+    items.extend(timeout);
+    items
 }
 
 // ---- Lua --------------------------------------------------------------------------------------
@@ -707,8 +794,8 @@ const OPTION_TABLES: [&str; 4] = ["vim.opt", "vim.o", "vim.go", "vim.opt_global"
 
 /// The items in Lua: `vim.keymap.set` and `vim.api.nvim_set_keymap` for Insert mode (through
 /// `local map = vim.keymap.set`, and a `function map(mode, lhs, rhs, opts)` handing its first
-/// three on), their deletes, `vim.opt.timeoutlen = …` (through `local opt = vim.opt`), Vimscript
-/// in `vim.cmd`, and `require`.
+/// three on), their deletes, `vim.opt.timeoutlen = …` and `vim.opt.hlsearch = false` (through
+/// `local opt = vim.opt`), Vimscript in `vim.cmd`, and `require`.
 fn lua(src: &str) -> Vec<Item> {
     let toks = lex(src);
     let mut items = Vec::new();
@@ -786,6 +873,12 @@ fn lua(src: &str) -> Vec<Item> {
                     match (option, toks.get(after + 1)) {
                         ("timeoutlen" | "tm", Some(Tok::Num(n))) if n.is_finite() && *n >= 0. => items.push(Item::TimeoutLen(*n as u64)),
                         ("timeout" | "to", Some(Tok::Name(b))) if b == "true" || b == "false" => items.push(Item::Timeout(b == "true")),
+                        ("hlsearch" | "hls", Some(Tok::Name(b))) if b == "true" || b == "false" => {
+                            items.push(Item::Search(Flag::HlSearch, Some(b == "true")))
+                        }
+                        ("incsearch" | "is", Some(Tok::Name(b))) if b == "true" || b == "false" => {
+                            items.push(Item::Search(Flag::IncSearch, Some(b == "true")))
+                        }
                         _ => {}
                     }
                 }

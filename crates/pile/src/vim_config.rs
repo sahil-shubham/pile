@@ -1,8 +1,9 @@
 //! The writer's own Vim config for every window's Vim keys (`pile_vim::config`): the Insert-mode
-//! sequences that leave Insert mode (`inoremap jk <Esc>`) and their `timeoutlen`, read from Vim's,
-//! Neovim's, IdeaVim's, Obsidian's, VS Code's and Zed's files. Read when Vim keys turn on (or at
-//! launch, if they're on), and again when one of those files changes, appears or goes. pile has no
-//! setting of its own for it.
+//! sequences that leave Insert mode (`inoremap jk <Esc>`) and their `timeoutlen`, and whether a
+//! search's matches highlight (`hlsearch`, `incsearch`; both on when nothing says), read from
+//! Vim's, Neovim's, IdeaVim's, Obsidian's, VS Code's and Zed's files. Read when Vim keys turn on
+//! (or at launch, if they're on), and again when one of those files changes, appears or goes. pile
+//! has no setting of its own for it.
 
 use std::path::PathBuf;
 use std::sync::Arc;

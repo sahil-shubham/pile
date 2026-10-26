@@ -29,7 +29,11 @@ sessions 45, 46 and 48 replayed headful after a warm-up run of 01 (keys only: 45
 ↓, 47 keeps its clicks for the headless run), each `page.md` the expected bytes; 49 is a `vim:` session, headless only.
 52–55 (2026-10-26) are `vim:` sessions too: `jk` typed as letters with no escape in the writer's Vim config (52) and
 leaving Insert mode with one given as `vimrc:` (53, with a `<pause>` longer than `timeoutlen` typing both), commands
-pile's Vim refuses by name, their notices checked with `said:` (54), and `:q!` keeping the page (55).
+pile's Vim refuses by name, their notices checked with `said:` (54), and `:q!` keeping the page (55). 82–85 are
+Vim's search on the page's highlights, checked with `<lit:…>` (what the search highlights after the keys before it):
+every match while `/` is typed and Esc clearing them with the caret where it was (82), `n` and `N` moving the current
+match with the matches kept through an edit (83), `:noh` clearing them and `n` bringing them back (84), and `d/word`
+and `dn` before the page's search text is made applying their `d` when it lands (85, `set noincsearch`).
 
 **Where things are.**
 - Sessions: `crates/pile-editor/tests/sessions/*.session`, one per file, data only (format in the module doc of

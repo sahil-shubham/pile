@@ -6,8 +6,10 @@
 //! modes; counts; motions (`h j k l w b e W B E 0 ^ $ gg G { } f F t T ; , % + - gj gk`, Ctrl-D/U);
 //! the operators `d c y > <` with any motion or text object (`iw aw iW aW` quotes, brackets, `ip
 //! ap`); `x X s S r D C Y p P J ~ u` Ctrl-R; `i a I A o O`; `.`; Tab and Shift-Tab on list items
-//! (as the page's own Tab and Shift-Tab); search with `/ ? n N * #`; a
-//! small command line (`:w`, `:q`, `:wq`, `:x`, `:N`, and `ZZ`); `gd` / `gD` to follow the link
+//! (as the page's own Tab and Shift-Tab); search with `/ ? n N * #` (also after an operator,
+//! `d/word`), its matches highlighted on the page as ⌘F's are (`incsearch` and `hlsearch` from
+//! the writer's config, both on when it says nothing) until `:noh`; a
+//! small command line (`:w`, `:q`, `:wq`, `:x`, `:N`, `:noh`, and `ZZ`); `gd` / `gD` to follow the link
 //! under the caret here or in a new window; and Space as the leader (`Leader`). Yanks and deletes
 //! go to the system clipboard (as `clipboard=unnamed`, so `"+` and `"*` are that clipboard), and
 //! `p` pastes whatever is on it. Insert mode is left with Esc, Ctrl-[, and the key sequences the
@@ -127,6 +129,29 @@ pub enum Effect {
     FollowLinkInNewWindow,
     /// Say this in the page's one-line notice: a command pile's Vim refuses, and why.
     Notice(String),
+    /// `/` or `?` being typed, with `incsearch`: the matches of the pattern so far show, every one
+    /// with `hlsearch` (`all`), else only the one the search would land on from `from` (after it,
+    /// or before it backwards); that one is the current match and comes into view. The caret
+    /// stays. An empty pattern shows none.
+    SearchTyping {
+        pattern: String,
+        match_case: bool,
+        from: usize,
+        forward: bool,
+        all: bool,
+    },
+    /// A search moved the caret (`/` or `?` and Enter, `n`, `N`, `*`, `#`, an operator over one) or
+    /// found nothing: the match at the caret is the current one, the count shows, and with
+    /// `hlsearch` (`all`) every match stays highlighted, through edits, until `:nohlsearch` or the
+    /// next search.
+    Searched {
+        pattern: String,
+        match_case: bool,
+        all: bool,
+    },
+    /// The search's highlights go: `:nohlsearch`, or Esc (or Backspace past the `/`) while the
+    /// pattern is typed, which also brings the view back to the caret (`back`).
+    SearchCleared { back: bool },
 }
 
 /// What `Space` and the next key open.
@@ -280,7 +305,6 @@ pub const MISSING_EX: &[(&str, usize, &str)] = &[
     ("set", 2, "options"),
     ("setlocal", 4, "options"),
     ("help", 1, "help"),
-    ("nohlsearch", 3, "search highlighting"),
     ("delete", 1, "line commands"),
     ("yank", 1, "line commands"),
     ("move", 1, "line commands"),
@@ -334,8 +358,20 @@ pub struct Ctx<'a> {
 }
 
 /// The page's matcher a host gives Vim ([`Ctx::search`]): pattern, whether case matters, offset,
-/// forward; the start of the match found.
-pub type PageSearch<'a> = &'a dyn Fn(&str, bool, usize, bool) -> Option<usize>;
+/// forward; what it found.
+pub type PageSearch<'a> = &'a dyn Fn(&str, bool, usize, bool) -> Found;
+
+/// What the page's matcher found ([`PageSearch`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Found {
+    /// The start of the match.
+    At(usize),
+    /// No match.
+    Nothing,
+    /// The page's search text isn't made yet: the search waits for it ([`Vim::waiting`]) and runs
+    /// when the host calls [`Vim::resume`], before any later key.
+    NotYet,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Op {
@@ -457,6 +493,15 @@ pub struct Vim {
     discard: Option<Box<Vim>>,
     /// `q` and a register were refused: the next `q` would have ended the recording.
     recording: bool,
+    /// A search's matches stay highlighted after it (`hlsearch`, from the writer's config).
+    hlsearch: bool,
+    /// A search's matches highlight while its pattern is typed (`incsearch`).
+    incsearch: bool,
+    /// A search motion waiting for the page's search text ([`Found::NotYet`]), with its count and
+    /// operator still pending: [`Vim::resume`] runs it.
+    deferred: Option<Motion>,
+    /// The page's matcher just answered [`Found::NotYet`].
+    not_yet: bool,
 }
 
 impl Default for Vim {
@@ -488,6 +533,10 @@ impl Vim {
             typed: Vec::new(),
             discard: None,
             recording: false,
+            hlsearch: config::HLSEARCH,
+            incsearch: config::INCSEARCH,
+            deferred: None,
+            not_yet: false,
         }
     }
 
@@ -495,10 +544,13 @@ impl Vim {
         self.mode
     }
 
-    /// Takes the writer's config: the Insert-mode sequences that leave Insert mode.
+    /// Takes the writer's config: the Insert-mode sequences that leave Insert mode, and
+    /// `hlsearch` and `incsearch`.
     pub fn set_config(&mut self, config: &config::Config) {
         self.escapes = config.escapes.clone();
         self.typed.clear();
+        self.hlsearch = config.hlsearch();
+        self.incsearch = config.incsearch();
     }
 
     /// Back to Normal mode with nothing pending (a new document).
@@ -509,6 +561,7 @@ impl Vim {
         self.typed.clear();
         self.discard = None;
         self.recording = false;
+        self.deferred = None;
         self.reset();
     }
 
@@ -520,9 +573,35 @@ impl Vim {
         }
     }
 
-    /// The pattern `n` and `N` look for: what `/`, `?`, `*` or `#` last searched.
-    pub fn last_search(&self) -> Option<&str> {
-        self.search.as_ref().map(|(p, _)| p.as_str())
+    /// The pattern `n` and `N` look for (what `/`, `?`, `*` or `#` last searched), and whether it
+    /// searched forward.
+    pub fn last_search(&self) -> Option<(&str, bool)> {
+        self.search.as_ref().map(|(p, forward)| (p.as_str(), *forward))
+    }
+
+    /// A search motion is waiting for the page's search text ([`Found::NotYet`]). Before anything
+    /// else reaches the page (the next key, ⌘G) the host makes the search text and calls
+    /// [`Vim::resume`], so commands run in the order they were typed; a click elsewhere
+    /// [`cancel`](Vim::cancel_waiting)s it, as a click ends Vim's pending operator.
+    pub fn waiting(&self) -> bool {
+        self.deferred.is_some()
+    }
+
+    /// The waiting search motion goes, with its count and operator (the caret was moved
+    /// elsewhere first).
+    pub fn cancel_waiting(&mut self) {
+        if self.deferred.take().is_some() {
+            self.reset();
+        }
+    }
+
+    /// The page's search text is made: the search motion that waited for it runs, with its count
+    /// and operator (`dn`, `d/word`), as if its key were pressed now.
+    pub fn resume(&mut self, cx: &Ctx) -> Vec<Effect> {
+        match self.deferred.take() {
+            Some(motion) => self.motion(motion, cx),
+            None => Vec::new(),
+        }
     }
 
     /// What to show while keys are pending: the command line, a partial command, or the mode.
@@ -553,8 +632,13 @@ impl Vim {
     }
 
     /// Handles a key. `None` means Vim doesn't take it and it should do what it normally does
-    /// (typing in Insert mode, ⌘ shortcuts anywhere).
+    /// (typing in Insert mode, ⌘ shortcuts anywhere). A key while a search [`waiting`] gives it up,
+    /// with its count and operator: the host [`resume`]s it first instead.
+    ///
+    /// [`waiting`]: Vim::waiting
+    /// [`resume`]: Vim::resume
     pub fn key(&mut self, key: &Key, cx: &Ctx) -> Option<Vec<Effect>> {
+        self.cancel_waiting();
         match self.mode {
             Mode::Insert if key.is_escape() => {
                 self.typed.clear();
@@ -938,6 +1022,11 @@ impl Vim {
             return Vec::new();
         }
         if self.op.is_some() {
+            // `d/word<Enter>`, `c?the<Enter>`: the operator over the search, its keys kept for `.`.
+            if matches!(c, '/' | '?') {
+                self.cmdline = Some((c, String::new()));
+                return Vec::new();
+            }
             return self.cancel();
         }
         self.normal_command(c, cx)
@@ -956,6 +1045,7 @@ impl Vim {
             && self.op.is_none()
             && self.count.is_none()
             && self.discard.is_none()
+            && self.deferred.is_none()
     }
 
     /// Refuses the missing command `keys`, by its family's name when [`MISSING`] has it, else by
@@ -1025,6 +1115,7 @@ impl Vim {
     fn motion(&mut self, motion: Motion, cx: &Ctx) -> Vec<Effect> {
         let t = cx.text;
         let from = self.cursor(cx);
+        let pending = (self.count, self.op, self.op_count);
         let (n, typed) = self.take_count();
         let op = self.op.take();
         // Display rows exist only on screen: as a plain motion they're the editor's; with an
@@ -1059,7 +1150,15 @@ impl Vim {
             _ => motion,
         };
         let Some((to, kind)) = self.target(motion, n, typed, from, op.is_some(), cx) else {
-            return self.cancel();
+            if std::mem::take(&mut self.not_yet) {
+                // The page's search text isn't made: the motion waits for it, its count and
+                // operator with it.
+                (self.count, self.op, self.op_count) = pending;
+                self.deferred = Some(motion);
+                return Vec::new();
+            }
+            self.cancel();
+            return self.searched(motion).into_iter().collect();
         };
         if !matches!(
             motion,
@@ -1073,7 +1172,7 @@ impl Vim {
         ) {
             self.goal = None;
         }
-        match op {
+        let mut effects = match op {
             Some(op) => self.apply(op, from, to, kind, cx),
             None if self.visual() => {
                 self.head = to.min(t.len());
@@ -1090,7 +1189,16 @@ impl Vim {
                 }
                 vec![Effect::Cursor(at)]
             }
-        }
+        };
+        effects.extend(self.searched(motion));
+        effects
+    }
+
+    /// After a search motion, found or not: what the page shows of the search
+    /// ([`Effect::Searched`]). Nothing for any other motion, or a `.` being replayed.
+    fn searched(&self, motion: Motion) -> Option<Effect> {
+        let (pattern, _) = self.search.as_ref().filter(|_| matches!(motion, Motion::SearchNext { .. }) && !self.replaying)?;
+        Some(Effect::Searched { pattern: pattern.clone(), match_case: smartcase(pattern), all: self.hlsearch })
     }
 
     /// Where `motion` goes from `from`, and how an operator treats the span.
@@ -1275,12 +1383,18 @@ impl Vim {
             Motion::SearchNext { reverse } => {
                 let (pattern, forward) = self.search.clone()?;
                 let forward = forward != reverse;
-                // Smartcase: case matters once the pattern has a capital.
-                let match_case = pattern.chars().any(char::is_uppercase);
+                let match_case = smartcase(&pattern);
                 let mut i = from;
                 for _ in 0..n {
                     i = match cx.search {
-                        Some(find) => find(&pattern, match_case, i, forward)?,
+                        Some(find) => match find(&pattern, match_case, i, forward) {
+                            Found::At(at) => at,
+                            Found::Nothing => return None,
+                            Found::NotYet => {
+                                self.not_yet = true;
+                                return None;
+                            }
+                        },
                         None => search(t, &pattern, i, forward, cx.page_start)?,
                     };
                 }
@@ -1971,15 +2085,25 @@ impl Vim {
         let Some((kind, mut text)) = self.cmdline.take() else {
             return Vec::new();
         };
+        // An operator's search (`d/word`) is part of its command, for `.`.
+        if self.op.is_some() {
+            self.keys.push(key.clone());
+        }
+        let search = matches!(kind, '/' | '?');
+        // Esc, or Backspace past the `/`: the command line goes, with its operator, and a search's
+        // highlights with it, the view back on the caret.
+        let leave = |vim: &mut Vim| {
+            vim.reset();
+            if search && vim.incsearch && !vim.replaying { vec![Effect::SearchCleared { back: true }] } else { Vec::new() }
+        };
         if key.is_escape() {
-            return Vec::new();
+            return leave(self);
         }
         match key.name.as_str() {
             "backspace" => {
-                if text.pop().is_some() {
-                    self.cmdline = Some((kind, text));
+                if text.pop().is_none() {
+                    return leave(self);
                 }
-                return Vec::new();
             }
             "enter" => {}
             _ => {
@@ -1988,9 +2112,18 @@ impl Vim {
                 {
                     text.push(c);
                 }
-                self.cmdline = Some((kind, text));
-                return Vec::new();
             }
+        }
+        if key.name != "enter" {
+            let typing = (search && self.incsearch && !self.replaying).then(|| Effect::SearchTyping {
+                match_case: smartcase(&text),
+                pattern: text.clone(),
+                from: self.cursor(cx),
+                forward: kind == '/',
+                all: self.hlsearch,
+            });
+            self.cmdline = Some((kind, text));
+            return typing.into_iter().collect();
         }
         match kind {
             '/' | '?' => {
@@ -2005,8 +2138,9 @@ impl Vim {
         }
     }
 
-    /// An Ex command line: `:w`, `:q`, `:wq`, `:x` (with or without `!`), `:wa`, `:up`, `:N` and
-    /// `:$`. `:q!` is refused with why ([`KEEPS_EVERYTHING`]); anything else is refused by name.
+    /// An Ex command line: `:w`, `:q`, `:wq`, `:x` (with or without `!`), `:wa`, `:up`, `:N`, `:$`
+    /// and `:noh`. `:q!` is refused with why ([`KEEPS_EVERYTHING`]); anything else is refused by
+    /// name.
     fn ex(&mut self, line: &str, cx: &Ctx) -> Vec<Effect> {
         let line = line.trim().trim_start_matches(':').trim_start();
         if line.is_empty() {
@@ -2064,6 +2198,10 @@ impl Vim {
                 return vec![Effect::Notice(KEEPS_EVERYTHING.to_owned())];
             }
             return vec![Effect::Save, Effect::Close];
+        }
+        // The highlights go until the next search, `n` or `N` (Vim's `:nohlsearch`).
+        if is("nohlsearch", 3) && range.is_empty() && args.is_empty() {
+            return if self.replaying { Vec::new() } else { vec![Effect::SearchCleared { back: false }] };
         }
         let what = MISSING_EX.iter().find(|(full, min, _)| is(full, *min)).map(|(_, _, what)| *what);
         refuse(what)
@@ -2389,6 +2527,11 @@ fn matching_bracket(t: &str, from: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// Smartcase: case matters once the pattern has a capital.
+fn smartcase(pattern: &str) -> bool {
+    pattern.chars().any(char::is_uppercase)
 }
 
 /// The next match of `pattern` after (or before) `from`, wrapping around, at or past `start`.
@@ -3024,11 +3167,11 @@ mod tests {
         let starts = [7usize, 25];
         let find = |pattern: &str, case: bool, from: usize, forward: bool| {
             asked.borrow_mut().push((pattern.to_owned(), case));
-            if forward {
-                starts.iter().copied().find(|&s| s > from).or(Some(starts[0]))
+            Found::At(if forward {
+                starts.iter().copied().find(|&s| s > from).unwrap_or(starts[0])
             } else {
-                starts.iter().copied().rev().find(|&s| s < from).or(Some(starts[1]))
-            }
+                starts.iter().copied().rev().find(|&s| s < from).unwrap_or(starts[1])
+            })
         };
         let mut vim = Vim::new();
         let mut at = 0;
@@ -3063,6 +3206,187 @@ mod tests {
         vim.set_search("Bold");
         press(&mut vim, Key::char('n'), &mut at);
         assert_eq!(asked.borrow().last(), Some(&("Bold".to_owned(), true)), "a capital makes case matter");
+    }
+
+    /// Keys on `text` with the caret at `at`, through the page's matcher `find`: every effect,
+    /// the caret following `Cursor`.
+    fn press_all(vim: &mut Vim, text: &str, at: &mut usize, keys: &str, find: PageSearch) -> Vec<Effect> {
+        let clip = || None;
+        let mut all = Vec::new();
+        for key in parse(keys) {
+            let cx = Ctx { text, selection: *at..*at, clipboard: &clip, page_lines: 20, page_start: 0, page: None, search: Some(find) };
+            for e in vim.key(&key, &cx).unwrap_or_default() {
+                if let Effect::Cursor(c) = e {
+                    *at = c;
+                }
+                all.push(e);
+            }
+        }
+        all
+    }
+
+    /// A matcher over `text`'s bytes, case-insensitive unless asked: as the page's, ready.
+    fn bytes_matcher(text: &str) -> impl Fn(&str, bool, usize, bool) -> Found + '_ {
+        move |pattern: &str, case: bool, from: usize, forward: bool| {
+            let (hay, needle) = if case { (text.to_owned(), pattern.to_owned()) } else { (text.to_lowercase(), pattern.to_lowercase()) };
+            let starts: Vec<usize> = hay.match_indices(&needle).map(|(i, _)| i).collect();
+            let found = if forward {
+                starts.iter().copied().find(|&s| s > from).or(starts.first().copied())
+            } else {
+                starts.iter().copied().rev().find(|&s| s < from).or(starts.last().copied())
+            };
+            found.map_or(Found::Nothing, Found::At)
+        }
+    }
+
+    /// `incsearch`: each key typed after `/` shows the pattern so far from the caret, which stays;
+    /// Enter moves it and keeps the matches (`hlsearch`), `n` and `N` too; Esc clears and brings
+    /// the view back; Backspace past the `/` the same.
+    #[test]
+    fn typing_a_search_highlights_as_it_goes_and_enter_keeps_it() {
+        let text = "one sun two Sun three sun";
+        let find = bytes_matcher(text);
+        let mut vim = Vim::new();
+        let mut at = 0;
+        let typing = |pattern: &str, from: usize, forward: bool| Effect::SearchTyping {
+            pattern: pattern.into(),
+            match_case: smartcase(pattern),
+            from,
+            forward,
+            all: true,
+        };
+        assert_eq!(press_all(&mut vim, text, &mut at, "/su", &find), [typing("s", 0, true), typing("su", 0, true)]);
+        assert_eq!(at, 0, "the caret stays while the pattern is typed");
+        assert_eq!(press_all(&mut vim, text, &mut at, "<backspace>", &find), [typing("s", 0, true)]);
+        let searched = |pattern: &str, all: bool| Effect::Searched { pattern: pattern.into(), match_case: smartcase(pattern), all };
+        assert_eq!(press_all(&mut vim, text, &mut at, "un<enter>", &find)[2..], [Effect::Cursor(4), searched("sun", true)]);
+        assert_eq!(press_all(&mut vim, text, &mut at, "n", &find), [Effect::Cursor(12), searched("sun", true)]);
+        assert_eq!(press_all(&mut vim, text, &mut at, "N", &find), [Effect::Cursor(4), searched("sun", true)]);
+        assert_eq!(press_all(&mut vim, text, &mut at, "?Su", &find)[1], typing("Su", 4, false), "a capital: case matters");
+        assert_eq!(press_all(&mut vim, text, &mut at, "<esc>", &find), [Effect::SearchCleared { back: true }]);
+        assert_eq!(at, 4, "Esc leaves the caret where it was");
+        assert_eq!(vim.status(), None);
+        assert_eq!(press_all(&mut vim, text, &mut at, "/x<backspace>", &find)[1], typing("", 4, true), "an empty pattern shows nothing");
+        assert_eq!(press_all(&mut vim, text, &mut at, "<backspace>", &find), [Effect::SearchCleared { back: true }], "Backspace past the `/`");
+        assert_eq!(vim.status(), None);
+        // Nothing found: the count says so, the caret stays.
+        assert_eq!(press_all(&mut vim, text, &mut at, "/moon<enter>", &find)[4..], [searched("moon", true)]);
+        assert_eq!(at, 4);
+    }
+
+    /// `set nohlsearch`: the matches show only while the pattern is typed, and then only the one
+    /// it would land on; `set noincsearch`: nothing shows while it's typed.
+    #[test]
+    fn hlsearch_and_incsearch_follow_the_writers_config() {
+        let text = "one sun two sun";
+        let find = bytes_matcher(text);
+        let config = |vimrc: &str| config::Config::parse(config::Syntax::Vimscript, vimrc, std::path::Path::new("/vimrc"));
+        let mut vim = Vim::new();
+        vim.set_config(&config("set nohlsearch"));
+        let mut at = 0;
+        let effects = press_all(&mut vim, text, &mut at, "/sun<enter>", &find);
+        assert!(matches!(effects[0], Effect::SearchTyping { all: false, .. }), "{effects:?}");
+        assert_eq!(effects.last(), Some(&Effect::Searched { pattern: "sun".into(), match_case: false, all: false }));
+        let mut vim = Vim::new();
+        vim.set_config(&config("set noincsearch"));
+        let mut at = 0;
+        let effects = press_all(&mut vim, text, &mut at, "/sun<esc>", &find);
+        assert_eq!(effects, [], "nothing typed shows, and Esc has nothing to clear");
+        let effects = press_all(&mut vim, text, &mut at, "/sun<enter>", &find);
+        assert_eq!(effects, [Effect::Cursor(4), Effect::Searched { pattern: "sun".into(), match_case: false, all: true }]);
+        let mut vim = Vim::new();
+        vim.set_config(&config("set hlsearch incsearch"));
+        let mut at = 0;
+        assert!(matches!(press_all(&mut vim, text, &mut at, "/s", &find)[..], [Effect::SearchTyping { all: true, .. }]));
+    }
+
+    /// `:noh` (`:nohlsearch`) clears the highlights, no longer refused; `n` brings them back.
+    #[test]
+    fn nohlsearch_clears_the_highlights() {
+        let text = "one sun two sun";
+        let find = bytes_matcher(text);
+        let mut vim = Vim::new();
+        let mut at = 0;
+        press_all(&mut vim, text, &mut at, "/sun<enter>", &find);
+        assert_eq!(press_all(&mut vim, text, &mut at, ":noh<enter>", &find), [Effect::SearchCleared { back: false }]);
+        assert_eq!(press_all(&mut vim, text, &mut at, ":nohlsearch<enter>", &find), [Effect::SearchCleared { back: false }]);
+        assert!(matches!(press_all(&mut vim, text, &mut at, "n", &find)[..], [Effect::Cursor(12), Effect::Searched { all: true, .. }]));
+        // `:no` is still `:noremap`, refused.
+        assert!(matches!(&press_all(&mut vim, text, &mut at, ":no<enter>", &find)[..], [Effect::Notice(n)] if n.contains("mappings")));
+    }
+
+    /// An operator over a search: `d/word<Enter>` deletes up to the match, `c?` and `y/` work on
+    /// theirs, `.` repeats it, and Esc in the pattern drops the operator.
+    #[test]
+    fn an_operator_takes_a_search() {
+        assert_eq!(run("|one two three two", "d/two<enter>"), "|two three two");
+        assert_eq!(run("|one two three two", "d/two<enter>."), "|two", "from a match, the next one: Vim's search starts after the caret");
+        assert_eq!(run("|a b a b a b", "d/b<enter>."), "|b a b", "`.` deletes up to the next b again");
+        assert_eq!(run("one two thr|ee", "c?two<enter>X<esc>"), "one |Xee");
+        assert_eq!(run("|a1 a2 a3", "2d/a<enter>"), "|a3", "a count finds the second");
+        assert_eq!(run("|one two", "d/two<esc>x"), "|ne two", "Esc drops the operator");
+        let mut page = Page::new("|one two");
+        page.keys("d/tw");
+        assert_eq!(page.vim.status().as_deref(), Some("/tw"));
+    }
+
+    /// `dn` or `d/word` before the page's search text is made: the operator waits with the search
+    /// and is applied when it lands ([`Vim::resume`]), never dropped while the caret moves alone.
+    #[test]
+    fn a_search_waiting_for_the_page_keeps_its_operator() {
+        let text = "one two three two";
+        let not_yet = |_: &str, _: bool, _: usize, _: bool| Found::NotYet;
+        let ready = bytes_matcher(text);
+        fn cx<'a>(text: &'a str, search: PageSearch<'a>) -> Ctx<'a> {
+            Ctx { text, selection: 0..0, clipboard: &|| None, page_lines: 20, page_start: 0, page: None, search: Some(search) }
+        }
+        let cx = |search| cx(text, search);
+        let mut vim = Vim::new();
+        vim.set_search("two");
+        assert_eq!(vim.key(&Key::char('d'), &cx(&not_yet)), Some(vec![]));
+        assert_eq!(vim.key(&Key::char('n'), &cx(&not_yet)), Some(vec![]), "no caret move without the operator");
+        assert!(vim.waiting());
+        assert_eq!(vim.status().as_deref(), Some("dn"), "the command shows as pending");
+        assert_eq!(
+            vim.resume(&cx(&ready)),
+            [
+                Effect::Clipboard("one ".into()),
+                Effect::Edit { range: 0..4, text: String::new() },
+                Effect::Cursor(0),
+                Effect::Searched { pattern: "two".into(), match_case: false, all: true },
+            ]
+        );
+        assert!(!vim.waiting());
+        // `d/word`: the same, after typing the pattern.
+        let mut vim = Vim::new();
+        for key in parse("d/three") {
+            vim.key(&key, &cx(&not_yet));
+        }
+        assert_eq!(vim.key(&Key::named("enter"), &cx(&not_yet)), Some(vec![]));
+        assert!(vim.waiting());
+        assert!(matches!(&vim.resume(&cx(&ready))[..], [Effect::Clipboard(c), Effect::Edit { range, .. }, Effect::Cursor(0), Effect::Searched { .. }] if c == "one two " && *range == (0..8)));
+        // A count waits too: `2n` lands on the second match.
+        let mut vim = Vim::new();
+        vim.set_search("two");
+        vim.key(&Key::char('2'), &cx(&not_yet));
+        vim.key(&Key::char('n'), &cx(&not_yet));
+        assert!(matches!(vim.resume(&cx(&ready))[..], [Effect::Cursor(14), Effect::Searched { .. }]));
+        // A key the host didn't resume first gives the waiting search up.
+        let mut vim = Vim::new();
+        vim.set_search("two");
+        vim.key(&Key::char('d'), &cx(&not_yet));
+        vim.key(&Key::char('n'), &cx(&not_yet));
+        vim.key(&Key::char('l'), &cx(&ready));
+        assert!(!vim.waiting());
+        assert_eq!(vim.resume(&cx(&ready)), []);
+        assert_eq!(vim.status(), None);
+        // So does a click elsewhere (`cancel_waiting`): `d` and `n` go.
+        vim.key(&Key::char('d'), &cx(&not_yet));
+        vim.key(&Key::char('n'), &cx(&not_yet));
+        vim.cancel_waiting();
+        assert!(!vim.waiting());
+        assert_eq!(vim.status(), None);
+        assert_eq!(vim.key(&Key::char('l'), &cx(&ready)), Some(vec![Effect::Cursor(1)]), "no `d` left over");
     }
 
     #[test]

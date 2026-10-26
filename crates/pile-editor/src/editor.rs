@@ -58,6 +58,9 @@ pub enum EditorEvent {
     ParserFault(ParserFault),
     /// The find session's matches, current match or error changed (`find.rs`): the host's bar shows the count.
     SearchChanged,
+    /// The page's search text that a Vim search waited for ([`crate::PageSearch`]) is made: the host runs the
+    /// waiting search and the keys typed after it.
+    PageSearchReady,
 }
 
 /// A mark the host draws over text (thread anchors behind it, pile's own quoted text in a colour), mapped through

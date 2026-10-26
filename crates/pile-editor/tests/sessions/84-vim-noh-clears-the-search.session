@@ -1,0 +1,14 @@
+title: Vim: :noh clears the search's highlights (no longer refused), and n brings them back
+setups: line paragraph
+vim: normal
+start: "The sun rose. A sun hat.\nMore sun later, sunny."
+expect both: "The sun rose. A un hat.\nMore sun later, sunny."
+---
+/sun<enter>
+<lit:1 of 4>
+:noh<enter>
+<lit:none>
+// `n` searches again and shows them again, the current one where it lands; `x` deletes its `s`.
+n
+<lit:2 of 4>
+x
