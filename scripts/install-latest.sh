@@ -38,6 +38,7 @@ fi
   while :; do
     rm -f "$lock/again"
     oid=$(cat target/install-pending)
+    start=$SECONDS
     echo "== $(date '+%F %T') $(git rev-parse --short "$oid")"
     git worktree prune
     # Hooks off: checking out the build tree mustn't start another install.
@@ -48,6 +49,7 @@ fi
     else
       echo "couldn't check out $oid; nothing built"
     fi
+    echo "took $(( (SECONDS - start) / 60 ))m $(( (SECONDS - start) % 60 ))s, load $(sysctl -n vm.loadavg | awk '{print $2}')"
     [[ -e $lock/again ]] || break
   done
   # Old builds out, so target/ doesn't fill the disk (scripts/sweep.sh).
