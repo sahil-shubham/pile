@@ -502,6 +502,11 @@ What Settings → Vim keys would show, one line under the toggle:
 
 No Help page for now (Sahil wants to think more on that); the Learn page (§6.4) would replace the link.
 
+Built 2026-10-27 with the Settings redesign: Settings → Editor keeps the Vim keys toggle with a **See the keys**
+link, which opens Help → Keyboard Shortcuts at its **Vim** section: what pile's Vim does, generated from pile-vim's
+own tables (`pile_vim::COMMANDS`, checked by a test that types each one; `LEADER_KEYS`) and the writer's escape
+(`jk` from `~/.vimrc`), with the openvim.com line above as its one link to learn from.
+
 ## 7. Measurement plan
 
 pile has no telemetry and shouldn't get any for this (`docs/PLAN-roadmap.md:57`). So:

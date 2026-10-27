@@ -325,7 +325,7 @@ impl Connection {
             io::ErrorKind::AlreadyExists,
             format!(
                 "This link was used already, by {} on {}: each link adds one device. Make \
-                 another on your Mac (Settings → Add a device).",
+                 another on your Mac (Settings → Add a device…).",
                 taken.device, taken.joined
             ),
         ))

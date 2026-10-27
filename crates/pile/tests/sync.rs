@@ -243,7 +243,7 @@ fn a_sync_that_skipped_pages_says_so_until_one_goes_through_clean(cx: &mut TestA
     app.cx.run_until_parked();
     let text = app.cx.update(shown());
     assert!(
-        text.contains("Synced at ") && !text.contains("problem"),
+        text.contains("Synced just now") && !text.contains("problem"),
         "a clean sync clears it: {text}"
     );
 }

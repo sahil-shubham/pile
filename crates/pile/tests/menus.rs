@@ -222,12 +222,39 @@ fn keyboard_shortcuts_lists_the_keys_the_keymap_has(cx: &mut TestAppContext) {
     assert_eq!(keys(app.cx, "Thread notes", "Send the note"), ["⌘↩"]);
     assert_eq!(keys(app.cx, "Picker", "Open in a new window"), ["⌘↩"]);
     assert_eq!(
-        keys(app.cx, "Vim, in Normal mode", "Open a file"),
+        keys(app.cx, "Space, the leader", "Open a file"),
         ["Space Space"]
     );
+    assert_eq!(keys(app.cx, "Space, the leader", "Page history"), ["Space h"]);
+    // Vim's own tables: what it does, by kind, under one heading.
+    assert_eq!(keys(app.cx, "Moving", "Half a page down, up"), ["⌃D", "⌃U"]);
     assert_eq!(
-        keys(app.cx, "Vim, in Normal mode", "Page history"),
-        ["Space h"]
+        keys(app.cx, "Operators", "The same, on whole lines"),
+        ["dd", "cc", "yy", ">>", "<<"]
+    );
+    assert_eq!(keys(app.cx, "Insert mode", "Back to Normal mode"), ["⎋", "⌃["]);
+    let (_, list) = shortcuts_window(app.cx).unwrap();
+    let vim: Vec<String> = app.cx.update(|cx| {
+        list.read(cx)
+            .sections()
+            .iter()
+            .filter(|s| s.under.as_deref() == Some(pile::shortcuts::VIM))
+            .map(|s| s.title.to_string())
+            .collect()
+    });
+    assert_eq!(
+        vim,
+        [
+            "Moving",
+            "Operators",
+            "Text objects, after an operator or in Visual mode",
+            "Editing",
+            "Insert mode",
+            "Visual mode",
+            "Search",
+            "Command line",
+            "Space, the leader"
+        ]
     );
 
     // Esc closes it.
@@ -245,6 +272,24 @@ fn keyboard_shortcuts_lists_the_keys_the_keymap_has(cx: &mut TestAppContext) {
     app.cx.simulate_keystrokes(window, "cmd-w");
     app.cx.run_until_parked();
     assert!(shortcuts_window(app.cx).is_none());
+
+    // The writer's own way back to Normal mode, from their Vim config, as Settings → Editor →
+    // See the keys opens it.
+    let vimrc = std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join(".vimrc");
+    let config = pile_vim::config::Config::parse(
+        pile_vim::config::Syntax::Vimscript,
+        "inoremap jk <Esc>",
+        &vimrc,
+    );
+    app.cx.update(|cx| {
+        cx.set_global(pile::vim_config::VimConfig(std::sync::Arc::new(config)));
+        pile::shortcuts::open_vim(cx);
+    });
+    app.cx.run_until_parked();
+    assert_eq!(
+        keys(app.cx, "Insert mode", "Back to Normal (from ~/.vimrc)"),
+        ["jk"]
+    );
 }
 
 fn shortcuts_window(

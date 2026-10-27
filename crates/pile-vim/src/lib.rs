@@ -14,7 +14,8 @@
 //! go to the system clipboard (as `clipboard=unnamed`, so `"+` and `"*` are that clipboard), and
 //! `p` pastes whatever is on it. Insert mode is left with Esc, Ctrl-[, and the key sequences the
 //! writer's own Vim config maps to Esc (`config`: `inoremap jk <Esc>`), never with any of pile's
-//! choosing.
+//! choosing. [`COMMANDS`] lists all of it, by kind, for Help → Keyboard Shortcuts; a test types
+//! each one and checks it runs.
 //!
 //! A Vim command pile's Vim lacks (registers, marks, macros, Replace mode, `gU`, `:s`, … the
 //! families in [`MISSING`] and [`MISSING_EX`]) is refused by name: an [`Effect::Notice`] says so,
@@ -330,6 +331,123 @@ pub const MISSING_EX: &[(&str, usize, &str)] = &[
     ("wqall", 3, "quitting every window"),
     ("xall", 2, "quitting every window"),
     ("cquit", 2, "quitting every window"),
+];
+
+/// A command pile's Vim runs, as Help → Keyboard Shortcuts lists it: its keys, each a way to
+/// run it (`h`, `j`…), written as Vim's docs write them (`Ctrl-D`, `f{char}`, `/{text}`,
+/// `:{line}`), and what it does. A test types every one and checks it runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Command {
+    pub keys: &'static [&'static str],
+    pub what: &'static str,
+}
+
+/// Commands that go together, under a title.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Commands {
+    pub title: &'static str,
+    pub commands: &'static [Command],
+}
+
+const fn cmd(keys: &'static [&'static str], what: &'static str) -> Command {
+    Command { keys, what }
+}
+
+/// Everything pile's Vim does in Normal, Insert and Visual mode and on its command line, by kind
+/// (the leader's keys are [`LEADER_KEYS`]; what it refuses, [`MISSING`] and [`MISSING_EX`]).
+pub const COMMANDS: &[Commands] = &[
+    Commands {
+        title: "Moving",
+        commands: &[
+            cmd(&["h", "j", "k", "l"], "Left, down, up, right"),
+            cmd(&["w", "b", "e"], "Next word, back a word, the word's end"),
+            cmd(&["W", "B", "E"], "The same, punctuation and all"),
+            cmd(&["0", "^", "$"], "Line start, where its text starts, line end"),
+            cmd(&["gg", "G"], "Page start, page end (after a count, that line)"),
+            cmd(&["{", "}"], "Previous, next paragraph"),
+            cmd(&["f{char}", "F{char}", "t{char}", "T{char}"], "To a character on the line, or next to it"),
+            cmd(&[";", ","], "The last f or t again, or back"),
+            cmd(&["%"], "The matching bracket"),
+            cmd(&["+", "-"], "The next line's text, the previous line's"),
+            cmd(&["gj", "gk"], "Down, up a row as the line wraps"),
+            cmd(&["Ctrl-D", "Ctrl-U"], "Half a page down, up"),
+        ],
+    },
+    Commands {
+        title: "Operators",
+        commands: &[
+            cmd(&["d", "c", "y"], "Delete, change, copy: then a motion or object (dw, ci\")"),
+            cmd(&[">", "<"], "Nest, un-nest: then a motion or object"),
+            cmd(&["dd", "cc", "yy", ">>", "<<"], "The same, on whole lines"),
+            cmd(&["D", "C", "Y"], "Delete, change to the line's end; copy the line"),
+        ],
+    },
+    Commands {
+        title: "Text objects, after an operator or in Visual mode",
+        commands: &[
+            cmd(&["iw", "aw"], "A word, or with the space after it"),
+            cmd(&["iW", "aW"], "The same, punctuation and all"),
+            cmd(&["i\"", "a\"", "i'", "a'", "i`", "a`"], "Inside quotes, or with them"),
+            cmd(&["i(", "a(", "ib", "ab"], "Inside ( ), or with them"),
+            cmd(&["i[", "a["], "Inside [ ], or with them"),
+            cmd(&["i{", "a{", "iB", "aB"], "Inside { }, or with them"),
+            cmd(&["i<", "a<"], "Inside < >, or with them"),
+            cmd(&["ip", "ap"], "A paragraph, or with the blank lines after it"),
+        ],
+    },
+    Commands {
+        title: "Editing",
+        commands: &[
+            cmd(&["x", "X"], "Delete the character, the one before it"),
+            cmd(&["s", "S"], "Change the character, the line"),
+            cmd(&["r{char}"], "Replace the character"),
+            cmd(&["~"], "Switch the character's case"),
+            cmd(&["J"], "Join the next line to this one"),
+            cmd(&["p", "P"], "Paste after, before"),
+            cmd(&["u", "Ctrl-R"], "Undo, redo"),
+            cmd(&["."], "The last change again"),
+            cmd(&["Tab", "Shift-Tab"], "Nest, un-nest a list item"),
+        ],
+    },
+    Commands {
+        title: "Insert mode",
+        commands: &[
+            cmd(&["i", "a"], "Before the caret, after it"),
+            cmd(&["I", "A"], "Where the line's text starts, at its end"),
+            cmd(&["o", "O"], "A new line below (the list goes on), above"),
+            cmd(&["Esc", "Ctrl-["], "Back to Normal mode"),
+        ],
+    },
+    Commands {
+        title: "Visual mode",
+        commands: &[
+            cmd(&["v", "V"], "Select characters, whole lines"),
+            cmd(&["o"], "To the selection's other end"),
+            cmd(&["d", "c", "y", ">", "<"], "Delete, change, copy, nest, un-nest it"),
+            cmd(&["~", "u", "U"], "Switch its case, lowercase, uppercase"),
+            cmd(&["p"], "Replace it with what's copied"),
+            cmd(&["J"], "Join its lines"),
+            cmd(&["I", "A"], "Type before it, after it"),
+        ],
+    },
+    Commands {
+        title: "Search",
+        commands: &[
+            cmd(&["/{text}", "?{text}"], "Search forward, back (Return goes)"),
+            cmd(&["n", "N"], "The next match, the one before"),
+            cmd(&["*", "#"], "The word under the caret, forward, back"),
+            cmd(&[":noh"], "Clear the highlighted matches"),
+        ],
+    },
+    Commands {
+        title: "Command line",
+        commands: &[
+            cmd(&[":w"], "Save (pile saves as you type, too)"),
+            cmd(&[":q", ":wq", ":x", "ZZ"], "Save and close the window"),
+            cmd(&[":{line}", ":$"], "To that line, the last line"),
+            cmd(&["gd", "gD"], "Follow the link under the caret, in a new window"),
+        ],
+    },
 ];
 
 /// What the page is showing, as Vim needs it.
@@ -2773,6 +2891,8 @@ mod tests {
         clock: Option<Instant>,
         /// What Vim asked of the window: notices, saving, closing.
         said: Vec<Effect>,
+        /// Every effect, in order.
+        all: Vec<Effect>,
     }
 
     impl Page {
@@ -2787,6 +2907,7 @@ mod tests {
                 page: None,
                 clock: None,
                 said: Vec::new(),
+                all: Vec::new(),
             }
         }
 
@@ -2845,6 +2966,7 @@ mod tests {
                         self.selection = at..at;
                     }
                     Some(effects) => {
+                        self.all.extend(effects.iter().cloned());
                         for effect in effects {
                             match &effect {
                                 Effect::Edit { .. } => self.undo.push(self.text.clone()),
@@ -3730,6 +3852,80 @@ mod tests {
             let shown = format!("{}{name}", missing.keys);
             assert_eq!(page.shown(), "one |two", "{}", missing.keys);
             assert_eq!(notices(&page), [format!("pile's Vim doesn't have {} ({shown}) yet", missing.what)], "{}", missing.keys);
+        }
+    }
+
+    /// Every command the shortcuts list shows runs: typed as the list writes it, where it has
+    /// something to work on, it's never refused and does something.
+    #[test]
+    fn every_listed_command_runs() {
+        const TEXT: &str = "alpha three\n\nthe (one) \"two\" 'qu' `ti` [three] {four} <five> six\n- next item\n\nomega three";
+        // The caret one character into `word`.
+        let on = |word: &str| {
+            let at = TEXT.find(word).unwrap_or_else(|| panic!("{word}")) + 1;
+            format!("{}|{}", &TEXT[..at], &TEXT[at..])
+        };
+        for group in COMMANDS {
+            for command in group.commands {
+                for &keys in command.keys {
+                    // Visual mode's U uppercases; Normal mode's is refused.
+                    let refused_too = MISSING.iter().any(|m| m.keys == keys) && !(group.title == "Visual mode" && keys == "U");
+                    assert!(!refused_too, "{keys} is listed, and refused");
+                    let mut typed = keys
+                        .replace('<', "<lt>")
+                        .replace("{char}", "e")
+                        .replace("{text}", "three<enter>")
+                        .replace("{line}", "2");
+                    typed = match typed.as_str() {
+                        "Esc" => "<esc>".into(),
+                        "Tab" => "<tab>".into(),
+                        "Shift-Tab" => "<shift-tab>".into(),
+                        ctrl if ctrl.starts_with("Ctrl-") => format!("<c-{}>", ctrl[5..].to_lowercase()),
+                        ex if ex.starts_with(':') => format!("{ex}<enter>"),
+                        _ => typed,
+                    };
+                    // Where it starts, and what comes before and after it.
+                    let object = keys.chars().nth(1).filter(|_| group.title.starts_with("Text objects"));
+                    let marked = match object {
+                        Some('"') => on("two"),
+                        Some('\'') => on("qu"),
+                        Some('`') => on("ti"),
+                        Some('(' | 'b') => on("one"),
+                        Some('{' | 'B') => on("four"),
+                        Some('<') => on("five"),
+                        _ if keys.contains("Tab") => on("next"),
+                        _ => on("three]"),
+                    };
+                    let single_op = keys.len() == 1 && "dcy><".contains(keys);
+                    let insert = group.title == "Insert mode";
+                    let full = match group.title {
+                        "Moving" if matches!(keys, ";" | ",") => format!("fe{typed}"),
+                        "Operators" if single_op => format!("{typed}w"),
+                        t if t.starts_with("Text objects") => format!("d{typed}"),
+                        "Editing" if keys == "." => "x.".into(),
+                        "Editing" if keys == "u" => "xu".into(),
+                        "Editing" if keys == "Ctrl-R" => "xu<c-r>".into(),
+                        "Editing" if matches!(keys, "p" | "P") => format!("yw{typed}"),
+                        "Insert mode" if keys.starts_with("Esc") || keys.starts_with("Ctrl-") => format!("iz{typed}"),
+                        "Insert mode" => format!("{typed}z<esc>"),
+                        "Visual mode" if matches!(keys, "v" | "V") => typed,
+                        "Visual mode" if keys == "p" => "ywvlp".into(),
+                        "Visual mode" if matches!(keys, "I" | "A") => format!("vl{typed}z<esc>"),
+                        "Visual mode" => format!("vl{typed}"),
+                        "Search" if matches!(keys, "n" | "N") => format!("/three<enter>{typed}"),
+                        _ => typed,
+                    };
+                    let mut page = Page::new(&marked);
+                    page.keys(&full);
+                    let refused: Vec<&Effect> = page.all.iter().filter(|e| matches!(e, Effect::Notice(_))).collect();
+                    assert!(refused.is_empty(), "{keys} ({full}): {refused:?}");
+                    assert!(!page.all.is_empty(), "{keys} ({full}) did nothing");
+                    if insert {
+                        assert!(page.text.contains('z'), "{keys} ({full}): nothing typed");
+                        assert_eq!(page.vim.mode(), Mode::Normal, "{keys} ({full})");
+                    }
+                }
+            }
         }
     }
 }

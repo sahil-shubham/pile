@@ -178,7 +178,7 @@ impl std::fmt::Display for Failure {
             Failure::MissingScopes(scopes) => write!(
                 f,
                 "Cloudflare signed in without letting pile {}. Make the bucket and its key in \
-                 the dashboard instead, and enter them under \"Use any S3-compatible bucket\".",
+                 the dashboard instead, and enter them under \"Another S3 bucket…\".",
                 scopes
                     .iter()
                     .map(|s| match s.as_str() {
@@ -199,7 +199,7 @@ impl std::fmt::Display for Failure {
             Failure::BucketInUse(bucket) => write!(
                 f,
                 "{bucket} already holds a pile synced with another key. Join from a device \
-                 that syncs through it (there, Settings → Add a device), or pick a new bucket."
+                 that syncs through it (there, Settings → Add a device…), or pick a new bucket."
             ),
             Failure::BucketNotEmpty(bucket) => write!(
                 f,
@@ -210,9 +210,8 @@ impl std::fmt::Display for Failure {
             Failure::Api(e) => write!(f, "Cloudflare said: {e}"),
             Failure::NotMinted => write!(
                 f,
-                "This bucket's key was entered by hand (under \"Use any S3-compatible \
-                 bucket\"), so pile can't make a key for each device: a link carries this \
-                 device's own key."
+                "This bucket's key was entered by hand (under \"Another S3 bucket…\"), so pile \
+                 can't make a key for each device: a link carries this device's own key."
             ),
             Failure::NameTooLong(room) => write!(
                 f,

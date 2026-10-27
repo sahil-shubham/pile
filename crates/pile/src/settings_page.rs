@@ -1,17 +1,22 @@
-//! Settings: sync with your other devices, the agent's model and key, and on the Mac the editor's
-//! keys and backups. One view on both: its own window on the Mac (⌘, or pile → Settings…), a
-//! sheet over the page on the iPhone (Settings at the bottom of the panel). Everything applies
-//! as soon as it's set; nothing waits for a Save of the whole page.
+//! Settings: sync and backups, the agent's model and key, and on the Mac the editor's keys. One
+//! view on both: its own window on the Mac (⌘, or pile → Settings…), a sheet over the page on the
+//! iPhone (Settings at the bottom of the panel). Everything applies as soon as it's set; nothing
+//! waits for a Save of the whole page.
 //!
-//! A device that doesn't sync yet has three ways in, in this order: signing in with Cloudflare
-//! (pile makes the bucket and this device's key: `pile_sync::cloudflare`), joining another
-//! device with its link, or any S3-compatible bucket made by hand, tested before it's kept.
+//! The page is rows: what a thing is on the left, its value or control on the right, one short
+//! line under each section's title, one primary button per state, what can't be undone in red.
 //!
-//! A device that syncs lists the devices on the bucket (`pile_sync::devices`). On a bucket pile
-//! made with Cloudflare, the Mac adds a device by asking Cloudflare in the browser for a key
-//! for that device alone, whose one-time link it copies, and removes one by asking again to
-//! delete its key; nothing that could make or delete keys is kept between those moments. A
-//! bucket entered by hand has one key, which its link carries, and the page says so.
+//! A device that doesn't sync yet sees one way in, Sign in with Cloudflare (pile makes the bucket
+//! and this device's key: `pile_sync::cloudflare`), and two quieter ones: joining another device
+//! with its link, or any S3-compatible bucket made by hand, tested before it's kept. Choosing one
+//! puts its fields in the button's place, with Back. The phone, which can't sign in, joins.
+//!
+//! A device that syncs shows where, when it last synced, and the devices on the bucket
+//! (`pile_sync::devices`). On a bucket pile made with Cloudflare, the Mac adds a device by asking
+//! Cloudflare in the browser for a key for that device alone, whose one-time link it copies, and
+//! removes one by asking again to delete its key; nothing that could make or delete keys is kept
+//! between those moments. A bucket entered by hand has one key, which its link carries, and the
+//! page says so. Snapshots to a folder are a row in the same section (pile → Back Up Now makes one).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,9 +26,10 @@ use gpui_kit::base::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, EventEmitter,
-    FocusHandle, Focusable, Global, Hsla, IntoElement, MouseButton, Render, ScrollHandle,
-    SharedString, Subscription, Window, WindowBounds, WindowOptions, div, px, size,
+    FocusHandle, Focusable, FontWeight, Global, Hsla, IntoElement, MouseButton, Pixels, Render,
+    ScrollHandle, SharedString, Subscription, Window, WindowBounds, WindowOptions, div, px, size,
 };
+use jiff::Zoned;
 use pile_agent::zdr::Verdict;
 use pile_core::PileDir;
 use pile_sync::cloudflare::{self, Account, Bucket, Cloudflare, Failure, Session, SignIn};
@@ -143,6 +149,79 @@ enum Part {
     Devices,
 }
 
+/// How a device that doesn't sync yet is getting in: the three ways side by side, or the one
+/// chosen in their place.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Way {
+    Choose,
+    Join,
+    S3,
+}
+
+/// One of the S3 fields: its hint shows while it's focused, or a problem is in it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum S3Field {
+    Account,
+    Endpoint,
+    Region,
+    Bucket,
+    KeyId,
+    Secret,
+}
+
+impl S3Field {
+    fn name(self) -> &'static str {
+        match self {
+            S3Field::Account => "Account ID",
+            S3Field::Endpoint => "Endpoint",
+            S3Field::Region => "Region",
+            S3Field::Bucket => "Bucket",
+            S3Field::KeyId => "Access key ID",
+            S3Field::Secret => "Secret",
+        }
+    }
+
+    /// What goes in it, for `preset`.
+    fn hint(self, preset: Preset) -> &'static str {
+        match (self, preset) {
+            (S3Field::Account, _) => "On R2's overview in Cloudflare; it fills in the endpoint.",
+            (S3Field::Endpoint, Preset::R2) => "Filled in from the account ID.",
+            (S3Field::Endpoint, Preset::Aws) => {
+                "Names the bucket's region, like https://s3.eu-west-2.amazonaws.com."
+            }
+            (S3Field::Endpoint, Preset::B2) => {
+                "On the bucket's page in Backblaze, like https://s3.us-west-004.backblazeb2.com."
+            }
+            (S3Field::Endpoint, Preset::Wasabi) => {
+                "Names the bucket's region, like https://s3.eu-central-2.wasabisys.com."
+            }
+            (S3Field::Endpoint, Preset::Other) => "https:// and the host, and its port if it has one.",
+            (S3Field::Region, Preset::R2) => "auto on R2.",
+            (S3Field::Region, _) => "The bucket's region; it follows the endpoint. Often us-east-1.",
+            (S3Field::Bucket, _) => "Lowercase letters, digits, dots and hyphens.",
+            (S3Field::KeyId, _) => "From the key you made for this bucket.",
+            (S3Field::Secret, _) => "Kept in this device's Keychain, never in the pile.",
+        }
+    }
+
+    /// The field a problem `Connection::s3` found is in.
+    fn of_problem(problem: &str) -> Option<S3Field> {
+        if problem.starts_with("The endpoint") {
+            Some(S3Field::Endpoint)
+        } else if problem.contains("bucket's name") {
+            Some(S3Field::Bucket)
+        } else if problem.starts_with("A region") {
+            Some(S3Field::Region)
+        } else if problem.starts_with("The access key ID") {
+            Some(S3Field::KeyId)
+        } else if problem.starts_with("The secret") {
+            Some(S3Field::Secret)
+        } else {
+            None
+        }
+    }
+}
+
 /// Asking Cloudflare to add or remove a device, as far as it's got.
 enum Asking {
     Idle,
@@ -237,19 +316,19 @@ impl Preset {
     pub fn hint(self) -> &'static str {
         match self {
             Preset::R2 => {
-                "In Cloudflare: R2 → Create bucket, then Manage API tokens → Create token with Object Read & Write on that bucket. The account ID is on R2's overview; it fills in the endpoint. Region: auto. R2 refuses second writes (If-None-Match), as pile needs."
+                "In Cloudflare: R2 → Create bucket, then Manage API tokens → a token with Object Read & Write on it. R2 refuses second writes (If-None-Match), as pile needs."
             }
             Preset::Aws => {
-                "The region is the bucket's (us-east-1, eu-west-2…) and the endpoint names it. The key needs s3:ListBucket, GetObject, PutObject and DeleteObject on the bucket. AWS refuses second writes (If-None-Match) since 2024."
+                "The key needs s3:ListBucket, GetObject, PutObject and DeleteObject on the bucket. AWS refuses second writes (If-None-Match), as pile needs."
             }
             Preset::B2 => {
-                "The endpoint and region are on the bucket's page (s3.us-west-004…). Backblaze B2 doesn't honour If-None-Match: *, which pile needs so nothing it wrote is replaced: Test connection will say so."
+                "Backblaze B2 doesn't honour If-None-Match: *, which pile needs so nothing it wrote is replaced: Test connection will say so."
             }
             Preset::Wasabi => {
-                "The endpoint names the bucket's region (s3.eu-central-2.wasabisys.com). Wasabi doesn't document If-None-Match: *, which pile needs: Test connection finds out."
+                "Wasabi doesn't document If-None-Match: *, which pile needs: Test connection finds out."
             }
             Preset::Other => {
-                "Any S3-compatible store over https://: MinIO, Tigris and others. The region is often us-east-1. pile needs If-None-Match: * on writes (MinIO and Tigris honour it): Test connection checks."
+                "Any S3-compatible store over https://: MinIO, Tigris and others. pile needs If-None-Match: * on writes (MinIO and Tigris honour it): Test connection checks."
             }
         }
     }
@@ -261,6 +340,8 @@ pub struct SettingsPage {
     scroll: ScrollHandle,
     // Sync.
     signing: Signing,
+    /// Not syncing yet: the way in chosen.
+    way: Way,
     link: Entity<InputState>,
     preset: Preset,
     account: Entity<InputState>,
@@ -270,8 +351,14 @@ pub struct SettingsPage {
     key_id: Entity<InputState>,
     secret: Entity<InputState>,
     sync_note: Option<(Part, Note)>,
+    /// The S3 field the last S3 problem is in.
+    s3_problem: Option<S3Field>,
     /// Adding or removing a device.
     asking: Asking,
+    /// Add a device… was chosen: the name field shows.
+    adding_open: bool,
+    /// Disconnect… was chosen: it asks first.
+    confirm_disconnect: bool,
     /// The name of the device to add.
     device: Entity<InputState>,
     /// The devices on the bucket, once listed, or why they couldn't be.
@@ -281,6 +368,8 @@ pub struct SettingsPage {
     // Agent.
     model: Entity<InputState>,
     key: Entity<InputState>,
+    /// Change was chosen: the model and key fields show.
+    agent_open: bool,
     agent_note: Option<Note>,
     _observe: Vec<Subscription>,
 }
@@ -312,13 +401,7 @@ impl SettingsPage {
         let model = agent::endpoint(cx).map_or(agent::DEFAULT_MODEL.to_owned(), |e| e.model);
         let model = field(agent::DEFAULT_MODEL, model, false, window, cx);
         let preset = Preset::R2;
-        let account = field(
-            "on R2's overview; fills in the endpoint",
-            String::new(),
-            false,
-            window,
-            cx,
-        );
+        let account = field("", String::new(), false, window, cx);
         let endpoint = field(preset.placeholder(), String::new(), false, window, cx);
         let region = field("blank: the endpoint's", "auto".into(), false, window, cx);
         let observe = vec![
@@ -369,41 +452,55 @@ impl SettingsPage {
         ];
         agent::check_retention(cx);
         cx.on_release(|this, cx| this.let_go(cx)).detach();
+        // "Synced 2 minutes ago" stays true while the page is open.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(30))
+                    .await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         let mut page = Self {
             pile,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             signing: Signing::Idle,
+            way: Way::Choose,
             link: field("pile-sync:…", String::new(), true, window, cx),
             preset,
             account,
             endpoint,
             region,
-            bucket: field(
-                "lowercase letters, digits, dots, hyphens",
-                String::new(),
-                false,
-                window,
-                cx,
-            ),
+            bucket: field("my-pile", String::new(), false, window, cx),
             key_id: field("", String::new(), false, window, cx),
             secret: field("", String::new(), true, window, cx),
             sync_note: None,
+            s3_problem: None,
             asking: Asking::Idle,
-            device: field(
-                "the device's name, like iPhone",
-                String::new(),
-                false,
-                window,
-                cx,
-            ),
+            adding_open: false,
+            confirm_disconnect: false,
+            device: field("like iPhone", String::new(), false, window, cx),
             devices: None,
             listed_for: None,
             model,
             key: field(Self::key_placeholder(cx), String::new(), true, window, cx),
+            agent_open: false,
             agent_note: None,
             _observe: observe,
         };
+        // A field's hint shows while it's focused.
+        for input in page.s3_inputs() {
+            let watch = cx.subscribe(&input, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Focus | InputEvent::Blur) {
+                    cx.notify();
+                }
+            });
+            page._observe.push(watch);
+        }
         page.list_devices(cx);
         page.focus.focus(window, cx);
         page
@@ -411,7 +508,7 @@ impl SettingsPage {
 
     fn key_placeholder(cx: &App) -> &'static str {
         if agent::has_key(cx) {
-            "Kept in your keychain"
+            "Kept in your Keychain"
         } else {
             "sk-or-…"
         }
@@ -423,7 +520,92 @@ impl SettingsPage {
 
     fn say(&mut self, part: Part, note: Note, cx: &mut Context<Self>) {
         self.sync_note = Some((part, note));
+        self.s3_problem = None;
         cx.notify();
+    }
+
+    // ---- What shows ---------------------------------------------------------------------------
+
+    /// Join from another device: the link field in place of the ways in, focused.
+    pub fn show_join(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_way(Way::Join, window, cx);
+    }
+
+    /// Another S3 bucket…: the provider and the bucket's fields in place of the ways in, the
+    /// first focused.
+    pub fn show_s3(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_way(Way::S3, window, cx);
+    }
+
+    /// Back: the ways in again.
+    pub fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_way(Way::Choose, window, cx);
+    }
+
+    fn choose_way(&mut self, way: Way, window: &mut Window, cx: &mut Context<Self>) {
+        self.way = way;
+        if self
+            .sync_note
+            .as_ref()
+            .is_some_and(|(part, _)| matches!(part, Part::Cloudflare | Part::Link | Part::S3))
+        {
+            self.sync_note = None;
+        }
+        self.s3_problem = None;
+        match self.fields(cx).first() {
+            Some(first) if way != Way::Choose => {
+                first.update(cx, |input, cx| input.focus(window, cx))
+            }
+            _ => self.focus.focus(window, cx),
+        }
+        cx.notify();
+    }
+
+    /// Add a device…: the new device's name field, focused.
+    pub fn show_add_device(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.adding_open = true;
+        self.device
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Cancel under the name field: stops waiting for the browser if it's waiting, else puts the
+    /// field away.
+    fn cancel_add_device(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.asking, Asking::Waiting(_)) {
+            self.cancel_asking(cx);
+            return;
+        }
+        self.adding_open = false;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Change, beside the agent's model: its model and key fields, the model focused.
+    pub fn change_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent_open = true;
+        self.agent_note = None;
+        self.model
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Cancel under the agent's fields: put away, the model as it's kept.
+    fn close_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent_open = false;
+        self.agent_note = None;
+        let model = agent::endpoint(cx).map_or(agent::DEFAULT_MODEL.to_owned(), |e| e.model);
+        self.model
+            .update(cx, |input, cx| input.set_value(model, window, cx));
+        self.key
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Whether the agent's fields show: chosen with Change, or needed (no key for OpenRouter).
+    fn agent_fields_shown(&self, cx: &App) -> bool {
+        self.agent_open || needs_key(cx)
     }
 
     // ---- Sync: signing in with Cloudflare ---------------------------------------------------
@@ -437,7 +619,7 @@ impl SettingsPage {
             self.say(
                 Part::Cloudflare,
                 Note::Problem(
-                    "This build of pile has no Cloudflare sign-in yet (it's built with PILE_CLOUDFLARE_CLIENT_ID). Make the bucket and its key in Cloudflare's dashboard and enter them below, under Cloudflare R2."
+                    "This build of pile has no Cloudflare sign-in yet (it's built with PILE_CLOUDFLARE_CLIENT_ID). Make the bucket and its key in Cloudflare's dashboard and enter them under Another S3 bucket…"
                         .into(),
                 ),
                 cx,
@@ -694,7 +876,7 @@ impl SettingsPage {
             Err(_) => self.say(
                 Part::Link,
                 Note::Problem(
-                    "That isn't a sync link. On your other device: Settings → Devices → Add a device."
+                    "That isn't a sync link. On your other device: Settings → Sync & backup → Add a device…"
                         .into(),
                 ),
                 cx,
@@ -728,6 +910,7 @@ impl SettingsPage {
             .is_some_and(|(part, _)| *part == Part::S3)
         {
             self.sync_note = None;
+            self.s3_problem = None;
         }
         cx.notify();
     }
@@ -745,7 +928,10 @@ impl SettingsPage {
         match made {
             Ok(connection) => Some(connection),
             Err(error) => {
-                self.say(Part::S3, Note::Problem(error.to_string().into()), cx);
+                let problem = error.to_string();
+                let field = S3Field::of_problem(&problem);
+                self.say(Part::S3, Note::Problem(problem.into()), cx);
+                self.s3_problem = field;
                 None
             }
         }
@@ -812,6 +998,8 @@ impl SettingsPage {
                         input.update(cx, |input, cx| input.set_value("", window, cx));
                     }
                     this.focus.focus(window, cx);
+                    // Disconnecting later starts from the ways in again.
+                    this.way = Way::Choose;
                 }
                 cx.notify();
             })
@@ -1033,6 +1221,7 @@ impl SettingsPage {
                     cx,
                 );
                 this.list_devices(cx);
+                this.adding_open = false;
                 Ok::<(), String>(())
             });
             let why = match shown {
@@ -1204,7 +1393,7 @@ impl SettingsPage {
                             None
                         };
                         let mut said = format!(
-                            "Removed {who}'s key: from its next sync, the bucket refuses it. {who} keeps its copy of the pile and the encryption key; what it wrote stays here."
+                            "Removed {who}'s key: from its next sync, the bucket refuses it. {who} keeps its copy of the pile and the encryption key; what it wrote stays here. If it was lost or stolen, that key still opens what's already in the bucket: to keep what you write next from it, Disconnect, sign in with Cloudflare for a new bucket and add your devices again."
                         );
                         if let Some(e) = unnoted {
                             said.push_str(&format!(" (The bucket couldn't be told, so it may still be listed: {e}.)"));
@@ -1223,7 +1412,15 @@ impl SettingsPage {
         .detach();
     }
 
+    /// Disconnect…: asks first.
+    fn ask_disconnect(&mut self, cx: &mut Context<Self>) {
+        self.confirm_disconnect = true;
+        cx.notify();
+    }
+
     fn disconnect(&mut self, cx: &mut Context<Self>) {
+        self.confirm_disconnect = false;
+        self.adding_open = false;
         self.sync_note = sync::disconnect(cx)
             .err()
             .map(|e| (Part::Connected, Note::Problem(e.into())));
@@ -1263,6 +1460,11 @@ impl SettingsPage {
                         input.set_value("", window, cx);
                         input.set_placeholder(Self::key_placeholder(cx), window, cx);
                     });
+                }
+                // Kept, with a key: back to the one row, "Saved." beside it.
+                if saved && agent::has_key(cx) {
+                    this.agent_open = false;
+                    this.focus.focus(window, cx);
                 }
                 cx.notify();
             })
@@ -1326,52 +1528,86 @@ impl SettingsPage {
 
     /// The S3 section's fields, in order (the account ID only for R2).
     fn s3_fields(&self) -> Vec<Entity<InputState>> {
+        self.s3_shown()
+            .into_iter()
+            .map(|f| self.s3_input(f).clone())
+            .collect()
+    }
+
+    /// The S3 fields shown, in order (the account ID only for R2).
+    fn s3_shown(&self) -> Vec<S3Field> {
         let mut out = Vec::new();
         if self.preset == Preset::R2 {
-            out.push(self.account.clone());
+            out.push(S3Field::Account);
         }
-        out.extend(
-            [
-                &self.endpoint,
-                &self.region,
-                &self.bucket,
-                &self.key_id,
-                &self.secret,
-            ]
-            .map(Clone::clone),
-        );
+        out.extend([
+            S3Field::Endpoint,
+            S3Field::Region,
+            S3Field::Bucket,
+            S3Field::KeyId,
+            S3Field::Secret,
+        ]);
         out
+    }
+
+    fn s3_input(&self, field: S3Field) -> &Entity<InputState> {
+        match field {
+            S3Field::Account => &self.account,
+            S3Field::Endpoint => &self.endpoint,
+            S3Field::Region => &self.region,
+            S3Field::Bucket => &self.bucket,
+            S3Field::KeyId => &self.key_id,
+            S3Field::Secret => &self.secret,
+        }
+    }
+
+    /// Every S3 field, shown or not.
+    fn s3_inputs(&self) -> [Entity<InputState>; 6] {
+        [
+            &self.account,
+            &self.endpoint,
+            &self.region,
+            &self.bucket,
+            &self.key_id,
+            &self.secret,
+        ]
+        .map(Clone::clone)
     }
 
     /// The fields on screen, in order.
     fn fields(&self, cx: &App) -> Vec<Entity<InputState>> {
         let mut out = Vec::new();
         if sync::status(cx).place.is_none() {
-            out.push(self.link.clone());
-            out.extend(self.s3_fields());
-        } else if matches!(self.adding(cx), Adding::Here) {
+            if matches!(self.signing, Signing::Idle) {
+                match self.way {
+                    Way::Join => out.push(self.link.clone()),
+                    Way::Choose if touch::enabled(cx) => out.push(self.link.clone()),
+                    Way::S3 => out.extend(self.s3_fields()),
+                    Way::Choose => {}
+                }
+            }
+        } else if matches!(self.adding(cx), Adding::Here) && self.adding_open {
             out.push(self.device.clone());
         }
-        out.extend([self.model.clone(), self.key.clone()]);
+        if self.agent_fields_shown(cx) {
+            out.extend([self.model.clone(), self.key.clone()]);
+        }
         out
     }
 }
 
 impl Render for SettingsPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let style = Style::get(cx).clone();
         let p = style.palette;
         let phone = touch::enabled(cx);
-        let small = style.type_.small_size;
-        let body = style.type_.ui_size * 0.88;
 
         let mut sections: Vec<AnyElement> = vec![
-            self.sync_section(&style, cx),
-            self.agent_section(&style, cx),
+            self.sync_section(&style, window, cx),
+            self.agent_section(&style, window, cx),
         ];
         if !phone {
             sections.push(self.editor_section(&style, cx));
-            sections.push(self.backup_section(&style, cx));
         }
 
         let header = div()
@@ -1386,11 +1622,13 @@ impl Render for SettingsPage {
             .child(
                 div()
                     .text_size(style.type_.ui_size)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.ink)
                     .child("Settings"),
             )
             .child(
-                button("settings-done", "Done", p.accent, &style)
+                text_button("settings-done", "Done", p.accent, &style)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx))),
             );
 
@@ -1404,7 +1642,7 @@ impl Render for SettingsPage {
             .bg(p.paper)
             .text_color(p.ink)
             .font_family(style.type_.body_family.clone())
-            .text_size(body)
+            .text_size(style.type_.ui_size)
             .line_height(gpui_kit::relative(1.45))
             .on_action(cx.listener(|this, _: &NewLine, window, cx| this.submit(window, cx)))
             .on_action(cx.listener(|this, _: &IndentItem, window, cx| this.step(false, window, cx)))
@@ -1429,19 +1667,12 @@ impl Render for SettingsPage {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(28.))
+                            .gap(px(36.))
                             .px(style.space.chrome * 2.)
-                            .pt(px(if phone { 20. } else { 8. }))
+                            .pt(px(if phone { 20. } else { 12. }))
                             .pb(px(if phone { 120. } else { 40. }))
                             .max_w(px(620.))
-                            .text_size(body)
-                            .children(sections)
-                            .child(
-                                div().text_size(small).text_color(p.muted).child(format!(
-                                    "This device writes as {}.",
-                                    self.pile.writer()
-                                )),
-                            ),
+                            .children(sections),
                     ),
             )
     }
@@ -1449,19 +1680,19 @@ impl Render for SettingsPage {
 
 // ---- What it says -----------------------------------------------------------------------------
 
-/// The line under "Syncing through …": (text, whether it's a problem). A sync that skipped
+/// The line under where this device syncs: (text, whether it's a problem). A sync that skipped
 /// anything says so, with the first thing it skipped, until a later one goes through clean.
-fn sync_line(status: &sync::Status) -> (String, bool) {
+fn sync_line(status: &sync::Status, now: &Zoned) -> (String, bool) {
     match (&status.last, status.running) {
         (_, true) => ("Syncing…".into(), false),
         (Some(Ok(synced)), _) => {
-            let at = synced.at.strftime("%H:%M:%S");
+            let when = ago(&synced.at, now);
             match synced.problems.as_slice() {
-                [] => (format!("Synced at {at}."), false),
-                [only] => (format!("Synced at {at}, with a problem: {only}"), true),
+                [] => (format!("Synced {when}"), false),
+                [only] => (format!("Synced {when}, with a problem: {only}"), true),
                 [first, ..] => (
                     format!(
-                        "Synced at {at}, with {} problems. The first: {first}",
+                        "Synced {when}, with {} problems. The first: {first}",
                         synced.problems.len()
                     ),
                     true,
@@ -1470,6 +1701,18 @@ fn sync_line(status: &sync::Status) -> (String, bool) {
         }
         (Some(Err(error)), _) => (format!("Couldn't sync: {error}"), true),
         (None, _) => ("Waiting for the first sync.".into(), false),
+    }
+}
+
+/// When `at` was, from `now`: "just now", "2 minutes ago", "at 14:05" earlier today, else the day.
+fn ago(at: &Zoned, now: &Zoned) -> String {
+    let seconds = now.timestamp().as_second() - at.timestamp().as_second();
+    match seconds / 60 {
+        ..1 => "just now".into(),
+        1 => "a minute ago".into(),
+        minutes @ 2..60 => format!("{minutes} minutes ago"),
+        _ if at.date() == now.date() => format!("at {}", at.strftime("%H:%M")),
+        _ => format!("on {}", at.strftime("%b %-d at %H:%M")),
     }
 }
 
@@ -1512,8 +1755,18 @@ fn capitalized(text: &str) -> String {
         .unwrap_or_default()
 }
 
-/// What the Agent section says of where threads go: OpenRouter's promise, or, for an endpoint set
-/// in `.pile/settings.json` by hand (a server on this Mac, say), what pile knows of it and no more.
+/// Whether threads go to OpenRouter (or nowhere yet), rather than an endpoint set by hand.
+fn openrouter(cx: &App) -> bool {
+    agent::endpoint(cx).is_none_or(|e| e.kind() == pile_agent::endpoint::Kind::OpenRouter)
+}
+
+/// Whether threads still need an OpenRouter key: the agent's fields show until there is one.
+fn needs_key(cx: &App) -> bool {
+    !agent::has_key(cx) && openrouter(cx)
+}
+
+/// The line under the Agent section's title: OpenRouter's promise, or, for an endpoint set in
+/// `.pile/settings.json` by hand (a server on this Mac, say), what pile knows of it and no more.
 fn agent_about(cx: &App) -> String {
     match agent::endpoint(cx).filter(|e| e.kind() != pile_agent::endpoint::Kind::OpenRouter) {
         Some(endpoint) => format!(
@@ -1521,9 +1774,17 @@ fn agent_about(cx: &App) -> String {
              OpenRouter instead.",
             endpoint.destination()
         ),
-        None => "Threads go to OpenRouter, and only to providers that keep nothing (zero data \
-                 retention)."
-            .into(),
+        None => AGENT_LINE.into(),
+    }
+}
+
+/// The agent's row: where threads go, and the model.
+fn agent_label(cx: &App) -> String {
+    let model = agent::endpoint(cx).map_or(agent::DEFAULT_MODEL.to_owned(), |e| e.model);
+    if openrouter(cx) {
+        format!("OpenRouter · {model}")
+    } else {
+        format!("Your endpoint · {model}")
     }
 }
 
@@ -1560,18 +1821,68 @@ fn note_line(note: Option<&Note>) -> Option<(SharedString, bool)> {
     })
 }
 
+/// `path` with the home folder as `~`.
+fn tilde(path: &std::path::Path) -> String {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    match home.as_deref().and_then(|home| path.strip_prefix(home).ok()) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+/// Where this device syncs, as its row names it: the provider, then the bucket (or the folder).
+/// A bucket pile made with Cloudflare is R2's, wherever its endpoint points.
+fn place_label(connection: &Connection) -> String {
+    if connection.minted.is_some() && !connection.bucket.is_empty() {
+        return format!("Cloudflare R2 · {}", connection.bucket);
+    }
+    if let Some(path) = connection.endpoint.strip_prefix("file://") {
+        return format!("Folder · {}", tilde(std::path::Path::new(path)));
+    }
+    let host = connection
+        .endpoint
+        .trim_start_matches("https://")
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    let provider = if host.ends_with(".r2.cloudflarestorage.com") {
+        "Cloudflare R2"
+    } else if host.ends_with(".amazonaws.com") {
+        "AWS S3"
+    } else if host.ends_with(".backblazeb2.com") {
+        "Backblaze B2"
+    } else if host.ends_with(".wasabisys.com") {
+        "Wasabi"
+    } else {
+        host
+    };
+    format!("{provider} · {}", connection.bucket)
+}
+
+const SYNC_TITLE_MAC: &str = "Sync & backup";
+const SYNC_TITLE_PHONE: &str = "Sync";
+const SYNC_LINE: &str = "Your pile on all your devices, encrypted, in a bucket you own.";
 const CLOUDFLARE_TITLE: &str = "Sign in with Cloudflare";
-const CLOUDFLARE_ABOUT: &str = "pile makes an R2 bucket in your account, locks its history against removal, and keeps only a key for that bucket on this device.";
-const CLOUDFLARE_PHONE: &str = "Sign in on your Mac (Settings → Sign in with Cloudflare), add this iPhone there (Add a device), and join here with the link it copies.";
-const JOIN_TITLE: &str = "Join your other device";
-const S3_TITLE: &str = "Use any S3-compatible bucket";
+const JOIN_TITLE: &str = "Join from another device";
+const JOIN_ABOUT: &str =
+    "On a device that syncs: Settings → Sync & backup → Add a device… (or Copy link). Paste its link here.";
+const JOIN_PHONE: &str = "On your Mac: Settings → Sign in with Cloudflare, then Add a device… for this iPhone. Paste its link here.";
+const S3_TITLE: &str = "Another S3 bucket…";
 const DEVICES_TITLE: &str = "Devices";
-const ADD_ABOUT: &str = "Add a device: Cloudflare asks you, in the browser, to let pile make a key for that device alone. Its link (that key and the encryption key, nothing of this Mac's own) is copied: paste it into Settings on that device, and only there. It works once.";
-const REMOVE_ABOUT: &str = "Remove asks Cloudflare again, then deletes that device's key: from its next sync, the bucket refuses it. It keeps its copy of the pile and the encryption key, and what it wrote stays here. If it was lost or stolen, that key still opens what's in the bucket: move to a new bucket and key (Disconnect, sign in with Cloudflare for a new bucket, add your devices again), so nothing written from then on can be read with it.";
+const ADD_TITLE: &str = "Add a device…";
+const ADD_ABOUT: &str = "Cloudflare asks in your browser, then pile copies a link with a key for that device alone: paste it into Settings there, once.";
 const ADD_ON_MAC: &str =
-    "Add or remove a device on your Mac (Settings → Devices): Cloudflare asks you there.";
-const SHARED_ABOUT: &str = "This bucket's key was entered by hand, so pile can't make one for each device: the link carries this device's key, and every device that joins with it shares it. To cut one off, make a new key in your provider's dashboard and connect each device you keep again.";
+    "Add or remove a device on your Mac (Settings → Sync & backup): Cloudflare asks you there.";
+const SHARED_TITLE: &str = "Every device shares this key";
+const SHARED_ABOUT: &str = "This bucket's key was entered by hand, so pile can't make one for each device: every device that joins with the link shares it.";
+const DISCONNECT_ASK: &str =
+    "Stop syncing on this device? The pile stays here and in the bucket.";
 const LISTING: &str = "Listing the devices…";
+const SNAPSHOTS_TITLE: &str = "Snapshots to a folder";
+const AGENT_LINE: &str = "Only providers that keep nothing. Key in your Keychain.";
+const KEY_PROMPT: &str = "Threads need an OpenRouter key, from openrouter.ai/keys.";
+const EDITOR_LINE: &str = "How the page takes keys.";
+const VIM_ABOUT: &str = "Normal, Insert and Visual modes.";
 
 /// How this device adds another.
 enum Adding {
@@ -1583,7 +1894,7 @@ enum Adding {
     Shared,
 }
 
-/// What the devices list says of an add that didn't finish, after the device's name.
+/// What the devices list says of an add that didn't finish, under the device's name.
 fn unfinished_detail(adding: &connection::Unfinished) -> String {
     format!(
         "adding it didn't finish: a key named \"{}\" may be left in Cloudflare",
@@ -1591,14 +1902,28 @@ fn unfinished_detail(adding: &connection::Unfinished) -> String {
     )
 }
 
-/// What the devices list says of a device, after its name.
-fn device_detail(device: &Device) -> String {
-    let this = if device.this { "this device · " } else { "" };
-    match &device.key {
-        Key::Own { name, .. } => format!("{this}its own key, {name}"),
+/// A device's name on its row: this one says so.
+fn device_name(device: &Device) -> String {
+    if device.this {
+        format!("{} (this one)", device.name)
+    } else {
+        device.name.clone()
+    }
+}
+
+/// What the devices list says of a device, under its name: its key, and for this one the writer
+/// its changes are signed as.
+fn device_detail(device: &Device, writer: &str) -> String {
+    let key = match &device.key {
+        Key::Own { name, .. } => format!("its own key, {name}"),
         Key::Invited { name, .. } => format!("added, not joined yet · {name}"),
-        Key::Shared if device.this => format!("{this}the bucket's one key"),
+        Key::Shared if device.this => "the bucket's one key".into(),
         Key::Shared => "shares another device's key, so it can't be removed alone".into(),
+    };
+    if device.this {
+        format!("{key} · writes as {writer}")
+    } else {
+        key
     }
 }
 
@@ -1611,17 +1936,55 @@ impl SettingsPage {
             .map(|(_, note)| note)
     }
 
-    /// The words on the page now, section by section (what a screen reader or a test reads).
+    /// The S3 problem shown under its field, if the last S3 note is one.
+    fn field_problem(&self) -> Option<(S3Field, SharedString)> {
+        match (self.s3_problem, self.note_at(Part::S3)) {
+            (Some(field), Some(Note::Problem(text))) => Some((field, text.clone())),
+            _ => None,
+        }
+    }
+
+    /// The snapshots row's fact: off, or where they go and the last one.
+    fn snapshots_fact(&self, cx: &App) -> (String, bool) {
+        let Some(folder) = Settings::load(&self.pile).backup.map(|b| b.folder) else {
+            return ("Off".into(), false);
+        };
+        let place = tilde(&folder);
+        match backup::status(cx) {
+            Some(status) if status.error.is_some() => (
+                format!(
+                    "{place} · the last one failed: {}",
+                    status.error.clone().unwrap_or_default()
+                ),
+                true,
+            ),
+            Some(status) if status.last.is_some() => {
+                let at = status.last.unwrap_or_default();
+                let now = pile_core::time::now();
+                let at = at.to_zoned(now.time_zone().clone());
+                (format!("{place} · last one {}", ago(&at, &now)), false)
+            }
+            _ => (format!("{place} · none yet"), false),
+        }
+    }
+
+    /// The words on the page now, section by section, in order (what a screen reader or a test
+    /// reads).
     pub fn visible_text(&self, cx: &App) -> String {
-        let mut out = vec!["Sync".to_owned()];
-        let status = sync::status(cx);
+        let phone = touch::enabled(cx);
+        let mut out = vec![
+            if phone { SYNC_TITLE_PHONE } else { SYNC_TITLE_MAC }.to_owned(),
+            SYNC_LINE.to_owned(),
+        ];
         let note = |part: Part, out: &mut Vec<String>| {
             out.extend(note_line(self.note_at(part)).map(|n| n.0.to_string()));
         };
-        match &status.place {
-            Some(place) => {
-                out.push(format!("Syncing through {place}."));
-                out.push(sync_line(&status).0);
+        match sync::connection(cx) {
+            Some(connection) => {
+                let status = sync::status(cx);
+                out.push(place_label(&connection));
+                out.push(sync_line(&status, &pile_core::time::now()).0);
+                out.push("Sync now".into());
                 note(Part::Connected, &mut out);
                 out.push(DEVICES_TITLE.into());
                 match &self.devices {
@@ -1636,8 +1999,8 @@ impl SettingsPage {
                             };
                             out.push(format!(
                                 "{} — {}{remove}",
-                                device.name,
-                                device_detail(device)
+                                device_name(device),
+                                device_detail(device, self.pile.writer())
                             ));
                         }
                     }
@@ -1655,24 +2018,31 @@ impl SettingsPage {
                     ));
                 }
                 match self.adding(cx) {
-                    Adding::Here => out.extend([
-                        "Add a device…".into(),
-                        ADD_ABOUT.into(),
-                        REMOVE_ABOUT.into(),
-                    ]),
+                    Adding::Here if self.adding_open => {
+                        out.extend(["Name".into(), ADD_ABOUT.into(), "Add".into(), "Cancel".into()])
+                    }
+                    Adding::Here => out.push(ADD_TITLE.into()),
                     Adding::OnMac => out.push(ADD_ON_MAC.into()),
-                    Adding::Shared => out.extend(["Copy link".into(), SHARED_ABOUT.into()]),
+                    Adding::Shared => out.extend([
+                        SHARED_TITLE.into(),
+                        SHARED_ABOUT.into(),
+                        "Copy link".into(),
+                    ]),
                 }
                 note(Part::Devices, &mut out);
-            }
-            None => {
-                out.push(CLOUDFLARE_TITLE.into());
-                if touch::enabled(cx) {
-                    out.push(CLOUDFLARE_PHONE.into());
+                if self.confirm_disconnect {
+                    out.extend([DISCONNECT_ASK.into(), "Disconnect".into(), "Cancel".into()]);
                 } else {
-                    out.push(CLOUDFLARE_ABOUT.into());
+                    out.push("Disconnect…".into());
                 }
-                if let Signing::Choosing(choice) = &self.signing {
+            }
+            None => match &self.signing {
+                Signing::Waiting(_) => {
+                    note(Part::Cloudflare, &mut out);
+                    out.push("Cancel".into());
+                }
+                Signing::Making => note(Part::Cloudflare, &mut out),
+                Signing::Choosing(choice) => {
                     out.push("Signed in to Cloudflare.".into());
                     if choice.accounts.len() > 1 {
                         out.push(format!(
@@ -1685,26 +2055,101 @@ impl SettingsPage {
                                 .join(", ")
                         ));
                     }
-                    if let Some(buckets) = &choice.buckets {
-                        out.push(format!("Bucket: New bucket, {}", buckets.join(", ")));
+                    match &choice.buckets {
+                        Some(buckets) => {
+                            out.push(format!("Bucket: New bucket, {}", buckets.join(", ")))
+                        }
+                        None => out.push("Listing the account's buckets…".into()),
                     }
+                    out.push(bucket_hint(&choice.bucket).into());
+                    out.extend(["Connect".into(), "Cancel".into()]);
+                    note(Part::Cloudflare, &mut out);
                 }
-                note(Part::Cloudflare, &mut out);
-                out.push(JOIN_TITLE.into());
-                note(Part::Link, &mut out);
-                out.push(S3_TITLE.into());
-                out.push(self.preset.hint().into());
-                note(Part::S3, &mut out);
-            }
+                Signing::Idle => match self.way {
+                    Way::Choose if !phone => {
+                        out.push(CLOUDFLARE_TITLE.into());
+                        out.push(format!("or {JOIN_TITLE} · {S3_TITLE}"));
+                        note(Part::Cloudflare, &mut out);
+                    }
+                    Way::Choose | Way::Join => {
+                        let phone_choose = phone && self.way == Way::Choose;
+                        out.push(JOIN_TITLE.into());
+                        out.push(if phone { JOIN_PHONE } else { JOIN_ABOUT }.into());
+                        out.extend(["Link".into(), "Join".into()]);
+                        if !phone_choose {
+                            out.push("Back".into());
+                        }
+                        note(Part::Link, &mut out);
+                        if phone_choose {
+                            out.push(format!("or {S3_TITLE}"));
+                        }
+                    }
+                    Way::S3 => {
+                        out.push(S3_TITLE.trim_end_matches('…').into());
+                        out.push(
+                            Preset::ALL
+                                .iter()
+                                .map(|p| p.name())
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                        );
+                        out.push(self.preset.hint().into());
+                        let problem = self.field_problem();
+                        for field in self.s3_shown() {
+                            out.push(field.name().into());
+                            if let Some((_, text)) = problem.as_ref().filter(|(f, _)| *f == field) {
+                                out.push(text.to_string());
+                            }
+                        }
+                        out.extend(["Test connection".into(), "Connect".into(), "Back".into()]);
+                        if problem.is_none() {
+                            note(Part::S3, &mut out);
+                        }
+                    }
+                },
+            },
+        }
+        if !phone {
+            out.push(format!("{SNAPSHOTS_TITLE} — {}", self.snapshots_fact(cx).0));
         }
         out.push("Agent".into());
         out.push(agent_about(cx));
-        out.extend(verdict_line(self.model.read(cx).value().trim(), cx).map(|v| v.0));
+        if self.agent_fields_shown(cx) {
+            if needs_key(cx) {
+                out.push(KEY_PROMPT.into());
+            }
+            out.push("Model".into());
+            out.extend(verdict_line(self.model.read(cx).value().trim(), cx).map(|v| v.0));
+            out.extend(["Key".into(), "Save".into()]);
+            if agent::has_key(cx) {
+                out.push("Remove key".into());
+            }
+            if self.agent_open && !needs_key(cx) {
+                out.push("Cancel".into());
+            }
+        } else {
+            out.push(agent_label(cx));
+            out.extend(self.kept_model_problem(cx));
+            out.push("Change".into());
+        }
         out.extend(note_line(self.agent_note.as_ref()).map(|n| n.0.to_string()));
-        if !touch::enabled(cx) {
-            out.extend(["Editor".into(), "Vim keys".into(), "Backup".into()]);
+        if !phone {
+            out.extend([
+                "Editor".into(),
+                EDITOR_LINE.into(),
+                "Vim keys".into(),
+                format!("{VIM_ABOUT} See the keys"),
+            ]);
         }
         out.join("\n")
+    }
+
+    /// The kept model's problem, if no zero-retention provider runs it as threads need.
+    fn kept_model_problem(&self, cx: &App) -> Option<String> {
+        let model = agent::endpoint(cx).filter(|_| openrouter(cx))?.model;
+        verdict_line(&model, cx)
+            .filter(|(_, problem)| *problem)
+            .map(|(text, _)| text)
     }
 
     /// What's typed in the key field (kept only until it's saved).
@@ -1718,6 +2163,16 @@ impl SettingsPage {
             self.endpoint.read(cx).value().to_string(),
             self.region.read(cx).value().to_string(),
         )
+    }
+}
+
+/// What the bucket chosen after signing in will be.
+fn bucket_hint(bucket: &Bucket) -> &'static str {
+    match bucket {
+        Bucket::New => "A new bucket, named pile- and eight letters, made near you.",
+        Bucket::Existing(_) => {
+            "A bucket that already syncs a pile takes that pile's link instead (Join from another device)."
+        }
     }
 }
 
@@ -1752,467 +2207,755 @@ impl SettingsPage {
             && matches!(self.asking, Asking::Idle)
     }
 
-    fn sync_section(&self, style: &Style, cx: &mut Context<Self>) -> AnyElement {
-        let p = style.palette;
-        let status = sync::status(cx);
-        let mut section = section(
-            style,
-            "Sync",
-            "Write on any device, even offline; your devices agree when they meet. Everything is encrypted here before it leaves, with a key only your devices hold.",
-        );
-        match &status.place {
-            Some(place) => {
-                let (text, problem) = sync_line(&status);
-                let line = (text, if problem { p.danger } else { p.muted });
-                section = section
-                    .child(div().child(format!("Syncing through {place}.")))
-                    .child(div().text_color(line.1).child(line.0))
-                    .child(
-                        row()
-                            .child(button("sync-now", "Sync now", p.accent, style).on_click(
-                                cx.listener(|_, _: &ClickEvent, _, cx| sync::sync_now(cx)),
-                            ))
-                            .child(
-                                button("sync-disconnect", "Disconnect", p.danger, style).on_click(
-                                    cx.listener(|this, _: &ClickEvent, _, cx| this.disconnect(cx)),
-                                ),
-                            ),
-                    )
-                    .children(note(self.note_at(Part::Connected), style))
-                    .child(div().h(px(4.)))
-                    .child(self.devices_part(style, cx));
-            }
-            None => {
-                section = section
-                    .child(self.cloudflare_part(style, cx))
-                    .child(div().h(px(4.)))
-                    .child(label(style, JOIN_TITLE))
-                    .child(hint(
-                        style,
-                        "On a device that already syncs: Settings → Devices → Add a device (or Copy link). Paste the link here.",
-                    ))
-                    .child(field(&self.link, style))
-                    .child(
-                        row().child(button("sync-join", "Join", p.accent, style).on_click(
-                            cx.listener(|this, _: &ClickEvent, window, cx| this.join(window, cx)),
-                        )),
-                    )
-                    .children(note(self.note_at(Part::Link), style))
-                    .child(div().h(px(4.)))
-                    .child(self.s3_part(style, cx));
-            }
+    fn sync_section(&self, style: &Style, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let phone = touch::enabled(cx);
+        let title = if phone { SYNC_TITLE_PHONE } else { SYNC_TITLE_MAC };
+        let mut section = section(style, title, SYNC_LINE);
+        section = match sync::connection(cx) {
+            Some(connection) => self.connected_part(section, &connection, style, window, cx),
+            None => section.child(self.way_in(style, window, cx)),
+        };
+        if !phone {
+            section = section.child(div().pt(px(8.)).child(self.snapshots_row(style, cx)));
         }
         section.into_any_element()
     }
 
-    /// The devices on the bucket, adding one and removing one.
-    fn devices_part(&self, style: &Style, cx: &mut Context<Self>) -> gpui_kit::Div {
+    /// Not syncing yet: the ways in, or the one chosen, or signing in with Cloudflare.
+    fn way_in(&self, style: &Style, window: &Window, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let p = style.palette;
+        let phone = touch::enabled(cx);
+        let part = div().flex().flex_col().gap(px(12.));
+        match &self.signing {
+            Signing::Waiting(_) => part.children(note(self.note_at(Part::Cloudflare), style)).child(
+                buttons().child(
+                    secondary("cf-cancel-wait", "Cancel", style)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_sign_in(cx))),
+                ),
+            ),
+            Signing::Making => part.children(note(self.note_at(Part::Cloudflare), style)),
+            Signing::Choosing(choice) => part
+                .child(self.choosing(choice, style, cx))
+                .children(note(self.note_at(Part::Cloudflare), style)),
+            Signing::Idle => match self.way {
+                Way::Choose if !phone => part
+                    .child(buttons().child(
+                        primary("cf-sign-in", CLOUDFLARE_TITLE, style).on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| this.sign_in(window, cx),
+                        )),
+                    ))
+                    .child(
+                        quiet(style)
+                            .child("or")
+                            .child(text_button("way-join", JOIN_TITLE, p.accent, style).on_click(
+                                cx.listener(|this, _: &ClickEvent, window, cx| this.show_join(window, cx)),
+                            ))
+                            .child("·")
+                            .child(text_button("way-s3", S3_TITLE, p.accent, style).on_click(
+                                cx.listener(|this, _: &ClickEvent, window, cx| this.show_s3(window, cx)),
+                            )),
+                    )
+                    .children(note(self.note_at(Part::Cloudflare), style)),
+                Way::Choose | Way::Join => self.join_part(part, style, window, cx),
+                Way::S3 => self.s3_part(part, style, window, cx),
+            },
+        }
+    }
+
+    /// Join from another device: the link it copied.
+    fn join_part(
+        &self,
+        part: gpui_kit::Div,
+        style: &Style,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let p = style.palette;
+        let phone = touch::enabled(cx);
+        // The phone can't sign in: joining is its way in, the other one beside it.
+        let phone_choose = phone && self.way == Way::Choose;
+        let back = self.back_button(style, cx);
+        let other = text_button("way-s3", S3_TITLE, p.accent, style).on_click(cx.listener(
+            |this, _: &ClickEvent, window, cx| this.show_s3(window, cx),
+        ));
+        part.child(subtitle(style, JOIN_TITLE))
+            .child(fact(style, if phone { JOIN_PHONE } else { JOIN_ABOUT }, p.muted))
+            .child(group(
+                style,
+                vec![field_row(style, "Link", &self.link, window, cx, Vec::new())],
+            ))
+            .child(
+                buttons()
+                    .child(primary("sync-join", "Join", style).on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| this.join(window, cx)),
+                    ))
+                    .when(!phone_choose, |b| b.child(back)),
+            )
+            .children(note(self.note_at(Part::Link), style))
+            .when(phone_choose, |part| part.child(quiet(style).child("or").child(other)))
+    }
+
+    fn back_button(&self, style: &Style, cx: &mut Context<Self>) -> gpui_kit::Stateful<gpui_kit::Div> {
+        text_button("way-back", "Back", style.palette.muted, style)
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.back(window, cx)))
+    }
+
+    /// Signed in with Cloudflare: which account and which bucket.
+    fn choosing(&self, choice: &Choice, style: &Style, cx: &mut Context<Self>) -> gpui_kit::Div {
         let p = style.palette;
         let mut part = div()
             .flex()
             .flex_col()
-            .gap(px(6.))
-            .child(label(style, DEVICES_TITLE));
-        match &self.devices {
-            None => part = part.child(hint(style, LISTING)),
-            Some(Err(e)) => {
-                part = part.child(
-                    div()
-                        .text_size(style.type_.small_size)
-                        .text_color(p.danger)
-                        .child(e.clone()),
-                );
-            }
-            Some(Ok(devices)) => {
-                for (i, device) in devices.iter().enumerate() {
-                    let mut line = row()
-                        .items_center()
-                        .child(div().text_color(p.ink).child(device.name.clone()))
-                        .child(
-                            div()
-                                .text_size(style.type_.small_size)
-                                .text_color(p.muted)
-                                .child(device_detail(device)),
-                        );
-                    if let Some((token, _)) = device
-                        .key
-                        .token()
-                        .filter(|_| self.offers_remove(device, cx))
-                    {
-                        let token = token.to_owned();
-                        line = line.child(
-                            button(("device-remove", i), "Remove", p.danger, style).on_click(
-                                cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                    this.remove_device(&token, window, cx)
-                                }),
-                            ),
-                        );
-                    }
-                    part = part.child(line);
-                }
-            }
+            .gap(px(10.))
+            .child(subtitle(style, "Signed in to Cloudflare."));
+        if choice.accounts.len() > 1 {
+            part = part.child(fact(style, "Account", p.muted)).child(chips().children(
+                choice.accounts.iter().enumerate().map(|(i, account)| {
+                    choose(("cf-account", i), account.name.clone(), i == choice.account, style)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.choose_account(i, cx)
+                        }))
+                }),
+            ));
         }
-        for (i, adding) in self.unfinished(cx).into_iter().enumerate() {
-            let mut line = row()
-                .items_center()
-                .child(div().text_color(p.ink).child(adding.device.clone()))
-                .child(
-                    div()
-                        .text_size(style.type_.small_size)
-                        .text_color(p.muted)
-                        .child(unfinished_detail(&adding)),
-                );
-            if self.offers_clean_up(cx) {
-                let name = adding.name.clone();
-                line = line.child(
-                    button(("device-clean-up", i), "Clean up", p.accent, style).on_click(
-                        cx.listener(move |this, _: &ClickEvent, _, cx| this.clean_up(&name, cx)),
-                    ),
-                );
-            }
-            part = part.child(line);
-        }
-        part = match self.adding(cx) {
-            Adding::Here => {
-                let mut buttons = row().child(
-                    button("device-add", "Add a device…", p.accent, style)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.add_device(cx))),
-                );
-                if matches!(self.asking, Asking::Waiting(_)) {
-                    buttons =
-                        buttons.child(button("device-cancel", "Cancel", p.muted, style).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_asking(cx)),
-                        ));
-                }
-                part.child(labelled(&self.device, "Device", style))
-                    .child(buttons)
-                    .child(hint(style, ADD_ABOUT))
-                    .child(hint(style, REMOVE_ABOUT))
-            }
-            Adding::OnMac => part.child(hint(style, ADD_ON_MAC)),
-            Adding::Shared => part
-                .child(
-                    row().child(
-                        button("sync-copy", "Copy link", p.accent, style).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.copy_link(cx)),
-                        ),
-                    ),
-                )
-                .child(hint(style, SHARED_ABOUT)),
-        };
-        part.children(note(self.note_at(Part::Devices), style))
-    }
-
-    /// The default way in: Cloudflare signs in, pile makes the rest.
-    fn cloudflare_part(&self, style: &Style, cx: &mut Context<Self>) -> gpui_kit::Div {
-        let p = style.palette;
-        let part = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(label(style, CLOUDFLARE_TITLE));
-        if touch::enabled(cx) {
-            // The browser takes the phone's screen and pile stops in the back, so nothing
-            // would answer the browser's return; the phone joins with the Mac's link.
-            return part.child(hint(style, CLOUDFLARE_PHONE));
-        }
-        let cancel = |id: &'static str| {
-            button(id, "Cancel", p.muted, style)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_sign_in(cx)))
-        };
-        let part = match &self.signing {
-            Signing::Idle => part.child(hint(style, CLOUDFLARE_ABOUT)).child(row().child(
-                button("cf-sign-in", CLOUDFLARE_TITLE, p.accent, style).on_click(
-                    cx.listener(|this, _: &ClickEvent, window, cx| this.sign_in(window, cx)),
-                ),
-            )),
-            Signing::Waiting(_) => part
-                .child(hint(style, CLOUDFLARE_ABOUT))
-                .child(row().child(cancel("cf-cancel-wait"))),
-            Signing::Making => part.child(hint(style, CLOUDFLARE_ABOUT)),
-            Signing::Choosing(choice) => {
-                let mut part = part.child(div().child("Signed in to Cloudflare."));
-                if choice.accounts.len() > 1 {
-                    part = part.child(hint(style, "Account")).child(row().children(
-                        choice.accounts.iter().enumerate().map(|(i, account)| {
-                            choose(
-                                ("cf-account", i),
-                                account.name.clone(),
-                                i == choice.account,
-                                style,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _: &ClickEvent, _, cx| this.choose_account(i, cx),
-                            ))
-                        }),
-                    ));
-                }
-                part = part.child(hint(style, "Bucket"));
-                part = match &choice.buckets {
-                    None => part.child(hint(style, "Listing the account's buckets…")),
-                    Some(buckets) => part.child(
-                        row()
-                            .child(
-                                choose(
-                                    "cf-bucket-new",
-                                    "New bucket",
-                                    choice.bucket == Bucket::New,
-                                    style,
-                                )
-                                .on_click(cx.listener(
-                                    |this, _: &ClickEvent, _, cx| {
-                                        this.choose_bucket(Bucket::New, cx)
-                                    },
-                                )),
-                            )
-                            .children(buckets.iter().enumerate().map(|(i, name)| {
-                                let picked = Bucket::Existing(name.clone());
-                                let selected = choice.bucket == picked;
-                                choose(("cf-bucket", i), name.clone(), selected, style).on_click(
-                                    cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                        this.choose_bucket(picked.clone(), cx)
-                                    }),
-                                )
+        part = part.child(fact(style, "Bucket", p.muted));
+        part = match &choice.buckets {
+            None => part.child(fact(style, "Listing the account's buckets…", p.muted)),
+            Some(buckets) => part.child(
+                chips()
+                    .child(
+                        choose("cf-bucket-new", "New bucket", choice.bucket == Bucket::New, style)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.choose_bucket(Bucket::New, cx)
                             })),
-                    ),
-                };
-                part.child(hint(
-                    style,
-                    match choice.bucket {
-                        Bucket::New => "A new bucket, named pile- and eight letters, made near you.",
-                        Bucket::Existing(_) => "A bucket that already syncs a pile takes that pile's link instead (Join, below).",
-                    },
+                    )
+                    .children(buckets.iter().enumerate().map(|(i, name)| {
+                        let picked = Bucket::Existing(name.clone());
+                        let selected = choice.bucket == picked;
+                        choose(("cf-bucket", i), name.clone(), selected, style).on_click(
+                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.choose_bucket(picked.clone(), cx)
+                            }),
+                        )
+                    })),
+            ),
+        };
+        part.child(fact(style, bucket_hint(&choice.bucket), p.muted)).child(
+            buttons()
+                .child(primary("cf-connect", "Connect", style).on_click(
+                    cx.listener(|this, _: &ClickEvent, _, cx| this.make_bucket(cx)),
                 ))
                 .child(
-                    row()
-                        .child(button("cf-connect", "Connect", p.accent, style).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.make_bucket(cx)),
-                        ))
-                        .child(cancel("cf-cancel")),
-                )
-            }
-        };
-        part.children(note(self.note_at(Part::Cloudflare), style))
+                    text_button("cf-cancel", "Cancel", p.muted, style)
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_sign_in(cx))),
+                ),
+        )
     }
 
-    /// Any S3-compatible bucket, made by hand: what one needs, tested before it's kept.
-    fn s3_part(&self, style: &Style, cx: &mut Context<Self>) -> gpui_kit::Div {
+    /// Another S3 bucket…: where it is, its fields, tested before it's kept.
+    fn s3_part(
+        &self,
+        part: gpui_kit::Div,
+        style: &Style,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
         let p = style.palette;
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(label(style, S3_TITLE))
-            .child(row().children(Preset::ALL.map(|preset| {
+        let problem = self.field_problem();
+        let rows: Vec<AnyElement> = self
+            .s3_shown()
+            .into_iter()
+            .map(|field| {
+                let input = self.s3_input(field);
+                let mut below = Vec::new();
+                if let Some((_, text)) = problem.as_ref().filter(|(f, _)| *f == field) {
+                    below.push((text.clone(), p.danger));
+                }
+                if input.focus_handle(cx).is_focused(window) || !below.is_empty() {
+                    below.push((field.hint(self.preset).into(), p.muted));
+                }
+                field_row(style, field.name(), input, window, cx, below)
+            })
+            .collect();
+        let back = self.back_button(style, cx);
+        part.child(subtitle(style, S3_TITLE.trim_end_matches('…')))
+            .child(chips().children(Preset::ALL.map(|preset| {
                 choose(preset.id(), preset.name(), preset == self.preset, style).on_click(
                     cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.choose_preset(preset, window, cx)
                     }),
                 )
             })))
-            .child(hint(style, self.preset.hint()))
-            .when(self.preset == Preset::R2, |d| {
-                d.child(labelled(&self.account, "Account ID", style))
-            })
-            .child(labelled(&self.endpoint, "Endpoint", style))
-            .child(labelled(&self.region, "Region", style))
-            .child(labelled(&self.bucket, "Bucket", style))
-            .child(labelled(&self.key_id, "Access key ID", style))
-            .child(labelled(&self.secret, "Secret", style))
+            .child(fact(style, self.preset.hint(), p.muted))
+            .child(group(style, rows))
             .child(
-                row()
+                buttons()
                     .child(
-                        button("s3-test", "Test connection", p.accent, style).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| this.test_bucket(cx)),
-                        ),
+                        secondary("s3-test", "Test connection", style)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.test_bucket(cx))),
                     )
-                    .child(
-                        button("s3-connect", "Connect", p.accent, style).on_click(cx.listener(
-                            |this, _: &ClickEvent, window, cx| this.connect_bucket(window, cx),
-                        )),
-                    ),
+                    .child(primary("s3-connect", "Connect", style).on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| this.connect_bucket(window, cx),
+                    )))
+                    .child(back),
             )
-            .children(note(self.note_at(Part::S3), style))
+            .when(problem.is_none(), |part| {
+                part.children(note(self.note_at(Part::S3), style))
+            })
     }
 
-    fn agent_section(&self, style: &Style, cx: &mut Context<Self>) -> AnyElement {
+    /// Syncing: where and when, the devices, and Disconnect….
+    fn connected_part(
+        &self,
+        section: gpui_kit::Div,
+        connection: &Connection,
+        style: &Style,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
         let p = style.palette;
-        let verdict = verdict_line(self.model.read(cx).value().trim(), cx)
-            .map(|(text, problem)| (text, if problem { p.danger } else { p.muted }));
-        let has_key = agent::has_key(cx);
-        section(style, "Agent", agent_about(cx))
-            .child(label(style, "Model"))
-            .child(hint(style, "Any OpenRouter model id, like z-ai/glm-5.3-flash."))
-            .child(field(&self.model, style))
-            .children(verdict.map(|(text, color)| div().text_size(style.type_.small_size).text_color(color).child(text)))
-            .child(label(style, "Key"))
-            .child(hint(style, "From openrouter.ai/keys. Kept in your keychain, never in the pile."))
-            .child(field(&self.key, style))
-            .child(
-                row()
-                    .child(button("agent-save", "Save", p.accent, style).on_click(
-                        cx.listener(|this, _: &ClickEvent, window, cx| this.save_agent(window, cx)),
-                    ))
-                    .when(has_key, |r| {
-                        r.child(button("agent-remove-key", "Remove key", p.danger, style).on_click(
-                            cx.listener(|this, _: &ClickEvent, window, cx| this.remove_key(window, cx)),
+        let status = sync::status(cx);
+        let (line, problem) = sync_line(&status, &pile_core::time::now());
+        let place = row_item(
+            style,
+            div().child(place_label(connection)),
+            Some((line.into(), if problem { p.danger } else { p.muted })),
+            Some(
+                primary("sync-now", "Sync now", style)
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| sync::sync_now(cx)))
+                    .into_any_element(),
+            ),
+        );
+        let disconnect = if self.confirm_disconnect {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(DISCONNECT_ASK)
+                .child(
+                    buttons()
+                        .child(danger_button("sync-disconnect", "Disconnect", style).on_click(
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.disconnect(cx)),
                         ))
-                    }),
+                        .child(
+                            text_button("sync-disconnect-cancel", "Cancel", p.muted, style).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.confirm_disconnect = false;
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                )
+        } else {
+            buttons().child(
+                text_button("sync-disconnect-ask", "Disconnect…", p.danger, style)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.ask_disconnect(cx))),
             )
+        };
+        section
+            .child(group(style, vec![place.into_any_element()]))
+            .children(note(self.note_at(Part::Connected), style))
+            .child(self.devices_part(style, window, cx))
+            .child(disconnect)
+    }
+
+    /// The devices on the bucket, adding one and removing one.
+    fn devices_part(&self, style: &Style, window: &Window, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let p = style.palette;
+        let mut rows: Vec<AnyElement> = Vec::new();
+        match &self.devices {
+            None => rows.push(row_item(style, fact(style, LISTING, p.muted), None, None).into_any_element()),
+            Some(Err(e)) => rows.push(
+                row_item(style, fact(style, e.clone(), p.danger), None, None).into_any_element(),
+            ),
+            Some(Ok(devices)) => {
+                for (i, device) in devices.iter().enumerate() {
+                    let remove = device
+                        .key
+                        .token()
+                        .filter(|_| self.offers_remove(device, cx))
+                        .map(|(token, _)| {
+                            let token = token.to_owned();
+                            text_button(("device-remove", i), "Remove", p.danger, style)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                    this.remove_device(&token, window, cx)
+                                }))
+                                .into_any_element()
+                        });
+                    let name = div()
+                        .flex()
+                        .gap(px(6.))
+                        .child(device.name.clone())
+                        .when(device.this, |d| {
+                            d.child(div().text_color(p.muted).child("(this one)"))
+                        });
+                    let detail = device_detail(device, self.pile.writer());
+                    rows.push(
+                        row_item(style, name, Some((detail.into(), p.muted)), remove)
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+        for (i, adding) in self.unfinished(cx).into_iter().enumerate() {
+            let clean = self.offers_clean_up(cx).then(|| {
+                let name = adding.name.clone();
+                text_button(("device-clean-up", i), "Clean up", p.accent, style)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.clean_up(&name, cx)))
+                    .into_any_element()
+            });
+            rows.push(
+                row_item(
+                    style,
+                    div().child(adding.device.clone()),
+                    Some((unfinished_detail(&adding).into(), p.muted)),
+                    clean,
+                )
+                .into_any_element(),
+            );
+        }
+        match self.adding(cx) {
+            Adding::Here if self.adding_open => {
+                rows.push(field_row(
+                    style,
+                    "Name",
+                    &self.device,
+                    window,
+                    cx,
+                    vec![(ADD_ABOUT.into(), p.muted)],
+                ));
+                rows.push(
+                    div()
+                        .px(px(14.))
+                        .py(px(10.))
+                        .child(
+                            buttons()
+                                .child(primary("device-add", "Add", style).on_click(
+                                    cx.listener(|this, _: &ClickEvent, _, cx| this.add_device(cx)),
+                                ))
+                                .child(text_button("device-cancel", "Cancel", p.muted, style).on_click(
+                                    cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.cancel_add_device(window, cx)
+                                    }),
+                                )),
+                        )
+                        .into_any_element(),
+                );
+            }
+            Adding::Here => rows.push(
+                row_item(
+                    style,
+                    text_button("device-add-open", ADD_TITLE, p.accent, style).on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.show_add_device(window, cx)
+                        }),
+                    ),
+                    None,
+                    None,
+                )
+                .into_any_element(),
+            ),
+            Adding::OnMac => rows.push(
+                row_item(style, fact(style, ADD_ON_MAC, p.muted), None, None).into_any_element(),
+            ),
+            Adding::Shared => rows.push(
+                row_item(
+                    style,
+                    div().child(SHARED_TITLE),
+                    Some((SHARED_ABOUT.into(), p.muted)),
+                    Some(
+                        secondary("sync-copy", "Copy link", style)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_link(cx)))
+                            .into_any_element(),
+                    ),
+                )
+                .into_any_element(),
+            ),
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(overline(style, DEVICES_TITLE))
+            .child(group(style, rows))
+            .children(note(self.note_at(Part::Devices), style))
+    }
+
+    /// Snapshots to a folder: off or where, the last one, and choosing the folder. pile → Back
+    /// Up Now makes one at once.
+    fn snapshots_row(&self, style: &Style, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let p = style.palette;
+        let chosen = Settings::load(&self.pile).backup.is_some();
+        let (text, problem) = self.snapshots_fact(cx);
+        group(
+            style,
+            vec![
+                row_item(
+                    style,
+                    div().child(SNAPSHOTS_TITLE),
+                    Some((text.into(), if problem { p.danger } else { p.muted })),
+                    Some(
+                        secondary(
+                            "backup-folder",
+                            if chosen { "Change…" } else { "Choose…" },
+                            style,
+                        )
+                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| backup::choose_folder(cx)))
+                        .into_any_element(),
+                    ),
+                )
+                .into_any_element(),
+            ],
+        )
+    }
+
+    fn agent_section(&self, style: &Style, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = style.palette;
+        let mut section = section(style, "Agent", agent_about(cx));
+        if self.agent_fields_shown(cx) {
+            let needs = needs_key(cx);
+            let verdict = verdict_line(self.model.read(cx).value().trim(), cx)
+                .map(|(text, problem)| (text.into(), if problem { p.danger } else { p.muted }));
+            let rows = vec![
+                field_row(style, "Model", &self.model, window, cx, verdict.into_iter().collect()),
+                field_row(style, "Key", &self.key, window, cx, Vec::new()),
+            ];
+            let mut actions = buttons().child(primary("agent-save", "Save", style).on_click(
+                cx.listener(|this, _: &ClickEvent, window, cx| this.save_agent(window, cx)),
+            ));
+            if agent::has_key(cx) {
+                actions = actions.child(
+                    text_button("agent-remove-key", "Remove key", p.danger, style).on_click(
+                        cx.listener(|this, _: &ClickEvent, window, cx| this.remove_key(window, cx)),
+                    ),
+                );
+            }
+            if self.agent_open && !needs {
+                actions = actions.child(
+                    text_button("agent-cancel", "Cancel", p.muted, style).on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| this.close_agent(window, cx),
+                    )),
+                );
+            }
+            section = section
+                .when(needs, |s| s.child(div().child(KEY_PROMPT)))
+                .child(group(style, rows))
+                .child(actions);
+        } else {
+            let problem = self.kept_model_problem(cx).map(|t| (t.into(), p.danger));
+            let change = secondary("agent-change", "Change", style)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.change_agent(window, cx)));
+            section = section.child(group(
+                style,
+                vec![
+                    row_item(
+                        style,
+                        div().child(agent_label(cx)),
+                        problem,
+                        Some(change.into_any_element()),
+                    )
+                    .into_any_element(),
+                ],
+            ));
+        }
+        section
             .children(note(self.agent_note.as_ref(), style))
             .into_any_element()
     }
 
     fn editor_section(&self, style: &Style, cx: &mut Context<Self>) -> AnyElement {
-        let vim = crate::vim_keys(cx);
-        section(style, "Editor", "How the page takes keys.")
-            .child(
-                div()
-                    .id("editor-vim")
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .cursor_pointer()
-                    .child(div().child("Vim keys"))
-                    .child(toggle(vim, style))
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                        crate::toggle_vim(cx);
-                        cx.notify();
-                    })),
-            )
-            .child(hint(
-                style,
-                "Normal, Insert and Visual modes in the page; Esc to Normal.",
-            ))
-            .into_any_element()
-    }
-
-    fn backup_section(&self, style: &Style, cx: &mut Context<Self>) -> AnyElement {
         let p = style.palette;
-        let folder = Settings::load(&self.pile).backup.map(|b| b.folder);
-        let status = backup::status(cx);
-        let last = match status {
-            Some(s) if s.error.is_some() => (
-                format!(
-                    "Last backup failed: {}",
-                    s.error.clone().unwrap_or_default()
+        let vim = crate::vim_keys(cx);
+        let label = div().flex().flex_col().child("Vim keys").child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(6.))
+                .text_size(fine(style))
+                .text_color(p.muted)
+                .child(VIM_ABOUT)
+                .child(
+                    text_button("editor-see-keys", "See the keys", p.accent, style)
+                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| crate::shortcuts::open_vim(cx))),
                 ),
-                p.danger,
-            ),
-            Some(s) => match s.last {
-                Some(at) => (
-                    format!("Last backup {}.", at.strftime("%Y-%m-%d %H:%M")),
-                    p.muted,
-                ),
-                None => ("No backup yet.".to_owned(), p.muted),
-            },
-            None => ("No backup yet.".to_owned(), p.muted),
-        };
-        section(style, "Backup", "Snapshots of the whole pile to a folder: hourly, at the end of the day, and when pile quits.")
-            .child(div().child(match &folder {
-                Some(folder) => format!("To {}", folder.display()),
-                None => "No folder chosen: no backups.".to_owned(),
-            }))
-            .when(folder.is_some(), |s| s.child(div().text_color(last.1).child(last.0)))
-            .child(
-                row()
-                    .child(button("backup-folder", "Choose folder…", p.accent, style).on_click(
-                        cx.listener(|_, _: &ClickEvent, _, cx| backup::choose_folder(cx)),
-                    ))
-                    .when(folder.is_some(), |r| {
-                        r.child(button("backup-now", "Back up now", p.accent, style).on_click(
-                            cx.listener(|_, _: &ClickEvent, _, cx| backup::back_up_now(cx)),
-                        ))
-                    }),
-            )
+        );
+        let switch = div()
+            .id("editor-vim")
+            .cursor_pointer()
+            .child(toggle(vim, style))
+            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                crate::toggle_vim(cx);
+                cx.notify();
+            }));
+        section(style, "Editor", EDITOR_LINE)
+            .child(group(
+                style,
+                vec![row_item(style, label, None, Some(switch.into_any_element())).into_any_element()],
+            ))
             .into_any_element()
     }
 }
 
 // ---- Pieces -----------------------------------------------------------------------------------
 
-fn section(style: &Style, title: &'static str, about: impl Into<SharedString>) -> gpui_kit::Div {
+/// The size of secondary facts: a device's key, when it synced, a field's hint.
+fn fine(style: &Style) -> Pixels {
+    style.type_.ui_size * 0.8125
+}
+
+/// A section: its title, and one short line under it.
+fn section(style: &Style, title: &'static str, line: impl Into<SharedString>) -> gpui_kit::Div {
+    let p = style.palette;
     div()
         .flex()
         .flex_col()
-        .gap(px(8.))
-        .child(div().text_size(style.type_.ui_size).child(title))
-        .child(hint(style, about))
+        .gap(px(12.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(style.type_.ui_size * 1.125)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .child(div().text_color(p.muted).child(line.into())),
+        )
 }
 
-fn label(style: &Style, text: &'static str) -> gpui_kit::Div {
-    div().pt(px(4.)).text_color(style.palette.ink).child(text)
-}
-
-fn hint(style: &Style, text: impl Into<SharedString>) -> gpui_kit::Div {
-    let text: SharedString = text.into();
+/// The name of a part of a section, over it.
+fn subtitle(style: &Style, text: &'static str) -> gpui_kit::Div {
     div()
-        .text_size(style.type_.small_size)
-        .text_color(style.palette.muted)
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(style.palette.ink)
         .child(text)
 }
 
-fn row() -> gpui_kit::Div {
-    div().flex().flex_wrap().gap(px(10.)).pt(px(4.))
-}
-
-/// A single-line input fills the height it's given, so each sits in a box of one line; on a
-/// phone, a finger's height.
-fn field(input: &Entity<InputState>, style: &Style) -> gpui_kit::Div {
-    field_box(style).child(Input::new(input))
-}
-
-/// A field with its name inside the box, before what's typed.
-fn labelled(input: &Entity<InputState>, name: &'static str, style: &Style) -> gpui_kit::Div {
-    field_box(style)
-        .child(
-            div()
-                .flex_none()
-                .w(px(104.))
-                .text_size(style.type_.small_size)
-                .text_color(style.palette.muted)
-                .child(name),
-        )
-        .child(div().flex_1().min_w_0().child(Input::new(input)))
-}
-
-fn field_box(style: &Style) -> gpui_kit::Div {
+/// A small capital label over a group (DEVICES).
+fn overline(style: &Style, text: &'static str) -> gpui_kit::Div {
     div()
-        .flex_none()
-        .h(px(38.))
-        .px_2()
+        .pt(px(4.))
+        .text_size(fine(style))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(style.palette.muted)
+        .child(text.to_uppercase())
+}
+
+/// A secondary fact, on its own line.
+fn fact(style: &Style, text: impl Into<SharedString>, color: Hsla) -> gpui_kit::Div {
+    let text: SharedString = text.into();
+    div().text_size(fine(style)).text_color(color).child(text)
+}
+
+/// Rows in a rounded box, a hairline between each.
+fn group(style: &Style, rows: Vec<AnyElement>) -> gpui_kit::Div {
+    let p = style.palette;
+    div()
+        .flex()
+        .flex_col()
+        .rounded_lg()
+        .border_1()
+        .border_color(p.faint.opacity(0.5))
+        .bg(p.faint.opacity(0.07))
+        .children(rows.into_iter().enumerate().map(|(i, row)| {
+            div()
+                .when(i > 0, |d| d.border_t_1().border_color(p.faint.opacity(0.35)))
+                .child(row)
+        }))
+}
+
+/// A row: what it is on the left, a secondary fact under that, its control on the right.
+fn row_item(
+    style: &Style,
+    label: impl IntoElement,
+    under: Option<(SharedString, Hsla)>,
+    control: Option<AnyElement>,
+) -> gpui_kit::Div {
+    div()
         .flex()
         .items_center()
-        .border_1()
-        .border_color(style.palette.faint)
-        .rounded_md()
+        .justify_between()
+        .gap(px(12.))
+        .px(px(14.))
+        .py(px(9.))
+        .min_h(px(46.))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(label)
+                .children(under.map(|(text, color)| fact(style, text, color))),
+        )
+        .children(control.map(|control| div().flex_none().child(control)))
 }
 
-fn button(
+/// A field as a group's row: its name on the left, what's typed on the right, and lines under it
+/// (a hint while it's focused, a problem in it). A single-line input fills the height it's given,
+/// so it sits in a box of one line; on a phone, a finger's height.
+fn field_row(
+    style: &Style,
+    name: &'static str,
+    input: &Entity<InputState>,
+    window: &Window,
+    cx: &App,
+    below: Vec<(SharedString, Hsla)>,
+) -> AnyElement {
+    let p = style.palette;
+    let focused = input.focus_handle(cx).is_focused(window);
+    let phone = touch::enabled(cx);
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .px(px(14.))
+        .py(px(8.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child({
+                    // A click on its name focuses the field, as a label's does.
+                    let input = input.clone();
+                    div()
+                        .flex_none()
+                        .w(px(if phone { 92. } else { 116. }))
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            input.update(cx, |input, cx| input.focus(window, cx))
+                        })
+                        .child(name)
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(if phone { 44. } else { 34. }))
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(if focused { p.accent.opacity(0.8) } else { p.faint.opacity(0.7) })
+                        .bg(p.paper)
+                        .child(Input::new(input)),
+                ),
+        )
+        .children(below.into_iter().map(|(text, color)| {
+            div()
+                .pl(px(if phone { 104. } else { 128. }))
+                .child(fact(style, text, color))
+        }))
+        .into_any_element()
+}
+
+/// Buttons side by side.
+fn buttons() -> gpui_kit::Div {
+    div().flex().flex_wrap().items_center().gap(px(16.))
+}
+
+/// The quiet line of other ways: "or" and links.
+fn quiet(style: &Style) -> gpui_kit::Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.))
+        .text_color(style.palette.muted)
+}
+
+/// The one button a state leads with.
+fn primary(
+    id: impl Into<ElementId>,
+    text: &'static str,
+    style: &Style,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let p = style.palette;
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(34.))
+        .px(px(16.))
+        .flex()
+        .items_center()
+        .rounded_md()
+        .bg(p.accent)
+        .text_color(p.paper)
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .hover(|d| d.opacity(0.88))
+        .active(|d| d.opacity(0.75))
+        .child(text)
+}
+
+/// A button beside the primary one, or a row's own.
+fn secondary(
+    id: impl Into<ElementId>,
+    text: &'static str,
+    style: &Style,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    outlined(id, text, style.palette.ink, style)
+}
+
+/// What can't be undone, once asked.
+fn danger_button(
+    id: impl Into<ElementId>,
+    text: &'static str,
+    style: &Style,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    outlined(id, text, style.palette.danger, style)
+}
+
+fn outlined(
     id: impl Into<ElementId>,
     text: &'static str,
     color: Hsla,
     style: &Style,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let p = style.palette;
     div()
         .id(id)
         .flex_none()
-        .min_h(px(36.))
+        .h(px(34.))
         .px(px(14.))
         .flex()
         .items_center()
         .rounded_md()
         .border_1()
-        .border_color(color.opacity(0.5))
+        .border_color(if color == p.ink { p.faint } else { color.opacity(0.6) })
+        .bg(p.paper)
         .text_color(color)
         .cursor_pointer()
-        .hover(|d| d.bg(color.opacity(0.08)))
-        .active(|d| d.bg(color.opacity(0.16)))
-        .text_size(style.type_.ui_size * 0.85)
+        .hover(|d| d.bg(p.faint.opacity(0.18)))
+        .active(|d| d.bg(p.faint.opacity(0.3)))
         .child(text)
 }
 
-/// One of a few: a button that's filled while it's the one chosen.
+/// A link-like button: words in a colour, underlined under the pointer.
+fn text_button(
+    id: impl Into<ElementId>,
+    text: &'static str,
+    color: Hsla,
+    _style: &Style,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .text_color(color)
+        .cursor_pointer()
+        .hover(|d| d.underline())
+        .child(text)
+}
+
+/// Chips side by side.
+fn chips() -> gpui_kit::Div {
+    div().flex().flex_wrap().gap(px(8.))
+}
+
+/// One of a few: a chip that's filled while it's the one chosen.
 fn choose(
     id: impl Into<ElementId>,
     text: impl Into<SharedString>,
@@ -2223,14 +2966,14 @@ fn choose(
     div()
         .id(id)
         .flex_none()
-        .min_h(px(30.))
-        .px(px(10.))
+        .h(px(30.))
+        .px(px(12.))
         .flex()
         .items_center()
-        .rounded_md()
+        .rounded_full()
         .border_1()
         .cursor_pointer()
-        .text_size(style.type_.small_size)
+        .text_size(fine(style))
         .map(|d| {
             if selected {
                 d.bg(p.accent.opacity(0.14))
@@ -2259,16 +3002,16 @@ fn toggle(on: bool, style: &Style) -> gpui_kit::Div {
         .child(div().size(px(18.)).rounded_full().bg(p.paper))
 }
 
+/// What the page last heard: a problem in red, what's done in ink, what's under way in grey.
 fn note(note: Option<&Note>, style: &Style) -> Option<gpui_kit::Div> {
     let p = style.palette;
-    let (text, problem) = note_line(note)?;
-    let color = if problem { p.danger } else { p.muted };
-    Some(
-        div()
-            .text_size(style.type_.small_size)
-            .text_color(color)
-            .child(text),
-    )
+    let color = match note? {
+        Note::Busy(_) => p.muted,
+        Note::Done(_) => p.ink,
+        Note::Problem(_) => p.danger,
+    };
+    let (text, _) = note_line(note)?;
+    Some(div().text_color(color).child(text))
 }
 
 #[cfg(test)]
@@ -2315,5 +3058,38 @@ mod tests {
         for preset in Preset::ALL {
             assert!(preset.hint().contains("If-None-Match"), "{preset:?}");
         }
+    }
+
+    #[test]
+    fn each_s3_problem_shows_under_its_field() {
+        let ok = "https://s3.us-east-1.amazonaws.com";
+        let problem = |e: &str, r: &str, b: &str, k: &str, s: &str| {
+            Connection::s3(e, r, b, k, s).err().unwrap().to_string()
+        };
+        for (problem, field) in [
+            (problem("", "", "pile", "k", "s"), S3Field::Endpoint),
+            (problem("http://minio:9000", "", "pile", "k", "s"), S3Field::Endpoint),
+            (problem("s3.example.com", "", "pile", "k", "s"), S3Field::Endpoint),
+            (problem("https://h o", "", "pile", "k", "s"), S3Field::Endpoint),
+            (problem("https://host/a/b", "", "pile", "k", "s"), S3Field::Endpoint),
+            (problem(ok, "", "", "k", "s"), S3Field::Bucket),
+            (problem(ok, "", "My_Pile", "k", "s"), S3Field::Bucket),
+            (problem(ok, "us east", "pile", "k", "s"), S3Field::Region),
+            (problem(ok, "", "pile", "", "s"), S3Field::KeyId),
+            (problem(ok, "", "pile", "k", ""), S3Field::Secret),
+        ] {
+            assert_eq!(S3Field::of_problem(&problem), Some(field), "{problem}");
+        }
+    }
+
+    #[test]
+    fn when_it_synced_reads_as_people_say_it() {
+        let now: Zoned = "2026-10-27T15:30:00+01:00[Europe/Amsterdam]".parse().unwrap();
+        let at = |s: &str| -> Zoned { s.parse().unwrap() };
+        assert_eq!(ago(&at("2026-10-27T15:29:40+01:00[Europe/Amsterdam]"), &now), "just now");
+        assert_eq!(ago(&at("2026-10-27T15:29:00+01:00[Europe/Amsterdam]"), &now), "a minute ago");
+        assert_eq!(ago(&at("2026-10-27T15:28:00+01:00[Europe/Amsterdam]"), &now), "2 minutes ago");
+        assert_eq!(ago(&at("2026-10-27T09:05:00+01:00[Europe/Amsterdam]"), &now), "at 09:05");
+        assert_eq!(ago(&at("2026-10-26T22:00:00+01:00[Europe/Amsterdam]"), &now), "on Oct 26 at 22:00");
     }
 }

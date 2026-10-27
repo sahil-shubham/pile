@@ -262,8 +262,8 @@ fn cloudflare_comes_first_then_a_link_then_any_s3_bucket(cx: &mut TestAppContext
         text.find(what)
             .unwrap_or_else(|| panic!("{what} isn't shown: {text}"))
     };
-    assert!(at("Sign in with Cloudflare") < at("Join your other device"));
-    assert!(at("Join your other device") < at("Use any S3-compatible bucket"));
+    assert!(at("Sign in with Cloudflare") < at("Join from another device"));
+    assert!(at("Join from another device") < at("Another S3 bucket…"));
 
     // This build has no Cloudflare client: it says so, and where to go instead.
     on_page(cx, window, &page, |page, window, cx| {
@@ -314,7 +314,7 @@ fn signing_in_with_cloudflare_makes_the_bucket_and_connects(cx: &mut TestAppCont
     );
     let text = shown(cx, &page);
     assert!(
-        text.contains("Syncing through") && text.contains("Its history is locked"),
+        text.contains("Sync now") && text.contains("Its history is locked"),
         "{text}"
     );
     assert!(cloudflare.asked("PUT /client/v4/accounts/"), "the lock");
@@ -344,7 +344,7 @@ fn a_sign_in_without_the_token_scope_points_to_the_s3_section(cx: &mut TestAppCo
     let text = shown(cx, &page);
     assert!(
         text.contains("without letting pile make the bucket's key")
-            && text.contains("under \"Use any S3-compatible bucket\""),
+            && text.contains("under \"Another S3 bucket…\""),
         "{text}"
     );
     assert_eq!(cx.update(|cx| pile::sync::status(cx)).place, None);
@@ -355,8 +355,8 @@ fn presets_fill_the_endpoint_and_region_and_problems_name_the_field(cx: &mut Tes
     let (window, page, _dir) = launch(cx, None);
     let fields = |cx: &mut TestAppContext| cx.update(|cx| page.read(cx).s3_endpoint_and_region(cx));
 
-    // R2 first: the account ID fills the endpoint (Tab: the link, then the account ID).
-    cx.simulate_keystrokes(window, "tab tab");
+    // R2 first: the account ID fills the endpoint (Another S3 bucket… focuses the account ID).
+    on_page(cx, window, &page, |page, window, cx| page.show_s3(window, cx));
     cx.simulate_input(window, "abc123");
     cx.run_until_parked();
     assert_eq!(
@@ -554,7 +554,7 @@ fn connect_by_cloudflare(
     browser_allows(&start_sign_in(cx, window, page));
     until_shown(cx, page, "Bucket: New bucket, photos");
     on_page(cx, window, page, |page, _, cx| page.make_bucket(cx));
-    until_shown(cx, page, "Syncing through");
+    until_shown(cx, page, "Sync now");
 }
 
 /// The browser, given Cloudflare's page: comes back to pile saying no.
@@ -587,16 +587,18 @@ fn browser_refuses(page: &str) {
     });
 }
 
-/// Types `name` in the Device field, then Add a device, without running the page's work: the
-/// wait for the browser blocks the test's executor until it comes back, so the browser has to
-/// be on its way first. Cloudflare's page.
+/// Types `name` in the Device field (Add a device… shows it), then Add, without running the
+/// page's work after: the wait for the browser blocks the test's executor until it comes back,
+/// so the browser has to be on its way first. Cloudflare's page.
 fn add(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
     page: &Entity<SettingsPage>,
     name: &str,
 ) -> String {
-    cx.simulate_keystrokes(window, "tab");
+    on_page(cx, window, page, |page, window, cx| {
+        page.show_add_device(window, cx)
+    });
     cx.simulate_input(window, name);
     cx.update(|cx| page.update(cx, |page, cx| page.add_device(cx)));
     cx.opened_url().expect("Cloudflare's page, in the browser")
@@ -608,7 +610,7 @@ fn the_mac_adds_a_device_with_a_key_of_its_own_and_removes_it(cx: &mut TestAppCo
     let cloudflare = stand_in("account-settings.read workers-r2.write account-api-tokens.write");
     let (window, page, _dir) = launch(cx, Some(cloudflare.client(bucket.path())));
     connect_by_cloudflare(cx, window, &page);
-    until_shown(cx, &page, "Mac — this device · its own key, pile · ");
+    until_shown(cx, &page, "Mac (this one) — its own key, pile · ");
     let mac = cx.update(|cx| pile::sync::connection(cx)).unwrap();
     assert_eq!(mac.key_id, "token-id");
     let text = shown(cx, &page);
@@ -787,7 +789,7 @@ fn a_bucket_entered_by_hand_shares_its_link_and_says_so(cx: &mut TestAppContext)
         .unwrap();
     let cloudflare = stand_in("account-settings.read workers-r2.write account-api-tokens.write");
     let (_window, page, _dir) = launch_with(cx, Some(cloudflare.client(bucket.path())), secrets);
-    until_shown(cx, &page, "Mac — this device · the bucket's one key");
+    until_shown(cx, &page, "Mac (this one) — the bucket's one key");
     let text = shown(cx, &page);
     assert!(
         text.contains("Copy link")
@@ -811,7 +813,7 @@ fn closing_settings_once_cloudflare_said_yes_removes_the_key_it_made(cx: &mut Te
     let cloudflare = stand_in("account-settings.read workers-r2.write account-api-tokens.write");
     let (window, page, _dir) = launch(cx, Some(cloudflare.client(bucket.path())));
     connect_by_cloudflare(cx, window, &page);
-    until_shown(cx, &page, "Mac — this device · its own key");
+    until_shown(cx, &page, "Mac (this one) — its own key");
     let tokens = || cloudflare.tokens.lock().unwrap().len();
     assert_eq!(tokens(), 1, "the Mac's");
 
@@ -1010,7 +1012,7 @@ fn a_key_made_for_a_connection_left_meanwhile_is_removed_not_kept_elsewhere(
     let cloudflare = stand_in("account-settings.read workers-r2.write account-api-tokens.write");
     let (window, page, _dir) = launch(cx, Some(cloudflare.client(bucket.path())));
     connect_by_cloudflare(cx, window, &page);
-    until_shown(cx, &page, "Mac — this device · its own key");
+    until_shown(cx, &page, "Mac (this one) — its own key");
     let tokens = || cloudflare.tokens.lock().unwrap().len();
 
     browser_allows(&add(cx, window, &page, "Sahil's iPhone"));
@@ -1102,7 +1104,9 @@ fn a_device_name_too_long_for_its_keys_name_is_refused_before_cloudflare(cx: &mu
     let signed_in = cx.opened_url();
     let date = pile_core::time::now().strftime("%Y-%m-%d").to_string();
     let room = pile_sync::cloudflare::device_name_room(&date);
-    cx.simulate_keystrokes(window, "tab");
+    on_page(cx, window, &page, |page, window, cx| {
+        page.show_add_device(window, cx)
+    });
     cx.simulate_input(window, &"i".repeat(room + 1));
     cx.simulate_keystrokes(window, "enter");
     cx.run_until_parked();

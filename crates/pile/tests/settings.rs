@@ -76,6 +76,19 @@ fn settings_page_key_field(cx: &mut gpui_kit::App) -> String {
     page.read(cx).key_field(cx)
 }
 
+/// Runs `f` on the open Settings page, then its work.
+fn on_page(
+    cx: &mut TestAppContext,
+    f: impl FnOnce(&mut SettingsPage, &mut gpui_kit::Window, &mut gpui_kit::Context<SettingsPage>),
+) {
+    let (window, page) = settings(cx);
+    cx.update_window(window, |_, window, cx| {
+        page.update(cx, |page, cx| f(page, window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
 /// The phone: its own pile, writer and page, published to `bucket`.
 fn phone_publishes(bucket: &Path, key: &[u8; 32]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -113,10 +126,11 @@ fn joining_with_a_link_brings_the_other_devices_pages(cx: &mut TestAppContext) {
     cx.simulate_keystrokes(main, "cmd-,");
     cx.run_until_parked();
     let (window, _) = settings(cx);
-    assert!(text_of(cx, window).contains("Join your other device"));
+    assert!(text_of(cx, window).contains("Join from another device"));
 
-    // A wrong link says so and keeps nothing.
-    cx.simulate_keystrokes(window, "tab");
+    // A wrong link says so and keeps nothing (Join from another device puts the link field
+    // first).
+    on_page(cx, |page, window, cx| page.show_join(window, cx));
     cx.simulate_input(window, "not a link");
     cx.simulate_keystrokes(window, "enter");
     cx.run_until_parked();
@@ -140,7 +154,7 @@ fn joining_with_a_link_brings_the_other_devices_pages(cx: &mut TestAppContext) {
     );
     let shown = text_of(cx, window);
     assert!(
-        shown.contains("Syncing through") && shown.contains("Synced at"),
+        shown.contains("Sync now") && shown.contains("Synced just now"),
         "{shown}"
     );
     assert_eq!(
@@ -156,7 +170,7 @@ fn joining_with_a_link_brings_the_other_devices_pages(cx: &mut TestAppContext) {
     cx.simulate_keystrokes(main, "cmd-,");
     cx.run_until_parked();
     let (window, _) = settings(cx);
-    assert!(text_of(cx, window).contains("Syncing through"));
+    assert!(text_of(cx, window).contains("Sync now"));
 }
 
 #[gpui_kit::test]
@@ -170,9 +184,9 @@ fn the_agents_model_and_key_are_kept_and_a_model_without_zero_retention_flagged(
     cx.simulate_keystrokes(main, "cmd-,");
     cx.run_until_parked();
     let (window, _) = settings(cx);
-    // Past the seven sync fields (the link; R2's account ID, endpoint, region, bucket, key ID,
-    // secret) to the model.
-    cx.simulate_keystrokes(window, "tab tab tab tab tab tab tab tab cmd-a");
+    // No key yet: the agent's fields show; the first is the model (nothing else on the page
+    // has a field until a way to sync is chosen).
+    cx.simulate_keystrokes(window, "tab cmd-a");
     cx.simulate_input(window, "some/chat-only");
     cx.run_until_parked();
     assert!(text_of(cx, window).contains("none with tools"));
@@ -227,7 +241,7 @@ fn on_a_phone_settings_is_a_sheet_over_the_page(cx: &mut TestAppContext) {
     let shown = cx.update(|cx| page.read(cx).visible_text(cx));
     assert!(shown.contains("Sync") && shown.contains("Agent"));
     assert!(
-        !shown.contains("Vim keys") && !shown.contains("Backup"),
+        !shown.contains("Vim keys") && !shown.contains("Backup") && !shown.contains("Snapshots"),
         "Mac-only sections stay off the phone"
     );
     cx.simulate_keystrokes(main, "escape");
@@ -244,7 +258,7 @@ fn the_models_verdict_follows_each_edit(cx: &mut TestAppContext) {
     cx.simulate_keystrokes(main, "cmd-,");
     cx.run_until_parked();
     let (window, page) = settings(cx);
-    cx.simulate_keystrokes(window, "tab tab tab tab tab tab tab tab");
+    cx.simulate_keystrokes(window, "tab");
     // The page draws again only when it's told to: count each time it is.
     let told = Rc::new(Cell::new(0));
     cx.update(|cx| {
@@ -302,7 +316,7 @@ fn a_key_is_saved_only_once_the_keychain_has_it(cx: &mut TestAppContext) {
     cx.simulate_keystrokes(main, "cmd-,");
     cx.run_until_parked();
     let (window, page) = settings(cx);
-    cx.simulate_keystrokes(window, "tab tab tab tab tab tab tab tab cmd-a");
+    cx.simulate_keystrokes(window, "tab cmd-a");
     cx.simulate_input(window, "z-ai/glm-5.3-flash");
     cx.simulate_keystrokes(window, "tab");
     cx.simulate_input(window, "sk-one");
@@ -311,9 +325,17 @@ fn a_key_is_saved_only_once_the_keychain_has_it(cx: &mut TestAppContext) {
     assert!(text_of(cx, window).contains("Saved."));
     assert_eq!(kept_key(&keychain).as_deref(), Some("sk-one"));
     assert_eq!(key_in_use(cx).as_deref(), Some("sk-one"));
+    let shown = text_of(cx, window);
+    assert!(
+        shown.contains("OpenRouter · z-ai/glm-5.3-flash") && shown.contains("Change"),
+        "kept: the agent is one row again: {shown}"
+    );
 
-    // The keychain refuses the next key: the one kept stays in use, and the page says why.
+    // The keychain refuses the next key (Change, then the key field): the one kept stays in
+    // use, and the page says why.
     *keychain.fail.borrow_mut() = Some("the device is locked".into());
+    on_page(cx, |page, window, cx| page.change_agent(window, cx));
+    cx.simulate_keystrokes(window, "tab");
     cx.simulate_input(window, "sk-two");
     cx.simulate_keystrokes(window, "enter");
     cx.run_until_parked();

@@ -9,7 +9,8 @@
 //! then scrolls the page down that many points with the wheel. `PILE_SNAPSHOT_MENU=12` opens the
 //! right-click menu on the page's 12th byte, after the keys. `PILE_SNAPSHOT_VIM=1` turns Vim keys
 //! on (with no Vim config read), so the keys go to pile's Vim first; give the page's text with
-//! `PILE_SNAPSHOT_OPEN` then, as typed text would be Vim's commands.
+//! `PILE_SNAPSHOT_OPEN` then, as typed text would be Vim's commands. `PILE_SNAPSHOT_PHONE=1` lays
+//! pile out as on the iPhone (touch mode, 390x844 unless sized).
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -74,6 +75,10 @@ fn main() {
         gpui_kit::platform::current_headless_renderer,
     );
     cx.update(pile::init);
+    let phone = std::env::var_os("PILE_SNAPSHOT_PHONE").is_some();
+    if phone {
+        cx.update(pile::touch::enable);
+    }
     cx.update(|cx| pile::windows::init(pile.clone(), cx));
     if std::env::var_os("PILE_SNAPSHOT_VIM").is_some() {
         cx.update(|cx| cx.set_global(pile::VimKeys(true)));
@@ -88,7 +93,7 @@ fn main() {
                     let (w, h) = s.split_once('x')?;
                     Some((w.parse().ok()?, h.parse().ok()?))
                 })
-                .unwrap_or((900., 640.));
+                .unwrap_or(if phone { (390., 844.) } else { (900., 640.) });
             options.window_bounds = Some(WindowBounds::Windowed(gpui_kit::Bounds {
                 origin: Default::default(),
                 size: size(px(w), px(h)),
@@ -187,12 +192,19 @@ fn main() {
         cx.run_until_parked();
     }
     // Stand still long enough for the caret's line to show its age.
-    // PILE_SNAPSHOT_SETTINGS=1: the Settings window instead (sync not connected, no Cloudflare
-    // client, the agent's zero-retention list a small fixture, so nothing goes over the network).
-    // PILE_SNAPSHOT_SHORTCUTS=1: the Keyboard Shortcuts window. PILE_SNAPSHOT_HEIGHT=1400 makes
-    // either that tall, to see all of it.
-    let settings = std::env::var_os("PILE_SNAPSHOT_SETTINGS").is_some();
-    let shortcuts = std::env::var_os("PILE_SNAPSHOT_SHORTCUTS").is_some();
+    // PILE_SNAPSHOT_SETTINGS=<state>: Settings instead (the sheet over the page with
+    // PILE_SNAPSHOT_PHONE), with no Cloudflare client and the agent's zero-retention list a small
+    // fixture, so nothing goes over the network; the scratch pile only, its connection and key
+    // in memory, never the Keychain. The state: `1` or `start` (not syncing), `join` (Join from
+    // another device chosen), `s3` (Another S3 bucket… chosen), `waiting` (signing in with
+    // Cloudflare, waiting for the browser), `connected` (syncing through a folder bucket with
+    // two devices, snapshots to a folder, the agent set up), `agent` (the agent set up: its
+    // row), `agent-open` (its Change chosen).
+    // PILE_SNAPSHOT_SHORTCUTS=1: the Keyboard Shortcuts window (`vim`: at Vim's keys, the way
+    // Settings → See the keys opens it). PILE_SNAPSHOT_HEIGHT=1400 makes either that tall, to
+    // see all of it.
+    let settings = std::env::var("PILE_SNAPSHOT_SETTINGS").ok();
+    let shortcuts = std::env::var("PILE_SNAPSHOT_SHORTCUTS").ok();
     let tall = std::env::var("PILE_SNAPSHOT_HEIGHT")
         .ok()
         .and_then(|h| h.parse::<f32>().ok());
@@ -203,34 +215,132 @@ fn main() {
         ..Default::default()
     };
     let mut tall_window = None;
-    if settings {
+    let mut page = None;
+    let bucket = scratch.path().join("bucket");
+    if let Some(state) = settings.as_deref() {
+        let set_up = matches!(state, "connected" | "agent" | "agent-open");
+        assert!(
+            !set_up || std::env::var_os("PILE_DIR").is_none(),
+            "PILE_SNAPSHOT_SETTINGS={state} sets up sync and the agent: only in a scratch pile"
+        );
+        let secrets = Arc::new(pile::sync::InMemory::default());
+        if state == "connected" {
+            use pile::sync::Secrets as _;
+            std::fs::create_dir_all(&bucket).unwrap();
+            let minted = |token: &str, name: &str| pile_sync::connection::Connection {
+                endpoint: format!("file://{}", bucket.display()),
+                bucket: "pile-k3f9q2xa".into(),
+                key_id: token.into(),
+                key: "07".repeat(32),
+                minted: Some(pile_sync::connection::Minted {
+                    account: "0123456789abcdef0123456789abcdef".into(),
+                    name: name.into(),
+                }),
+                ..Default::default()
+            };
+            minted("phone-token", "pile · iPhone · 2026-10-20 · p0n3")
+                .claim("01JA0000000000000000000001", "iPhone", "2026-10-20")
+                .unwrap();
+            secrets
+                .save(&minted("mac-token", "pile · Mac · 2026-10-20 · m4c0"))
+                .unwrap();
+            pile::settings::Settings {
+                backup: Some(pile::settings::BackupSettings {
+                    folder: scratch.path().join("Snapshots"),
+                }),
+                ..pile::settings::Settings::load(&pile)
+            }
+            .save(&pile)
+            .unwrap();
+        }
         cx.update(|cx| {
-            pile::sync::init(Some("Mac".into()), Arc::new(pile::sync::InMemory::default()), cx);
             let zdr = br#"{"data": [{"model_id": "anthropic/claude-sonnet-4.5", "supported_parameters": ["tools"]}]}"#;
             pile::agent::set_retention(pile_agent::zdr::ZeroRetention::parse(zdr).unwrap(), cx);
-            cx.set_global(pile::settings_page::CloudflareClient(None));
-            match tall {
-                Some(height) => {
-                    let pile = pile.clone();
-                    let opened = gpui_kit::open_window(options(560., height, "Settings", cx), cx, |window, cx| {
-                        cx.new(|cx| pile::settings_page::SettingsPage::new(pile, window, cx))
-                    });
-                    tall_window = Some(opened.unwrap().0);
-                }
-                None => pile::settings_page::open(cx),
+            // Waiting for the browser needs a client to sign in with; nothing reaches it.
+            let client = (state == "waiting").then(|| pile_sync::cloudflare::Cloudflare {
+                client_id: "pile".into(),
+                authorize: "https://dash.cloudflare.com/oauth2/auth".into(),
+                token: "https://dash.cloudflare.com/oauth2/token".into(),
+                revoke: "https://dash.cloudflare.com/oauth2/revoke".into(),
+                api: "https://api.cloudflare.com/client/v4".into(),
+                port: 0,
+                s3_endpoint: None,
+            });
+            cx.set_global(pile::settings_page::CloudflareClient(client));
+            pile::agent::use_credentials(std::rc::Rc::new(pile::agent::MemoryCredentials::default()), cx);
+            pile::sync::init(Some("Mac".into()), secrets, cx);
+            if state == "connected" {
+                pile::sync::sync_now(cx);
+                let an_hour_ago = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1);
+                cx.set_global(pile::backup::BackupStatus {
+                    last: Some(an_hour_ago),
+                    error: None,
+                });
             }
         });
-    } else if shortcuts {
-        cx.update(|cx| match tall {
+        if set_up {
+            let saving = cx.update(|cx| {
+                pile::agent::set(
+                    &pile,
+                    "anthropic/claude-sonnet-4.5",
+                    Some("sk-or-v1-snapshot".into()),
+                    &pile::agent::Cancel::default(),
+                    cx,
+                )
+            });
+            cx.update(|cx| cx.spawn(async move |_| saving.await.unwrap()).detach());
+            cx.run_until_parked();
+        }
+        if phone {
+            cx.update_window(handle, |_, window, cx| {
+                pad.update(cx, |pad, cx| pad.open_settings(window, cx))
+            })
+            .unwrap();
+        } else {
+            cx.update(|cx| match tall {
+                Some(height) => {
+                    let pile = pile.clone();
+                    let (window, opened) = gpui_kit::open_window(options(560., height, "Settings", cx), cx, |window, cx| {
+                        cx.new(|cx| pile::settings_page::SettingsPage::new(pile, window, cx))
+                    })
+                    .unwrap();
+                    tall_window = Some(window);
+                    page = Some(opened);
+                }
+                None => pile::settings_page::open(cx),
+            });
+        }
+    } else if let Some(at) = shortcuts.as_deref() {
+        // PILE_SNAPSHOT_VIMRC="inoremap jk <Esc>": the writer's config as if ~/.vimrc said it
+        // (nothing is read from disk), for the escape it maps.
+        if let Ok(vimrc) = std::env::var("PILE_SNAPSHOT_VIMRC") {
+            let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+            let config =
+                pile_vim::config::Config::parse(pile_vim::config::Syntax::Vimscript, &vimrc, &home.join(".vimrc"));
+            cx.update(|cx| cx.set_global(pile::vim_config::VimConfig(Arc::new(config))));
+        }
+        // `vim`: at Vim's keys, as Settings → See the keys opens it; another word: at the section of
+        // that title (`Insert mode`).
+        let list = cx.update(|cx| match tall {
             Some(height) => {
-                let opened = gpui_kit::open_window(
+                let (window, list) = gpui_kit::open_window(
                     options(520., height, "Keyboard Shortcuts", cx),
                     cx,
                     |window, cx| cx.new(|cx| pile::shortcuts::Shortcuts::new(window, cx)),
-                );
-                tall_window = Some(opened.unwrap().0);
+                )
+                .unwrap();
+                tall_window = Some(window);
+                list
             }
-            None => pile::shortcuts::open(cx),
+            None => {
+                pile::shortcuts::open(cx);
+                pile::shortcuts::window(cx).unwrap().1
+            }
+        });
+        cx.update(|cx| match at {
+            "1" => {}
+            "vim" => list.update(cx, pile::shortcuts::Shortcuts::show_vim),
+            title => list.update(cx, |list, cx| list.show_section(title, cx)),
         });
     }
     for _ in 0..12 {
@@ -239,13 +349,43 @@ fn main() {
     }
     let handle = if let Some(window) = tall_window {
         window
-    } else if settings {
+    } else if settings.is_some() && !phone {
         cx.update(|cx| pile::settings_page::window(cx)).unwrap().0
-    } else if shortcuts {
+    } else if shortcuts.is_some() {
         cx.update(|cx| pile::shortcuts::window(cx)).unwrap().0
     } else {
         handle
     };
+    // The state asked for, on the page as it is now.
+    let page = page.or_else(|| {
+        cx.update(|cx| match phone {
+            true => pad.read(cx).settings_page(),
+            false => pile::settings_page::window(cx).map(|(_, page)| page),
+        })
+    });
+    let mut waiting = None;
+    if let (Some(state), Some(page)) = (settings.as_deref(), page) {
+        cx.update_window(handle, |_, window, cx| {
+            page.update(cx, |page, cx| match state {
+                "join" => page.show_join(window, cx),
+                "s3" => page.show_s3(window, cx),
+                "agent-open" => page.change_agent(window, cx),
+                "waiting" => page.sign_in(window, cx),
+                _ => {}
+            })
+        })
+        .unwrap();
+        if state == "waiting" {
+            // The wait for the browser runs off the UI thread and blocks it until it ends:
+            // drawn as it starts, then let go.
+            waiting = Some(page);
+        } else {
+            for _ in 0..4 {
+                cx.advance_clock(std::time::Duration::from_millis(100));
+                cx.run_until_parked();
+            }
+        }
+    }
     // The window reports the system appearance when it opens; override it afterwards.
     if std::env::var("PILE_APPEARANCE").as_deref() == Ok("dark") {
         cx.update(|cx| pile::style::set(pile::style::Appearance::Dark, cx));
@@ -260,4 +400,7 @@ fn main() {
     let image = cx.capture_screenshot(handle).unwrap();
     image.save(&out).unwrap();
     println!("{out}: {}x{}", image.width(), image.height());
+    if let Some(page) = waiting {
+        cx.update(|cx| page.update(cx, |page, cx| page.cancel_sign_in(cx)));
+    }
 }

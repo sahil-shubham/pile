@@ -1,14 +1,16 @@
 //! Help → Keyboard Shortcuts: every key pile answers to, in a window of its own, grouped like the
-//! menus (`crate::menus`), then the keys that work in the page, in a thread note, in the picker
-//! and, with Vim keys on, after Space. The keys are read from the keymap as the window opens, so
-//! the list says what the keys do, not what they did when it was written. Only Vim's leader keys,
-//! which Vim reads itself, come from its own table (`vim::LEADER_KEYS`).
+//! menus (`crate::menus`), then the keys that work in the page, in a thread note, in the picker,
+//! and Vim's. The keys are read from the keymap as the window opens, so the list says what the
+//! keys do, not what they did when it was written. Vim reads its keys itself, so its part comes
+//! from its own tables (`vim::COMMANDS`, `vim::LEADER_KEYS`) and the writer's config (the keys
+//! their Vim maps to Esc), with the one place recommended to learn it
+//! (`docs/research/teaching-vim.md` §6.6). Settings → Editor → See the keys opens the window there.
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Action, AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable, IntoElement, KeyBinding,
-    MenuItem, Render, ScrollHandle, SharedString, WeakEntity, Window, WindowBounds, WindowOptions,
-    div, px, size,
+    Action, AnyElement, AnyWindowHandle, App, ClickEvent, Context, Entity, FocusHandle, Focusable,
+    FontWeight, IntoElement, KeyBinding, MenuItem, Render, ScrollHandle, SharedString, WeakEntity,
+    Window, WindowBounds, WindowOptions, div, px, relative, size,
 };
 use pile_vim::{self as vim, Leader};
 
@@ -30,8 +32,17 @@ gpui_kit::actions!(
 #[derive(Clone, Debug, PartialEq)]
 pub struct Section {
     pub title: SharedString,
+    /// The part of the list it's in, under its own heading (`VIM`), if any.
+    pub under: Option<SharedString>,
     pub rows: Vec<Row>,
 }
+
+/// The heading Vim's sections are under.
+pub const VIM: &str = "Vim";
+
+/// Where to learn Vim's keys, as `docs/research/teaching-vim.md` §6.6 recommends: the one that
+/// teaches what pile's Vim has and little it lacks.
+pub const LEARN_VIM: (&str, &str) = ("openvim.com", "https://www.openvim.com/");
 
 /// What a key does, and every key bound to it (⌘= and ⌘+ both make the text bigger).
 #[derive(Clone, Debug, PartialEq)]
@@ -60,6 +71,14 @@ pub fn open(cx: &mut App) {
     }) {
         Ok((window, list)) => cx.set_global(ShortcutsWindow(window, list.downgrade())),
         Err(error) => eprintln!("pile: couldn't open Keyboard Shortcuts: {error}"),
+    }
+}
+
+/// Opens Keyboard Shortcuts at Vim's keys (Settings → Editor → See the keys).
+pub fn open_vim(cx: &mut App) {
+    open(cx);
+    if let Some((_, list)) = window(cx) {
+        list.update(cx, Shortcuts::show_vim);
     }
 }
 
@@ -95,6 +114,7 @@ pub fn sections(cx: &App) -> Vec<Section> {
         let rows: Vec<Row> = rows.into_iter().flatten().collect();
         (!rows.is_empty()).then(|| Section {
             title: SharedString::from(title.to_owned()),
+            under: None,
             rows,
         })
     };
@@ -170,8 +190,50 @@ pub fn sections(cx: &App) -> Vec<Section> {
             row("Close", &quick_open::Close),
         ],
     ));
+    sections.extend(vim_sections(&crate::vim_config::config(cx)));
+    sections
+}
+
+/// Vim's part: what it does, by kind, the writer's own way back to Normal mode with the rest
+/// of Insert mode's keys, then the leader's keys.
+fn vim_sections(config: &vim::config::Config) -> Vec<Section> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let mut sections: Vec<Section> = vim::COMMANDS
+        .iter()
+        .map(|group| {
+            let mut rows: Vec<Row> = group
+                .commands
+                .iter()
+                .map(|command| Row {
+                    what: command.what.into(),
+                    keys: command.keys.iter().map(|k| vim_keys(k)).collect(),
+                })
+                .collect();
+            if group.title == "Insert mode" {
+                rows.extend(config.escapes.iter().map(|escape| {
+                    let from = match &home {
+                        Some(home) => match escape.from.strip_prefix(home) {
+                            Ok(rest) => format!("~/{}", rest.display()),
+                            Err(_) => escape.from.display().to_string(),
+                        },
+                        None => escape.from.display().to_string(),
+                    };
+                    Row {
+                        what: format!("Back to Normal (from {from})").into(),
+                        keys: vec![escape.keys.clone()],
+                    }
+                }));
+            }
+            Section {
+                title: group.title.into(),
+                under: Some(VIM.into()),
+                rows,
+            }
+        })
+        .collect();
     sections.push(Section {
-        title: "Vim, in Normal mode".into(),
+        title: "Space, the leader".into(),
+        under: Some(VIM.into()),
         rows: vim::LEADER_KEYS
             .iter()
             .map(|&(key, leader)| Row {
@@ -184,6 +246,19 @@ pub fn sections(cx: &App) -> Vec<Section> {
             .collect(),
     });
     sections
+}
+
+/// A Vim key as the list writes keys: `Ctrl-D` as ⌃D, Tab as ⇥, Esc as ⎋.
+fn vim_keys(keys: &str) -> String {
+    match keys {
+        "Esc" => "⎋".into(),
+        "Tab" => "⇥".into(),
+        "Shift-Tab" => "⇧⇥".into(),
+        keys => match keys.strip_prefix("Ctrl-") {
+            Some(key) => format!("⌃{key}"),
+            None => keys.into(),
+        },
+    }
 }
 
 fn leader_does(leader: Leader) -> &'static str {
@@ -264,13 +339,38 @@ impl Shortcuts {
     pub fn sections(&self) -> &[Section] {
         &self.sections
     }
+
+    /// Where Vim's heading is among the list's items: before its first section, as the one
+    /// heading of its kind.
+    fn vim_at(&self) -> Option<usize> {
+        self.sections
+            .iter()
+            .position(|s| s.under.as_deref() == Some(VIM))
+    }
+
+    /// Scrolls to Vim's keys.
+    pub fn show_vim(&mut self, cx: &mut Context<Self>) {
+        if let Some(at) = self.vim_at() {
+            self.scroll.scroll_to_top_of_item(at);
+        }
+        cx.notify();
+    }
+
+    /// Scrolls to the section titled `title` (Vim's heading counts as an item before its first).
+    pub fn show_section(&mut self, title: &str, cx: &mut Context<Self>) {
+        if let Some(i) = self.sections.iter().position(|s| s.title.as_ref() == title) {
+            let heading = self.vim_at().is_some_and(|v| v <= i);
+            self.scroll.scroll_to_top_of_item(i + usize::from(heading));
+        }
+        cx.notify();
+    }
 }
 
 impl Render for Shortcuts {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let style = Style::get(cx).clone();
         let p = style.palette;
-        let sections = self.sections.iter().map(|section| {
+        let section = |section: &Section| {
             div()
                 .flex()
                 .flex_col()
@@ -284,12 +384,17 @@ impl Render for Shortcuts {
                 .children(section.rows.iter().map(|row| {
                     div()
                         .flex()
+                        .items_start()
                         .justify_between()
                         .gap(px(16.))
-                        .child(div().text_color(p.ink).child(row.what.clone()))
+                        .child(div().min_w_0().text_color(p.ink).child(row.what.clone()))
                         .child(
                             div()
                                 .flex()
+                                .flex_none()
+                                .flex_wrap()
+                                .justify_end()
+                                .max_w(relative(0.5))
                                 .gap(px(6.))
                                 .children(row.keys.iter().map(|key| {
                                     div()
@@ -301,7 +406,16 @@ impl Render for Shortcuts {
                                 })),
                         )
                 }))
-        });
+                .into_any_element()
+        };
+        let vim_at = self.vim_at();
+        let mut items: Vec<AnyElement> = Vec::with_capacity(self.sections.len() + 1);
+        for (i, s) in self.sections.iter().enumerate() {
+            if Some(i) == vim_at {
+                items.push(self.vim_heading(&style, cx));
+            }
+            items.push(section(s));
+        }
         div()
             .id("shortcuts")
             .key_context(CONTEXT)
@@ -322,6 +436,8 @@ impl Render for Shortcuts {
                 None::<gpui_kit::Div>,
             ))
             .child(
+                // The items are the scrolled element's own children, so `open_vim` can scroll
+                // to one.
                 div()
                     .id("shortcuts-scroll")
                     .track_scroll(&self.scroll)
@@ -329,16 +445,58 @@ impl Render for Shortcuts {
                     .min_h_0()
                     .w_full()
                     .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(24.))
+                    .px(style.space.chrome * 2.)
+                    .pt(px(20.))
+                    .pb(px(40.))
+                    .children(items),
+            )
+    }
+}
+
+impl Shortcuts {
+    /// Vim's heading: when its keys work, and where to learn them.
+    fn vim_heading(&self, style: &Style, cx: &mut Context<Self>) -> AnyElement {
+        let p = style.palette;
+        let (name, url) = LEARN_VIM;
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .pt(px(16.))
+            .border_t_1()
+            .border_color(p.faint.opacity(0.6))
+            .child(
+                div()
+                    .text_size(style.type_.ui_size * 1.15)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(VIM),
+            )
+            .child(
+                div()
+                    .text_color(p.muted)
+                    .child("What the page does with Vim keys on (pile → Vim Keys, or Settings → Editor)."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_x(px(8.))
+                    .text_color(p.muted)
+                    .child("New to Vim keys?")
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(24.))
-                            .px(style.space.chrome * 2.)
-                            .pt(px(20.))
-                            .pb(px(40.))
-                            .children(sections),
-                    ),
+                            .id("learn-vim")
+                            .text_color(p.accent)
+                            .cursor_pointer()
+                            .hover(|d| d.underline())
+                            .child(name)
+                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| cx.open_url(url))),
+                    )
+                    .child("teaches the ones pile has."),
             )
+            .into_any_element()
     }
 }

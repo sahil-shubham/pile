@@ -44,14 +44,15 @@ wasm crates too), and debug builds keep only line tables for pile's code and no 
 (`.cargo/config.toml`; `CARGO_PROFILE_DEV_DEBUG=full` for a debugger). After each install, `scripts/sweep.sh`
 removes build files unused for a week and keeps `target/` under 30 GB (needs `cargo install cargo-sweep`).
 
-Settings: ⌘, on the Mac, Settings at the bottom of the panel on the iPhone. Sync (`docs/PLAN-sync.md`): every
-device writes offline and their writing merges. On the Mac, Sign in with Cloudflare makes the bucket and this
-Mac's key; then Settings → Devices → Add a device makes the other device a key of its own (Cloudflare asks in
-the browser each time) and copies its link, which you paste into Settings there, once; Remove deletes a
-device's key. Or make an R2 bucket and token in the dashboard and enter them under "Use any S3-compatible
-bucket"; the other devices then paste that device's link (Settings → Copy link) and share its key. Everything is
-encrypted on the device; the bucket, token and key live in each device's Keychain. pile syncs every 30 seconds
-while it's in front, and when you switch to or away from it.
+Settings: ⌘, on the Mac, Settings at the bottom of the panel on the iPhone. Sync & backup (`docs/PLAN-sync.md`):
+every device writes offline and their writing merges. On the Mac, Sign in with Cloudflare makes the bucket and this
+Mac's key; then Add a device… under Devices makes the other device a key of its own (Cloudflare asks in the browser
+each time) and copies its link, which you paste into Settings there (Join from another device), once; Remove
+deletes a device's key. Or make an R2 bucket and token in the dashboard and enter them under "Another S3 bucket…";
+the other devices then paste that device's link (Copy link) and share its key. Everything is encrypted on the
+device; the bucket, token and key live in each device's Keychain. pile syncs every 30 seconds while it's in front,
+and when you switch to or away from it. Snapshots to a folder are a row in the same section (pile → Back Up Now
+makes one at once). Settings → Editor → See the keys opens Help → Keyboard Shortcuts at what pile's Vim does.
 
 The first ⌘↩ in a thread asks for an OpenRouter key (made at openrouter.ai/keys; OpenRouter is prepaid) and a
 model; requests only go to providers that keep nothing. The key goes to the keychain, one for all your piles (a

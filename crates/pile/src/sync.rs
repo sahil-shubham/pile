@@ -341,7 +341,7 @@ pub fn connect(connection: Connection, joining: Joining, cx: &mut App) -> Task<R
                         let used = if checked.minted.is_some() {
                             " The link is this device's now: try again here. If this device \
                              can't keep it, remove it on the Mac that added it (Settings → \
-                             Devices) and add it again for a new link."
+                             Sync & backup) and add it again for a new link."
                         } else {
                             ""
                         };

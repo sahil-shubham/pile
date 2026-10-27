@@ -738,7 +738,7 @@ fn a_scope_left_out_sends_people_to_the_s3_section() {
     );
     assert!(failure.use_s3_instead());
     assert!(
-        failure.to_string().contains("Use any S3-compatible bucket"),
+        failure.to_string().contains("Another S3 bucket…"),
         "{failure}"
     );
     assert!(

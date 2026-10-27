@@ -19,7 +19,7 @@
 
 use gpui_kit::base::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
-use gpui_kit::{App, ClipboardItem, Context, Entity, EntityInputHandler, Focusable, IntoElement, KeyBinding, Subscription, Window, div, px};
+use gpui_kit::{App, Context, Entity, EntityInputHandler, Focusable, IntoElement, KeyBinding, Subscription, Window, div, px};
 use pile_editor::{Direction, MarkdownEditor};
 use pile_markdown::search::{Accents, SearchQuery};
 
@@ -98,6 +98,26 @@ pub struct FindBar {
     _subscriptions: Vec<Subscription>,
 }
 
+/// The Mac's find pasteboard (what ⌘E or a search in any app leaves for the next ⌘F). iOS has none, so there
+/// nothing is read from it or kept on it.
+fn read_find_pasteboard(cx: &App) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    let text = cx.read_from_find_pasteboard().and_then(|item| item.text());
+    #[cfg(not(target_os = "macos"))]
+    let text = {
+        let _ = cx;
+        None::<String>
+    };
+    text.filter(|t| !t.is_empty())
+}
+
+fn write_find_pasteboard(text: String, cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    cx.write_to_find_pasteboard(gpui_kit::ClipboardItem::new_string(text));
+    #[cfg(not(target_os = "macos"))]
+    let _ = (text, cx);
+}
+
 impl FindBar {
     /// The query the fields and toggles say.
     fn search_query(&self, cx: &App) -> SearchQuery {
@@ -152,7 +172,7 @@ impl Pad {
     fn last_query(&self, cx: &App) -> Option<String> {
         match self.editor.read(cx).search_query() {
             Some(q) => Some(q.text.clone()),
-            None => cx.read_from_find_pasteboard().and_then(|item| item.text()).filter(|t| !t.is_empty()),
+            None => read_find_pasteboard(cx),
         }
     }
 
@@ -182,7 +202,7 @@ impl Pad {
                 bar.match_accents = query.accents == Accents::Exact;
                 Some(query.text)
             }
-            (None, None) if fresh => cx.read_from_find_pasteboard().and_then(|item| item.text()).filter(|t| !t.is_empty()),
+            (None, None) if fresh => read_find_pasteboard(cx),
             _ => None,
         };
         let query = bar.query.clone();
@@ -242,7 +262,7 @@ impl Pad {
             self.editor.update(cx, |editor, _| editor.set_search_query(SearchQuery::new(text)));
         }
         if let Some(text) = self.editor.read(cx).search_query().map(|q| q.text.clone()) {
-            cx.write_to_find_pasteboard(ClipboardItem::new_string(text));
+            write_find_pasteboard(text, cx);
         }
         self.editor.update(cx, |editor, cx| editor.select_match(direction, cx));
         self.sync_caret(cx);
@@ -254,7 +274,7 @@ impl Pad {
     pub fn use_selection_for_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settle_vim(window, cx);
         let Some(text) = self.seed(cx) else { return };
-        cx.write_to_find_pasteboard(ClipboardItem::new_string(text.clone()));
+        write_find_pasteboard(text.clone(), cx);
         if let Some(vim) = self.vim.as_mut() {
             vim.set_search(&text);
         }
