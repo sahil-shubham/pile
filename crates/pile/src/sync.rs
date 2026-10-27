@@ -22,7 +22,8 @@ use pile_core::PileDir;
 use pile_core::time::now;
 use pile_sync::Sync;
 use pile_sync::cloudflare::{self, Cloudflare, Session, SignIn};
-use pile_sync::connection::{self, Connection, Unfinished};
+use pile_sync::connection::{self, Connection, Kit, Recovery, Unfinished};
+use pile_sync::phrase;
 
 use crate::windows;
 
@@ -52,6 +53,10 @@ pub trait Secrets: Send + std::marker::Sync {
         self.save(&connection)?;
         Ok(connection)
     }
+    /// The recoveries under way on this device (`connection::Recovery`): their tokens'
+    /// names, kept before the tokens are made.
+    fn recoveries(&self) -> io::Result<Vec<Recovery>>;
+    fn keep_recoveries(&self, all: &[Recovery]) -> io::Result<()>;
 }
 
 /// The Keychain (macOS and iOS).
@@ -74,11 +79,17 @@ impl Secrets for Keychain {
     ) -> io::Result<Connection> {
         Connection::update(&account(), change)
     }
+    fn recoveries(&self) -> io::Result<Vec<Recovery>> {
+        Recovery::load_all(&account())
+    }
+    fn keep_recoveries(&self, all: &[Recovery]) -> io::Result<()> {
+        Recovery::save_all(&account(), all)
+    }
 }
 
 /// Memory only: for tests, which mustn't touch the Keychain.
 #[derive(Default)]
-pub struct InMemory(Mutex<Option<Connection>>);
+pub struct InMemory(Mutex<Option<Connection>>, Mutex<Vec<Recovery>>);
 
 impl Secrets for InMemory {
     fn load(&self) -> io::Result<Option<Connection>> {
@@ -94,6 +105,13 @@ impl Secrets for InMemory {
     }
     fn forget(&self) -> io::Result<()> {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        Ok(())
+    }
+    fn recoveries(&self) -> io::Result<Vec<Recovery>> {
+        Ok(self.1.lock().unwrap_or_else(PoisonError::into_inner).clone())
+    }
+    fn keep_recoveries(&self, all: &[Recovery]) -> io::Result<()> {
+        *self.1.lock().unwrap_or_else(PoisonError::into_inner) = all.to_vec();
         Ok(())
     }
 }
@@ -294,6 +312,22 @@ pub fn connection(cx: &App) -> Option<Connection> {
     cx.try_global::<State>()?.connection.clone()
 }
 
+/// This device's name, as sync gives it (its pages moved aside, its recovery kit).
+pub fn device(cx: &App) -> String {
+    cx.try_global::<State>()
+        .map_or_else(connection::device_name, |state| state.name.clone())
+}
+
+/// Notes on this device's connection that its recovery kit was saved and checked, today, here
+/// (`Connection::kit`, which links carry from now on), as `change_connection` changes it.
+pub fn kit_saved(cx: &mut App, from: &Connection) -> Result<(), String> {
+    let kit = Kit {
+        saved: now().strftime("%Y-%m-%d").to_string(),
+        device: device(cx),
+    };
+    change_connection(cx, from, |c| c.kit = Some(kit))
+}
+
 /// How a connection comes to this device, which says when its token is taken
 /// (`Connection::claim`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,7 +345,9 @@ pub enum Joining {
 /// Checks `connection` (a test write, off the UI thread), takes its token for this device if
 /// pile minted it (a link works once: `Connection::claim`), keeps it, and syncs; `joining`
 /// says in which order. The error says what went wrong, for Settings to show; nothing is kept
-/// then.
+/// then. Kept, a connection to a Cloudflare account takes in the recoveries on this device
+/// that left a token there (`note_recovery`): its own is dropped, the others join its
+/// unfinished adds, for Settings → Clean up.
 pub fn connect(connection: Connection, joining: Joining, cx: &mut App) -> Task<Result<(), String>> {
     let Some(state) = cx.try_global::<State>() else {
         return Task::ready(Err("sync isn't running in this app".into()));
@@ -319,8 +355,8 @@ pub fn connect(connection: Connection, joining: Joining, cx: &mut App) -> Task<R
     let (secrets, name) = (state.secrets.clone(), state.name.clone());
     let writer = windows::pile(cx).writer().to_owned();
     cx.spawn(async move |cx| {
-        let checked = connection.clone();
-        cx.background_spawn(async move {
+        let checked = connection;
+        let kept = cx.background_spawn(async move {
             checked
                 .check()
                 .map_err(|e| format!("The bucket failed pile's test: {e}"))?;
@@ -358,15 +394,101 @@ pub fn connect(connection: Connection, joining: Joining, cx: &mut App) -> Task<R
                         }
                     })
                 }
-            }
+            }?;
+            Ok::<_, String>(take_in_recoveries(secrets.as_ref(), checked))
         })
         .await?;
         cx.update(|cx| {
-            keep(Some(connection), cx);
+            keep(Some(kept), cx);
             sync_now(cx);
         });
         Ok(())
     })
+}
+
+/// `kept`, a connection just kept, with the recoveries this device noted for its Cloudflare
+/// account taken in: the one that made its own token dropped, the others' tokens noted as
+/// unfinished adds (one may be left in the account). What's kept now; `kept` as it was if
+/// that couldn't be.
+fn take_in_recoveries(secrets: &dyn Secrets, kept: Connection) -> Connection {
+    let Some(minted) = kept.minted.clone() else {
+        return kept;
+    };
+    let pending = match secrets.recoveries() {
+        Ok(pending) => pending,
+        Err(e) => {
+            eprintln!("pile: couldn't read the recoveries under way: {e}");
+            return kept;
+        }
+    };
+    let (here, elsewhere): (Vec<Recovery>, Vec<Recovery>) = pending
+        .into_iter()
+        .partition(|r| r.account == minted.account);
+    if here.is_empty() {
+        return kept;
+    }
+    let left: Vec<Unfinished> = here
+        .into_iter()
+        .filter(|r| r.adding.name != minted.name)
+        .map(|r| r.adding)
+        .collect();
+    let updated = if left.is_empty() {
+        Ok(kept.clone())
+    } else {
+        secrets.update(&mut |c| {
+            for adding in &left {
+                if !c.unfinished.contains(adding) {
+                    c.unfinished.push(adding.clone());
+                }
+            }
+            Ok(())
+        })
+    };
+    match updated {
+        Ok(updated) => {
+            if let Err(e) = secrets.keep_recoveries(&elsewhere) {
+                eprintln!("pile: couldn't drop the recoveries taken in: {e}");
+            }
+            updated
+        }
+        Err(e) => {
+            eprintln!("pile: couldn't note what a recovery may have left: {e}");
+            kept
+        }
+    }
+}
+
+/// Notes a recovery about to make its token (`cloudflare::prepare_recovery`), before
+/// Cloudflare is asked, so a token made just as pile quits is known later. An error if it
+/// can't be kept: then nothing should be made.
+pub fn note_recovery(cx: &App, recovery: &Recovery) -> Result<(), String> {
+    let Some(state) = cx.try_global::<State>() else {
+        return Err("sync isn't running in this app".into());
+    };
+    let mut all = state
+        .secrets
+        .recoveries()
+        .map_err(|e| format!("Couldn't note the recovery: {e}"))?;
+    all.push(recovery.clone());
+    state
+        .secrets
+        .keep_recoveries(&all)
+        .map_err(|e| format!("Couldn't note the recovery: {e}"))
+}
+
+/// Drops the note of `recovery`: its token is gone again. One that can't be dropped stays,
+/// which only means Clean up is offered for a key that isn't there.
+pub fn recovery_done(cx: &App, recovery: &Recovery) {
+    let Some(state) = cx.try_global::<State>() else {
+        return;
+    };
+    let dropped = state.secrets.recoveries().and_then(|mut all| {
+        all.retain(|r| r != recovery);
+        state.secrets.keep_recoveries(&all)
+    });
+    if let Err(e) = dropped {
+        eprintln!("pile: couldn't drop the note of a recovery: {e}");
+    }
 }
 
 /// Changes this device's kept connection in place (the devices it added), as the Keychain
@@ -572,13 +694,15 @@ pub fn finished_adding(cx: &mut App, from: &Connection, name: &str) {
 
 // ---- `pile sync …` --------------------------------------------------------------------------
 
-const USAGE: &str = "usage: pile sync connect | invite <device> | link | join | now | status | forget\n\
+const USAGE: &str = "usage: pile sync connect | invite <device> | link | kit | join | now | status | forget\n\
 connect   ask for an S3-compatible bucket's details (its endpoint, or a Cloudflare account id for R2; the region; \
-the bucket; an access key id and secret), check it, and keep it in the Keychain with a new encryption key\n\
+the bucket; an access key id and secret), and its recovery words if it already holds a pile; check it, and keep it \
+in the Keychain (with a new encryption key for an empty bucket)\n\
 invite    add the device named <device>: on a bucket pile made with Cloudflare, ask Cloudflare (in your browser) for \
 a key for that device alone and print its link, which works once; on a bucket entered by hand, print this device's \
 link (it holds the key: treat it as a password)\n\
 link      print this device's connection, for another device to join with, on a bucket entered by hand\n\
+kit       print the 24 recovery words that open this pile's bucket if every device is lost, and where the bucket is\n\
 join      connect this device with a link another printed (asked for, not typed after `join`)\n\
 now       sync this pile once and say what happened\n\
 status    say whether this device is connected, and where to\n\
@@ -611,7 +735,21 @@ fn cli_run(args: &[String]) -> Result<(), String> {
             let bucket = ask("Bucket: ")?;
             let key_id = ask("Access Key ID: ")?;
             let secret = ask_secret("Secret Access Key: ")?;
+            let words = ask_secret_or_blank(
+                "Recovery words, if this bucket holds your pile already (blank for a new pile): ",
+            )?;
+            let master = if words.trim().is_empty() {
+                None
+            } else {
+                Some(phrase::key(&words).map_err(|e| e.to_string())?)
+            };
             let connection = Connection::s3(&endpoint, &region, &bucket, &key_id, &secret)
+                .map_err(|e| e.to_string())?
+                .take_bucket(
+                    master.as_ref(),
+                    &connection::device_name(),
+                    &now().strftime("%Y-%m-%d").to_string(),
+                )
                 .map_err(|e| e.to_string())?;
             check(&connection)?;
             saved(&connection)?;
@@ -657,6 +795,44 @@ fn cli_run(args: &[String]) -> Result<(), String> {
                 );
             }
             println!("{}", connection.link());
+            Ok(())
+        }
+        Some("kit") => {
+            let connection = load()?;
+            let words = connection.words().map_err(|e| e.to_string())?;
+            let answer = ask_or_blank(&format!(
+                "Show the recovery words for {}? Anyone who sees them and can get into your \
+                 Cloudflare account can read your notes. [y/N] ",
+                connection.place()
+            ))?;
+            if !matches!(answer.to_lowercase().as_str(), "y" | "yes") {
+                return Err("Not shown.".into());
+            }
+            match &connection.minted {
+                Some(minted) => println!(
+                    "Cloudflare R2 · account {} · bucket {}",
+                    minted.account, connection.bucket
+                ),
+                None => println!(
+                    "{} · region {} · bucket {}",
+                    connection.endpoint,
+                    connection.region(),
+                    connection.bucket
+                ),
+            }
+            for (row, chunk) in words.chunks(4).enumerate() {
+                let line: Vec<String> = chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(i, w)| format!("{:>2} {w:<10}", row * 4 + i + 1))
+                    .collect();
+                println!("{}", line.join(" ").trim_end());
+            }
+            eprintln!(
+                "Write them on paper and keep it with your important papers: with your Cloudflare \
+                 login, they bring your notes back if every device is lost. Never type them \
+                 anywhere but pile."
+            );
             Ok(())
         }
         Some("invite") => {
@@ -825,11 +1001,20 @@ fn ask_or_blank(prompt: &str) -> Result<String, String> {
 
 /// Like `ask`, without echoing what's typed.
 fn ask_secret(prompt: &str) -> Result<String, String> {
+    let line = ask_secret_or_blank(prompt)?;
+    if line.is_empty() {
+        return Err("nothing entered".into());
+    }
+    Ok(line)
+}
+
+/// Like `ask_or_blank`, without echoing what's typed.
+fn ask_secret_or_blank(prompt: &str) -> Result<String, String> {
     let quiet = std::process::Command::new("/bin/stty")
         .arg("-echo")
         .status()
         .is_ok_and(|s| s.success());
-    let answer = ask(prompt);
+    let answer = ask_or_blank(prompt);
     if quiet {
         let _ = std::process::Command::new("/bin/stty").arg("echo").status();
         println!();

@@ -1,8 +1,10 @@
 # Recovery kit: getting your pile back when every device is gone
 
-Status: **researched 2026-10-27, waiting for Sahil's decision.** Answers `PLAN-sync.md:529-530` ("Not yet: a recovery
-phrase for the key") and `docs/research/sync-release.md:634-635` (question 16: may the key sync through iCloud
-Keychain, or only a phrase you keep?). No code has changed.
+Status: **built 2026-10-27** as recommended, with Sahil's decisions: (1) A, the existing key as 24 BIP39 words; (2)
+G2, the kit as the last step of signing in and a red "Recovery kit · Not saved" row until three words are typed
+back; (3) the printable HTML page, no PDF crate, the iPhone showing the words only; (4) iCloud Keychain not now.
+What was built and its tests: `PLAN-sync.md` "Recovery kit". Researched the same day; it answered
+`PLAN-sync.md`'s "Not yet: a recovery phrase for the key" and `docs/research/sync-release.md:634-635` (question 16).
 
 ## The decision in one paragraph
 

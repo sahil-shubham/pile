@@ -37,6 +37,7 @@ pub mod cloudflare;
 pub mod connection;
 pub mod devices;
 pub mod crypto;
+pub mod phrase;
 pub mod store;
 #[cfg(test)]
 mod test_http;
@@ -57,7 +58,7 @@ use pile_core::log::{self, Record, SnapWhy};
 use pile_core::{Doc, Page, PileDir};
 use serde::{Deserialize, Serialize};
 
-pub use connection::{Capability, CheckFailed, check_store};
+pub use connection::{Capability, CheckFailed, check_store, holds_pile, opens_pile};
 pub use crypto::Keys;
 pub use store::{FolderStore, S3Store, Store};
 

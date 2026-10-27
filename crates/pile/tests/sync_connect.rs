@@ -36,6 +36,12 @@ impl pile::sync::Secrets for Refusing {
     fn forget(&self) -> std::io::Result<()> {
         Ok(())
     }
+    fn recoveries(&self) -> std::io::Result<Vec<pile_sync::connection::Recovery>> {
+        Ok(Vec::new())
+    }
+    fn keep_recoveries(&self, _: &[pile_sync::connection::Recovery]) -> std::io::Result<()> {
+        Err(std::io::Error::other("the keychain said no"))
+    }
 }
 
 fn launch_with(
@@ -98,6 +104,8 @@ struct StandIn {
     url: String,
     asked: Arc<Mutex<Vec<String>>>,
     tokens: Arc<Mutex<Vec<(String, String)>>>,
+    /// Set: deleting a token is refused.
+    refuse_delete: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Answers OAuth and the API as Cloudflare does; `granted` is the scope the token comes with.
@@ -108,6 +116,8 @@ fn stand_in(granted: &'static str) -> StandIn {
     let asked: Arc<Mutex<Vec<String>>> = Arc::default();
     let tokens: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
     let (kept, live) = (asked.clone(), tokens.clone());
+    let refuse_delete: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+    let refusing = refuse_delete.clone();
     std::thread::spawn(move || {
         let mut made = 0;
         for stream in listener.incoming() {
@@ -157,9 +167,13 @@ fn stand_in(granted: &'static str) -> StandIn {
                     ok(&format!(r#"{{"id":"{id}","value":"{value}"}}"#))
                 }
                 ("DELETE", p) if p.contains("/tokens/") => {
-                    let id = p.rsplit('/').next().unwrap();
-                    live.lock().unwrap().retain(|(t, _)| t != id);
-                    ok("{}")
+                    if refusing.load(std::sync::atomic::Ordering::Relaxed) {
+                        r#"{"success":false,"errors":[{"code":9109,"message":"Unauthorized to access requested resource"}]}"#.into()
+                    } else {
+                        let id = p.rsplit('/').next().unwrap();
+                        live.lock().unwrap().retain(|(t, _)| t != id);
+                        ok("{}")
+                    }
                 }
                 ("DELETE", p) if p.contains("/r2/buckets/") => ok("{}"),
                 _ => r#"{"success":false,"errors":[{"code":7003,"message":"No route"}]}"#.into(),
@@ -171,7 +185,12 @@ fn stand_in(granted: &'static str) -> StandIn {
             );
         }
     });
-    StandIn { url, asked, tokens }
+    StandIn {
+        url,
+        asked,
+        tokens,
+        refuse_delete,
+    }
 }
 
 impl StandIn {
@@ -1149,4 +1168,378 @@ fn a_device_name_too_long_for_its_keys_name_is_refused_before_cloudflare(cx: &mu
         1,
         "the Mac's alone"
     );
+}
+
+// ---- The recovery kit, and recovering --------------------------------------------------------
+
+/// This device's recovery words, as its connection has them.
+fn words_here(cx: &mut TestAppContext) -> [&'static str; 24] {
+    cx.update(|cx| pile::sync::connection(cx))
+        .expect("connected")
+        .words()
+        .unwrap()
+}
+
+/// Types the words the kit's check asks for (`wrong`: the first of them wrong), then Return.
+fn type_back(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    page: &Entity<SettingsPage>,
+    wrong: bool,
+) {
+    let words = words_here(cx);
+    on_page(cx, window, page, |page, window, cx| {
+        page.check_kit_words(window, cx)
+    });
+    let asked = cx
+        .update(|cx| page.read(cx).kit_check_asks())
+        .expect("three words asked for");
+    for (i, n) in asked.into_iter().enumerate() {
+        let word = words[n - 1];
+        let typed = if wrong && i == 0 {
+            // On the list, but not this word.
+            if word == "zoo" { "abandon" } else { "zoo" }
+        } else {
+            // Four letters are enough.
+            &word[..word.len().min(4)]
+        };
+        cx.simulate_input(window, typed);
+        cx.simulate_keystrokes(window, if i < 2 { "tab" } else { "enter" });
+        cx.run_until_parked();
+    }
+}
+
+#[gpui_kit::test]
+fn signing_in_ends_with_the_kit_which_three_words_typed_back_check(cx: &mut TestAppContext) {
+    let bucket = tempfile::tempdir().unwrap();
+    let cloudflare = stand_in("account-settings.read workers-r2.write account-api-tokens.write");
+    let secrets = Arc::new(pile::sync::InMemory::default());
+    let (window, page, _dir) =
+        launch_with(cx, Some(cloudflare.client(bucket.path())), secrets.clone());
+    connect_by_cloudflare(cx, window, &page);
+
+    // The last step of signing in: all 24 words, in order.
+    let words = words_here(cx);
+    let text = shown(cx, &page);
+    let line: Vec<String> = words
+        .iter()
+        .enumerate()
+        .map(|(i, w)| format!("{} {w}", i + 1))
+        .collect();
+    assert!(
+        text.contains("Save your recovery kit") && text.contains(&line.join(" · ")),
+        "{text}"
+    );
+
+    // Put off: the row stays red.
+    on_page(cx, window, &page, |page, window, cx| page.close_kit(window, cx));
+    assert!(
+        shown(cx, &page).contains("Recovery kit — Not saved. If you lose this Mac"),
+        "{}",
+        shown(cx, &page)
+    );
+
+    // A wrong word is named, and nothing is kept.
+    type_back(cx, window, &page, true);
+    let asked = cx.update(|cx| page.read(cx).kit_check_asks()).unwrap();
+    assert!(
+        shown(cx, &page).contains(&format!("Word {} isn't right", asked[0])),
+        "{}",
+        shown(cx, &page)
+    );
+    use pile::sync::Secrets as _;
+    assert_eq!(secrets.load().unwrap().unwrap().kit, None);
+
+    // Right: saved, kept, and the row says so.
+    type_back(cx, window, &page, false);
+    let kept = secrets.load().unwrap().unwrap().kit.expect("the kit noted");
+    assert_eq!(kept.device, "Mac");
+    let text = shown(cx, &page);
+    assert!(
+        text.contains("Recovery kit — Saved ") && !text.contains("Not saved"),
+        "{text}"
+    );
+    assert_eq!(cx.update(|cx| page.read(cx).kit_check_asks()), None);
+}
+
+#[gpui_kit::test]
+fn a_connection_from_before_the_kit_asks_for_it_and_saves_the_page(cx: &mut TestAppContext) {
+    let bucket = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(pile::sync::InMemory::default());
+    use pile::sync::Secrets as _;
+    let mac = Connection {
+        endpoint: format!("file://{}", bucket.path().display()),
+        bucket: "pile-k3f9abcd".into(),
+        key_id: "mac-token".into(),
+        key: "07".repeat(32),
+        minted: Some(pile_sync::connection::Minted {
+            account: ACCOUNT.into(),
+            name: "pile · Mac · 2026-10-20 · m4c0".into(),
+        }),
+        ..Connection::default()
+    };
+    secrets.save(&mac).unwrap();
+    let (window, page, _dir) = launch_with(cx, None, secrets.clone());
+    until_shown(cx, &page, "Recovery kit — Not saved");
+
+    // Save Recovery Kit…: the words for the key in use, in a page saved where the panel says.
+    on_page(cx, window, &page, |page, _, cx| page.open_kit(cx));
+    on_page(cx, window, &page, |page, window, cx| page.save_kit(window, cx));
+    assert!(cx.did_prompt_for_new_path());
+    let saved = tempfile::tempdir().unwrap();
+    let path = saved.path().join("kit.html");
+    // An older kit there, readable by anyone: replaced, and readable by this user alone.
+    std::fs::write(&path, "an older kit").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    cx.simulate_new_path_selection(|_| Some(path.clone()));
+    cx.run_until_parked();
+    let html = std::fs::read_to_string(&path).expect("the kit saved");
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let words = words_here(cx);
+    assert!(words.iter().all(|w| html.contains(w)) && html.contains("pile-k3f9abcd"));
+    assert!(!html.contains(&mac.key) && !html.contains("mac-token"));
+    assert!(
+        cx.opened_url()
+            .is_some_and(|url| url.starts_with("file://") && url.ends_with("/kit.html")),
+        "opened in the browser, to print"
+    );
+    // Then checked, as after signing in.
+    assert!(cx.update(|cx| page.read(cx).kit_check_asks()).is_some());
+    type_back(cx, window, &page, false);
+    assert!(secrets.load().unwrap().unwrap().kit.is_some());
+    assert!(
+        cx.update(|cx| pile::sync::connection(cx))
+            .unwrap()
+            .same_place(&mac),
+        "nothing but the kit changed"
+    );
+}
+
+/// What a Mac synced through the folder `bucket` under `master` before it was lost: one page,
+/// and its note as a device that took its own token. Its writer.
+fn lost_mac(bucket: &std::path::Path, master: &[u8; 32]) -> &'static str {
+    const LOST: &str = "01JB0000000000000000000009";
+    let home = tempfile::tempdir().unwrap();
+    let pile = PileDir::new(home.path().canonicalize().unwrap().join("Pile"), LOST);
+    pile.ensure().unwrap();
+    let now = pile_core::time::now();
+    let (mut doc, _) = pile_core::Doc::open(pile.root().join("river.md"), &pile, &now).unwrap();
+    doc.update("the river was low\n", pile_core::Src::Key, &now, &now)
+        .unwrap();
+    doc.close(&now).unwrap();
+    let connection = Connection {
+        endpoint: format!("file://{}", bucket.display()),
+        key_id: "lost-token".into(),
+        minted: Some(pile_sync::connection::Minted {
+            account: ACCOUNT.into(),
+            name: "pile · Old Mac · 2026-10-01 · l0st".into(),
+        }),
+        ..Connection::default()
+    }
+    .with_master(master);
+    connection.claim(LOST, "Old Mac", "2026-10-01").unwrap();
+    let store = connection.store().unwrap();
+    let report = pile_sync::Sync::new(&pile, store.as_ref(), &connection.keys().unwrap(), "Old Mac")
+        .run(&now)
+        .unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    LOST
+}
+
+/// Recover with your recovery words…, typed in, then signing in, up to the bucket list.
+fn recover_up_to_the_buckets(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    page: &Entity<SettingsPage>,
+    words: &str,
+) {
+    on_page(cx, window, page, |page, window, cx| page.show_recover(window, cx));
+    cx.simulate_input(window, words);
+    cx.simulate_keystrokes(window, "enter");
+    cx.run_until_parked();
+    until_shown(cx, page, "Now sign in with the Cloudflare account");
+    browser_allows(&start_sign_in(cx, window, page));
+    until_shown(cx, page, "Bucket: photos");
+    assert!(!shown(cx, page).contains("New bucket"), "{}", shown(cx, page));
+}
+
+#[gpui_kit::test]
+fn the_recovery_words_bring_the_pile_back_on_a_new_mac(cx: &mut TestAppContext) {
+    let bucket = tempfile::tempdir().unwrap();
+    let master = [0x42u8; 32];
+    let lost = lost_mac(bucket.path(), &master);
+    let cloudflare = stand_in("account-settings.read workers-r2.write account-api-tokens.write");
+    let (window, page, dir) = launch(cx, Some(cloudflare.client(bucket.path())));
+
+    // Words are checked here first: a misspelt one is named, by where it is.
+    let words = pile_sync::phrase::words(&master);
+    let mut misspelt = words.map(str::to_owned);
+    misspelt[6] = format!("{}q", &misspelt[6][..misspelt[6].len() - 1]);
+    on_page(cx, window, &page, |page, window, cx| page.show_recover(window, cx));
+    cx.simulate_input(window, &misspelt.join(" "));
+    cx.simulate_keystrokes(window, "enter");
+    cx.run_until_parked();
+    assert!(shown(cx, &page).contains("Word 7,"), "{}", shown(cx, &page));
+    assert!(cx.opened_url().is_none(), "Cloudflare isn't asked yet");
+
+    // The right words (numbered, as copied off the kit), then Cloudflare, then the bucket.
+    let numbered: Vec<String> = words
+        .iter()
+        .enumerate()
+        .map(|(i, w)| format!("{}. {w}", i + 1))
+        .collect();
+    recover_up_to_the_buckets(cx, window, &page, &numbered.join(" "));
+    on_page(cx, window, &page, |page, _, cx| page.make_bucket(cx));
+    until_shown(cx, &page, "Recovered.");
+    assert_eq!(
+        cx.update(|cx| pile::sync::status(cx)).place.as_deref(),
+        Some(bucket.path().to_str().unwrap())
+    );
+    assert_eq!(
+        cx.update(|cx| pile::sync::connection(cx)).unwrap().master().unwrap(),
+        master
+    );
+    assert!(
+        !shown(cx, &page).contains("Not saved"),
+        "the words were just typed: no kit to ask for"
+    );
+
+    // The page comes back on disk, and the lost Mac is listed, to remove.
+    let river = dir.path().canonicalize().unwrap().join("Pile/river.md");
+    for _ in 0..200 {
+        cx.run_until_parked();
+        if river.exists() && shown(cx, &page).contains("Old Mac") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        std::fs::read_to_string(&river)
+            .unwrap_or_default()
+            .contains("the river was low")
+    );
+    let text = shown(cx, &page);
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("Old Mac") && l.ends_with("[Remove]")),
+        "{lost}: {text}"
+    );
+    assert!(cloudflare.asked("POST /oauth2/revoke"), "the sign-in let go");
+}
+
+#[gpui_kit::test]
+fn words_for_another_pile_recover_nothing_and_leave_no_key(cx: &mut TestAppContext) {
+    let bucket = tempfile::tempdir().unwrap();
+    lost_mac(bucket.path(), &[0x42; 32]);
+    let cloudflare = stand_in("account-settings.read workers-r2.write account-api-tokens.write");
+    let secrets = Arc::new(pile::sync::InMemory::default());
+    let (window, page, _dir) =
+        launch_with(cx, Some(cloudflare.client(bucket.path())), secrets.clone());
+
+    let other = pile_sync::phrase::words(&[0x43; 32]).join(" ");
+    recover_up_to_the_buckets(cx, window, &page, &other);
+    on_page(cx, window, &page, |page, _, cx| page.make_bucket(cx));
+    until_shown(cx, &page, "These words don't open the pile in photos");
+    assert_eq!(cx.update(|cx| pile::sync::status(cx)).place, None);
+    use pile::sync::Secrets as _;
+    assert!(secrets.load().unwrap().is_none(), "nothing kept");
+    assert!(
+        secrets.recoveries().unwrap().is_empty(),
+        "its key gone, nothing is left noted"
+    );
+    assert!(
+        cloudflare.tokens.lock().unwrap().is_empty(),
+        "the key made to look is removed"
+    );
+    assert!(
+        !cloudflare.asked("DELETE /client/v4/accounts/0123456789abcdef0123456789abcdef/r2/buckets"),
+        "the bucket is never removed"
+    );
+    // Still signed in: another bucket can be picked.
+    assert!(shown(cx, &page).contains("Recover"), "{}", shown(cx, &page));
+}
+
+/// A recovery whose key Cloudflare wouldn't delete says so, naming it, and keeps a note of it;
+/// once a recovery goes through, the note shows in Devices, where Clean up removes the key.
+/// (A key made just as pile quit is noted the same way, before it's made.)
+#[gpui_kit::test]
+fn a_key_a_recovery_left_behind_is_named_and_cleaned_up_once_recovered(cx: &mut TestAppContext) {
+    use pile::sync::Secrets as _;
+    use std::sync::atomic::Ordering;
+    let bucket = tempfile::tempdir().unwrap();
+    let master = [0x42u8; 32];
+    lost_mac(bucket.path(), &master);
+    let cloudflare = stand_in("account-settings.read workers-r2.write account-api-tokens.write");
+    let secrets = Arc::new(pile::sync::InMemory::default());
+    let (window, page, _dir) =
+        launch_with(cx, Some(cloudflare.client(bucket.path())), secrets.clone());
+
+    cloudflare.refuse_delete.store(true, Ordering::Relaxed);
+    let other = pile_sync::phrase::words(&[0x43; 32]).join(" ");
+    recover_up_to_the_buckets(cx, window, &page, &other);
+    on_page(cx, window, &page, |page, _, cx| page.make_bucket(cx));
+    until_shown(cx, &page, "pile couldn't make sure the key");
+    let noted = secrets.recoveries().unwrap();
+    assert_eq!(noted.len(), 1, "{noted:?}");
+    let left = noted[0].adding.name.clone();
+    assert!(shown(cx, &page).contains(&left), "{}", shown(cx, &page));
+    assert!(
+        cloudflare.tokens.lock().unwrap().iter().any(|(_, n)| *n == left),
+        "still in the account"
+    );
+    assert_eq!(noted[0].account, ACCOUNT);
+
+    cloudflare.refuse_delete.store(false, Ordering::Relaxed);
+    let words = pile_sync::phrase::words(&master).join(" ");
+    recover_up_to_the_buckets(cx, window, &page, &words);
+    on_page(cx, window, &page, |page, _, cx| page.make_bucket(cx));
+    until_shown(cx, &page, "Recovered.");
+    assert!(secrets.recoveries().unwrap().is_empty(), "taken in");
+    let kept = secrets.load().unwrap().unwrap();
+    assert_eq!(
+        kept.unfinished.iter().map(|u| u.name.as_str()).collect::<Vec<_>>(),
+        [left.as_str()],
+        "the key left behind, noted with the connection; not this device's own"
+    );
+    until_shown(
+        cx,
+        &page,
+        &format!("a key named \"{left}\" may be left in Cloudflare [Clean up]"),
+    );
+
+    cx.update(|cx| page.update(cx, |page, cx| page.clean_up(&left, cx)));
+    let opened = cx.opened_url().unwrap();
+    browser_allows(&opened);
+    until_shown(cx, &page, "Removed the key");
+    let tokens = cloudflare.tokens.lock().unwrap().clone();
+    assert!(!tokens.iter().any(|(_, n)| *n == left), "{tokens:?}");
+    assert!(
+        tokens.iter().any(|(id, _)| *id == kept.key_id),
+        "this device's own key stays: {tokens:?}"
+    );
+    assert!(secrets.load().unwrap().unwrap().unfinished.is_empty());
+}
+
+/// The recovery words don't stay in a field nobody sees: Back, or another way in, empties it.
+#[gpui_kit::test]
+fn words_typed_go_when_their_field_does(cx: &mut TestAppContext) {
+    let (window, page, _dir) = launch(cx, None);
+    let words = pile_sync::phrase::words(&[0x42; 32]).join(" ");
+    let typed = |cx: &mut TestAppContext| cx.update(|cx| page.read(cx).words_field(cx));
+    for leave in [
+        SettingsPage::back as fn(&mut SettingsPage, &mut gpui_kit::Window, &mut gpui_kit::Context<SettingsPage>),
+        SettingsPage::show_s3,
+        SettingsPage::show_join,
+    ] {
+        on_page(cx, window, &page, |page, window, cx| page.show_recover(window, cx));
+        cx.simulate_input(window, &words);
+        cx.run_until_parked();
+        assert_eq!(typed(cx), words);
+        on_page(cx, window, &page, leave);
+        assert_eq!(typed(cx), "");
+    }
 }

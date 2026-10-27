@@ -13,6 +13,7 @@ pub mod pad;
 pub mod perf;
 pub mod private;
 pub mod quick_open;
+pub mod recovery_kit;
 pub mod routes;
 pub mod settings;
 pub mod settings_page;

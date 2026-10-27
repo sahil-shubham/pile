@@ -54,6 +54,12 @@ pub struct Connection {
     /// (Settings → Clean up, `cloudflare::Session::clean_up`). Never in a link.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unfinished: Vec<Unfinished>,
+    /// The recovery kit for this connection's key, once someone saved it and typed back three
+    /// of its words (`phrase`): kept with the connection and carried in its links, so a device
+    /// that joins afterwards doesn't ask again. `None`: not saved yet, or from before there
+    /// was a kit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kit: Option<Kit>,
 }
 
 /// A bucket token pile minted for one device on a Cloudflare account: its id is the
@@ -88,6 +94,15 @@ pub struct Unfinished {
     pub device: String,
 }
 
+/// A recovery kit someone saved and checked.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct Kit {
+    /// The day it was checked, `YYYY-MM-DD`.
+    pub saved: String,
+    /// On which device.
+    pub device: String,
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -103,6 +118,7 @@ impl std::fmt::Debug for Connection {
             .field("minted", &self.minted)
             .field("invites", &self.invites)
             .field("unfinished", &self.unfinished)
+            .field("kit", &self.kit)
             .finish_non_exhaustive()
     }
 }
@@ -204,6 +220,7 @@ impl Connection {
             minted: None,
             invites: Vec::new(),
             unfinished: Vec::new(),
+            kit: None,
         })
     }
 
@@ -252,7 +269,8 @@ impl Connection {
         }
     }
 
-    pub fn keys(&self) -> io::Result<Keys> {
+    /// The master encryption key.
+    pub fn master(&self) -> io::Result<[u8; 32]> {
         let bytes = from_hex(&self.key)
             .filter(|b| b.len() == 32)
             .ok_or_else(|| {
@@ -263,7 +281,25 @@ impl Connection {
             })?;
         let mut key = [0u8; 32];
         key.copy_from_slice(&bytes);
-        Ok(Keys::new(&key))
+        Ok(key)
+    }
+
+    pub fn keys(&self) -> io::Result<Keys> {
+        Ok(Keys::new(&self.master()?))
+    }
+
+    /// This connection with `master` as its encryption key instead: for a bucket that holds a
+    /// pile already, whose recovery words were typed.
+    pub fn with_master(self, master: &[u8; 32]) -> Connection {
+        Connection {
+            key: to_hex(master),
+            ..self
+        }
+    }
+
+    /// The recovery words for this connection's key (`phrase::words`).
+    pub fn words(&self) -> io::Result<[&'static str; crate::phrase::COUNT]> {
+        Ok(crate::phrase::words(&self.master()?))
     }
 
     /// Everything another device needs to join, as one line: this connection, but never the
@@ -401,6 +437,116 @@ impl Connection {
 
     pub fn forget(account: &str) -> io::Result<()> {
         keychain::delete(SERVICE, account)
+    }
+
+    /// A bucket entered by hand, before it's kept: an empty one (nothing in it at all: pile
+    /// locks what it writes) takes this connection's new key; one that holds a pile only with
+    /// that pile's recovery words (`master`, from `phrase::key`), which must open it
+    /// (`opens_pile`), so a second key never ends up writing into a pile's bucket. With the
+    /// words, the connection has their key and its kit is saved (on `device`, on `date`): they
+    /// were just typed. Nothing is written.
+    pub fn take_bucket(
+        self,
+        master: Option<&[u8; 32]>,
+        device: &str,
+        date: &str,
+    ) -> Result<Connection, Taking> {
+        let store = self.store().map_err(Taking::Failed)?;
+        let held = store.list("").map_err(Taking::Failed)?;
+        let pile = held
+            .iter()
+            .any(|n| n.starts_with("m/") || n.starts_with("j/"));
+        let Some(master) = master else {
+            return match (pile, held.is_empty()) {
+                (true, _) => Err(Taking::NeedsWords),
+                (false, false) => Err(Taking::NotEmpty),
+                (false, true) => Ok(self),
+            };
+        };
+        if !pile {
+            return Err(Taking::NoPile);
+        }
+        if !opens_pile(store.as_ref(), &Keys::new(master)).map_err(Taking::Failed)? {
+            return Err(Taking::WrongWords);
+        }
+        Ok(Connection {
+            kit: Some(Kit {
+                saved: date.to_owned(),
+                device: device.to_owned(),
+            }),
+            ..self.with_master(master)
+        })
+    }
+}
+
+/// Why a bucket entered by hand wasn't taken (`Connection::take_bucket`), as Settings says it.
+#[derive(Debug)]
+pub enum Taking {
+    /// It holds a pile, and no recovery words were given.
+    NeedsWords,
+    /// The words given don't open the pile there.
+    WrongWords,
+    /// Words were given, but there's no pile for them to open.
+    NoPile,
+    /// No words, and the bucket holds something other than a pile.
+    NotEmpty,
+    /// The bucket couldn't be looked in.
+    Failed(io::Error),
+}
+
+impl std::fmt::Display for Taking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Taking::NeedsWords => f.write_str(
+                "This bucket already holds a pile. Type its 24 recovery words to bring it here, \
+                 or use an empty bucket.",
+            ),
+            Taking::WrongWords => f.write_str(
+                "These words don't open the pile in this bucket. Check them against the kit for \
+                 this bucket, or use another bucket. Nothing was changed.",
+            ),
+            Taking::NoPile => f.write_str(
+                "This bucket doesn't hold a pile, so there's nothing for the words to open. Use \
+                 the bucket your kit names. Nothing was changed.",
+            ),
+            Taking::NotEmpty => f.write_str(
+                "This bucket isn't empty. pile locks what it writes there against removal, so it \
+                 takes only an empty bucket, or one that holds your pile (with its recovery \
+                 words).",
+            ),
+            Taking::Failed(e) => write!(f, "Couldn't look in the bucket: {}", with_hint(e)),
+        }
+    }
+}
+
+/// A recovery under way on this device (`cloudflare::prepare_recovery`): the token it makes,
+/// and in which Cloudflare account. Kept before the token is made and dropped once that token
+/// is this device's own or removed again, so one made just as pile quit (or that couldn't be
+/// removed) is known: it joins the `unfinished` adds of the next connection kept to that
+/// account, where Settings → Clean up removes it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Recovery {
+    pub account: String,
+    pub adding: Unfinished,
+}
+
+impl Recovery {
+    /// The recoveries under way on this device for the pile whose id is `account`, from the
+    /// Keychain.
+    pub fn load_all(account: &str) -> io::Result<Vec<Recovery>> {
+        keychain::get(SERVICE, &format!("{account}.recovering"))?
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(io::Error::other))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    }
+
+    pub fn save_all(account: &str, all: &[Recovery]) -> io::Result<()> {
+        let item = format!("{account}.recovering");
+        if all.is_empty() {
+            return keychain::delete(SERVICE, &item);
+        }
+        let json = serde_json::to_vec(all).map_err(io::Error::other)?;
+        keychain::set(SERVICE, &item, &json)
     }
 }
 
@@ -647,6 +793,52 @@ pub fn check_store(store: &dyn Store, keys: &Keys) -> io::Result<()> {
         },
     };
     Err(io::Error::other(failed))
+}
+
+/// Whether the bucket holds a pile: a device's manifests, or the devices' notes (locked, so
+/// they stay when a leaked token removed the manifests). What `opens_pile` can check.
+pub fn holds_pile(store: &dyn Store) -> io::Result<bool> {
+    for prefix in ["m/", "j/"] {
+        if !store.list(prefix)?.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `keys` open the pile in the bucket: any of its devices' manifests, or, since
+/// manifests aren't locked (a leaked token may have removed them), any of the devices' notes,
+/// which are. Tried until one opens, however many don't (the bucket isn't trusted: objects
+/// put there to look like the pile's mustn't make the right key look wrong): each device's
+/// newest manifest first, then the notes, then the older manifests. A wrong key opens none.
+pub fn opens_pile(store: &dyn Store, keys: &Keys) -> io::Result<bool> {
+    let mut manifests: Vec<(&str, u64, String)> = Vec::new();
+    let listed = store.list("m/")?;
+    for name in &listed {
+        if let Some((writer, seq)) = crate::manifest_name(name) {
+            manifests.push((writer, seq, name.clone()));
+        }
+    }
+    // By device, newest first; each device's newest leads.
+    manifests.sort_by(|a, b| a.0.cmp(b.0).then(b.1.cmp(&a.1)));
+    let mut newest = Vec::new();
+    let mut older = Vec::new();
+    for (i, (writer, _, name)) in manifests.iter().enumerate() {
+        if i == 0 || manifests[i - 1].0 != *writer {
+            newest.push(name.clone());
+        } else {
+            older.push(name.clone());
+        }
+    }
+    let notes = store.list("j/")?;
+    for name in newest.into_iter().chain(notes).chain(older) {
+        if let Some(sealed) = store.get(&name)?
+            && keys.open(&name, &sealed).is_ok()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// An endpoint pile sends a token to: `https://<host>…`, or a folder, `file:///<path>`.

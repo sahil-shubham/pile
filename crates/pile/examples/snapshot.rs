@@ -199,7 +199,10 @@ fn main() {
     // another device chosen), `s3` (Another S3 bucket… chosen), `asks` (What will Cloudflare ask
     // for? chosen), `waiting` (signing in with Cloudflare, waiting for the browser), `connected`
     // (syncing through a folder bucket with two devices, snapshots to a folder, the agent set
-    // up), `agent` (the agent set up: its row), `agent-open` (its Change chosen).
+    // up), `kit` (connected, the recovery kit's step: its words), `kit-check` (connected, three
+    // of the words asked for), `words` (connected, Show words → Show), `recover` (Recover with
+    // your recovery words… chosen), `agent`
+    // (the agent set up: its row), `agent-open` (its Change chosen).
     // PILE_SNAPSHOT_SHORTCUTS=1: the Keyboard Shortcuts window (`vim`: at Vim's keys, the way
     // Settings → See the keys opens it). PILE_SNAPSHOT_HEIGHT=1400 makes either that tall, to
     // see all of it.
@@ -218,13 +221,14 @@ fn main() {
     let mut page = None;
     let bucket = scratch.path().join("bucket");
     if let Some(state) = settings.as_deref() {
-        let set_up = matches!(state, "connected" | "agent" | "agent-open");
+        let connected = matches!(state, "connected" | "kit" | "kit-check" | "words");
+        let set_up = connected || matches!(state, "agent" | "agent-open");
         assert!(
             !set_up || std::env::var_os("PILE_DIR").is_none(),
             "PILE_SNAPSHOT_SETTINGS={state} sets up sync and the agent: only in a scratch pile"
         );
         let secrets = Arc::new(pile::sync::InMemory::default());
-        if state == "connected" {
+        if connected {
             use pile::sync::Secrets as _;
             std::fs::create_dir_all(&bucket).unwrap();
             let minted = |token: &str, name: &str| pile_sync::connection::Connection {
@@ -269,7 +273,7 @@ fn main() {
             cx.set_global(pile::settings_page::CloudflareClient(client));
             pile::agent::use_credentials(std::rc::Rc::new(pile::agent::MemoryCredentials::default()), cx);
             pile::sync::init(Some("Mac".into()), secrets, cx);
-            if state == "connected" {
+            if connected {
                 pile::sync::sync_now(cx);
                 let an_hour_ago = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1);
                 cx.set_global(pile::backup::BackupStatus {
@@ -372,6 +376,13 @@ fn main() {
                 "agent-open" => page.change_agent(window, cx),
                 "waiting" => page.sign_in(window, cx),
                 "asks" => page.toggle_asks(cx),
+                "kit" => page.open_kit(cx),
+                "kit-check" => page.check_kit_words(window, cx),
+                "recover" => page.show_recover(window, cx),
+                "words" => {
+                    page.ask_show_words(cx);
+                    page.show_words(cx);
+                }
                 _ => {}
             })
         })
@@ -386,6 +397,17 @@ fn main() {
                 cx.run_until_parked();
             }
         }
+    }
+    // PILE_SNAPSHOT_KIT_HTML=path, connected: the recovery kit's page for the scratch connection,
+    // as Save Recovery Kit… writes it.
+    if let Ok(path) = std::env::var("PILE_SNAPSHOT_KIT_HTML")
+        && let Some(connection) = cx.update(|cx| pile::sync::connection(cx))
+    {
+        let words = connection.words().unwrap();
+        let date = jiff::Zoned::now().strftime("%Y-%m-%d").to_string();
+        let html = pile::recovery_kit::page(&connection, &words, "Sahil's MacBook Pro", &date);
+        std::fs::write(&path, html).unwrap();
+        println!("{path}: the recovery kit");
     }
     // The window reports the system appearance when it opens; override it afterwards.
     if std::env::var("PILE_APPEARANCE").as_deref() == Ok("dark") {

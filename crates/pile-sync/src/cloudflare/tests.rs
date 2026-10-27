@@ -605,7 +605,7 @@ fn undoing_takes_back_the_lock_the_token_and_a_bucket_pile_made() {
             "2026-10-25",
         )
         .unwrap();
-    session.undo(&made.undo);
+    session.undo(&made.undo).unwrap();
     let puts: Vec<Value> = server
         .requests()
         .into_iter()
@@ -630,7 +630,7 @@ fn undoing_takes_back_the_lock_the_token_and_a_bucket_pile_made() {
     let made = session
         .make(ACCOUNT, &Bucket::New, "Mac", "2026-10-25")
         .unwrap();
-    session.undo(&made.undo);
+    session.undo(&made.undo).unwrap();
     let then = requests_of(&server);
     assert!(
         then.iter()
@@ -1499,4 +1499,176 @@ fn the_devices_notes_are_locked_with_the_history_and_an_older_lock_gets_their_ru
             .contains(&pile_rule("pile-joins", "j/")),
         "{set}"
     );
+}
+
+/// A bucket (a folder) holding the pile a Mac synced under `master`; the Mac is gone.
+fn a_lost_pile(master: &[u8; 32]) -> tempfile::TempDir {
+    let bucket = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let pile = pile_core::PileDir::new(
+        home.path().canonicalize().unwrap().join("Pile"),
+        "01J9ZK3Q6V8M2T4N7R1B5C0D9E",
+    );
+    pile.ensure().unwrap();
+    let now: jiff::Zoned = "2026-10-18T09:00:00[Asia/Kolkata]".parse().unwrap();
+    let (mut doc, _) = pile_core::Doc::open(pile.root().join("river.md"), &pile, &now).unwrap();
+    doc.update("the river was low\n", pile_core::Src::Key, &now, &now)
+        .unwrap();
+    doc.close(&now).unwrap();
+    let store = crate::FolderStore::new(bucket.path());
+    let report = crate::Sync::new(&pile, &store, &Keys::new(master), "Mac")
+        .run(&now)
+        .unwrap();
+    assert!(report.problems.is_empty(), "{:?}", report.problems);
+    bucket
+}
+
+/// The stand-in, its buckets' objects in the folder `bucket`, signed in.
+fn signed_in_over(fake: Fake, bucket: &std::path::Path) -> (Session, Server) {
+    let (mut cloudflare, server) = stand_in(fake);
+    cloudflare.s3_endpoint = Some(format!("file://{}", bucket.display()));
+    let (sign_in, url) = SignIn::start(&cloudflare).unwrap();
+    browser(&url, |state| {
+        format!("code=the-code&state={}", encode(state))
+    });
+    let session = sign_in
+        .finish(&AtomicBool::new(false), Duration::from_secs(10))
+        .unwrap();
+    (session, server)
+}
+
+#[test]
+fn recovering_takes_a_bucket_holding_a_pile_with_its_words() {
+    let master = [9u8; 32];
+    let bucket = a_lost_pile(&master);
+    let before = crate::FolderStore::new(bucket.path()).list("").unwrap();
+    let fake = Fake::default();
+    let tokens = fake.tokens.clone();
+    let (session, server) = signed_in_over(fake, bucket.path());
+    let words = crate::phrase::words(&master).join(" ");
+    let adding = prepare_recovery("New Mac", "2026-10-27").unwrap();
+    let made = session
+        .recover(
+            ACCOUNT,
+            "pile-old",
+            &crate::phrase::key(&words).unwrap(),
+            &adding,
+            "2026-10-27",
+        )
+        .unwrap();
+    assert_eq!(
+        made.connection.minted.as_ref().unwrap().name,
+        adding.name,
+        "the token named as noted before it was made"
+    );
+    made.locked.unwrap();
+    let c = &made.connection;
+    assert_eq!(c.master().unwrap(), master, "the words' key");
+    assert_eq!((c.bucket.as_str(), c.key_id.as_str()), ("pile-old", "token-id"));
+    assert_eq!(c.minted.as_ref().unwrap().account, ACCOUNT);
+    assert_eq!(
+        c.kit,
+        Some(Kit {
+            saved: "2026-10-27".into(),
+            device: "New Mac".into()
+        }),
+        "the words were just typed: the kit needn't be asked for"
+    );
+    assert_eq!(tokens.ids(), ["token-id"], "one token, this device's");
+    let asked = requests_of(&server);
+    assert!(
+        !asked
+            .iter()
+            .any(|a| a.contains("/r2/buckets") && !a.ends_with("/lock")),
+        "no bucket made or removed: {asked:#?}"
+    );
+    let set = server
+        .requests()
+        .into_iter()
+        .find(|r| r.method == "PUT" && r.path().ends_with("/lock"))
+        .unwrap();
+    let set: Value = serde_json::from_slice(&set.body).unwrap();
+    assert_eq!(set["rules"], json!(with_pile_locks(&[])), "pile's locks");
+    assert_eq!(
+        crate::FolderStore::new(bucket.path()).list("").unwrap(),
+        before,
+        "nothing in the bucket changed"
+    );
+}
+
+#[test]
+fn wrong_words_or_no_pile_are_refused_and_the_new_token_removed() {
+    let master = [9u8; 32];
+    let pile = a_lost_pile(&master);
+    let empty = tempfile::tempdir().unwrap();
+    for (bucket, words, failure) in [
+        (pile.path(), [8u8; 32], Failure::WrongWords("pile-old".into())),
+        (empty.path(), master, Failure::NoPile("pile-old".into())),
+    ] {
+        let before = crate::FolderStore::new(bucket).list("").unwrap();
+        let fake = Fake::default();
+        let tokens = fake.tokens.clone();
+        let (session, server) = signed_in_over(fake, bucket);
+        let adding = prepare_recovery("New Mac", "2026-10-27").unwrap();
+        let refused = session
+            .recover(ACCOUNT, "pile-old", &words, &adding, "2026-10-27")
+            .unwrap_err();
+        assert_eq!(refused, failure);
+        assert!(tokens.ids().is_empty(), "the token made is removed again");
+        let asked = requests_of(&server);
+        assert!(
+            asked
+                .iter()
+                .any(|a| a == &format!("DELETE /client/v4/accounts/{ACCOUNT}/tokens/token-id")),
+            "{asked:#?}"
+        );
+        assert!(
+            !asked
+                .iter()
+                .any(|a| a.contains("/r2/buckets") && a.starts_with("DELETE")),
+            "the bucket is never removed: {asked:#?}"
+        );
+        assert!(!asked.iter().any(|a| a.ends_with("/lock")), "{asked:#?}");
+        assert_eq!(crate::FolderStore::new(bucket).list("").unwrap(), before);
+    }
+
+    // Signing in without the words still refuses the pile's bucket, and says how to recover.
+    let (session, _server) = signed_in_over(Fake::default(), pile.path());
+    assert_eq!(
+        session
+            .make(
+                ACCOUNT,
+                &Bucket::Existing("pile-old".into()),
+                "New Mac",
+                "2026-10-27"
+            )
+            .unwrap_err(),
+        Failure::BucketInUse("pile-old".into())
+    );
+}
+
+/// Wrong words, and Cloudflare won't delete the token made to look: it's named, not left
+/// silently.
+#[test]
+fn a_token_a_failed_recovery_couldnt_remove_is_named() {
+    let pile = a_lost_pile(&[9; 32]);
+    let fake = Fake {
+        no_delete: true,
+        ..Fake::default()
+    };
+    let tokens = fake.tokens.clone();
+    let (session, _server) = signed_in_over(fake, pile.path());
+    let adding = prepare_recovery("New Mac", "2026-10-27").unwrap();
+    let refused = session
+        .recover(ACCOUNT, "pile-old", &[8; 32], &adding, "2026-10-27")
+        .unwrap_err();
+    match refused {
+        Failure::LeftBehind { name, why } => {
+            assert_eq!(name, adding.name);
+            assert!(why.starts_with("These words don't open"), "{why}");
+            assert!(!why.contains("Nothing was changed"), "{why}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(tokens.names(), [adding.name], "still there, and named");
 }

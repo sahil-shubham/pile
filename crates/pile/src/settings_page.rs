@@ -17,6 +17,13 @@
 //! removes one by asking again to delete its key; nothing that could make or delete keys is kept
 //! between those moments. A bucket entered by hand has one key, which its link carries, and the
 //! page says so. Snapshots to a folder are a row in the same section (pile → Back Up Now makes one).
+//!
+//! The recovery kit (`docs/research/recovery-kit.md`): the connection's key as 24 words
+//! (`pile_sync::phrase`). On the Mac it's the last step of connecting with a new key: the words,
+//! Save Recovery Kit… (a printable page, `recovery_kit`) or I wrote them down, then three of them
+//! typed back; until then the Recovery kit row says in red that it isn't saved. The iPhone only
+//! shows the words. Recover with your recovery words… takes them back: checked here, then the
+//! bucket they open (Cloudflare's sign-in, or Another S3 bucket…) comes back to this device.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -33,12 +40,15 @@ use jiff::Zoned;
 use pile_agent::zdr::Verdict;
 use pile_core::PileDir;
 use pile_sync::cloudflare::{self, Account, Bucket, Cloudflare, Failure, Session, SignIn};
-use pile_sync::connection::{self, Capability, CheckFailed, Connection};
+use pile_sync::connection::{self, Capability, CheckFailed, Connection, Taking};
 use pile_sync::devices::{Device, Key};
+use pile_sync::phrase;
 
 use crate::settings::Settings;
 use crate::style::Style;
-use crate::{IndentItem, NewLine, OutdentItem, agent, backup, sync, touch, windows};
+use crate::{
+    IndentItem, NewLine, OutdentItem, agent, backup, recovery_kit, sync, touch, windows,
+};
 
 /// The page's key context.
 pub const CONTEXT: &str = "Settings";
@@ -147,6 +157,10 @@ enum Part {
     S3,
     Connected,
     Devices,
+    /// The recovery kit: saving it, checking it, showing its words.
+    Kit,
+    /// Recover with your recovery words….
+    Recover,
 }
 
 /// How a device that doesn't sync yet is getting in: the three ways side by side, or the one
@@ -156,6 +170,8 @@ enum Way {
     Choose,
     Join,
     S3,
+    /// Recover with your recovery words…: the words, then where the bucket is.
+    Recover,
 }
 
 /// One of the S3 fields: its hint shows while it's focused, or a problem is in it.
@@ -249,6 +265,31 @@ struct Choice {
     /// The account's buckets, once listed.
     buckets: Option<Vec<String>>,
     bucket: Bucket,
+}
+
+/// The recovery kit's step under its row.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum KitStep {
+    /// Just the row.
+    Closed,
+    /// The words, to save or write down (the Mac, after connecting with a new key).
+    Showing,
+    /// Three of them typed back: their numbers, from 1.
+    Checking([usize; 3]),
+    /// Show words: asked first.
+    Asking,
+    /// Shown, until Hide.
+    Revealed,
+}
+
+/// Recovering: the key the recovery words typed make, until the recovery ends (Back, Cancel,
+/// Settings closing, or the pile connected). Never shown or logged.
+struct Recovering([u8; 32]);
+
+impl std::fmt::Debug for Recovering {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Recovering(..)")
+    }
 }
 
 /// Where an S3-compatible bucket is: presets fill the endpoint and region, and say what that
@@ -369,6 +410,16 @@ pub struct SettingsPage {
     devices: Option<Result<Vec<Device>, String>>,
     /// Where the devices were listed for: listed again when this device connects elsewhere.
     listed_for: Option<String>,
+    /// The recovery kit's step under its row.
+    kit: KitStep,
+    /// The three words typed back to check the kit.
+    kit_check: [Entity<InputState>; 3],
+    /// The recovery words: recovering, or a bucket entered by hand that holds a pile.
+    words: Entity<InputState>,
+    /// The words typed checked out: the bucket they open is being found.
+    recovering: Option<Recovering>,
+    /// Another S3 bucket… found a pile there: its words are asked for.
+    s3_words: bool,
     // Agent.
     model: Entity<InputState>,
     key: Entity<InputState>,
@@ -492,6 +543,11 @@ impl SettingsPage {
             device: field("like iPhone", String::new(), false, window, cx),
             devices: None,
             listed_for: None,
+            kit: KitStep::Closed,
+            kit_check: std::array::from_fn(|_| field("", String::new(), false, window, cx)),
+            words: field(WORDS_PLACEHOLDER, String::new(), false, window, cx),
+            recovering: None,
+            s3_words: false,
             model,
             key: field(Self::key_placeholder(cx), String::new(), true, window, cx),
             agent_open: false,
@@ -543,21 +599,38 @@ impl SettingsPage {
         self.choose_way(Way::S3, window, cx);
     }
 
-    /// Back: the ways in again.
+    /// Back: the ways in again; words typed to recover are let go.
     pub fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.recovering = None;
         self.choose_way(Way::Choose, window, cx);
     }
 
+    /// Recover with your recovery words…: the words field in place of the ways in, focused.
+    pub fn show_recover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.recovering = None;
+        self.choose_way(Way::Recover, window, cx);
+    }
+
+    /// What's typed in the recovery words field (for tests: it's emptied whenever it goes).
+    pub fn words_field(&self, cx: &App) -> String {
+        self.words.read(cx).value().to_string()
+    }
+
+    /// Another way in: the one before goes, the recovery words typed in it with it.
     fn choose_way(&mut self, way: Way, window: &mut Window, cx: &mut Context<Self>) {
         self.way = way;
-        if self
-            .sync_note
-            .as_ref()
-            .is_some_and(|(part, _)| matches!(part, Part::Cloudflare | Part::Link | Part::S3))
-        {
+        if self.sync_note.as_ref().is_some_and(|(part, _)| {
+            matches!(
+                part,
+                Part::Cloudflare | Part::Link | Part::S3 | Part::Recover
+            )
+        }) {
             self.sync_note = None;
         }
         self.s3_problem = None;
+        self.s3_words = false;
+        self.words
+            .update(cx, |input, cx| input.set_value("", window, cx));
         match self.fields(cx).first() {
             Some(first) if way != Way::Choose => {
                 first.update(cx, |input, cx| input.focus(window, cx))
@@ -766,10 +839,19 @@ impl SettingsPage {
         cx.spawn(async move |this, cx| {
             let result = listed.await;
             this.update(cx, |this, cx| {
+                let recovering = this.recovering.is_some();
                 if let Signing::Choosing(choice) = &mut this.signing
                     && choice.account == at
                 {
                     match result {
+                        // Recovering: no new bucket; pile's own first, the first picked.
+                        Ok(mut buckets) if recovering => {
+                            buckets.sort_by_key(|name| !name.starts_with("pile-"));
+                            if let Some(first) = buckets.first() {
+                                choice.bucket = Bucket::Existing(first.clone());
+                            }
+                            choice.buckets = Some(buckets);
+                        }
                         Ok(buckets) => choice.buckets = Some(buckets),
                         Err(failure) => {
                             choice.buckets = Some(Vec::new());
@@ -807,46 +889,132 @@ impl SettingsPage {
 
     /// Connect, once signed in: makes the bucket (or takes the empty one picked), mints this
     /// device's key, locks the history, checks and keeps the connection; then lets go of the
-    /// sign-in. A connection that can't be kept takes back what was made for it.
+    /// sign-in. A connection that can't be kept takes back what was made for it. On the Mac,
+    /// the recovery kit's step follows.
+    ///
+    /// Recovering, it's Recover: the bucket picked must hold the pile the words open
+    /// (`Session::recover`); if it doesn't, the sign-in stays for another bucket to be picked.
+    /// The token it makes is noted first (`sync::note_recovery`), and the note dropped once
+    /// that token is this device's own or gone again; one that may be left stays noted, for
+    /// Clean up once this device connects to that account.
     pub fn make_bucket(&mut self, cx: &mut Context<Self>) {
+        let recovering = self.recovering.as_ref().map(|r| r.0);
+        let Signing::Choosing(picked) = &self.signing else {
+            return;
+        };
+        if recovering.is_some() && picked.bucket == Bucket::New {
+            self.say(Part::Cloudflare, Note::Problem(RECOVER_PICK.into()), cx);
+            return;
+        }
+        let date = today();
+        let record = match recovering {
+            None => None,
+            Some(_) => {
+                let noted = cloudflare::prepare_recovery(&connection::device_name(), &date)
+                    .map_err(|failure| failure.to_string())
+                    .and_then(|adding| {
+                        let record = connection::Recovery {
+                            account: picked.accounts[picked.account].id.clone(),
+                            adding,
+                        };
+                        sync::note_recovery(cx, &record).map(|()| record)
+                    });
+                match noted {
+                    Ok(record) => Some(record),
+                    Err(problem) => {
+                        self.say(Part::Cloudflare, Note::Problem(problem.into()), cx);
+                        return;
+                    }
+                }
+            }
+        };
         let Signing::Choosing(choice) = std::mem::replace(&mut self.signing, Signing::Making)
         else {
             return;
         };
-        let (session, account, bucket) = (
-            choice.session,
-            choice.accounts[choice.account].id.clone(),
-            choice.bucket,
-        );
-        let device = if touch::enabled(cx) { "iPhone" } else { "Mac" };
-        self.say(
-            Part::Cloudflare,
-            Note::Busy(format!("Making the bucket and this {device}'s key…").into()),
-            cx,
-        );
+        let Choice {
+            session,
+            accounts,
+            account: at,
+            buckets,
+            bucket,
+        } = choice;
+        let account = accounts[at].id.clone();
+        let phone = touch::enabled(cx);
+        let busy = match (&recovering, &bucket) {
+            (Some(_), Bucket::Existing(name)) => format!("Checking that your words open {name}…"),
+            _ => format!(
+                "Making the bucket and this {}'s key…",
+                if phone { "iPhone" } else { "Mac" }
+            ),
+        };
+        self.say(Part::Cloudflare, Note::Busy(busy.into()), cx);
         let made = {
-            let session = session.clone();
+            let (session, bucket, record) = (session.clone(), bucket.clone(), record.clone());
             cx.background_spawn(async move {
-                let date = pile_core::time::now().strftime("%Y-%m-%d").to_string();
-                session.make(&account, &bucket, &connection::device_name(), &date)
+                match (recovering, &bucket, &record) {
+                    (Some(master), Bucket::Existing(name), Some(record)) => {
+                        session.recover(&account, name, &master, &record.adding, &date)
+                    }
+                    _ => session.make(&account, &bucket, &connection::device_name(), &date),
+                }
             })
         };
         cx.spawn(async move |this, cx| {
-            let mut undo = None;
+            // The recovery's token is gone again (or never made): its note can go too.
+            let done_with = |cx: &mut gpui_kit::AsyncApp| {
+                if let Some(record) = &record {
+                    cx.update(|cx| sync::recovery_done(cx, record));
+                }
+            };
+            let mut recovered = false;
             let note = match made.await {
+                // Another bucket may be the one: the sign-in stays for it. `recover` took back
+                // the key it made.
+                Err(failure @ (Failure::WrongWords(_) | Failure::NoPile(_))) => {
+                    done_with(cx);
+                    this.update(cx, |this, cx| {
+                        this.signing = Signing::Choosing(Choice {
+                            session,
+                            accounts,
+                            account: at,
+                            buckets,
+                            bucket,
+                        });
+                        this.say(Part::Cloudflare, Note::Problem(failure.to_string().into()), cx);
+                    })
+                    .ok();
+                    return;
+                }
+                // A key may be left: named, and still noted.
+                Err(failure @ Failure::LeftBehind { .. }) => Note::Problem(failure.to_string().into()),
                 // `make` took back what it did.
-                Err(failure) => Note::Problem(failure.to_string().into()),
+                Err(failure) => {
+                    done_with(cx);
+                    Note::Problem(failure.to_string().into())
+                }
                 Ok(made) => {
                     let bucket = made.connection.bucket.clone();
+                    recovered = recovering.is_some();
                     let connecting =
                         cx.update(|cx| sync::connect(made.connection, sync::Joining::Own, cx));
                     match connecting.await {
                         Err(error) => {
                             // Not kept here: the token, the lock and a bucket pile made for it
                             // are of no use to anyone, so they go, while the sign-in still can.
-                            undo = Some(made.undo);
-                            Note::Problem(error.into())
+                            let undoing = {
+                                let session = session.clone();
+                                cx.background_spawn(async move { session.undo(&made.undo) })
+                            };
+                            match undoing.await {
+                                Ok(()) => {
+                                    done_with(cx);
+                                    Note::Problem(error.into())
+                                }
+                                Err(left) => Note::Problem(format!("{error} {left}").into()),
+                            }
                         }
+                        Ok(()) if recovered => Note::Done(recovered_note(&bucket, true).into()),
                         Ok(()) => Note::Done(match made.locked {
                             Ok(()) => format!(
                                 "Connected to {bucket}. Its history is locked: nothing pile wrote there can be removed or replaced."
@@ -861,28 +1029,216 @@ impl SettingsPage {
                 }
             };
             // Nothing outlives the sign-in.
-            cx.background_spawn(async move {
-                if let Some(undo) = undo {
-                    session.undo(&undo);
-                }
-                session.revoke();
-            })
-            .detach();
+            cx.background_spawn(async move { session.revoke() })
+                .detach();
             this.update(cx, |this, cx| {
                 this.signing = Signing::Idle;
-                this.say(
-                    if matches!(note, Note::Done(_)) {
-                        Part::Connected
-                    } else {
-                        Part::Cloudflare
-                    },
-                    note,
-                    cx,
-                );
+                let done = matches!(note, Note::Done(_));
+                if done {
+                    this.recovering = None;
+                    this.way = Way::Choose;
+                    // A new key: its kit, before anything else (the Mac only).
+                    if !recovered && !phone {
+                        this.start_kit(cx);
+                    }
+                }
+                this.say(if done { Part::Connected } else { Part::Cloudflare }, note, cx);
             })
             .ok();
         })
         .detach();
+    }
+
+    // ---- Sync: recovering, and the recovery kit ---------------------------------------------
+
+    /// Continue, under the recovery words: checks them here (how many, each word, how they fit
+    /// together); once they're right, says where to go next and keeps their key until then.
+    /// The field is cleared: it holds the key.
+    pub fn check_words(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.words.read(cx).value().to_string();
+        match phrase::key(&typed) {
+            Err(error) => self.say(Part::Recover, Note::Problem(error.to_string().into()), cx),
+            Ok(key) => {
+                self.recovering = Some(Recovering(key));
+                self.words
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                self.focus.focus(window, cx);
+                let next = if touch::enabled(cx) {
+                    WORDS_FINE_PHONE
+                } else {
+                    WORDS_FINE_MAC
+                };
+                self.say(Part::Recover, Note::Done(next.into()), cx);
+            }
+        }
+    }
+
+    /// The kit's step for this connection's key: the words, to save or write down.
+    fn start_kit(&mut self, cx: &mut Context<Self>) {
+        self.kit = KitStep::Showing;
+        if self.note_at(Part::Kit).is_some() {
+            self.sync_note = None;
+        }
+        cx.notify();
+    }
+
+    /// Save Recovery Kit… on the row: the kit's step.
+    pub fn open_kit(&mut self, cx: &mut Context<Self>) {
+        self.start_kit(cx);
+    }
+
+    /// Save Recovery Kit…: the Save panel, then the kit's page written where it says and opened
+    /// in the browser, to print; then three of the words typed back.
+    pub fn save_kit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(connection) = sync::connection(cx) else {
+            return;
+        };
+        let words = match connection.words() {
+            Ok(words) => words,
+            Err(e) => {
+                self.say(Part::Kit, Note::Problem(e.to_string().into()), cx);
+                return;
+            }
+        };
+        let page = recovery_kit::page(&connection, &words, &sync::device(cx), &today());
+        let folder = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .map(|home| home.join("Documents"))
+            .filter(|d| d.is_dir())
+            .or_else(|| std::env::var_os("HOME").map(std::path::PathBuf::from))
+            .unwrap_or_else(|| "/".into());
+        let chosen = cx.prompt_for_new_path(&folder, Some(recovery_kit::FILE_NAME));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = chosen.await else {
+                return;
+            };
+            let written = write_private(&path, page.as_bytes());
+            this.update_in(cx, |this, window, cx| match written {
+                Err(e) => this.say(
+                    Part::Kit,
+                    Note::Problem(format!("Couldn't save the kit there: {e}").into()),
+                    cx,
+                ),
+                Ok(()) => {
+                    // In the browser, to print.
+                    cx.open_url(&file_url(&path));
+                    this.check_kit_words(window, cx);
+                    this.say(
+                        Part::Kit,
+                        Note::Done(
+                            format!(
+                                "Saved as {}. Print it from your browser (File → Print), then check it here.",
+                                tilde(&path)
+                            )
+                            .into(),
+                        ),
+                        cx,
+                    );
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// I wrote them down (or the kit was saved): three of the words, picked at random, typed
+    /// back.
+    pub fn check_kit_words(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut picked: Vec<usize> = Vec::new();
+        let random = pile_sync::Keys::generate().unwrap_or([7; 32]);
+        for byte in random {
+            let n = usize::from(byte) % phrase::COUNT + 1;
+            if !picked.contains(&n) {
+                picked.push(n);
+            }
+            if picked.len() == 3 {
+                break;
+            }
+        }
+        while picked.len() < 3 {
+            let n = (1..=phrase::COUNT).find(|n| !picked.contains(n)).unwrap_or(1);
+            picked.push(n);
+        }
+        picked.sort_unstable();
+        self.kit = KitStep::Checking([picked[0], picked[1], picked[2]]);
+        for input in &self.kit_check {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        if self.note_at(Part::Kit).is_some() {
+            self.sync_note = None;
+        }
+        self.kit_check[0].update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Which words the check asks for, while it does (from 1).
+    pub fn kit_check_asks(&self) -> Option<[usize; 3]> {
+        match self.kit {
+            KitStep::Checking(at) => Some(at),
+            _ => None,
+        }
+    }
+
+    /// Check: the three words typed against the kit's. All right, the connection notes the kit
+    /// saved (kept, and carried in links from now on) and the row stops asking.
+    pub fn check_kit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let KitStep::Checking(at) = self.kit else {
+            return;
+        };
+        let Some(connection) = sync::connection(cx) else {
+            return;
+        };
+        let Ok(words) = connection.words() else {
+            return;
+        };
+        for (n, input) in at.iter().zip(&self.kit_check) {
+            let typed = input.read(cx).value().to_string();
+            if phrase::find(&typed) != Some(words[n - 1]) {
+                self.say(
+                    Part::Kit,
+                    Note::Problem(format!("Word {n} isn't right. Look at your kit again.").into()),
+                    cx,
+                );
+                return;
+            }
+        }
+        let note = match sync::kit_saved(cx, &connection) {
+            Ok(()) => {
+                self.kit = KitStep::Closed;
+                for input in &self.kit_check {
+                    input.update(cx, |input, cx| input.set_value("", window, cx));
+                }
+                self.focus.focus(window, cx);
+                Note::Done(KIT_CHECKED.into())
+            }
+            Err(e) => Note::Problem(e.into()),
+        };
+        self.say(Part::Kit, note, cx);
+    }
+
+    /// Remind me later, Hide, Cancel: back to the row (which still says when it isn't saved).
+    pub fn close_kit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.kit = KitStep::Closed;
+        if self.note_at(Part::Kit).is_some() {
+            self.sync_note = None;
+        }
+        for input in &self.kit_check {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Show words: asks first.
+    pub fn ask_show_words(&mut self, cx: &mut Context<Self>) {
+        self.kit = KitStep::Asking;
+        cx.notify();
+    }
+
+    /// Show, once asked: the words, until Hide.
+    pub fn show_words(&mut self, cx: &mut Context<Self>) {
+        self.kit = KitStep::Revealed;
+        cx.notify();
     }
 
     // ---- Sync: a link, or any S3 bucket ------------------------------------------------------
@@ -982,10 +1338,43 @@ impl SettingsPage {
         .detach();
     }
 
+    /// Connect, in Another S3 bucket…: looks in the bucket first. One that holds a pile takes
+    /// only its recovery words (those typed to recover, or asked for here), which must open
+    /// it; an empty one takes a new key.
     fn connect_bucket(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(connection) = self.s3_connection(cx) {
-            self.connect(connection, Part::S3, window, cx);
-        }
+        let Some(connection) = self.s3_connection(cx) else {
+            return;
+        };
+        let master = match &self.recovering {
+            Some(recovering) => Some(recovering.0),
+            None if self.s3_words => match phrase::key(self.words.read(cx).value().as_ref()) {
+                Ok(key) => Some(key),
+                Err(error) => {
+                    self.say(Part::S3, Note::Problem(error.to_string().into()), cx);
+                    return;
+                }
+            },
+            None => None,
+        };
+        self.say(Part::S3, Note::Busy("Looking in the bucket…".into()), cx);
+        let (device, date) = (sync::device(cx), today());
+        let taking = cx.background_spawn(async move {
+            connection.take_bucket(master.as_ref(), &device, &date)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let taken = taking.await;
+            this.update_in(cx, |this, window, cx| match taken {
+                Ok(connection) => this.connect(connection, Part::S3, window, cx),
+                Err(Taking::NeedsWords) => {
+                    this.s3_words = true;
+                    this.say(Part::S3, Note::Problem(Taking::NeedsWords.to_string().into()), cx);
+                    this.words.update(cx, |input, cx| input.focus(window, cx));
+                }
+                Err(refused) => this.say(Part::S3, Note::Problem(refused.to_string().into()), cx),
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn connect(
@@ -1001,23 +1390,41 @@ impl SettingsPage {
         } else {
             sync::Joining::Own
         };
+        // Connected with its words (recovered): nothing to save. A new key, on the Mac: its
+        // kit's step follows.
+        let recovered = part == Part::S3 && connection.kit.is_some();
+        let new_key = part == Part::S3 && connection.kit.is_none() && !touch::enabled(cx);
+        let bucket = connection.place();
         let task = sync::connect(connection, joining, cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             this.update_in(cx, |this, window, cx| {
                 this.sync_note = match result {
+                    Ok(()) if recovered => Some((
+                        Part::Connected,
+                        Note::Done(recovered_note(&bucket, false).into()),
+                    )),
                     Ok(()) => None,
                     Err(error) => Some((part, Note::Problem(error.into()))),
                 };
-                if this.sync_note.is_none() {
+                if this
+                    .sync_note
+                    .as_ref()
+                    .is_none_or(|(at, _)| *at == Part::Connected)
+                {
                     // The secrets are in the keychain now; the fields don't keep them. They're
                     // gone from the page, so the page takes the keys (Esc, Tab).
-                    for input in [&this.link, &this.secret] {
+                    for input in [&this.link, &this.secret, &this.words] {
                         input.update(cx, |input, cx| input.set_value("", window, cx));
                     }
                     this.focus.focus(window, cx);
                     // Disconnecting later starts from the ways in again.
                     this.way = Way::Choose;
+                    this.recovering = None;
+                    this.s3_words = false;
+                    if new_key {
+                        this.kit = KitStep::Showing;
+                    }
                 }
                 cx.notify();
             })
@@ -1441,6 +1848,7 @@ impl SettingsPage {
     fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.confirm_disconnect = false;
         self.adding_open = false;
+        self.kit = KitStep::Closed;
         self.sync_note = sync::disconnect(cx)
             .err()
             .map(|e| (Part::Connected, Note::Problem(e.into())));
@@ -1522,8 +1930,14 @@ impl SettingsPage {
             self.join(window, cx);
         } else if focused(&self.device) {
             self.add_device(cx);
-        } else if self.s3_fields().into_iter().any(|f| focused(&f)) {
+        } else if self.s3_fields().into_iter().any(|f| focused(&f))
+            || (self.way == Way::S3 && focused(&self.words))
+        {
             self.connect_bucket(window, cx);
+        } else if focused(&self.words) {
+            self.check_words(window, cx);
+        } else if self.kit_check.iter().any(focused) {
+            self.check_kit(window, cx);
         } else if focused(&self.model) || focused(&self.key) {
             self.save_agent(window, cx);
         }
@@ -1602,12 +2016,23 @@ impl SettingsPage {
                 match self.way {
                     Way::Join => out.push(self.link.clone()),
                     Way::Choose if touch::enabled(cx) => out.push(self.link.clone()),
-                    Way::S3 => out.extend(self.s3_fields()),
-                    Way::Choose => {}
+                    Way::S3 => {
+                        out.extend(self.s3_fields());
+                        if self.s3_words && self.recovering.is_none() {
+                            out.push(self.words.clone());
+                        }
+                    }
+                    Way::Recover if self.recovering.is_none() => out.push(self.words.clone()),
+                    Way::Recover | Way::Choose => {}
                 }
             }
-        } else if matches!(self.adding(cx), Adding::Here) && self.adding_open {
-            out.push(self.device.clone());
+        } else {
+            if matches!(self.kit, KitStep::Checking(_)) {
+                out.extend(self.kit_check.iter().cloned());
+            }
+            if matches!(self.adding(cx), Adding::Here) && self.adding_open {
+                out.push(self.device.clone());
+            }
         }
         if self.agent_fields_shown(cx) {
             out.extend([self.model.clone(), self.key.clone()]);
@@ -1748,6 +2173,80 @@ fn failure_note(failure: Failure) -> Note {
 /// Today, as a token's name and a device's note say it.
 fn today() -> String {
     pile_core::time::now().strftime("%Y-%m-%d").to_string()
+}
+
+/// Writes `bytes` to `path`, readable and writable by this user alone (0600), a file that was
+/// there included: the recovery kit opens the bucket's pile.
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// `path` as a `file://` URL, its bytes outside what a URL path takes percent-encoded.
+fn file_url(path: &std::path::Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut url = String::from("file://");
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+            url.push(b as char);
+        } else {
+            url.push_str(&format!("%{b:02X}"));
+        }
+    }
+    url
+}
+
+/// What a recovery says once the pile is connected again; `devices`: the old ones are listed,
+/// with Remove (a bucket pile made with Cloudflare).
+fn recovered_note(bucket: &str, devices: bool) -> String {
+    let mut note = format!(
+        "Recovered. Your notes are coming back from {bucket}; a big pile takes a few minutes. Pictures, other files and threads don't travel through sync yet: if you kept snapshots in a folder, they're there."
+    );
+    if devices {
+        note.push_str(" Your old devices are listed under Devices: remove any you no longer have, so their keys stop working.");
+    }
+    note
+}
+
+/// The recovery kit's row: what it says, whether that's a problem, and its button. The phone
+/// never asks: it only shows the words.
+fn kit_row(connection: &Connection, phone: bool) -> (String, bool, &'static str) {
+    match &connection.kit {
+        _ if phone => (KIT_PHONE.into(), false, "Show words"),
+        None => (KIT_NOT_SAVED.into(), true, SAVE_KIT),
+        Some(kit) => (
+            format!("Saved {}.", recovery_kit::day(&kit.saved)),
+            false,
+            "Show words",
+        ),
+    }
+}
+
+/// What the kit's check asks.
+fn check_line(at: [usize; 3]) -> String {
+    format!(
+        "Check your kit: type word {}, word {} and word {}.",
+        at[0], at[1], at[2]
+    )
+}
+
+/// The words in a line, numbered.
+fn words_line(words: &[&str]) -> String {
+    words
+        .iter()
+        .enumerate()
+        .map(|(i, w)| format!("{} {w}", i + 1))
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// A failed Test connection: what worked before the capability that didn't, then that.
@@ -1908,8 +2407,27 @@ const ADD_ON_MAC: &str =
     "Add or remove a device on your Mac (Settings → Sync & backup): Cloudflare asks you there.";
 const SHARED_TITLE: &str = "Every device shares this key";
 const SHARED_ABOUT: &str = "This bucket's key was entered by hand, so pile can't make one for each device: every device that joins with the link shares it.";
-const DISCONNECT_ASK: &str =
-    "Stop syncing on this device? The pile stays here and in the bucket.";
+const DISCONNECT_ASK: &str = "Stop syncing on this device? The pile stays here and in the bucket. To connect this device again later, you'll need another device's link or your recovery words.";
+const RECOVER_LINK: &str = "Recover with your recovery words…";
+const RECOVER_LEAD: &str = "Lost every device?";
+const RECOVER_TITLE: &str = "Recover your pile";
+const RECOVER_ABOUT: &str = "For when the devices that synced this pile are gone. Type the 24 words from your recovery kit, in order. The first four letters of each word are enough.";
+const RECOVER_BRINGS: &str = "This brings back your notes and their history. Pictures, other files and threads don't travel through sync yet: if you kept snapshots in a folder, they're there.";
+const WORDS_NAME: &str = "Recovery words";
+const WORDS_PLACEHOLDER: &str = "legal winner thank …";
+const WORDS_FINE_MAC: &str = "Now sign in with the Cloudflare account that holds your bucket. Your kit names it.";
+const WORDS_FINE_PHONE: &str = "Signing in with Cloudflare works on a Mac. On this iPhone, use Another S3 bucket… with a key for that bucket made in Cloudflare's dashboard (R2 → Manage API tokens).";
+const RECOVER_PICK: &str = "Which bucket holds your pile? Your kit names it (pile- and eight letters).";
+const RECOVER_USING: &str = "Using the recovery words you typed: the bucket must hold the pile they open.";
+const KIT_ROW: &str = "Recovery kit";
+const KIT_TITLE: &str = "Save your recovery kit";
+const KIT_ABOUT: &str = "Your notes are locked with a key that only your devices have. If you ever lose all of them, these 24 words are the only way to open the copy in your bucket. Nobody else has them: not Cloudflare, not pile.";
+const KIT_KEEP: &str = "Print it or write the words on paper, and keep it with your important papers. Don't keep it only on this Mac, and don't take a screenshot.";
+const KIT_NOT_SAVED: &str = "Not saved. If you lose this Mac, the copy in your bucket can't be opened.";
+const KIT_PHONE: &str = "The 24 words that open your bucket if you lose every device.";
+const KIT_SHOW_ASK: &str = "Show the recovery words? Anyone who sees them and can get into your Cloudflare account can read your notes.";
+const KIT_CHECKED: &str = "Your recovery kit is saved. pile won't ask again.";
+const SAVE_KIT: &str = "Save Recovery Kit…";
 const LISTING: &str = "Listing the devices…";
 const SNAPSHOTS_TITLE: &str = "Snapshots to a folder";
 const AGENT_LINE: &str = "Only providers that keep nothing. Key in your Keychain.";
@@ -2019,6 +2537,7 @@ impl SettingsPage {
                 out.push(sync_line(&status, &pile_core::time::now()).0);
                 out.push("Sync now".into());
                 note(Part::Connected, &mut out);
+                self.kit_text(&connection, cx, &mut out);
                 out.push(DEVICES_TITLE.into());
                 match &self.devices {
                     None => out.push(LISTING.into()),
@@ -2096,12 +2615,20 @@ impl SettingsPage {
                     }
                     match &choice.buckets {
                         Some(buckets) => {
-                            out.push(format!("Bucket: New bucket, {}", buckets.join(", ")))
+                            if self.recovering.is_some() {
+                                out.push(format!("Bucket: {}", buckets.join(", ")))
+                            } else {
+                                out.push(format!("Bucket: New bucket, {}", buckets.join(", ")))
+                            }
                         }
                         None => out.push("Listing the account's buckets…".into()),
                     }
-                    out.push(bucket_hint(&choice.bucket).into());
-                    out.extend(["Connect".into(), "Cancel".into()]);
+                    if self.recovering.is_some() {
+                        out.extend([RECOVER_PICK.into(), "Recover".into(), "Cancel".into()]);
+                    } else {
+                        out.push(bucket_hint(&choice.bucket).into());
+                        out.extend(["Connect".into(), "Cancel".into()]);
+                    }
                     note(Part::Cloudflare, &mut out);
                 }
                 Signing::Idle => match self.way {
@@ -2112,6 +2639,7 @@ impl SettingsPage {
                             push_asks(&mut out, &SIGN_IN_ASKS);
                         }
                         out.push(format!("or {JOIN_TITLE} · {S3_TITLE}"));
+                        out.push(format!("{RECOVER_LEAD} {RECOVER_LINK}"));
                         note(Part::Cloudflare, &mut out);
                     }
                     Way::Choose | Way::Join => {
@@ -2125,6 +2653,7 @@ impl SettingsPage {
                         note(Part::Link, &mut out);
                         if phone_choose {
                             out.push(format!("or {S3_TITLE}"));
+                            out.push(format!("{RECOVER_LEAD} {RECOVER_LINK}"));
                         }
                     }
                     Way::S3 => {
@@ -2144,9 +2673,38 @@ impl SettingsPage {
                                 out.push(text.to_string());
                             }
                         }
+                        if self.recovering.is_some() {
+                            out.push(RECOVER_USING.into());
+                        } else if self.s3_words {
+                            out.push(WORDS_NAME.into());
+                        }
                         out.extend(["Test connection".into(), "Connect".into(), "Back".into()]);
                         if problem.is_none() {
                             note(Part::S3, &mut out);
+                        }
+                    }
+                    Way::Recover => {
+                        out.extend([RECOVER_TITLE.into(), RECOVER_BRINGS.into()]);
+                        if self.recovering.is_none() {
+                            out.extend([
+                                RECOVER_ABOUT.into(),
+                                WORDS_NAME.into(),
+                                "Continue".into(),
+                                "Back".into(),
+                            ]);
+                            note(Part::Recover, &mut out);
+                        } else {
+                            note(Part::Recover, &mut out);
+                            if phone {
+                                out.extend([S3_TITLE.into(), "Back".into()]);
+                            } else {
+                                out.extend([
+                                    CLOUDFLARE_TITLE.into(),
+                                    format!("or {S3_TITLE}"),
+                                    "Back".into(),
+                                ]);
+                            }
+                            note(Part::Cloudflare, &mut out);
                         }
                     }
                 },
@@ -2187,6 +2745,51 @@ impl SettingsPage {
         out.join("\n")
     }
 
+    /// What the recovery kit's row and its step say.
+    fn kit_text(&self, connection: &Connection, cx: &App, out: &mut Vec<String>) {
+        let phone = touch::enabled(cx);
+        let (said, _, button) = kit_row(connection, phone);
+        let words = connection.words().map(|w| words_line(&w)).unwrap_or_default();
+        match self.kit {
+            KitStep::Closed => out.push(format!("{KIT_ROW} — {said} [{button}]")),
+            step => {
+                out.push(format!("{KIT_ROW} — {said}"));
+                match step {
+                    KitStep::Closed => {}
+                    KitStep::Showing => out.extend([
+                        KIT_TITLE.into(),
+                        KIT_ABOUT.into(),
+                        words,
+                        KIT_KEEP.into(),
+                        SAVE_KIT.into(),
+                        "I wrote them down".into(),
+                        "Remind me later".into(),
+                    ]),
+                    KitStep::Checking(at) => {
+                        out.push(check_line(at));
+                        out.extend(at.iter().map(|n| format!("Word {n}")));
+                        out.extend([
+                            "Check".into(),
+                            "Show the words again".into(),
+                            "Remind me later".into(),
+                        ]);
+                    }
+                    KitStep::Asking => {
+                        out.extend([KIT_SHOW_ASK.into(), "Show".into(), "Cancel".into()])
+                    }
+                    KitStep::Revealed => {
+                        out.push(words);
+                        if !phone {
+                            out.push(SAVE_KIT.into());
+                        }
+                        out.push("Hide".into());
+                    }
+                }
+            }
+        }
+        out.extend(note_line(self.note_at(Part::Kit)).map(|n| n.0.to_string()));
+    }
+
     /// The kept model's problem, if no zero-retention provider runs it as threads need.
     fn kept_model_problem(&self, cx: &App) -> Option<String> {
         let model = agent::endpoint(cx).filter(|_| openrouter(cx))?.model;
@@ -2214,7 +2817,7 @@ fn bucket_hint(bucket: &Bucket) -> &'static str {
     match bucket {
         Bucket::New => "A new bucket, named pile- and eight letters, made near you.",
         Bucket::Existing(_) => {
-            "A bucket that already syncs a pile takes that pile's link instead (Join from another device)."
+            "A bucket that already holds a pile takes its recovery words instead (Recover with your recovery words…), or a link from a device that syncs it."
         }
     }
 }
@@ -2311,8 +2914,18 @@ impl SettingsPage {
                                 cx.listener(|this, _: &ClickEvent, window, cx| this.show_s3(window, cx)),
                             )),
                     )
+                    .child(
+                        quiet(style)
+                            .child(RECOVER_LEAD)
+                            .child(text_button("way-recover", RECOVER_LINK, p.accent, style).on_click(
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.show_recover(window, cx)
+                                }),
+                            )),
+                    )
                     .children(note(self.note_at(Part::Cloudflare), style)),
                 Way::Choose | Way::Join => self.join_part(part, style, window, cx),
+                Way::Recover => self.recover_part(part, style, window, cx),
                 Way::S3 => self.s3_part(part, style, window, cx),
             },
         }
@@ -2334,6 +2947,9 @@ impl SettingsPage {
         let other = text_button("way-s3", S3_TITLE, p.accent, style).on_click(cx.listener(
             |this, _: &ClickEvent, window, cx| this.show_s3(window, cx),
         ));
+        let recover = text_button("way-recover", RECOVER_LINK, p.accent, style).on_click(
+            cx.listener(|this, _: &ClickEvent, window, cx| this.show_recover(window, cx)),
+        );
         part.child(subtitle(style, JOIN_TITLE))
             .child(fact(style, if phone { JOIN_PHONE } else { JOIN_ABOUT }, p.muted))
             .child(group(
@@ -2348,7 +2964,66 @@ impl SettingsPage {
                     .when(!phone_choose, |b| b.child(back)),
             )
             .children(note(self.note_at(Part::Link), style))
-            .when(phone_choose, |part| part.child(quiet(style).child("or").child(other)))
+            .when(phone_choose, |part| {
+                part.child(quiet(style).child("or").child(other))
+                    .child(quiet(style).child(RECOVER_LEAD).child(recover))
+            })
+    }
+
+    /// Recover with your recovery words…: the words, checked here; then where the bucket is.
+    fn recover_part(
+        &self,
+        part: gpui_kit::Div,
+        style: &Style,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let p = style.palette;
+        let phone = touch::enabled(cx);
+        let back = self.back_button(style, cx);
+        let part = part.child(subtitle(style, RECOVER_TITLE));
+        let part = match &self.recovering {
+            None => part
+                .child(fact(style, RECOVER_ABOUT, p.muted))
+                .child(group(
+                    style,
+                    vec![field_row(style, WORDS_NAME, &self.words, window, cx, Vec::new())],
+                ))
+                .child(
+                    buttons()
+                        .child(primary("recover-continue", "Continue", style).on_click(
+                            cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.check_words(window, cx)
+                            }),
+                        ))
+                        .child(back),
+                )
+                .children(note(self.note_at(Part::Recover), style)),
+            Some(_) => {
+                let next = if phone {
+                    primary("recover-s3", S3_TITLE, style).on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| this.show_s3(window, cx),
+                    ))
+                } else {
+                    primary("recover-sign-in", CLOUDFLARE_TITLE, style).on_click(cx.listener(
+                        |this, _: &ClickEvent, window, cx| this.sign_in(window, cx),
+                    ))
+                };
+                part.children(note(self.note_at(Part::Recover), style))
+                    .child(buttons().child(next).child(back))
+                    .when(!phone, |part| {
+                        part.child(quiet(style).child("or").child(
+                            text_button("recover-s3", S3_TITLE, p.accent, style).on_click(
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.show_s3(window, cx)
+                                }),
+                            ),
+                        ))
+                    })
+                    .children(note(self.note_at(Part::Cloudflare), style))
+            }
+        };
+        part.child(fact(style, RECOVER_BRINGS, p.muted))
     }
 
     fn back_button(&self, style: &Style, cx: &mut Context<Self>) -> gpui_kit::Stateful<gpui_kit::Div> {
@@ -2374,17 +3049,21 @@ impl SettingsPage {
                 }),
             ));
         }
+        let recovering = self.recovering.is_some();
         part = part.child(fact(style, "Bucket", p.muted));
         part = match &choice.buckets {
             None => part.child(fact(style, "Listing the account's buckets…", p.muted)),
             Some(buckets) => part.child(
                 chips()
-                    .child(
-                        choose("cf-bucket-new", "New bucket", choice.bucket == Bucket::New, style)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.choose_bucket(Bucket::New, cx)
-                            })),
-                    )
+                    // Recovering: the bucket is one that's there.
+                    .when(!recovering, |chips| {
+                        chips.child(
+                            choose("cf-bucket-new", "New bucket", choice.bucket == Bucket::New, style)
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.choose_bucket(Bucket::New, cx)
+                                })),
+                        )
+                    })
                     .children(buckets.iter().enumerate().map(|(i, name)| {
                         let picked = Bucket::Existing(name.clone());
                         let selected = choice.bucket == picked;
@@ -2396,9 +3075,14 @@ impl SettingsPage {
                     })),
             ),
         };
-        part.child(fact(style, bucket_hint(&choice.bucket), p.muted)).child(
+        let (hint, go) = if recovering {
+            (RECOVER_PICK, "Recover")
+        } else {
+            (bucket_hint(&choice.bucket), "Connect")
+        };
+        part.child(fact(style, hint, p.muted)).child(
             buttons()
-                .child(primary("cf-connect", "Connect", style).on_click(
+                .child(primary("cf-connect", go, style).on_click(
                     cx.listener(|this, _: &ClickEvent, _, cx| this.make_bucket(cx)),
                 ))
                 .child(
@@ -2444,6 +3128,15 @@ impl SettingsPage {
             })))
             .child(fact(style, self.preset.hint(), p.muted))
             .child(group(style, rows))
+            .when(self.recovering.is_some(), |part| {
+                part.child(fact(style, RECOVER_USING, p.muted))
+            })
+            .when(self.recovering.is_none() && self.s3_words, |part| {
+                part.child(group(
+                    style,
+                    vec![field_row(style, WORDS_NAME, &self.words, window, cx, Vec::new())],
+                ))
+            })
             .child(
                 buttons()
                     .child(
@@ -2511,8 +3204,124 @@ impl SettingsPage {
         section
             .child(group(style, vec![place.into_any_element()]))
             .children(note(self.note_at(Part::Connected), style))
+            .child(self.kit_part(connection, style, window, cx))
             .child(self.devices_part(style, window, cx))
             .child(disconnect)
+    }
+
+    /// The recovery kit: its row, and the step under it (saving, checking, showing the words).
+    fn kit_part(
+        &self,
+        connection: &Connection,
+        style: &Style,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let p = style.palette;
+        let phone = touch::enabled(cx);
+        let (said, problem, button) = kit_row(connection, phone);
+        let control = (self.kit == KitStep::Closed).then(|| {
+            secondary("kit-row", button, style)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if button == SAVE_KIT {
+                        this.open_kit(cx)
+                    } else {
+                        this.ask_show_words(cx)
+                    }
+                }))
+                .into_any_element()
+        });
+        let row = row_item(
+            style,
+            div().child(KIT_ROW),
+            Some((said.into(), if problem { p.danger } else { p.muted })),
+            control,
+        );
+        let grid = connection
+            .words()
+            .ok()
+            .map(|words| word_grid(style, &words, if phone { 3 } else { 4 }));
+        let later = |id: &'static str, text: &'static str, cx: &mut Context<Self>| {
+            text_button(id, text, p.muted, style).on_click(cx.listener(
+                |this, _: &ClickEvent, window, cx| this.close_kit(window, cx),
+            ))
+        };
+        let save = |cx: &mut Context<Self>| {
+            primary("kit-save", SAVE_KIT, style).on_click(cx.listener(
+                |this, _: &ClickEvent, window, cx| this.save_kit(window, cx),
+            ))
+        };
+        let step = div().flex().flex_col().gap(px(10.));
+        let step = match self.kit {
+            KitStep::Closed => None,
+            KitStep::Showing => Some(
+                step.child(subtitle(style, KIT_TITLE))
+                    .child(fact(style, KIT_ABOUT, p.ink))
+                    .children(grid)
+                    .child(fact(style, KIT_KEEP, p.muted))
+                    .child(
+                        buttons()
+                            .child(save(cx))
+                            .child(secondary("kit-wrote", "I wrote them down", style).on_click(
+                                cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.check_kit_words(window, cx)
+                                }),
+                            ))
+                            .child(later("kit-later", "Remind me later", cx)),
+                    ),
+            ),
+            KitStep::Checking(at) => {
+                let rows = at
+                    .iter()
+                    .zip(&self.kit_check)
+                    .map(|(n, input)| {
+                        field_row(style, format!("Word {n}"), input, window, cx, Vec::new())
+                    })
+                    .collect();
+                Some(
+                    step.child(div().child(check_line(at)))
+                        .child(group(style, rows))
+                        .child(
+                            buttons()
+                                .child(primary("kit-check", "Check", style).on_click(
+                                    cx.listener(|this, _: &ClickEvent, window, cx| {
+                                        this.check_kit(window, cx)
+                                    }),
+                                ))
+                                .child(
+                                    text_button("kit-again", "Show the words again", p.accent, style)
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.open_kit(cx)
+                                        })),
+                                )
+                                .child(later("kit-later", "Remind me later", cx)),
+                        ),
+                )
+            }
+            KitStep::Asking => Some(
+                step.child(div().child(KIT_SHOW_ASK)).child(
+                    buttons()
+                        .child(secondary("kit-show", "Show", style).on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| this.show_words(cx),
+                        )))
+                        .child(later("kit-cancel", "Cancel", cx)),
+                ),
+            ),
+            KitStep::Revealed => Some(
+                step.children(grid).child(
+                    buttons()
+                        .when(!phone, |b| b.child(save(cx)))
+                        .child(later("kit-hide", "Hide", cx)),
+                ),
+            ),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(group(style, vec![row.into_any_element()]))
+            .children(step)
+            .children(note(self.note_at(Part::Kit), style))
     }
 
     /// The devices on the bucket, adding one and removing one.
@@ -2882,7 +3691,7 @@ fn row_item(
 /// so it sits in a box of one line; on a phone, a finger's height.
 fn field_row(
     style: &Style,
-    name: &'static str,
+    name: impl Into<SharedString>,
     input: &Entity<InputState>,
     window: &Window,
     cx: &App,
@@ -2911,7 +3720,7 @@ fn field_row(
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             input.update(cx, |input, cx| input.focus(window, cx))
                         })
-                        .child(name)
+                        .child(Into::<SharedString>::into(name))
                 })
                 .child(
                     div()
@@ -2934,6 +3743,43 @@ fn field_row(
                 .child(fact(style, text, color))
         }))
         .into_any_element()
+}
+
+/// The recovery words, numbered, `columns` across, in a box.
+fn word_grid(style: &Style, words: &[&str; phrase::COUNT], columns: usize) -> gpui_kit::Div {
+    let p = style.palette;
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .px(px(14.))
+        .py(px(12.))
+        .rounded_md()
+        .border_1()
+        .border_color(p.faint.opacity(0.9))
+        .children(words.chunks(columns).enumerate().map(|(row, chunk)| {
+            div().flex().children(chunk.iter().enumerate().map(|(column, word)| {
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .w(px(22.))
+                            .flex_none()
+                            .text_size(fine(style))
+                            .text_color(p.muted)
+                            .child(format!("{}", row * columns + column + 1)),
+                    )
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.ink)
+                            .child(word.to_string()),
+                    )
+            }))
+        }))
 }
 
 /// Buttons side by side.

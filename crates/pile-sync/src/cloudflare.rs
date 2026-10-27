@@ -10,6 +10,10 @@
 //! 3. last, a lock on `c/` and `o/` (chunks and snapshots, never removed or replaced), so a
 //!    leaked key can at worst remove manifests, which the devices write again.
 //!
+//! Recovering (`Session::recover`) takes, in place of 1, a bucket that holds a pile, with its
+//! recovery words' key (`phrase`), which must open it; the token made to look is removed again
+//! if it doesn't, and a bucket that was there is never removed.
+//!
 //! A step that fails takes back the ones before (`Session::undo`). The OAuth token is revoked
 //! as soon as that's done (`Session::revoke`); pile keeps only the bucket's key, in the
 //! Keychain, as for any bucket.
@@ -32,7 +36,8 @@ use rusty_s3::UrlStyle;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::connection::{Connection, Invite, Minted, Unfinished, r2_endpoint};
+use crate::connection::{Connection, Invite, Kit, Minted, Unfinished, opens_pile, r2_endpoint};
+use crate::crypto::Keys;
 use crate::store::{S3Store, Store, agent};
 
 /// What pile asks Cloudflare for: the accounts (to pick one), R2 (to make the bucket and lock
@@ -125,11 +130,16 @@ pub enum Failure {
     MissingScopes(Vec<String>),
     /// R2 isn't on for the account yet.
     NoR2,
-    /// The bucket picked holds another pile's history already.
+    /// The bucket picked holds a pile already: its recovery words, or a device that syncs it,
+    /// bring it here.
     BucketInUse(String),
     /// The bucket picked holds something else: pile locks what it writes against removal, so
     /// it takes only an empty bucket.
     BucketNotEmpty(String),
+    /// Recovering: the recovery words don't open the pile in this bucket.
+    WrongWords(String),
+    /// Recovering: this bucket holds no pile.
+    NoPile(String),
     /// Another program (or another pile signing in) holds the port Cloudflare comes back to;
     /// no other will do, as the client's redirect names this one.
     PortBusy(u16),
@@ -198,8 +208,20 @@ impl std::fmt::Display for Failure {
             ),
             Failure::BucketInUse(bucket) => write!(
                 f,
-                "{bucket} already holds a pile synced with another key. Join from a device \
-                 that syncs through it (there, Settings → Add a device…), or pick a new bucket."
+                "{bucket} already holds a pile. If it's yours and the devices that synced it \
+                 are gone, choose Recover with your recovery words… under the sign-in button. \
+                 If one of them still works, add this device from there (Settings → Add a \
+                 device…)."
+            ),
+            Failure::WrongWords(bucket) => write!(
+                f,
+                "These words don't open the pile in {bucket}. Check them against the kit for \
+                 this bucket, or pick another bucket. Nothing was changed."
+            ),
+            Failure::NoPile(bucket) => write!(
+                f,
+                "{bucket} doesn't hold a pile. Pick the bucket your kit names. Nothing was \
+                 changed."
             ),
             Failure::BucketNotEmpty(bucket) => write!(
                 f,
@@ -474,8 +496,9 @@ pub struct Undo {
     bucket: String,
     /// The bucket is pile's own, made by this sign-in.
     created: bool,
-    /// The token minted for this device.
+    /// The token minted for this device, and its name.
     token: Option<String>,
+    token_name: Option<String>,
     /// The bucket's lock rules before pile set its own, if it did.
     rules_before: Option<Vec<Value>>,
 }
@@ -555,6 +578,42 @@ impl Session {
         device: &str,
         date: &str,
     ) -> Result<Made, Failure> {
+        self.take(account, bucket, device, date, None)
+    }
+
+    /// Brings back the pile in `bucket` with its recovery words' key (`phrase::key`), when the
+    /// devices that synced it are gone: mints this device's key for the bucket as `make` does,
+    /// named as `adding` says (`prepare_recovery`, which the caller keeps first, so a token
+    /// made just as pile quits can be found later), then requires a pile there that `master`
+    /// opens (`opens_pile`), and locks its history as for any bucket that was there. Anything
+    /// else takes the new key back again (`NoPile`, `WrongWords`; `LeftBehind` if it couldn't
+    /// be removed); the bucket itself is never removed. The connection's kit is saved: the
+    /// words were just typed.
+    pub fn recover(
+        &self,
+        account: &str,
+        bucket: &str,
+        master: &[u8; 32],
+        adding: &Unfinished,
+        date: &str,
+    ) -> Result<Made, Failure> {
+        self.take(
+            account,
+            &Bucket::Existing(bucket.to_owned()),
+            &adding.device,
+            date,
+            Some((master, &adding.name)),
+        )
+    }
+
+    fn take(
+        &self,
+        account: &str,
+        bucket: &Bucket,
+        device: &str,
+        date: &str,
+        recovering: Option<(&[u8; 32], &str)>,
+    ) -> Result<Made, Failure> {
         let endpoint = match &self.cloudflare.s3_endpoint {
             Some(endpoint) => endpoint.clone(),
             None => r2_endpoint(account).map_err(|e| Failure::Api(e.to_string()))?,
@@ -577,14 +636,25 @@ impl Session {
             bucket: name.clone(),
             created: *bucket == Bucket::New,
             token: None,
+            token_name: None,
             rules_before: None,
         };
-        let made = self.mint(&mut undo, &endpoint, device, date);
+        let made = self.mint(&mut undo, &endpoint, device, date, recovering);
         let connection = match made {
             Ok(connection) => connection,
+            // Taken back; a token that couldn't be removed is named, for the dashboard.
             Err(failure) => {
-                self.undo(&undo);
-                return Err(failure);
+                return Err(match self.undo(&undo) {
+                    Ok(()) => failure,
+                    Err(Failure::LeftBehind { name, why }) => Failure::LeftBehind {
+                        name,
+                        why: format!(
+                            "{} {why}",
+                            failure.to_string().trim_end_matches(" Nothing was changed.")
+                        ),
+                    },
+                    Err(other) => other,
+                });
             }
         };
         let locked = self.lock(&mut undo);
@@ -596,20 +666,30 @@ impl Session {
     }
 
     /// The token for `undo.bucket` and the connection through it, once it works and the
-    /// bucket is one pile takes. What it makes goes in `undo`.
+    /// bucket is one pile takes: an empty one, or, recovering (a pile's key and the token's
+    /// name, `prepare_recovery`), one holding the pile that key opens. What it makes goes in
+    /// `undo`.
     fn mint(
         &self,
         undo: &mut Undo,
         endpoint: &str,
         device: &str,
         date: &str,
+        recovering: Option<(&[u8; 32], &str)>,
     ) -> Result<Connection, Failure> {
         let (account, name) = (undo.account.clone(), undo.bucket.clone());
-        // The computer's name, as much of it as the token's name has room for.
-        let device: String = device.chars().take(device_name_room(date)).collect();
-        let token_name = token_name(&device, date, &add_id()?);
+        let token_name = match recovering {
+            Some((_, named)) => named.to_owned(),
+            // The computer's name, as much of it as the token's name has room for.
+            None => {
+                let short: String = device.chars().take(device_name_room(date)).collect();
+                token_name(&short, date, &add_id()?)
+            }
+        };
+        let master = recovering.map(|(master, _)| master);
         let (id, secret) = self.new_token(&account, &name, &token_name)?;
         undo.token = Some(id.clone());
+        undo.token_name = Some(token_name.clone());
         let mut connection = Connection::s3(
             &r2_endpoint(&account).map_err(|e| Failure::Api(e.to_string()))?,
             "auto",
@@ -624,15 +704,36 @@ impl Session {
             name: token_name,
         });
         // Everything in it, whatever the prefix: pile locks `c/` and `o/` for good, so it
-        // takes no bucket that holds anything.
+        // takes no bucket that holds anything but its own pile.
         let held = self.usable(&connection, "")?;
-        if held.iter().any(|n| n.starts_with("m/")) {
-            return Err(Failure::BucketInUse(name));
+        let pile = held
+            .iter()
+            .any(|n| n.starts_with("m/") || n.starts_with("j/"));
+        let Some(master) = master else {
+            if pile {
+                return Err(Failure::BucketInUse(name));
+            }
+            if !held.is_empty() {
+                return Err(Failure::BucketNotEmpty(name));
+            }
+            return Ok(connection);
+        };
+        if !pile {
+            return Err(Failure::NoPile(name));
         }
-        if !held.is_empty() {
-            return Err(Failure::BucketNotEmpty(name));
+        let connection = connection.with_master(master);
+        let opens = opens_pile(self.store_of(&connection)?.as_ref(), &Keys::new(master))
+            .map_err(|e| Failure::Api(e.to_string()))?;
+        if !opens {
+            return Err(Failure::WrongWords(name));
         }
-        Ok(connection)
+        Ok(Connection {
+            kit: Some(Kit {
+                saved: date.to_owned(),
+                device: device.to_owned(),
+            }),
+            ..connection
+        })
     }
 
     /// Mints a token named `name` for `bucket` alone (*Workers R2 Storage Bucket Item Write*:
@@ -851,8 +952,9 @@ impl Session {
     }
 
     /// Takes back what `make` did (best effort; each step is tried): the bucket's lock rules
-    /// as they were, the token, and a bucket this sign-in made.
-    pub fn undo(&self, undo: &Undo) {
+    /// as they were, the token, and a bucket this sign-in made. `LeftBehind`, naming the token,
+    /// if it couldn't be removed.
+    pub fn undo(&self, undo: &Undo) -> Result<(), Failure> {
         let Undo {
             account, bucket, ..
         } = undo;
@@ -862,10 +964,14 @@ impl Session {
                 eprintln!("pile: couldn't take back the lock on {bucket}: {e}");
             }
         }
+        let mut left = Ok(());
         if let Some(token) = &undo.token
             && let Err(e) = self.remove(account, token)
         {
-            eprintln!("pile: couldn't remove the token made for {bucket}: {e}");
+            left = Err(Failure::LeftBehind {
+                name: undo.token_name.clone().unwrap_or_else(|| token.clone()),
+                why: format!("pile couldn't remove it ({e})."),
+            });
         }
         if undo.created
             && let Err(e) = self.call(
@@ -876,6 +982,7 @@ impl Session {
         {
             eprintln!("pile: couldn't remove the bucket {bucket}: {e}");
         }
+        left
     }
 
     /// Lists the bucket (names under `prefix`) through `connection` until the new key works
@@ -883,7 +990,24 @@ impl Session {
     /// plain-http or folder endpoint is reached as it is; pile's own connections take https
     /// only.
     fn usable(&self, connection: &Connection, prefix: &str) -> Result<Vec<String>, Failure> {
-        let store: Box<dyn Store> = if connection.endpoint.starts_with("file://") {
+        let store = self.store_of(connection)?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match store.list(prefix) {
+                Ok(names) => return Ok(names),
+                Err(e) if Instant::now() >= deadline => {
+                    return Err(Failure::Api(format!(
+                        "the bucket's new key doesn't work: {e}"
+                    )));
+                }
+                Err(_) => std::thread::sleep(Duration::from_secs(2)),
+            }
+        }
+    }
+
+    /// The bucket through `connection`: a stand-in's plain-http or folder endpoint as it is.
+    fn store_of(&self, connection: &Connection) -> Result<Box<dyn Store>, Failure> {
+        if connection.endpoint.starts_with("file://") {
             connection.store()
         } else {
             S3Store::new(
@@ -900,19 +1024,7 @@ impl Session {
             )
             .map(|s| Box::new(s) as Box<dyn Store>)
         }
-        .map_err(|e| Failure::Api(e.to_string()))?;
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            match store.list(prefix) {
-                Ok(names) => return Ok(names),
-                Err(e) if Instant::now() >= deadline => {
-                    return Err(Failure::Api(format!(
-                        "the bucket's new key doesn't work: {e}"
-                    )));
-                }
-                Err(_) => std::thread::sleep(Duration::from_secs(2)),
-            }
-        }
+        .map_err(|e| Failure::Api(e.to_string()))
     }
 
     /// Locks `c/`, `o/` and `j/` for good (`PILE_LOCKS`). The bucket's other rules stay
@@ -1070,6 +1182,18 @@ pub fn prepare_invite(from: &Connection, device: &str, date: &str) -> Result<Unf
     Ok(Unfinished {
         name: token_name(device, date, &add_id()?),
         device: device.to_owned(),
+    })
+}
+
+/// What recovering on this device (`device`, on `date`) will make, before Cloudflare is asked:
+/// its token's name, with a new id (the device's name shortened to fit). The caller keeps it
+/// before `Session::recover`, so a token made just as pile quits can be found and removed
+/// later (`Session::clean_up`, once a connection to that account is kept).
+pub fn prepare_recovery(device: &str, date: &str) -> Result<Unfinished, Failure> {
+    let device: String = device.chars().take(device_name_room(date)).collect();
+    Ok(Unfinished {
+        name: token_name(&device, date, &add_id()?),
+        device,
     })
 }
 
