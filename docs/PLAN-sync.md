@@ -427,7 +427,7 @@ tripwire.
   the bucket or token was made takes them back (`Session::undo`: the lock rules as they were, the token, a bucket
   pile made), Settings included when the connection can't be kept (a Keychain that refuses). Closing Settings stops
   a wait for the browser (the listener closes; a code that arrives during the cancel is revoked once traded) and
-  revokes a sign-in nobody will finish. Scopes `account:read workers-r2.write account_api_tokens:create`; one
+  revokes a sign-in nobody will finish. Scopes `account-settings.read workers-r2.write account-api-tokens.write`; one
   left out sends you to (3).
   The client id is a build/run-time value, `PILE_CLOUDFLARE_CLIENT_ID` (unset: the button says so); setting it up:
   `docs/research/sync-release.md` §2.5. (2) **Join your other device** with its link, as before. (3) **Any
@@ -458,7 +458,7 @@ tripwire.
   limit, so a device's name longer than the room left is refused before Cloudflare is asked, saying how many fit;
   signing in shortens the computer's name instead), added and not joined yet, or shared (joined with a link that
   carried another device's key, so it can't be cut off alone). **Add a device…** (the device's name, then
-  Cloudflare's consent page, scopes `account_api_tokens:create` and `workers-r2.write`, the second to give a bucket
+  Cloudflare's consent page, scopes `account-api-tokens.write` and `workers-r2.write`, the second to give a bucket
   locked before `j/` was its rule) mints a token for the bucket alone (*Workers R2 Storage Bucket Item Write*: its
   objects, nothing on the account), waits for it to work, and copies a link holding that token and the encryption
   key, never the Mac's own token nor the devices it added; the Mac remembers the token (`Connection::invites`, in
@@ -521,7 +521,7 @@ tripwire.
   `cloudflare/tests.rs` again (Clean up removes only the key bearing its own id; names fit 120 characters; `j/`
   locked at sign-in and added to an older lock), `connection.rs` (two processes changing the kept connection at
   once both keep their change).
-  Needs the real Cloudflare: whether the client may ask for `account_api_tokens:create` with `workers-r2.write`
+  Needs the real Cloudflare: whether the client may ask for `account-api-tokens.write` with `workers-r2.write`
   alone, whether the tokens scope
   lets pile delete and list account tokens (`DELETE`/`GET /accounts/{id}/tokens…`; Cloudflare's reference names
   *Account API Tokens Write* for both, the OAuth scope catalog only `:create`), what `DELETE` says of a token

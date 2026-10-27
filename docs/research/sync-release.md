@@ -154,10 +154,11 @@ says this build has no Cloudflare sign-in and points to the S3 section.
    hold it for good: register `http://127.0.0.1:<other>/pile/oauth/callback` instead and set
    `PILE_CLOUDFLARE_PORT=<other>` beside the client id. `127.0.0.1`, not `localhost` (which can resolve to `::1`
    where nothing listens).
-4. Scopes, all **required**: `account:read` (pick the account), `workers-r2.write` (make the bucket, set its lock),
-   `account_api_tokens:create` (the bucket's token). No `offline_access`: pile keeps nothing after the sign-in. If
-   `account_api_tokens:create` isn't offered to a self-managed client, create the client without it and tell me:
-   the sign-in then fails with "without letting pile make the bucket's key" and the S3 section is the way in.
+4. Scopes, all **required**, as the dashboard names them: **Account Settings Read** (`account-settings.read`,
+   pick the account), **Workers R2 Storage Write** (`workers-r2.write`, make the bucket, set its lock), **Account
+   API Tokens Write** (`account-api-tokens.write`, the bucket's token). OAuth scope ids are the token permission
+   names, dot-separated; the colon form (`account:read`) this note first gave is rejected. No `offline_access`:
+   pile keeps nothing after the sign-in.
 5. Leave it **private** (only your account can use it; no domain check). Create it and copy the **Client ID**.
    The same, by API (a token with *OAuth Clients Write*):
    ```bash
@@ -165,12 +166,19 @@ says this build has no Cloudflare sign-in and points to the S3 section.
      -H "Authorization: Bearer $API_TOKEN" -H "Content-Type: application/json" \
      -d '{"client_name":"pile","grant_types":["authorization_code"],"response_types":["code"],
           "token_endpoint_auth_method":"none","redirect_uris":["http://127.0.0.1:47321/pile/oauth/callback"],
-          "scopes":["account:read","workers-r2.write","account_api_tokens:create"]}'
+          "scopes":["account-settings.read","workers-r2.write","account-api-tokens.write"]}'
    ```
 6. R2 must be on in the account (R2 → Overview, once; the free tier needs a card). pile says so if it isn't.
-7. `export PILE_CLOUDFLARE_CLIENT_ID=<the id>` where the build runs (the git hook's `scripts/install-latest.sh`
-   inherits your shell's environment `[INFERENCE]`), rebuild, then Settings → **Sign in with Cloudflare**. Cargo
-   rebuilds when the variable changes. The iPhone doesn't need it: it joins with the Mac's link.
+7. The id goes in `.cargo/config.toml`'s `[env]` (`PILE_CLOUDFLARE_CLIENT_ID`), so every build of this repo has
+   it; the variable in the environment at run time overrides it, and a fork sets its own.
+
+**Done 2026-10-27.** Sahil created the client: id `304b1bf18b49b169d55366d126a61847`, private, PKCE, redirect
+`http://127.0.0.1:47321/pile/oauth/callback`. Checked without signing in, by authorization requests that stop
+before the login page: Cloudflare accepts the client, the redirect and exactly the three scopes above (any other
+scope string comes back `invalid_scope`, "The OAuth 2.0 Client is not allowed to request scope …"), and sends a
+request with all three, or with the two a device's key needs, on to its login page. Still unverified until a real
+sign-in: that the consent grants them, that `account-api-tokens.write` can make a bucket-scoped token and list and
+delete the ones pile made, and the bucket lock calls.
 
 **Why a loopback redirect.** RFC 8252 §7.3 (OAuth for native apps) names the loopback redirect for desktop apps:
 the system browser shows Cloudflare's own page (pile never sees the password), and the browser hands the code to

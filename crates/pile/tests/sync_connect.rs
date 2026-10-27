@@ -277,7 +277,7 @@ fn cloudflare_comes_first_then_a_link_then_any_s3_bucket(cx: &mut TestAppContext
 #[gpui_kit::test]
 fn signing_in_with_cloudflare_makes_the_bucket_and_connects(cx: &mut TestAppContext) {
     let bucket = tempfile::tempdir().unwrap();
-    let cloudflare = stand_in("account:read workers-r2.write account_api_tokens:create");
+    let cloudflare = stand_in("account-settings.read workers-r2.write account-api-tokens.write");
     let (window, page, _dir) = launch(cx, Some(cloudflare.client(bucket.path())));
 
     let opened = start_sign_in(cx, window, &page);
@@ -331,7 +331,7 @@ fn signing_in_with_cloudflare_makes_the_bucket_and_connects(cx: &mut TestAppCont
 #[gpui_kit::test]
 fn a_sign_in_without_the_token_scope_points_to_the_s3_section(cx: &mut TestAppContext) {
     let bucket = tempfile::tempdir().unwrap();
-    let cloudflare = stand_in("account:read workers-r2.write");
+    let cloudflare = stand_in("account-settings.read workers-r2.write");
     let (window, page, _dir) = launch(cx, Some(cloudflare.client(bucket.path())));
     browser_allows(&start_sign_in(cx, window, &page));
     for _ in 0..200 {
@@ -458,7 +458,7 @@ fn close(cx: &mut TestAppContext, window: AnyWindowHandle, page: Entity<Settings
 #[gpui_kit::test]
 fn closing_settings_while_waiting_for_the_browser_stops_listening(cx: &mut TestAppContext) {
     let bucket = tempfile::tempdir().unwrap();
-    let cloudflare = stand_in("account:read workers-r2.write account_api_tokens:create");
+    let cloudflare = stand_in("account-settings.read workers-r2.write account-api-tokens.write");
     let (window, page, _dir) = launch(cx, Some(cloudflare.client(bucket.path())));
     let host = loopback(&start_sign_in(cx, window, &page));
     assert!(
@@ -483,7 +483,7 @@ fn closing_settings_while_waiting_for_the_browser_stops_listening(cx: &mut TestA
 #[gpui_kit::test]
 fn closing_settings_once_signed_in_revokes_the_sign_in(cx: &mut TestAppContext) {
     let bucket = tempfile::tempdir().unwrap();
-    let cloudflare = stand_in("account:read workers-r2.write account_api_tokens:create");
+    let cloudflare = stand_in("account-settings.read workers-r2.write account-api-tokens.write");
     let (window, page, _dir) = launch(cx, Some(cloudflare.client(bucket.path())));
     browser_allows(&start_sign_in(cx, window, &page));
     until_shown(cx, &page, "Bucket: New bucket, photos");
@@ -510,7 +510,7 @@ fn closing_settings_once_signed_in_revokes_the_sign_in(cx: &mut TestAppContext) 
 #[gpui_kit::test]
 fn a_connection_the_keychain_wont_keep_takes_back_what_was_made(cx: &mut TestAppContext) {
     let bucket = tempfile::tempdir().unwrap();
-    let cloudflare = stand_in("account:read workers-r2.write account_api_tokens:create");
+    let cloudflare = stand_in("account-settings.read workers-r2.write account-api-tokens.write");
     let (window, page, _dir) = launch_with(
         cx,
         Some(cloudflare.client(bucket.path())),
@@ -605,7 +605,7 @@ fn add(
 #[gpui_kit::test]
 fn the_mac_adds_a_device_with_a_key_of_its_own_and_removes_it(cx: &mut TestAppContext) {
     let bucket = tempfile::tempdir().unwrap();
-    let cloudflare = stand_in("account:read workers-r2.write account_api_tokens:create");
+    let cloudflare = stand_in("account-settings.read workers-r2.write account-api-tokens.write");
     let (window, page, _dir) = launch(cx, Some(cloudflare.client(bucket.path())));
     connect_by_cloudflare(cx, window, &page);
     until_shown(cx, &page, "Mac — this device · its own key, pile · ");
@@ -620,7 +620,7 @@ fn the_mac_adds_a_device_with_a_key_of_its_own_and_removes_it(cx: &mut TestAppCo
     // Add a device: Cloudflare asks again, for tokens (and R2, to lock the devices' notes).
     let opened = add(cx, window, &page, "Sahil's iPhone");
     assert!(
-        opened.contains("scope=account_api_tokens%3Acreate%20workers-r2.write&"),
+        opened.contains("scope=account-api-tokens.write%20workers-r2.write&"),
         "{opened}"
     );
     assert!(shown(cx, &page).contains("allow pile there to add Sahil's iPhone"));
@@ -735,7 +735,7 @@ fn the_mac_adds_a_device_with_a_key_of_its_own_and_removes_it(cx: &mut TestAppCo
 #[gpui_kit::test]
 fn adding_a_device_refused_or_abandoned_makes_no_key(cx: &mut TestAppContext) {
     let bucket = tempfile::tempdir().unwrap();
-    let cloudflare = stand_in("account:read workers-r2.write account_api_tokens:create");
+    let cloudflare = stand_in("account-settings.read workers-r2.write account-api-tokens.write");
     let (window, page, _dir) = launch(cx, Some(cloudflare.client(bucket.path())));
     connect_by_cloudflare(cx, window, &page);
     let tokens = || cloudflare.tokens.lock().unwrap().len();
@@ -785,7 +785,7 @@ fn a_bucket_entered_by_hand_shares_its_link_and_says_so(cx: &mut TestAppContext)
             ..Connection::default()
         })
         .unwrap();
-    let cloudflare = stand_in("account:read workers-r2.write account_api_tokens:create");
+    let cloudflare = stand_in("account-settings.read workers-r2.write account-api-tokens.write");
     let (_window, page, _dir) = launch_with(cx, Some(cloudflare.client(bucket.path())), secrets);
     until_shown(cx, &page, "Mac — this device · the bucket's one key");
     let text = shown(cx, &page);
@@ -808,7 +808,7 @@ fn a_bucket_entered_by_hand_shares_its_link_and_says_so(cx: &mut TestAppContext)
 #[gpui_kit::test]
 fn closing_settings_once_cloudflare_said_yes_removes_the_key_it_made(cx: &mut TestAppContext) {
     let bucket = tempfile::tempdir().unwrap();
-    let cloudflare = stand_in("account:read workers-r2.write account_api_tokens:create");
+    let cloudflare = stand_in("account-settings.read workers-r2.write account-api-tokens.write");
     let (window, page, _dir) = launch(cx, Some(cloudflare.client(bucket.path())));
     connect_by_cloudflare(cx, window, &page);
     until_shown(cx, &page, "Mac — this device · its own key");
@@ -873,7 +873,7 @@ fn closing_settings_once_cloudflare_said_yes_removes_the_key_it_made(cx: &mut Te
 #[gpui_kit::test]
 fn a_key_an_add_left_as_pile_quit_is_cleaned_up_next_time(cx: &mut TestAppContext) {
     let bucket = tempfile::tempdir().unwrap();
-    let cloudflare = stand_in("account:read workers-r2.write account_api_tokens:create");
+    let cloudflare = stand_in("account-settings.read workers-r2.write account-api-tokens.write");
     let name = "pile · iPad · 2026-10-26 · k3f9";
     let joined = "pile · iPad · 2026-10-26 · e1e1";
     let theirs = "pile · iPad · 2026-10-26 · b7x2";
@@ -1007,7 +1007,7 @@ fn a_key_made_for_a_connection_left_meanwhile_is_removed_not_kept_elsewhere(
     cx: &mut TestAppContext,
 ) {
     let bucket = tempfile::tempdir().unwrap();
-    let cloudflare = stand_in("account:read workers-r2.write account_api_tokens:create");
+    let cloudflare = stand_in("account-settings.read workers-r2.write account-api-tokens.write");
     let (window, page, _dir) = launch(cx, Some(cloudflare.client(bucket.path())));
     connect_by_cloudflare(cx, window, &page);
     until_shown(cx, &page, "Mac — this device · its own key");
@@ -1067,7 +1067,7 @@ fn a_key_made_for_a_connection_left_meanwhile_is_removed_not_kept_elsewhere(
 fn what_pile_sync_invite_kept_meanwhile_stays_when_settings_adds_a_device(cx: &mut TestAppContext) {
     use pile::sync::Secrets as _;
     let bucket = tempfile::tempdir().unwrap();
-    let cloudflare = stand_in("account:read workers-r2.write account_api_tokens:create");
+    let cloudflare = stand_in("account-settings.read workers-r2.write account-api-tokens.write");
     let secrets = Arc::new(pile::sync::InMemory::default());
     let (window, page, _dir) =
         launch_with(cx, Some(cloudflare.client(bucket.path())), secrets.clone());
@@ -1096,7 +1096,7 @@ fn what_pile_sync_invite_kept_meanwhile_stays_when_settings_adds_a_device(cx: &m
 #[gpui_kit::test]
 fn a_device_name_too_long_for_its_keys_name_is_refused_before_cloudflare(cx: &mut TestAppContext) {
     let bucket = tempfile::tempdir().unwrap();
-    let cloudflare = stand_in("account:read workers-r2.write account_api_tokens:create");
+    let cloudflare = stand_in("account-settings.read workers-r2.write account-api-tokens.write");
     let (window, page, _dir) = launch(cx, Some(cloudflare.client(bucket.path())));
     connect_by_cloudflare(cx, window, &page);
     let signed_in = cx.opened_url();

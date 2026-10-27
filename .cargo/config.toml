@@ -2,6 +2,10 @@
 # Command Line Tools. gpui-pre-apple's build script compiles GPUI's shaders with `xcrun metal`.
 [env]
 DEVELOPER_DIR = "/Applications/Xcode.app/Contents/Developer"
+# pile's Cloudflare OAuth client: private (only members of Sahil's account can authorize it), PKCE
+# with no secret, so the id isn't one. `Cloudflare::configured` reads it at build time; the
+# environment variable at run time overrides it, and a fork sets its own here.
+PILE_CLOUDFLARE_CLIENT_ID = "304b1bf18b49b169d55366d126a61847"
 
 # One build folder for everything built from this repo, the workspace and the crates outside it
 # (vendor/gpui-base's own tests, pile-merge's fuzz and wasm crates), so dependencies they share

@@ -269,7 +269,7 @@ fn signed_in(fake: Fake) -> (Session, Server, String) {
 #[test]
 fn signing_in_makes_a_locked_bucket_and_a_key_for_it_alone() {
     let (session, server, url) = signed_in(Fake {
-        granted: Some("account:read workers-r2.write account_api_tokens:create"),
+        granted: Some("account-settings.read workers-r2.write account-api-tokens.write"),
         ..Fake::default()
     });
     // The page asked for: a code, with PKCE, the scopes, back to the loopback address.
@@ -286,7 +286,7 @@ fn signing_in_makes_a_locked_bucket_and_a_key_for_it_alone() {
     assert_eq!(asked("code_challenge_method"), "S256");
     assert_eq!(
         asked("scope"),
-        "account:read workers-r2.write account_api_tokens:create"
+        "account-settings.read workers-r2.write account-api-tokens.write"
     );
     assert!(asked("redirect_uri").starts_with("http://127.0.0.1:"));
     assert!(asked("redirect_uri").ends_with("/pile/oauth/callback"));
@@ -724,7 +724,7 @@ fn saying_no_on_cloudflares_page_says_so() {
 #[test]
 fn a_scope_left_out_sends_people_to_the_s3_section() {
     let (cloudflare, server) = stand_in(Fake {
-        granted: Some("account:read workers-r2.write"),
+        granted: Some("account-settings.read workers-r2.write"),
         ..Fake::default()
     });
     let (sign_in, url) = SignIn::start(&cloudflare).unwrap();
@@ -734,7 +734,7 @@ fn a_scope_left_out_sends_people_to_the_s3_section() {
         .unwrap_err();
     assert_eq!(
         failure,
-        Failure::MissingScopes(vec!["account_api_tokens:create".into()])
+        Failure::MissingScopes(vec!["account-api-tokens.write".into()])
     );
     assert!(failure.use_s3_instead());
     assert!(
@@ -759,7 +759,7 @@ fn a_scope_left_out_sends_people_to_the_s3_section() {
         .unwrap_err();
     assert_eq!(
         failure,
-        Failure::MissingScopes(vec!["account_api_tokens:create".into()])
+        Failure::MissingScopes(vec!["account-api-tokens.write".into()])
     );
 }
 
@@ -1027,7 +1027,7 @@ fn adding_a_device_mints_it_a_token_of_its_own_which_its_link_carries() {
     let asked = parse_form(url.split_once('?').unwrap().1);
     let scope = &asked.iter().find(|(k, _)| k == "scope").unwrap().1;
     assert_eq!(
-        scope, "account_api_tokens:create workers-r2.write",
+        scope, "account-api-tokens.write workers-r2.write",
         "the token scope, and R2 to lock the devices' notes"
     );
     let phone = add(&session, &mac, "Sahil's iPhone", "2026-10-26").unwrap();
@@ -1236,7 +1236,7 @@ fn consent_refused_expired_or_cut_off_leaves_no_token_behind() {
 
     // Allowed without the token scope: let go at once.
     let (cloudflare, server) = stand_in(Fake {
-        granted: Some("account:read"),
+        granted: Some("account-settings.read"),
         ..Fake::default()
     });
     let (sign_in, url) = SignIn::consent(&cloudflare).unwrap();
@@ -1247,7 +1247,7 @@ fn consent_refused_expired_or_cut_off_leaves_no_token_behind() {
     assert_eq!(
         failure,
         Failure::MissingScopes(vec![
-            "account_api_tokens:create".into(),
+            "account-api-tokens.write".into(),
             "workers-r2.write".into()
         ])
     );

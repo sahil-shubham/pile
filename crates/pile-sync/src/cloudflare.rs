@@ -39,15 +39,15 @@ use crate::store::{S3Store, Store, agent};
 /// it), and making account tokens (the bucket's key). No `offline_access`: nothing outlives
 /// the sign-in.
 pub const SCOPES: [&str; 3] = [
-    "account:read",
+    "account-settings.read",
     "workers-r2.write",
-    "account_api_tokens:create",
+    "account-api-tokens.write",
 ];
 
 /// What adding or removing a device asks for: account tokens (the device's key), and R2 (to
 /// lock the devices' notes on a bucket locked before they were, `Session::lock_history`); the
 /// account and the bucket are the connection's.
-pub const DEVICE_SCOPES: [&str; 2] = ["account_api_tokens:create", "workers-r2.write"];
+pub const DEVICE_SCOPES: [&str; 2] = ["account-api-tokens.write", "workers-r2.write"];
 
 /// The port the browser comes back to: one, fixed, as Cloudflare matches a client's redirect
 /// exactly. Unassigned at IANA (47101–47556, checked 2026-10-25), not Wrangler's 8976, and
@@ -182,9 +182,9 @@ impl std::fmt::Display for Failure {
                 scopes
                     .iter()
                     .map(|s| match s.as_str() {
-                        "account:read" => "see your accounts",
+                        "account-settings.read" => "see your accounts",
                         "workers-r2.write" => "make R2 buckets",
-                        "account_api_tokens:create" =>
+                        "account-api-tokens.write" =>
                             "make the bucket's key (an account API token)",
                         other => other,
                     })
@@ -1169,7 +1169,7 @@ fn no_r2(failure: Failure) -> Failure {
 fn tokens_scope(failure: Failure) -> Failure {
     match failure {
         Failure::Api(said) if said.starts_with("HTTP 401") || said.starts_with("HTTP 403") => {
-            Failure::MissingScopes(vec!["account_api_tokens:create".into()])
+            Failure::MissingScopes(vec!["account-api-tokens.write".into()])
         }
         other => other,
     }
