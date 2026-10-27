@@ -196,10 +196,10 @@ fn main() {
     // PILE_SNAPSHOT_PHONE), with no Cloudflare client and the agent's zero-retention list a small
     // fixture, so nothing goes over the network; the scratch pile only, its connection and key
     // in memory, never the Keychain. The state: `1` or `start` (not syncing), `join` (Join from
-    // another device chosen), `s3` (Another S3 bucket… chosen), `waiting` (signing in with
-    // Cloudflare, waiting for the browser), `connected` (syncing through a folder bucket with
-    // two devices, snapshots to a folder, the agent set up), `agent` (the agent set up: its
-    // row), `agent-open` (its Change chosen).
+    // another device chosen), `s3` (Another S3 bucket… chosen), `asks` (What will Cloudflare ask
+    // for? chosen), `waiting` (signing in with Cloudflare, waiting for the browser), `connected`
+    // (syncing through a folder bucket with two devices, snapshots to a folder, the agent set
+    // up), `agent` (the agent set up: its row), `agent-open` (its Change chosen).
     // PILE_SNAPSHOT_SHORTCUTS=1: the Keyboard Shortcuts window (`vim`: at Vim's keys, the way
     // Settings → See the keys opens it). PILE_SNAPSHOT_HEIGHT=1400 makes either that tall, to
     // see all of it.
@@ -371,6 +371,7 @@ fn main() {
                 "s3" => page.show_s3(window, cx),
                 "agent-open" => page.change_agent(window, cx),
                 "waiting" => page.sign_in(window, cx),
+                "asks" => page.toggle_asks(cx),
                 _ => {}
             })
         })

@@ -264,6 +264,22 @@ fn cloudflare_comes_first_then_a_link_then_any_s3_bucket(cx: &mut TestAppContext
     };
     assert!(at("Sign in with Cloudflare") < at("Join from another device"));
     assert!(at("Join from another device") < at("Another S3 bucket…"));
+    assert!(text.contains("encrypted on this Mac before they leave it"), "{text}");
+
+    // What will Cloudflare ask for?: the list, in place, and away again.
+    assert!(!text.contains("Account API Tokens Write"), "{text}");
+    cx.update(|cx| page.update(cx, |page, cx| page.toggle_asks(cx)));
+    let text = shown(cx, &page);
+    assert!(
+        text.contains("Cloudflare will ask you to allow pile to:")
+            && text.contains("Account Settings Read")
+            && text.contains("Workers R2 Storage Write")
+            && text.contains("Account API Tokens Write")
+            && text.contains("Pile keeps none of these permissions"),
+        "{text}"
+    );
+    cx.update(|cx| page.update(cx, |page, cx| page.toggle_asks(cx)));
+    assert!(!shown(cx, &page).contains("Account API Tokens Write"));
 
     // This build has no Cloudflare client: it says so, and where to go instead.
     on_page(cx, window, &page, |page, window, cx| {
@@ -285,7 +301,11 @@ fn signing_in_with_cloudflare_makes_the_bucket_and_connects(cx: &mut TestAppCont
         opened.starts_with(&format!("{}/oauth2/auth?", cloudflare.url)),
         "{opened}"
     );
-    assert!(shown(cx, &page).contains("Waiting for Cloudflare"));
+    let text = shown(cx, &page);
+    assert!(
+        text.contains("Waiting for Cloudflare") && text.contains("Account API Tokens Write"),
+        "what Cloudflare will ask, while it asks: {text}"
+    );
     browser_allows(&opened);
     // The page waits off the UI thread; let it hear the browser.
     for _ in 0..200 {
@@ -625,7 +645,14 @@ fn the_mac_adds_a_device_with_a_key_of_its_own_and_removes_it(cx: &mut TestAppCo
         opened.contains("scope=account-api-tokens.write%20workers-r2.write&"),
         "{opened}"
     );
-    assert!(shown(cx, &page).contains("allow pile there to add Sahil's iPhone"));
+    let text = shown(cx, &page);
+    assert!(text.contains("allow pile there to add Sahil's iPhone"));
+    assert!(
+        text.contains("to give the new device its own key to this bucket")
+            && text.contains("to protect the new device's notes from being deleted")
+            && !text.contains("Account Settings Read"),
+        "{text}"
+    );
     browser_allows(&opened);
     until_shown(cx, &page, "Copied Sahil's iPhone's link");
     let link = cx
@@ -770,6 +797,7 @@ fn adding_a_device_refused_or_abandoned_makes_no_key(cx: &mut TestAppContext) {
     .unwrap();
     let opened = cx.opened_url().unwrap();
     until_shown(cx, &page, "Cancelled: nothing changed.");
+    assert!(!shown(cx, &page).contains("Account API Tokens Write"));
     assert!(std::net::TcpStream::connect(loopback(&opened)).is_err());
     assert_eq!(tokens(), 1);
 }

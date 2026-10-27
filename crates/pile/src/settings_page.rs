@@ -357,6 +357,10 @@ pub struct SettingsPage {
     asking: Asking,
     /// Add a device… was chosen: the name field shows.
     adding_open: bool,
+    /// Waiting on Cloudflare is for adding a device (not removing or cleaning up one).
+    asking_to_add: bool,
+    /// What will Cloudflare ask for? was chosen: the list shows.
+    show_asks: bool,
     /// Disconnect… was chosen: it asks first.
     confirm_disconnect: bool,
     /// The name of the device to add.
@@ -482,6 +486,8 @@ impl SettingsPage {
             s3_problem: None,
             asking: Asking::Idle,
             adding_open: false,
+            asking_to_add: false,
+            show_asks: false,
             confirm_disconnect: false,
             device: field("like iPhone", String::new(), false, window, cx),
             devices: None,
@@ -578,6 +584,18 @@ impl SettingsPage {
         }
         self.adding_open = false;
         self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Waiting for the browser to allow adding a device.
+    fn asking_to_add_now(&self) -> bool {
+        self.asking_to_add
+            && matches!(&self.asking, Asking::Waiting(cancel) if !cancel.load(Ordering::Relaxed))
+    }
+
+    /// What will Cloudflare ask for?: shows or hides the list of what it will ask.
+    pub fn toggle_asks(&mut self, cx: &mut Context<Self>) {
+        self.show_asks = !self.show_asks;
         cx.notify();
     }
 
@@ -1075,6 +1093,7 @@ impl SettingsPage {
         cx.open_url(&url);
         let cancel = Arc::new(AtomicBool::new(false));
         self.asking = Asking::Waiting(cancel.clone());
+        self.asking_to_add = false;
         self.say(
             Part::Devices,
             Note::Busy(
@@ -1142,6 +1161,7 @@ impl SettingsPage {
         let Some((sign_in, cancel)) = self.ask_cloudflare(&format!("add {device}"), cx) else {
             return;
         };
+        self.asking_to_add = true;
         let consented =
             cx.background_spawn(async move { sign_in.finish(&cancel, sync::CONSENT_TIMEOUT) });
         // Every change below is to `from`, the connection this started on, and only while
@@ -1861,7 +1881,20 @@ fn place_label(connection: &Connection) -> String {
 
 const SYNC_TITLE_MAC: &str = "Sync & backup";
 const SYNC_TITLE_PHONE: &str = "Sync";
-const SYNC_LINE: &str = "Your pile on all your devices, encrypted, in a bucket you own.";
+const SYNC_LINE_MAC: &str = "Your notes on all your devices. They're encrypted on this Mac before they leave it, and only your devices have the key, so Cloudflare stores them but can't read them.";
+const SYNC_LINE_PHONE: &str = "Your notes on all your devices. They're encrypted on this iPhone before they leave it, and only your devices have the key, so Cloudflare stores them but can't read them.";
+const ASKS_LINK: &str = "What will Cloudflare ask for?";
+const ASKS_INTRO: &str = "Cloudflare will ask you to allow pile to:";
+const SIGN_IN_ASKS: [&str; 3] = [
+    "See your account names (Account Settings Read), so you can pick one.",
+    "Manage R2 storage (Workers R2 Storage Write), to make a storage bucket for your notes and protect its history from being deleted.",
+    "Create API tokens (Account API Tokens Write), to give this Mac a key that opens only that bucket. This permission could make other keys too, so pile uses it only while you sign in and gives it back straight after.",
+];
+const ADD_ASKS: [&str; 2] = [
+    "Create API tokens (Account API Tokens Write), to give the new device its own key to this bucket.",
+    "Manage R2 storage (Workers R2 Storage Write), to protect the new device's notes from being deleted.",
+];
+const ASKS_AFTER: &str = "Pile keeps none of these permissions after you're signed in.";
 const CLOUDFLARE_TITLE: &str = "Sign in with Cloudflare";
 const JOIN_TITLE: &str = "Join from another device";
 const JOIN_ABOUT: &str =
@@ -1974,7 +2007,7 @@ impl SettingsPage {
         let phone = touch::enabled(cx);
         let mut out = vec![
             if phone { SYNC_TITLE_PHONE } else { SYNC_TITLE_MAC }.to_owned(),
-            SYNC_LINE.to_owned(),
+            if phone { SYNC_LINE_PHONE } else { SYNC_LINE_MAC }.to_owned(),
         ];
         let note = |part: Part, out: &mut Vec<String>| {
             out.extend(note_line(self.note_at(part)).map(|n| n.0.to_string()));
@@ -2029,6 +2062,9 @@ impl SettingsPage {
                         "Copy link".into(),
                     ]),
                 }
+                if self.asking_to_add_now() {
+                    push_asks(&mut out, &ADD_ASKS);
+                }
                 note(Part::Devices, &mut out);
                 if self.confirm_disconnect {
                     out.extend([DISCONNECT_ASK.into(), "Disconnect".into(), "Cancel".into()]);
@@ -2037,8 +2073,11 @@ impl SettingsPage {
                 }
             }
             None => match &self.signing {
-                Signing::Waiting(_) => {
+                Signing::Waiting(cancel) => {
                     note(Part::Cloudflare, &mut out);
+                    if !cancel.load(Ordering::Relaxed) {
+                        push_asks(&mut out, &SIGN_IN_ASKS);
+                    }
                     out.push("Cancel".into());
                 }
                 Signing::Making => note(Part::Cloudflare, &mut out),
@@ -2068,6 +2107,10 @@ impl SettingsPage {
                 Signing::Idle => match self.way {
                     Way::Choose if !phone => {
                         out.push(CLOUDFLARE_TITLE.into());
+                        out.push(ASKS_LINK.into());
+                        if self.show_asks {
+                            push_asks(&mut out, &SIGN_IN_ASKS);
+                        }
                         out.push(format!("or {JOIN_TITLE} · {S3_TITLE}"));
                         note(Part::Cloudflare, &mut out);
                     }
@@ -2210,7 +2253,7 @@ impl SettingsPage {
     fn sync_section(&self, style: &Style, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let phone = touch::enabled(cx);
         let title = if phone { SYNC_TITLE_PHONE } else { SYNC_TITLE_MAC };
-        let mut section = section(style, title, SYNC_LINE);
+        let mut section = section(style, title, if phone { SYNC_LINE_PHONE } else { SYNC_LINE_MAC });
         section = match sync::connection(cx) {
             Some(connection) => self.connected_part(section, &connection, style, window, cx),
             None => section.child(self.way_in(style, window, cx)),
@@ -2227,7 +2270,12 @@ impl SettingsPage {
         let phone = touch::enabled(cx);
         let part = div().flex().flex_col().gap(px(12.));
         match &self.signing {
-            Signing::Waiting(_) => part.children(note(self.note_at(Part::Cloudflare), style)).child(
+            Signing::Waiting(cancel) => part
+                .children(note(self.note_at(Part::Cloudflare), style))
+                .when(!cancel.load(Ordering::Relaxed), |part| {
+                    part.child(asks(style, &SIGN_IN_ASKS))
+                })
+                .child(
                 buttons().child(
                     secondary("cf-cancel-wait", "Cancel", style)
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_sign_in(cx))),
@@ -2244,6 +2292,14 @@ impl SettingsPage {
                             |this, _: &ClickEvent, window, cx| this.sign_in(window, cx),
                         )),
                     ))
+                    .child(
+                        quiet(style).child(
+                            text_button("cf-asks", ASKS_LINK, p.muted, style).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_asks(cx)),
+                            ),
+                        ),
+                    )
+                    .when(self.show_asks, |part| part.child(asks(style, &SIGN_IN_ASKS)))
                     .child(
                         quiet(style)
                             .child("or")
@@ -2578,6 +2634,7 @@ impl SettingsPage {
             .gap(px(8.))
             .child(overline(style, DEVICES_TITLE))
             .child(group(style, rows))
+            .when(self.asking_to_add_now(), |d| d.child(asks(style, &ADD_ASKS)))
             .children(note(self.note_at(Part::Devices), style))
     }
 
@@ -2747,6 +2804,33 @@ fn overline(style: &Style, text: &'static str) -> gpui_kit::Div {
 fn fact(style: &Style, text: impl Into<SharedString>, color: Hsla) -> gpui_kit::Div {
     let text: SharedString = text.into();
     div().text_size(fine(style)).text_color(color).child(text)
+}
+
+/// What Cloudflare will ask pile for, and why, in plain words.
+fn asks(style: &Style, items: &[&'static str]) -> gpui_kit::Div {
+    let p = style.palette;
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(fact(style, ASKS_INTRO, p.muted))
+        .children(items.iter().map(|item| {
+            div()
+                .flex()
+                .gap(px(6.))
+                .pl(px(4.))
+                .text_size(fine(style))
+                .text_color(p.muted)
+                .child(div().flex_none().child("•"))
+                .child(div().flex_1().min_w_0().child(*item))
+        }))
+        .child(fact(style, ASKS_AFTER, p.muted))
+}
+
+fn push_asks(out: &mut Vec<String>, items: &[&str]) {
+    out.push(ASKS_INTRO.into());
+    out.extend(items.iter().map(|item| format!("• {item}")));
+    out.push(ASKS_AFTER.into());
 }
 
 /// Rows in a rounded box, a hairline between each.
