@@ -299,14 +299,16 @@ Images live in the folder, not wherever they came from, and a note refers to the
 - **Lossless**: bytes you didn't touch are never rewritten. Line endings, trailing newline, encoding and file
   permissions are kept. Saving a file you opened and didn't change writes nothing. Saving never rewrites
   frontmatter, pile's own pages included: when each part changed is in the edit log, not the file.
-- *(Planned, `PLAN-sync.md` Sync 4)* **External changes while open** (git pull, another editor, Dropbox): detected
-  before each save (stat, then a hash), when the window becomes active, and by a file watcher; saves swap the file in
-  (`renamex_np(RENAME_SWAP)`) and check what came out, so a change landing mid-save is caught too. The change is
-  recorded as an outside writer's edits and merged with any unsaved typing; nothing asks which side wins. (Replaces
-  the *Keep mine · Take theirs · Compare* banner planned here before 2026-10-18.)
+- *(Built 2026-10-27, `PLAN-sync.md` Sync 4, but the file watcher)* **External changes while open** (git pull,
+  another editor, Dropbox): detected at every save (by what the file holds) and when the window becomes active; saves
+  swap the file in (`renamex_np(RENAME_SWAP)`) and check what came out, so a change landing mid-save is
+  caught too. Nothing is written over it: the change is recorded as edits from outside pile, merged with any unsaved
+  typing, and the page shows both; nothing asks which side wins. A file moved or deleted outside while open isn't
+  made again; saves say so and the typing stays in the history. (Replaces the *Keep mine · Take theirs · Compare*
+  banner planned here before 2026-10-18.)
 
-  *Built:* changes made while pile was closed are folded in on open; if you also had unsaved writing, yours is
-  kept in the log and a notice under the title bar says how to get it (`pile history … --seq N`).
+  Changes made while pile was closed are folded in on open; if you also had unsaved writing, yours is kept in the
+  log and a notice under the title bar says how to get it (⌘⇧H).
 - **Silent saving, loud problems** *(Built)*:
   - Nothing says "saved": saving always happens, so a message about it is noise.
   - When a save fails (read-only file, permission denied, disk full, a deleted folder), pile's title bar says so

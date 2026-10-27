@@ -2,8 +2,9 @@
 
 Status: **Decided 2026-10-18; Sync 0–3 and 5 built the same day** (`crates/pile-merge`: the reference, the harness and
 the engine; log v2 and taking in other writers' edits in `pile-core` and the page; `crates/pile-sync`: carrying them
-through an encrypted bucket; results under *Order*). Sync 5 went before Sync 4, to test with real devices on R2 sooner.
-Left: review marks (open question 1), Sync 4 (edits from outside pile), Sync 6 (the iPhone on R2, once connected). Child
+through an encrypted bucket; results under *Order*). Sync 5 went before Sync 4, to test with real devices on R2 sooner;
+Sync 4 (edits from outside pile) was built 2026-10-27, but its file watcher. Left: review marks (open question 1), Sync 6
+(the iPhone on R2, once connected). Child
 of `PLAN-roadmap.md` (buckets 1 and 8). It changes
 the edit log (`PLAN-v0-edit-log.md`: per-writer logs, parents on every edit, deletes carrying their text) and replaces
 the planned "external changes while open"
@@ -157,18 +158,40 @@ core, and the check's job becomes capturing outside edits into the history.
 
 ## Edits from outside pile (same disk)
 
-Today autosave overwrites a change another app made to an open file (only reopening notices it). This is the first
-thing built after the engine, and it uses the same merge:
+*Built 2026-10-27* (Sync 4, but the file watcher). Autosave used to overwrite a change another app made to an open
+file (only reopening noticed it). Now a save never writes over what pile didn't write or read there, and the change is
+merged with the typing, as other devices' writing is:
 
-- **Detect**: before each save (stat, then hash when it differs), when the window becomes active, and with a file
-  watcher (FSEvents).
-- **Save by swap**: write the temp file, `renamex_np(RENAME_SWAP)` it with the original, hash what came out. If it's
-  what pile last saved, delete it; if not, it's another writer's version caught mid-race, and it goes through the
-  merge.
-- **Capture**: the diff from the last state pile wrote to what's on disk becomes edits by an outside writer whose
-  parent is that state. Merged with pile's unsaved edits; the merged text is saved.
-- This replaces the planned *Keep mine · Take theirs · Compare* banner (`PLAN-v0-core-flows.md` §5) and the
-  "changed outside and unsaved typing" row of the edit log's recovery table: both become a merge.
+- **Detect**: at every save, by what the file holds (its text's hash against what pile last wrote or read there;
+  never by size and time, which can stay the same through a rewrite on disks with coarse times), and when the window
+  becomes active (the take-in that brings other devices' writing looks at the file first).
+  `Doc::save_unless_changed`, `Doc::incoming` (`crates/pile-core/src/doc.rs`). For a 1 MB page, reading and hashing
+  it takes 1.1–1.5 ms of a save that takes about 40 ms, mostly its syncs (release build, 2026-10-27).
+- **Save by swap**: write the temp file, `renamex_np(RENAME_SWAP)` it with the original, and check what came out. If
+  it's what pile last wrote or read, delete it; if not, another app wrote it right up to the swap, so it's swapped back
+  and taken in like any other change (`save::replace`). Every Mac startup disk and every iPhone is APFS, which swaps
+  (`renamex_np` is in iOS since 10.0). Volumes that can't (FAT, exFAT, some network shares) are checked just before
+  the rename, so there a write landing in that moment is still lost; a missing file is only ever created where
+  nothing is (an exclusive rename, a hard link, or `O_EXCL`). Once the file is in place pile counts it as written even
+  if recording the save fails, so a retry never takes pile's own text for a change from outside. Temp files a save
+  couldn't remove are cleared on the page's next save and when it's opened.
+- **Capture**: three-way, from the text pile last wrote or read (from the history, by the hash of that save) to the
+  file and to pile's unsaved text, line by line and then within the lines (`edits::merge_texts`, the same engine). It
+  is recorded as this device's edits with `src: "ext"` (what the change adds to pile's text), so ages say "Outside
+  pile", and the merged text is saved. With nothing unsaved the page simply becomes the file and nothing is written.
+  In a window the change lands as changes from elsewhere (caret and undo untouched); a merge with your typing says so
+  briefly. If what the file held before is unknown, the page becomes the file and the typing is kept in the history,
+  as on opening (`Outside::Kept`, the conflict notice).
+- **Moved or deleted while open**: the file isn't made again where it was (that would bring back what was deleted, or
+  leave a copy beside what was moved). Saves say "Not saved", coming forward says the file was moved or deleted, and
+  the typing stays in the history. Opening the page where it went (a moved plain file, by `index`; a pile page, by
+  its id) recovers that typing into it.
+- **No file watcher yet.** The save check and the take-in on coming forward cover every way of losing writing: a page
+  nobody types in is never written. What a watcher would add is a page that updates while pile sits visible but not in
+  front (side by side with another editor), and following a rename while open.
+- This replaces the planned *Keep mine · Take theirs · Compare* banner (`PLAN-v0-core-flows.md` §5) for open pages.
+  On opening, a file changed outside while there was unsaved typing still keeps that typing in the history (the edit
+  log's recovery table, "changed outside and unsaved typing"); making that a merge too is left.
 
 ## Moving edits between devices
 
@@ -182,8 +205,8 @@ thing built after the engine, and it uses the same merge:
   A device writes only under its own writer id and lists the others' prefixes to pull. Nothing is ever overwritten,
   so nothing needs locks or compare-and-swap, and the same layout works over any carrier (an iCloud Drive or
   Syncthing folder, a USB disk), which is also how it's tested before R2.
-- **Encrypted on the device**: XChaCha20-Poly1305, object names a keyed BLAKE3 hash, the key in the Keychain, a
-  recovery phrase (format open: 24 words or a passphrase).
+- **Encrypted on the device**: XChaCha20-Poly1305, object names a keyed BLAKE3 hash, the key in the Keychain, and on
+  paper as 24 recovery words (the recovery kit, below).
 - **Backups and sync share it**: same bucket, format and encryption. Sync makes devices agree; snapshots restore a
   whole pile as it was at a time (`PLAN-v0-core-flows.md` "Snapshots").
 - Connecting Cloudflare (pile's own OAuth client, the buckets, scoped tokens) is in `PLAN-roadmap.md`.
@@ -260,7 +283,7 @@ tripwire.
 | **Sync 1** *(built 2026-10-18)* | `pile-merge`: Eg-walker with runs and critical versions; benchmarks; the wasm32 build | Every layer above passes against the engine; budgets met |
 | **Sync 2** *(built 2026-10-18)* | Log v2 (per-writer layout, one op per record with deletes carrying their text, `base` snaps and their `v`), moving older history, real-log replay | Every real history replays to its hashes through the engine; migration leaves old logs readable |
 | **Sync 3** *(built 2026-10-18, but review marks)* | Other writers' edits into an open page (changes from elsewhere, generalised to deletes), `merge` records, review marks | Flow tests: two simulated writers on one page, caret and undo untouched |
-| **Sync 4** | Edits from outside pile: detection, swap save, capture | The overwrite bug is gone; flow tests with another writer changing the file mid-typing |
+| **Sync 4** *(built 2026-10-27, but the file watcher)* | Edits from outside pile: detection, swap save, capture | The overwrite bug is gone; flow tests with another writer changing the file mid-typing |
 | **Sync 5** *(built 2026-10-18; the Cloudflare connection 2026-10-25, waiting on the OAuth client)* | Transport: a folder carrier first, then R2 with encryption and the Cloudflare connection | Two piles on one Mac converge through a folder, then through R2 |
 | **Sync 6** | The iPhone | Write offline on both, reconnect, same text |
 
@@ -526,8 +549,53 @@ tripwire.
   lets pile delete and list account tokens (`DELETE`/`GET /accounts/{id}/tokens…`; Cloudflare's reference names
   *Account API Tokens Write* for both, the OAuth scope catalog only `:create`), what `DELETE` says of a token
   that's gone (taken as 404), and how soon a deleted token stops working on R2's S3 endpoint.
-- Not yet: a recovery phrase for the key (lose every device and the bucket can't be
-  read; the piles on the devices are the copies that matter); images and other files in the pile; deleting a page on
+- **Recovery kit** (2026-10-27, `docs/research/recovery-kit.md`, Sahil's decisions: A, G2, the HTML page, iCloud
+  Keychain not now): the connection's existing 32-byte key written as 24 BIP39 English words (`pile_sync::phrase`:
+  256 bits plus the first 8 bits of their SHA-256, 11 bits to a word, no seed step; the MIT word list embedded with
+  its notice), so nothing in the bucket changes and Sahil's Mac and iPhone get a kit for the key they already
+  use. Typed words are read in NFKD (as BIP39 says), with any case, numbering, commas or line breaks, and four
+  letters of each; a wrong count, an unknown word (named by its place, with the nearest) and words that don't fit
+  together (the checksum) are each said offline, and the field is emptied whenever it goes from the screen. On
+  the Mac the kit is the last step of connecting with a new key (signing in, or Another
+  S3 bucket… on an empty bucket): the words, Save Recovery Kit… (one self-contained printable HTML page through
+  the Save panel, written readable by this user alone (0600), opened in the browser to print;
+  `crates/pile/src/recovery_kit.rs`) or I wrote them down, then
+  three of the words, picked at random, typed back. Remind me later leaves a red "Recovery kit · Not saved" row
+  in Settings until that's done; once checked, `Connection::kit` (the day, the device) is kept with the
+  connection and carried in its links, so a device that joins later doesn't ask. The iPhone shows the words only
+  (asked first), with no copy and no file. `pile sync kit` prints them after a [y/N]. **Recover with your
+  recovery words…** (Settings → Sync, under the sign-in): the words checked here, then Cloudflare's sign-in with
+  the bucket list (no New bucket, `pile-` buckets first), then `Session::recover`: a new token for this device,
+  its name noted in the Keychain before it's made (`connection::Recovery`, `cloudflare::prepare_recovery`), a pile
+  required in the bucket (`m/` or `j/`) and the words' key required to open one of its manifests or notes, every
+  one in the listing tried until one opens, so objects put there to look like the pile's can't hide it
+  (`opens_pile`); anything else removes the token again (`WrongWords`, `NoPile`; the bucket is never deleted;
+  a token that can't be removed is named, `LeftBehind`, and its note kept) and leaves the sign-in to pick another
+  bucket. A note left (pile quit after the token was made, or it couldn't be removed) joins the unfinished adds
+  of the next connection kept to that account, where Devices offers Clean up. Then the
+  usual connect: the claim, a sync that brings every lost device's writing back, and Devices listing the lost
+  devices with Remove. On the iPhone, or for a bucket entered by hand, the words lead to Another S3 bucket…,
+  which now looks at everything in the bucket first: one holding a pile takes only its words, which must open it,
+  and one holding anything else is refused (pile's locked objects left over count), so a new key takes only an
+  empty bucket (`Connection::take_bucket`) and a second key can't end up writing into a pile's bucket;
+  `pile sync connect` asks for the words too. Signing in normally to a pile's bucket is still refused, and now
+  points to Recover.
+  The recovery screen and the kit say what comes back (notes and their history) and what doesn't yet (images,
+  other files, threads; snapshots to a folder carry those). Tests: `phrase.rs` (BIP39's 256-bit vectors, random
+  keys round-trip, prefixes, capitals, numbering, a wrong count, a misspelling, a swap), `tests/recovery.rs`
+  (every device lost, the words bring every page back byte for byte, a second recovered device sees both
+  writers, the lost Mac listed with its own key and removable; another key's words open nothing and change
+  nothing; a pile found by its manifests or, with those removed, its notes; a bucket entered by hand takes only
+  its pile's words; the kit carried in links), `cloudflare/tests.rs` (recover takes one token, the words' key and
+  pile's locks and never makes or removes a bucket; wrong words or no pile remove the token; signing in without
+  words still refuses), `recovery_kit.rs` (the page holds the 24 words in order and the place, no token, secret
+  or hex key, nothing loaded), `crates/pile/tests/sync_connect.rs` through the window (the kit after signing in,
+  a wrong word named, the right ones saving it and turning the row; Remind me later leaving it red; a
+  connection from before the kit saving the page through the Save panel; recovering on a new Mac, the page back
+  on disk and the lost Mac listed to remove; another pile's words recovering nothing and leaving no key).
+  Later, opt-in: the key also in iCloud Keychain, once the Mac app has a provisioning profile
+  (`recovery-kit.md` §3.3).
+- Not yet: images and other files in the pile; deleting a page on
   one device (the others keep it); thread places (`.pile/threads`); two devices that both had the same plain file
   before syncing, with different text, get both texts in it; a busy first sync opening a page you open at that
   moment says it's busy.
@@ -644,7 +712,8 @@ tripwire.
 1. How a review mark looks and how one side is kept (author bars exist; the action is open).
 2. Joining a day page created on two devices: each device wrote its own frontmatter `id`, and pile never rewrites
    frontmatter. Which file's frontmatter survives, and how that's recorded.
-3. The recovery phrase: 24 words or a passphrase; whether the key may sync through iCloud Keychain.
+3. ~~The recovery phrase~~: decided 2026-10-27 (24 words of the existing key, a printable kit, iCloud Keychain later
+   and opt-in; `docs/research/recovery-kit.md`).
 4. Whether a writer per thread comes with threads' next step (it costs nothing in the format).
 
 ## Evidence (2026-10-17/18)

@@ -342,6 +342,81 @@ fn steps(from: &str, to: &str) -> Vec<Op> {
     out
 }
 
+/// Two versions of `base`, made without seeing each other, merged as devices' writing merges:
+/// pile's own (`ours`) and a file changed outside pile (`theirs`). What either added is kept,
+/// what either removed is gone; where both changed one spot, both insertions stay, `ours` first.
+/// Changes are found line by line, then narrowed to what changed within the lines, so two
+/// changes to one line both land.
+pub(crate) fn merge_texts(
+    base: &str,
+    ours: &str,
+    theirs: &str,
+) -> Result<String, pile_merge::Rejected> {
+    let mut edits = Vec::new();
+    let root = (!base.is_empty()).then(|| {
+        let id = EditId::new(&Writer::new("0-base"), 0);
+        edits.push(Edit {
+            id: id.clone(),
+            parents: Vec::new(),
+            time: 0,
+            op: Op::Insert {
+                at: 0,
+                text: base.to_owned(),
+            },
+        });
+        id
+    });
+    // Same time, so the writer's name orders insertions at one spot.
+    for (name, text) in [("1-ours", ours), ("2-theirs", theirs)] {
+        let writer = Writer::new(name);
+        let mut previous = root.clone();
+        for (seq, op) in changes(base, text).into_iter().enumerate() {
+            let id = EditId::new(&writer, seq as u32);
+            edits.push(Edit {
+                id: id.clone(),
+                parents: previous.into_iter().collect(),
+                time: 0,
+                op,
+            });
+            previous = Some(id);
+        }
+    }
+    let mut doc = pile_merge::Doc::new();
+    doc.merge(&edits)?;
+    Ok(doc.text().to_owned())
+}
+
+/// The edits that turn `from` into `to`, each at its byte offset in the text so far: the lines
+/// that changed, each run of them narrowed to the part that differs (`log::diff`).
+fn changes(from: &str, to: &str) -> Vec<Op> {
+    let (old, new) = (lines(from), lines(to));
+    let mut at = 0;
+    let mut out = Vec::new();
+    for op in similar::capture_diff_slices(similar::Algorithm::Myers, &old, &new) {
+        if matches!(op, similar::DiffOp::Equal { .. }) {
+            at += old[op.old_range()].iter().map(|line| line.len()).sum::<usize>();
+            continue;
+        }
+        let (was, now) = (old[op.old_range()].concat(), new[op.new_range()].concat());
+        if let Some(change) = log::diff(&was, &now) {
+            if let Some(removed) = change.removed {
+                out.push(Op::Delete {
+                    at: at + change.from,
+                    text: removed,
+                });
+            }
+            if !change.text.is_empty() {
+                out.push(Op::Insert {
+                    at: at + change.from,
+                    text: change.text,
+                });
+            }
+        }
+        at += now.len();
+    }
+    out
+}
+
 /// A log v2 op as the merge's: an insert, or a delete that carries what it removed.
 fn merge_op(op: &log::Op) -> Option<Op> {
     match &op.removed {

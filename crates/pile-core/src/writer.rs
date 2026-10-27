@@ -19,7 +19,7 @@ use std::thread::JoinHandle;
 use jiff::Zoned;
 use parking_lot::{Condvar, Mutex};
 
-use crate::doc::Doc;
+use crate::doc::{Doc, Outside, Saving};
 use crate::log::{Op, Src};
 use crate::time::now;
 
@@ -83,6 +83,9 @@ pub struct Arrival {
     /// Writing from other devices that couldn't be read and was left out of the merge
     /// (`History::problems`).
     pub problems: Vec<String>,
+    /// The file changed outside pile, and this is that change (`Doc::incoming`): it's taken
+    /// even when it changes nothing on the page, so the page is saved again.
+    pub outside: Option<Outside>,
 }
 
 /// A take-in the writer has been asked for (`Writer::take_in`). Until it's applied or dropped the
@@ -131,6 +134,9 @@ pub enum Event {
     /// The file now holds the first `updates` updates sent to this writer. The caller compares
     /// with how many it has sent to know whether newer typing is still on its way.
     Saved { updates: u64, at: Zoned },
+    /// The file changed outside pile, so a save wrote nothing over it: take it in
+    /// (`Writer::take_in`), and the page is saved with it.
+    ChangedOutside,
     /// Something failed; the writing is still in the log (or the editor) and the next save retries.
     Failed(String),
 }
@@ -250,6 +256,11 @@ fn run(mut doc: Doc, inbox: Receiver<Command>, mut events: impl FnMut(Event)) {
             events(Event::Failed(error.to_string()));
         }
     };
+    let saved = |result: std::io::Result<Saving>, held: u64, at: Zoned| match result {
+        Ok(Saving::ChangedOutside) => Event::ChangedOutside,
+        Ok(Saving::Wrote | Saving::Nothing) => Event::Saved { updates: held, at },
+        Err(error) => Event::Failed(error.to_string()),
+    };
     let mut updates = Updates::default();
     for command in &inbox {
         match command {
@@ -270,13 +281,7 @@ fn run(mut doc: Doc, inbox: Receiver<Command>, mut events: impl FnMut(Event)) {
             }
             Command::Save => {
                 let at = now();
-                match doc.save(&at) {
-                    Ok(_) => events(Event::Saved {
-                        updates: updates.held,
-                        at,
-                    }),
-                    Err(error) => events(Event::Failed(error.to_string())),
-                }
+                events(saved(doc.save_unless_changed(&at), updates.held, at));
             }
             Command::Sync => report(doc.sync(&now()), &mut events),
             Command::Barrier(done) => {
@@ -287,16 +292,11 @@ fn run(mut doc: Doc, inbox: Receiver<Command>, mut events: impl FnMut(Event)) {
                     let arrival = Arrival {
                         ops: incoming.ops().to_vec(),
                         problems: incoming.problems().to_vec(),
+                        outside: incoming.outside().cloned(),
                     };
                     if reply.send(Ok(arrival)).is_ok() && decision.wait() {
                         let at = now();
-                        match doc.take(incoming, &at) {
-                            Ok(()) => events(Event::Saved {
-                                updates: updates.held,
-                                at,
-                            }),
-                            Err(error) => events(Event::Failed(error.to_string())),
-                        }
+                        events(saved(doc.take(incoming, &at), updates.held, at));
                     }
                 }
                 Ok(None) => {
@@ -495,5 +495,39 @@ mod tests {
             Some(Event::Saved { updates: 5, .. })
         ));
         assert_eq!(body_on_disk(&pile, date), "One two x!");
+    }
+
+    #[test]
+    fn a_save_writes_nothing_over_a_change_made_outside_and_taking_it_in_saves_both() {
+        let (_dir, pile) = setup();
+        let date = "2026-10-08".parse().unwrap();
+        let (doc, _) = Doc::open_day(&pile, date, &now()).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let writer = Writer::spawn(doc, {
+            let seen = seen.clone();
+            move |event| seen.lock().push(event)
+        });
+        writer.update("mine\n".into(), Src::Key, now());
+        writer.settle();
+        // Another app adds a line while pile has the page open; pile's typing goes on.
+        let path = pile.day_page(date);
+        let theirs = format!("{}theirs\n", std::fs::read_to_string(&path).unwrap());
+        std::fs::write(&path, &theirs).unwrap();
+        writer.update("mine\nmore\n".into(), Src::Key, now());
+        writer.save();
+        writer.settle();
+        assert_eq!(seen.lock().last(), Some(&Event::ChangedOutside));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs);
+
+        let take_in = writer.take_in();
+        let arrival = take_in.arrival().unwrap();
+        assert_eq!(arrival.outside, Some(Outside::Merged));
+        assert!(take_in.apply());
+        writer.settle();
+        assert!(matches!(
+            seen.lock().last(),
+            Some(Event::Saved { updates: 2, .. })
+        ));
+        assert_eq!(body_on_disk(&pile, date), "mine\nmore\ntheirs\n");
     }
 }

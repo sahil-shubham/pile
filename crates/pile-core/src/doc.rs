@@ -10,9 +10,16 @@
 //! Files pile didn't create are known by their path. When one is renamed or moved while pile
 //! isn't looking, opening it at the new path takes its history along (`index`).
 //!
+//! Another app may change the file while it's open here. As it writes, a save reads what the
+//! file holds (by its text, never its size and time): when it isn't what pile last wrote or read
+//! there, nothing is written over it. The change is taken in as an outside edit, merged with the
+//! writing here (`incoming`, `take`), and the page is saved with both (`docs/PLAN-sync.md`,
+//! "Edits from outside pile").
+//!
 //! A file has one writer: while a `Doc` holds it, opening it again in the same process fails with
 //! `io::ErrorKind::ResourceBusy` (`Claim`).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -26,10 +33,10 @@ use ulid::Ulid;
 use crate::ages::Ages;
 use crate::edits;
 use crate::index;
-use crate::log::{self, By, DocLog, Recovery, Src, state_hash};
+use crate::log::{self, By, DocLog, Record, Recovery, SnapWhy, Src, Target, state_hash};
 use crate::page::{self, Page};
 use crate::pile::PileDir;
-use crate::save;
+use crate::save::{self, Saved};
 
 /// What opening found, for the one-line notice the window shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,8 +53,34 @@ pub enum Opened {
     Unmerged(String),
 }
 
+/// What saving did (`Doc::save_unless_changed`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Saving {
+    /// The file holds the page now.
+    Wrote,
+    /// Nothing needed writing.
+    Nothing,
+    /// The file changed outside pile since pile last wrote or read it, so nothing was written
+    /// over it. `Doc::incoming` takes the change in, and saves the page with it.
+    ChangedOutside,
+}
+
+/// How the file changed outside pile while it was open (`Incoming::outside`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outside {
+    /// Nothing here was unsaved: the page becomes what the file holds.
+    Taken,
+    /// Merged with writing here that wasn't saved yet: the page holds both.
+    Merged,
+    /// Writing here that wasn't saved couldn't be merged with it (what the file held before it
+    /// changed is unknown): the page becomes what the file holds, and that writing is kept in
+    /// the history at `unsaved_seq`, as opening does (`Opened::Conflict`).
+    Kept { unsaved_seq: u64 },
+}
+
 /// Other writers' edits merged but not yet taken in (`Doc::incoming`): nothing is recorded or
-/// written until `Doc::take` takes it, and only onto the text it was worked out from.
+/// written until `Doc::take` takes it, and only onto the text it was worked out from. Or the
+/// file's own change, made outside pile (`file`).
 #[derive(Debug)]
 pub struct Incoming {
     /// The text it was worked out from.
@@ -57,6 +90,16 @@ pub struct Incoming {
     next: String,
     /// What was left out of the merge and why (`edits::History::problems`).
     problems: Vec<String>,
+    /// The file changed outside pile: this is that change, not other writers' edits.
+    file: Option<FromFile>,
+}
+
+/// The file as a change made outside pile left it (`Incoming::file`).
+#[derive(Debug)]
+struct FromFile {
+    text: String,
+    stat: Saved,
+    outside: Outside,
 }
 
 impl Incoming {
@@ -70,7 +113,33 @@ impl Incoming {
     pub fn problems(&self) -> &[String] {
         &self.problems
     }
+
+    /// When this is a change made to the file outside pile, how it lands.
+    pub fn outside(&self) -> Option<&Outside> {
+        self.file.as_ref().map(|file| &file.outside)
+    }
 }
+
+/// What the file holds, as pile last wrote or read it there: by its text's hash, which is always
+/// what's compared (a file's size and time can stay the same through a rewrite on volumes with
+/// coarse times).
+#[derive(Debug)]
+struct OnDisk {
+    hash: String,
+    /// What it holds, while that isn't a state in the history (a change from outside merged
+    /// with writing here, not written yet): what the next change made outside started from.
+    text: Option<String>,
+}
+
+/// The file compared with what pile last knew it held (`Doc::look`).
+enum Disk {
+    Same,
+    Changed { text: String, stat: Saved },
+    Gone,
+}
+
+/// How many times a save takes in a file that keeps changing outside pile before it gives up.
+const SAVE_TRIES: usize = 3;
 
 /// Reads a document's ages from its history (`Doc::ages_job`); `Send`, for a background thread.
 pub struct AgesJob {
@@ -182,6 +251,9 @@ pub struct Doc {
     new_page: bool,
     /// The day, for a day page: its id and frontmatter come from the date (`Page::day`).
     day: Option<Date>,
+    /// What the file holds, as pile last wrote or read it there; `None` when pile knows of no
+    /// file (a page before its first keystroke). A save writes only over that (`look`).
+    disk: Option<OnDisk>,
     /// This file's one writer is this `Doc`.
     _claim: Claim,
 }
@@ -255,14 +327,18 @@ impl Doc {
             managed: new_page,
             new_page,
             day: None,
+            disk: None,
             _claim,
         };
-        let text = match std::fs::read(&doc.path) {
-            Ok(bytes) => String::from_utf8(bytes)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file is not UTF-8"))?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((doc, Opened::Normal)),
-            Err(e) => return Err(e),
+        // What a save cut short left beside it.
+        save::clear_temps(&doc.path);
+        let Some((text, _)) = read_file(&doc.path)? else {
+            return Ok((doc, Opened::Normal));
         };
+        doc.disk = Some(OnDisk {
+            hash: state_hash(&text),
+            text: None,
+        });
         let parsed = Page::parse(&text);
         doc.managed = is_pile_page(&parsed);
         let id = resolve_id(&parsed, &doc.path, &doc.private, &doc.writer);
@@ -299,6 +375,8 @@ impl Doc {
                 Opened::Normal => Opened::Unmerged(error.to_string()),
                 other => other,
             },
+            // The file went just after it was read: the next save says so (`gone`).
+            Err(error) if error.kind() == io::ErrorKind::NotFound => opened,
             Err(error) => return Err(error),
         };
         Ok((doc, opened))
@@ -368,7 +446,8 @@ impl Doc {
         self.pending = None;
         self.unsaved = true;
         if log.last_save().is_none() {
-            self.save(now)?;
+            // A file that appeared meanwhile is taken in by the editor (`incoming`), not here.
+            self.save_unless_changed(now)?;
         }
         Ok(())
     }
@@ -419,7 +498,7 @@ impl Doc {
         self.pending = None;
         self.unsaved = true;
         if log.last_save().is_none() {
-            self.save(now)?;
+            self.save_unless_changed(now)?;
         }
         Ok(())
     }
@@ -489,47 +568,215 @@ impl Doc {
         Ok(())
     }
 
-    /// Writes the file if the log is ahead of it. Returns whether anything was written.
+    /// Writes the file if the log is ahead of it. A change made to the file outside pile since
+    /// pile last wrote or read it is taken in first, merged with the writing here, so neither is
+    /// lost (`incoming`); for a page open in an editor, which must see that change too, use
+    /// `save_unless_changed`. Returns whether anything was written. Fails with
+    /// `ErrorKind::NotFound` when the file was moved or deleted outside pile: it isn't made again,
+    /// and the writing stays in the history (`gone`).
     pub fn save(&mut self, now: &Zoned) -> io::Result<bool> {
+        for _ in 0..SAVE_TRIES {
+            let saving = match self.save_unless_changed(now)? {
+                Saving::ChangedOutside => match self.outside_change(now)? {
+                    Some(incoming) => self.take(incoming, now)?,
+                    // Changed back meanwhile.
+                    None => continue,
+                },
+                saving => saving,
+            };
+            match saving {
+                Saving::Wrote => return Ok(true),
+                Saving::Nothing => return Ok(false),
+                Saving::ChangedOutside => {}
+            }
+        }
+        Err(io::Error::other(
+            "the file keeps changing outside pile; the next save tries again",
+        ))
+    }
+
+    /// Writes the file if the log is ahead of it and the file holds what pile last wrote or read
+    /// there. When it doesn't (another app changed it), nothing is written over it:
+    /// `Saving::ChangedOutside`, and `incoming` takes the change in. Fails with
+    /// `ErrorKind::NotFound` when the file was moved or deleted outside pile (`gone`).
+    pub fn save_unless_changed(&mut self, now: &Zoned) -> io::Result<Saving> {
         // Write-ahead: what the page holds is in the log before it's in the file.
         self.catch_up(now)?;
-        let Some(log) = &mut self.log else {
-            return Ok(false);
-        };
-        if !self.unsaved {
-            return Ok(false);
+        if self.log.is_none() || !self.unsaved {
+            return Ok(Saving::Nothing);
         }
-        let saved = save::write_atomic(&self.path, self.page.text().as_bytes())?;
-        log.saved(&self.path, saved, By::Pile, now)?;
+        let text = self.page.text();
+        let hash = state_hash(&text);
+        let known = self.disk.as_ref().map(|disk| disk.hash.as_str());
+        // What's there is read at the moment of writing (on Apple disks, the file just swapped
+        // out): only what pile last wrote or read there, or this very text, is written over.
+        let replaced = save::replace(&self.path, text.as_bytes(), |there| {
+            holds(known, &hash, there)
+        })?;
+        let Some(replaced) = replaced else {
+            return match (&self.disk, std::fs::symlink_metadata(&self.path)) {
+                (Some(_), Err(e)) if e.kind() == io::ErrorKind::NotFound => Err(gone()),
+                _ => Ok(Saving::ChangedOutside),
+            };
+        };
+        // The file holds the page from here, whatever fails next: a retry mustn't take pile's
+        // own text for a change from outside.
+        self.disk = Some(OnDisk { hash, text: None });
+        replaced.synced?;
+        let log = self.log.as_mut().expect("checked above");
+        log.saved(&self.path, replaced.saved, By::Pile, now)?;
         log.sync()?;
         self.unsaved = false;
-        if let (Some(id), Some((_, h))) = (&self.path_id, log.last_save()) {
-            index::note(&self.private, id, &self.path, h);
+        if let (Some(id), Some(disk)) = (&self.path_id, &self.disk) {
+            index::note(&self.private, id, &self.path, &disk.hash);
         }
-        Ok(true)
+        Ok(Saving::Wrote)
+    }
+
+    /// The file compared with what pile last wrote or read there, by what it holds. pile's own
+    /// text (a save whose record failed after the file was in place) counts as the same.
+    fn look(&mut self) -> io::Result<Disk> {
+        let Some((text, stat)) = read_file(&self.path)? else {
+            return Ok(match self.disk {
+                Some(_) => Disk::Gone,
+                None => Disk::Same,
+            });
+        };
+        let hash = state_hash(&text);
+        if self.disk.as_ref().is_some_and(|known| known.hash == hash) {
+            return Ok(Disk::Same);
+        }
+        if self
+            .log
+            .as_ref()
+            .is_some_and(|log| state_hash(log.text()) == hash)
+        {
+            self.disk = Some(OnDisk { hash, text: None });
+            return Ok(Disk::Same);
+        }
+        Ok(Disk::Changed { text, stat })
+    }
+
+    /// What the file held when pile last wrote or read it: where a change made outside since
+    /// started from. `None` when pile can't tell.
+    fn known_text(&self) -> io::Result<Option<Cow<'_, str>>> {
+        let Some(log) = &self.log else {
+            return Ok(None);
+        };
+        let Some(known) = &self.disk else {
+            // There was no file: what's there now started from nothing, as the page did (a day
+            // page from the frontmatter every device starts it with).
+            return Ok(Some(Cow::Owned(
+                self.day.map(|day| Page::day(day).text()).unwrap_or_default(),
+            )));
+        };
+        if let Some(text) = &known.text {
+            return Ok(Some(Cow::Borrowed(text)));
+        }
+        if state_hash(log.text()) == known.hash {
+            return Ok(Some(Cow::Borrowed(log.text())));
+        }
+        // An earlier state of the history: the latest one saved as it.
+        let records = log::history(&self.private, &self.writer, log.doc_id())?;
+        let Some(at) = records
+            .iter()
+            .rposition(|r| matches!(r, Record::Save { h, .. } if *h == known.hash))
+        else {
+            return Ok(None);
+        };
+        let state = log::state_at(
+            &self.private,
+            &self.writer,
+            log.doc_id(),
+            Target::Record(at),
+        )?;
+        Ok(state
+            .map(|(_, text)| text)
+            .filter(|text| state_hash(text) == known.hash)
+            .map(Cow::Owned))
+    }
+
+    /// A change made to the file outside pile, worked out as an `Incoming`: merged with the
+    /// writing here that isn't saved yet. `None` when the file holds what pile last knew it
+    /// held. Fails with `ErrorKind::NotFound` when it was moved or deleted (`gone`).
+    fn outside_change(&mut self, now: &Zoned) -> io::Result<Option<Incoming>> {
+        let (text, stat) = match self.look()? {
+            Disk::Same => return Ok(None),
+            Disk::Gone => return Err(gone()),
+            Disk::Changed { text, stat } => (text, stat),
+        };
+        // What the editor holds; a page with no history yet starts one (opening it may read
+        // the file into it already).
+        let shown = self.page.text();
+        self.open_log(now)?;
+        let log = self.log.as_ref().expect("open_log opened it");
+        let ours = log.text();
+        let (next, outside) = if !self.unsaved {
+            (text.clone(), Outside::Taken)
+        } else {
+            let merged = self
+                .known_text()?
+                .and_then(|base| edits::merge_texts(&base, ours, &text).ok());
+            match merged {
+                Some(merged) => (merged, Outside::Merged),
+                None => (
+                    text.clone(),
+                    Outside::Kept {
+                        unsaved_seq: log.seq(),
+                    },
+                ),
+            }
+        };
+        Ok(Some(Incoming {
+            base: ours.to_owned(),
+            heads: Vec::new(),
+            ops: log::diff(&shown, &next).into_iter().collect(),
+            next,
+            problems: Vec::new(),
+            file: Some(FromFile {
+                text,
+                stat,
+                outside,
+            }),
+        }))
     }
 
     /// Edits other writers made to this page that this device hasn't taken in yet (their
-    /// folders in `log/<doc-id>/`, `docs/PLAN-sync.md` Sync 3): merged into the text, recorded
-    /// (a `merge` record) and saved. Returns how the file changed, in order, for the editor to
-    /// apply as changes from elsewhere; empty when there was nothing new. Fails, changing
-    /// nothing, when this device's own text isn't what its history merges to
-    /// (`ErrorKind::InvalidData`): your text is kept and nothing is merged.
+    /// folders in `log/<doc-id>/`, `docs/PLAN-sync.md` Sync 3), and a change made to the file
+    /// outside pile: merged into the text, recorded and saved. Returns how the file changed, in
+    /// order, for the editor to apply as changes from elsewhere; empty when there was nothing
+    /// new. Fails, changing nothing, when this device's own text isn't what its history merges
+    /// to (`ErrorKind::InvalidData`): your text is kept and nothing is merged.
     pub fn take_in(&mut self, now: &Zoned) -> io::Result<Vec<log::Op>> {
-        let Some(incoming) = self.incoming(now)? else {
-            return Ok(Vec::new());
-        };
-        let ops = incoming.ops.clone();
-        self.take(incoming, now)?;
+        let mut ops = Vec::new();
+        // The file's change, then other writers' edits.
+        for _ in 0..=SAVE_TRIES {
+            let Some(incoming) = self.incoming(now)? else {
+                break;
+            };
+            ops.extend_from_slice(&incoming.ops);
+            self.take(incoming, now)?;
+        }
         Ok(ops)
     }
 
     /// `take_in`'s first half: the merge worked out, nothing recorded or written. `None` when
     /// there's nothing new. The editor applies `Incoming::ops` and then this `Doc` takes
-    /// it (`take`), or it's dropped and nothing happened.
+    /// it (`take`), or it's dropped and nothing happened. A change made to the file outside
+    /// pile comes first, on its own (`Incoming::outside`); other writers' edits come with the
+    /// next. Fails with `ErrorKind::NotFound` when the file was moved or deleted outside pile
+    /// (`gone`).
     pub fn incoming(&mut self, now: &Zoned) -> io::Result<Option<Incoming>> {
         // Worked out from what the page holds.
         self.catch_up(now)?;
+        match self.outside_change(now) {
+            Ok(Some(incoming)) => return Ok(Some(incoming)),
+            Ok(None) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(error),
+            // A file that can't be read can't be taken in; saving won't write over it, and says
+            // why.
+            Err(_) => {}
+        }
         let Some(log) = &self.log else {
             return Ok(None);
         };
@@ -580,14 +827,20 @@ impl Doc {
             ops,
             next,
             problems: history.problems,
+            file: None,
         }))
     }
 
-    /// `take_in`'s second half: records the merge `incoming` worked out and saves. Fails,
-    /// changing nothing, when the text has changed since it was worked out
-    /// (`ErrorKind::InvalidData`); a failed save leaves the merge recorded and the page unsaved,
-    /// for the next save to retry.
-    pub fn take(&mut self, incoming: Incoming, now: &Zoned) -> io::Result<()> {
+    /// `take_in`'s second half: records what `incoming` worked out and saves
+    /// (`save_unless_changed`, whose outcome it returns). Fails, changing nothing, when the text
+    /// has changed since it was worked out (`ErrorKind::InvalidData`); a failed save leaves it
+    /// recorded and the page unsaved, for the next save to retry.
+    ///
+    /// A change made to the file outside pile is recorded as edits from outside (`Src::Ext`):
+    /// what it adds to the writing here. Writing here it couldn't be merged with stays in the
+    /// history before it (`Outside::Kept`).
+    pub fn take(&mut self, incoming: Incoming, now: &Zoned) -> io::Result<Saving> {
+        let next_page = self.page_of(&incoming.next);
         let Some(log) = &mut self.log else {
             return Err(invalid("this page has no history to merge into".into()));
         };
@@ -596,11 +849,36 @@ impl Doc {
                 "the page changed since the merge was worked out".into(),
             ));
         }
-        log.merged(incoming.heads, incoming.ops, &incoming.next, now)?;
-        self.page = self.page_of(&incoming.next);
+        match incoming.file {
+            None => {
+                log.merged(incoming.heads, incoming.ops, &incoming.next, now)?;
+                self.page = next_page;
+            }
+            Some(file) => {
+                if log.record(&incoming.next, Src::Ext, now, now)? {
+                    log.snap(SnapWhy::Ext, now)?;
+                }
+                self.page = next_page;
+                let hash = state_hash(&file.text);
+                if file.text == incoming.next {
+                    // The file holds the page already: nothing to write.
+                    self.disk = Some(OnDisk { hash, text: None });
+                    log.saved(&self.path, file.stat, By::Ext, now)?;
+                    log.sync()?;
+                    if let (Some(id), Some(disk)) = (&self.path_id, &self.disk) {
+                        index::note(&self.private, id, &self.path, &disk.hash);
+                    }
+                    self.unsaved = false;
+                    return Ok(Saving::Nothing);
+                }
+                self.disk = Some(OnDisk {
+                    hash,
+                    text: Some(file.text),
+                });
+            }
+        }
         self.unsaved = true;
-        self.save(now)?;
-        Ok(())
+        self.save_unless_changed(now)
     }
 
     /// Forces the log, caught up with the page, to stable storage.
@@ -689,6 +967,44 @@ pub fn move_page(from: &Path, to: &Path, pile: &PileDir, now: &Zoned) -> io::Res
 
 fn invalid(message: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// The file was moved or deleted outside pile while it was open. It isn't made again where it
+/// was, which would bring back what was deleted or leave a second copy beside what was moved.
+fn gone() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        "the file was moved or deleted outside pile, so pile isn't saving to it; what you write \
+         here is kept in the page's history",
+    )
+}
+
+/// The text of the file at `path`, and its size and time taken just before reading it (for the
+/// history's record of it). `None` when there's no file.
+fn read_file(path: &Path) -> io::Result<Option<(String, Saved)>> {
+    let read = save::stat(path).and_then(|stat| Ok((std::fs::read(path)?, stat)));
+    let (bytes, stat) = match read {
+        Ok(read) => read,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let text = String::from_utf8(bytes)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file is not UTF-8"))?;
+    Ok(Some((text, stat)))
+}
+
+/// Whether `there` (`None`: no file) may be written over (`save::replace`): it holds what pile
+/// last wrote or read there (`known`, by hash; `None`: no file), or already holds the text being
+/// written (`own`). Always by what it holds: size and time can stay the same through a rewrite.
+fn holds(known: Option<&str>, own: &str, there: Option<&Path>) -> io::Result<bool> {
+    let Some(there) = there else {
+        return Ok(known.is_none());
+    };
+    let bytes = std::fs::read(there)?;
+    Ok(std::str::from_utf8(&bytes).is_ok_and(|text| {
+        let hash = state_hash(text);
+        known == Some(hash.as_str()) || hash == own
+    }))
 }
 
 /// Whether pile manages this page's frontmatter: a ULID `id` and a `created`, as pile writes them.
@@ -1743,5 +2059,220 @@ mod tests {
         let (doc, _) = Doc::open(path, &pile, &now).unwrap();
         assert_eq!(doc.body_start(), 0);
         assert_eq!(doc.body(), "---\ntitle: mine\n---\nbody");
+    }
+
+    /// Adds `text` to the end of the file at `path`, as `printf … >>` does: in place.
+    fn append(path: &Path, text: &str) {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(text.as_bytes()).unwrap();
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    /// The latest text in a plain file's history.
+    fn logged(pile: &PileDir, path: &Path) -> String {
+        state_at(&pile.private(), W, &plain_id(pile, path), Target::Seq(u64::MAX))
+            .unwrap()
+            .unwrap()
+            .1
+    }
+
+    /// What the history says came from outside pile.
+    fn from_outside(pile: &PileDir, path: &Path) -> String {
+        said(pile, &plain_id(pile, path))
+            .into_iter()
+            .filter(|(_, src, _, _)| *src == Src::Ext)
+            .flat_map(|(_, _, ops, _)| ops)
+            .map(|op| op.text)
+            .collect()
+    }
+
+    #[test]
+    fn writing_added_outside_while_a_page_is_open_survives_typing_and_saving() {
+        let (dir, pile, _) = setup();
+        let t = at("2026-10-08T09:00[Asia/Kolkata]");
+        let path = dir.path().join("note.md");
+        write(&path, "first line\n");
+        let (mut doc, _) = Doc::open(path.clone(), &pile, &t).unwrap();
+        append(&path, "from another app\n");
+        doc.update("typed here\nfirst line\n", Src::Key, &t, &t).unwrap();
+        assert!(doc.save(&t).unwrap());
+        let both = "typed here\nfirst line\nfrom another app\n";
+        assert_eq!(read(&path), both);
+        assert_eq!(doc.text(), both);
+        assert_eq!(logged(&pile, &path), both);
+        assert_eq!(from_outside(&pile, &path), "from another app\n");
+    }
+
+    #[test]
+    fn a_change_made_outside_with_nothing_typed_here_is_taken_in_and_not_written_over() {
+        use std::os::unix::fs::MetadataExt;
+        let (dir, pile, _) = setup();
+        let t = at("2026-10-08T09:00[Asia/Kolkata]");
+        let path = dir.path().join("note.md");
+        write(&path, "first line\n");
+        let (mut doc, _) = Doc::open(path.clone(), &pile, &t).unwrap();
+        append(&path, "from another app\n");
+        let written = std::fs::metadata(&path).unwrap();
+        assert!(!doc.save(&t).unwrap(), "nothing typed here, nothing to write");
+
+        // The page takes it in, as the window does when it comes forward.
+        let mut shown = doc.text();
+        let ops = doc.take_in(&t).unwrap();
+        assert!(log::apply(&mut shown, &ops));
+        assert_eq!(shown, "first line\nfrom another app\n");
+        assert_eq!(doc.text(), shown);
+        let now = std::fs::metadata(&path).unwrap();
+        assert_eq!(
+            (now.ino(), now.mtime(), now.mtime_nsec()),
+            (written.ino(), written.mtime(), written.mtime_nsec()),
+            "the file is left as the other app wrote it"
+        );
+        assert_eq!(from_outside(&pile, &path), "from another app\n");
+        assert!(doc.take_in(&t).unwrap().is_empty(), "taken in once");
+
+        // Typing on saves on top of it.
+        doc.update("first line\nfrom another app\nmine\n", Src::Key, &t, &t)
+            .unwrap();
+        assert!(doc.save(&t).unwrap());
+        assert_eq!(read(&path), "first line\nfrom another app\nmine\n");
+    }
+
+    #[test]
+    fn changes_made_here_and_outside_to_one_line_both_land() {
+        let (dir, pile, _) = setup();
+        let t = at("2026-10-08T09:00[Asia/Kolkata]");
+        let path = dir.path().join("note.md");
+        write(&path, "the cat sat\nthe end\n");
+        let (mut doc, _) = Doc::open(path.clone(), &pile, &t).unwrap();
+        // Another editor rewrites the whole file, as most do.
+        std::fs::write(&path, "the cat sat down\nthe end\n").unwrap();
+        doc.update("the big cat sat\nthe end\n", Src::Key, &t, &t)
+            .unwrap();
+
+        // With the page open in an editor: the save writes nothing over it, and the change
+        // comes in for the editor to apply.
+        assert_eq!(doc.save_unless_changed(&t).unwrap(), Saving::ChangedOutside);
+        assert_eq!(read(&path), "the cat sat down\nthe end\n");
+        let mut shown = doc.text();
+        let incoming = doc.incoming(&t).unwrap().unwrap();
+        assert_eq!(incoming.outside(), Some(&Outside::Merged));
+        assert!(log::apply(&mut shown, incoming.ops()));
+        assert_eq!(doc.take(incoming, &t).unwrap(), Saving::Wrote);
+        let both = "the big cat sat down\nthe end\n";
+        assert_eq!(read(&path), both);
+        assert_eq!(shown, both);
+        assert_eq!(logged(&pile, &path), both);
+        assert_eq!(from_outside(&pile, &path), " down");
+    }
+
+    #[test]
+    fn a_change_landing_while_one_is_taken_in_is_not_written_over() {
+        let (dir, pile, _) = setup();
+        let t = at("2026-10-08T09:00[Asia/Kolkata]");
+        let path = dir.path().join("note.md");
+        write(&path, "one\n");
+        let (mut doc, _) = Doc::open(path.clone(), &pile, &t).unwrap();
+        doc.update("one\nmine\n", Src::Key, &t, &t).unwrap();
+        append(&path, "theirs\n");
+        let incoming = doc.incoming(&t).unwrap().unwrap();
+        // Another write lands after the merge was worked out, before it's saved.
+        append(&path, "later\n");
+        assert_eq!(doc.take(incoming, &t).unwrap(), Saving::ChangedOutside);
+        assert_eq!(read(&path), "one\ntheirs\nlater\n");
+        doc.take_in(&t).unwrap();
+        assert_eq!(read(&path), "one\nmine\ntheirs\nlater\n");
+        assert_eq!(doc.text(), "one\nmine\ntheirs\nlater\n");
+        assert_eq!(logged(&pile, &path), "one\nmine\ntheirs\nlater\n");
+    }
+
+    #[test]
+    fn a_file_deleted_or_moved_outside_while_open_is_not_made_again() {
+        let (dir, pile, _) = setup();
+        let t = at("2026-10-08T09:00[Asia/Kolkata]");
+        let gone = |result: io::Result<bool>| {
+            matches!(result, Err(e) if e.kind() == io::ErrorKind::NotFound)
+        };
+
+        // Deleted: saving says so and makes nothing; the writing is in the history.
+        let path = dir.path().join("deleted.md");
+        write(&path, "words\n");
+        let (mut doc, _) = Doc::open(path.clone(), &pile, &t).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        doc.update("words\nmore\n", Src::Key, &t, &t).unwrap();
+        assert!(gone(doc.save(&t)));
+        assert!(matches!(doc.incoming(&t), Err(e) if e.kind() == io::ErrorKind::NotFound));
+        assert!(doc.close(&t).is_err());
+        assert!(!path.exists(), "not made again");
+        assert_eq!(logged(&pile, &path), "words\nmore\n");
+
+        // Moved: the file where it went is left alone. Opened there, the writing comes back.
+        let from = dir.path().join("before.md");
+        let to = dir.path().join("after.md");
+        write(&from, "other words\n");
+        let (mut doc, _) = Doc::open(from.clone(), &pile, &t).unwrap();
+        std::fs::rename(&from, &to).unwrap();
+        doc.update("other words\nmore\n", Src::Key, &t, &t).unwrap();
+        assert!(gone(doc.save(&t)));
+        assert!(!from.exists());
+        assert_eq!(read(&to), "other words\n");
+        drop(doc);
+        let (doc, opened) = Doc::open(to.clone(), &pile, &t).unwrap();
+        assert_eq!(opened, Opened::Recovered);
+        assert_eq!(doc.text(), "other words\nmore\n");
+        assert_eq!(read(&to), "other words\nmore\n");
+    }
+
+    #[test]
+    fn a_save_whose_record_fails_after_the_file_is_written_is_not_taken_for_a_change_outside() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, pile, _) = setup();
+        let t1 = at("2026-10-08T09:00[Asia/Kolkata]");
+        // The next day: recording the save needs a new segment, in a folder that can't take one.
+        let t2 = at("2026-10-09T09:00[Asia/Kolkata]");
+        let path = dir.path().join("note.md");
+        write(&path, "a\n");
+        let (mut doc, _) = Doc::open(path.clone(), &pile, &t1).unwrap();
+        doc.update("a\nb\n", Src::Key, &t1, &t1).unwrap();
+        let segments = pile
+            .private()
+            .join("log")
+            .join(plain_id(&pile, &path))
+            .join(W);
+        let mode = |m| std::fs::set_permissions(&segments, std::fs::Permissions::from_mode(m));
+        mode(0o500).unwrap();
+        let failed = doc.save(&t2);
+        mode(0o755).unwrap();
+        assert!(failed.is_err(), "the file is written, its record isn't");
+        assert_eq!(read(&path), "a\nb\n");
+
+        assert!(doc.save(&t2).unwrap());
+        assert_eq!(read(&path), "a\nb\n", "nothing doubled");
+        assert_eq!(doc.text(), "a\nb\n");
+        assert_eq!(from_outside(&pile, &path), "");
+    }
+
+    #[test]
+    fn a_file_made_outside_before_the_first_keystroke_keeps_both() {
+        let (_dir, pile, day) = setup();
+        let t = at("2026-10-08T09:00[Asia/Kolkata]");
+        let (mut doc, _) = Doc::open_day(&pile, day, &t).unwrap();
+        // Another copy of pile (or a sync app) writes today's page first.
+        let path = pile.day_page(day);
+        let theirs = format!("{}theirs\n", Page::day(day).text());
+        write(&path, &theirs);
+        doc.update("mine\n", Src::Key, &t, &t).unwrap();
+        assert_eq!(read(&path), theirs, "the first keystroke's save wrote nothing over it");
+        let mut shown = doc.text();
+        let incoming = doc.incoming(&t).unwrap().unwrap();
+        assert_eq!(incoming.outside(), Some(&Outside::Merged));
+        assert!(log::apply(&mut shown, incoming.ops()));
+        doc.take(incoming, &t).unwrap();
+        assert_eq!(doc.body(), "mine\ntheirs\n");
+        assert_eq!(Page::parse(&read(&path)).body(), "mine\ntheirs\n");
+        assert_eq!(shown, doc.text());
     }
 }

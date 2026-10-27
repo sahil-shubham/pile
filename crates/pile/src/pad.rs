@@ -26,7 +26,7 @@ use gpui_kit::{
 use jiff::civil::Date;
 use jiff::{Timestamp, Zoned};
 use pile_core::ages::{Ages, Change};
-use pile_core::doc::AgesJob;
+use pile_core::doc::{AgesJob, Outside};
 use pile_core::pile::day_of;
 use pile_core::time::now;
 use pile_core::writer::{Event, TakeIn, Writer};
@@ -1301,6 +1301,12 @@ impl Pad {
                         self.awaiting = false;
                     }
                 }
+                // Nothing was written over another app's change: it comes in, then the page is
+                // saved with it.
+                Event::ChangedOutside => {
+                    self.awaiting = false;
+                    self.ask_take_in(cx);
+                }
                 Event::Failed(reason) => {
                     self.save_state = SaveState::Failed(format!("Not saved: {reason}").into());
                     self.awaiting = false;
@@ -2129,13 +2135,19 @@ impl Pad {
         cx.notify();
     }
 
-    /// Takes in what your other devices wrote on this page (`PLAN-sync.md` Sync 3) without the
-    /// UI waiting on the disk: typing not yet sent goes first, the writer works the merge out on
-    /// its thread, and the page lands it on its own clock (`land_take_in`). The changes land as
-    /// changes from elsewhere: your caret, selection and undo stay on your own text, and none of
-    /// it is logged as yours. Runs when the window becomes active, and when something knows new
-    /// edits arrived; asked again while one is on its way, it runs once more after it.
-    pub fn take_in_elsewhere(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Takes in what your other devices wrote on this page (`PLAN-sync.md` Sync 3), and what
+    /// another app changed in its file, without the UI waiting on the disk: typing not yet sent
+    /// goes first, the writer works the merge out on its thread, and the page lands it on its
+    /// own clock (`land_take_in`). The changes land as changes from elsewhere: your caret,
+    /// selection and undo stay on your own text, and none of it is logged as yours. Runs when the
+    /// window becomes active, when a save found the file changed outside pile, and when
+    /// something knows new edits arrived; asked again while one is on its way, it runs once
+    /// more after it.
+    pub fn take_in_elsewhere(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.ask_take_in(cx);
+    }
+
+    fn ask_take_in(&mut self, cx: &mut Context<Self>) {
         if self.taking_in.is_some() {
             self.take_in_again = true;
             return;
@@ -2151,10 +2163,10 @@ impl Pad {
         });
         if !self.take_in_polling {
             self.take_in_polling = true;
-            cx.spawn_in(window, async move |this, cx| {
+            cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor().timer(TICK).await;
-                    match this.update_in(cx, |pad, window, cx| pad.land_take_in(window, cx)) {
+                    match this.update(cx, |pad, cx| pad.land_take_in(cx)) {
                         Ok(true) => {}
                         _ => break,
                     }
@@ -2172,7 +2184,7 @@ impl Pad {
     /// Lands the take-in once the writer has worked it out, onto exactly the text it was worked
     /// out for: typing since (sent or not) calls it off, and it's asked for again once typing
     /// pauses. Returns whether to look again.
-    fn land_take_in(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn land_take_in(&mut self, cx: &mut Context<Self>) -> bool {
         match self.taking_in.as_ref().map(|t| t.take_in.try_arrival()) {
             None if self.take_in_again => {
                 let paused = self.batch.is_none()
@@ -2182,23 +2194,30 @@ impl Pad {
                         .duration_since(self.last_change)
                         >= SAVE_AFTER;
                 if paused {
-                    self.take_in_elsewhere(window, cx);
+                    self.ask_take_in(cx);
                 }
             }
             None | Some(None) => {}
             Some(Some(result)) => {
                 let TakingIn { take_in, sent } = self.taking_in.take().expect("on its way");
                 match result {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        self.say(GONE_NOTICE, Lasts::WithPage, cx);
+                    }
                     Err(error) => {
                         self.say(unmerged_notice(&error.to_string()), Lasts::WithPage, cx);
                     }
-                    Ok(arrival) if arrival.ops.is_empty() => {}
+                    // A change outside pile is taken even when the page already reads as it does,
+                    // so the file is known again and saves go on.
+                    Ok(arrival) if arrival.ops.is_empty() && arrival.outside.is_none() => {}
                     Ok(arrival) => {
                         let unchanged = self.sent == sent
                             && self.batch.is_none()
                             && self.editor.read(cx).version() == self.seen;
                         if unchanged && take_in.apply() {
-                            self.apply_elsewhere(&arrival.ops, cx);
+                            if !arrival.ops.is_empty() {
+                                self.apply_elsewhere(&arrival.ops, cx);
+                            }
                             if let Some(first) = arrival.problems.first() {
                                 self.say(
                                     format!(
@@ -2207,6 +2226,9 @@ impl Pad {
                                     Lasts::WithPage,
                                     cx,
                                 );
+                            }
+                            if let Some(outside) = arrival.outside {
+                                self.changed_outside(outside, cx);
                             }
                         } else {
                             self.take_in_again = true;
@@ -2217,6 +2239,24 @@ impl Pad {
         }
         self.take_in_polling = self.taking_in();
         self.take_in_polling
+    }
+
+    /// Says how a change another app made to the file landed, once it has. Your other devices'
+    /// writing comes in after it.
+    fn changed_outside(&mut self, outside: Outside, cx: &mut Context<Self>) {
+        match outside {
+            Outside::Taken => {}
+            Outside::Merged => self.say(
+                "This page changed outside pile. Those changes are in, along with your writing.",
+                Lasts::Briefly,
+                cx,
+            ),
+            Outside::Kept { unsaved_seq } => {
+                self.kept = Some(unsaved_seq);
+                self.say(CONFLICT_NOTICE, Lasts::WithPage, cx);
+            }
+        }
+        self.take_in_again = true;
     }
 
     /// Applies other devices' changes to the text the writer has, as changes from elsewhere: the
@@ -2833,17 +2873,22 @@ fn fault_name(writer: &str, at: Timestamp) -> String {
     format!("{writer}-{}-{n}.md", at.strftime("%Y%m%dT%H%M%S%.3fZ"))
 }
 
+/// The file changed outside pile while there was unsaved writing here that couldn't be merged
+/// with it: on opening (`Opened::Conflict`) or while open (`Outside::Kept`).
+const CONFLICT_NOTICE: &str = "This page changed outside pile while you had unsaved writing. \
+     Your version is kept in its history: ⌘⇧H.";
+
+/// The page's file was moved or deleted outside pile while open (`pile_core::doc`'s `gone`).
+const GONE_NOTICE: &str = "This page's file was moved or deleted outside pile, so pile isn't \
+     saving to it. What you write here is kept in pile's history.";
+
 fn opened_notice(opened: Opened) -> Option<SharedString> {
     match opened {
         Opened::Normal => None,
         Opened::Recovered => {
             Some("Recovered writing that hadn't been saved yet. ⌘⇧H shows its history.".into())
         }
-        Opened::Conflict { .. } => Some(
-            "This page changed outside pile while you had unsaved writing. \
-             Your version is kept in its history: ⌘⇧H."
-                .into(),
-        ),
+        Opened::Conflict { .. } => Some(CONFLICT_NOTICE.into()),
         Opened::Unmerged(why) => Some(unmerged_notice(&why)),
     }
 }

@@ -418,6 +418,129 @@ fn edits_made_elsewhere_while_pile_was_closed_show_up(
     disk.assert_consistent(&app.body());
 }
 
+/// Adds `text` to the end of the file at `path` as `printf … >>` does: in place.
+fn append(path: &std::path::Path, text: &str) {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    file.write_all(text.as_bytes()).unwrap();
+}
+
+impl App<'_> {
+    fn go_back(&mut self) {
+        gpui_kit::VisualTestContext::from_window(self.window, self.cx).deactivate_window();
+        self.cx.run_until_parked();
+    }
+
+    fn come_forward(&mut self) {
+        self.cx
+            .update_window(self.window, |_, window, _| window.activate_window())
+            .unwrap();
+        self.cx.run_until_parked();
+    }
+
+    /// Waits for writing from elsewhere to land: the writer works it out on its own thread, and
+    /// the page looks for it on its clock.
+    fn land(&mut self) {
+        for _ in 0..1000 {
+            if !self.cx.update(|cx| self.pad.read(cx).taking_in()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            self.cx.executor().advance_clock(Duration::from_millis(100));
+            self.cx.run_until_parked();
+        }
+        panic!("the writing from elsewhere never landed");
+    }
+}
+
+#[gpui_kit::test]
+fn a_page_changed_outside_while_open_updates_when_the_window_comes_forward(
+    cx: &mut TestAppContext,
+) {
+    let disk = Disk::new();
+    let mut app = launch(cx, &disk.pile);
+    app.type_text("Written in pile.");
+    app.pause();
+    app.go_back();
+    append(&disk.page_path(), "\nAdded in another editor.");
+    let theirs = disk.bytes().unwrap();
+
+    app.come_forward();
+    app.land();
+    assert_eq!(app.body(), "Written in pile.\nAdded in another editor.");
+    assert_eq!(app.notice(), None, "nothing here was unsaved: nothing to say");
+    app.pause();
+    assert_eq!(disk.bytes().unwrap(), theirs, "nothing written over it");
+    assert!(disk.sources().contains(&Src::Ext));
+    disk.assert_consistent(&app.body());
+
+    // The caret stayed where you left it.
+    app.type_text(" Back in pile.");
+    app.pause();
+    assert_eq!(
+        disk.page().body(),
+        "Written in pile. Back in pile.\nAdded in another editor."
+    );
+    disk.assert_consistent(&app.body());
+}
+
+#[gpui_kit::test]
+fn typing_and_a_change_made_outside_meanwhile_both_reach_the_file(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let mut app = launch(cx, &disk.pile);
+    app.type_text("Written in pile.");
+    app.pause();
+    // Another editor adds a line while pile keeps the page open and its writer types on.
+    append(&disk.page_path(), "\nAdded in another editor.");
+    app.type_text(" Still typing.");
+    // The save finds the file changed: nothing is written over it, the change comes in.
+    app.pause();
+    app.land();
+    app.pause();
+    let both = "Written in pile. Still typing.\nAdded in another editor.";
+    assert_eq!(app.body(), both);
+    assert_eq!(disk.page().body(), both);
+    assert!(
+        app.notice()
+            .is_some_and(|n| n.contains("changed outside pile")),
+        "{:?}",
+        app.notice()
+    );
+    assert_eq!(app.save_state(), SaveState::Saved);
+    disk.assert_consistent(&app.body());
+}
+
+#[gpui_kit::test]
+fn a_page_deleted_outside_while_open_is_not_made_again(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    let mut app = launch(cx, &disk.pile);
+    app.type_text("Written in pile.");
+    app.pause();
+    let path = disk.page_path();
+    std::fs::remove_file(&path).unwrap();
+
+    app.type_text(" More.");
+    app.pause();
+    assert!(!path.exists(), "typing doesn't make it again");
+    assert!(
+        matches!(app.save_state(), SaveState::Failed(why) if why.contains("moved or deleted")),
+        "{:?}",
+        app.save_state()
+    );
+    app.go_back();
+    app.come_forward();
+    app.land();
+    assert!(
+        app.notice()
+            .is_some_and(|n| n.contains("moved or deleted outside pile")),
+        "{:?}",
+        app.notice()
+    );
+    assert_eq!(app.body(), "Written in pile. More.", "still on screen");
+    app.quit();
+    assert!(!path.exists(), "quitting doesn't make it again either");
+}
+
 #[gpui_kit::test]
 fn a_still_caret_says_when_its_line_changed_and_what_changed_it(
     cx: &mut TestAppContext,
