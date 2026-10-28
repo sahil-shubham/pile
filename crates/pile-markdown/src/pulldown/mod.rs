@@ -791,6 +791,11 @@ bitflags::bitflags! {
         /// starts no block and interrupts no paragraph: it is paragraph text. pile's local change (VENDOR.md,
         /// change 11).
         const ENABLE_BARE_MARKERS_AS_TEXT = 1 << 20;
+        /// A line holding one `-` and nothing after it but spaces or tabs is never a setext underline: it is
+        /// an empty item (or, with [`Options::ENABLE_BARE_MARKERS_AS_TEXT`] and no space, text), and an empty
+        /// `-` item interrupts a paragraph. Two or more dashes still underline. pile's local change (VENDOR.md,
+        /// change 12).
+        const ENABLE_LONE_DASH_ITEMS = 1 << 21;
     }
 }
 

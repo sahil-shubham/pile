@@ -248,6 +248,12 @@ pub fn marks(text: &str) -> Vec<Roles> {
         let range = range.start + base..range.end + base;
         match event {
             Event::Start(Tag::Heading { .. }) => {
+                // A line over a lone `-` is text over an item's marker, as the page shows it (W11).
+                if pile_markdown::syntax::lone_dash_underline(&text[range.clone()]) {
+                    let dash = range.start + text[range.clone()].trim_end().len() - 1;
+                    m.add(dash..dash + 1, Role::Marker);
+                    continue;
+                }
                 m.add(range.clone(), Role::Heading);
                 if text[range.clone()].trim_start_matches(' ').starts_with('#') {
                     let after = m.leading(&range, b"#", 6);
@@ -451,6 +457,14 @@ mod tests {
         let text = "# Morning\n\n### Plan ###\n";
         assert_eq!(with(text, Role::Marker), "# |### | ###");
         assert_eq!(with(text, Role::Heading), "# Morning\n|### Plan ###\n");
+    }
+
+    #[test]
+    fn a_line_over_a_lone_dash_is_no_heading() {
+        // W11: text over an empty item's marker, as the page shows it; two dashes still underline.
+        let text = "Groceries\n- \n\nNotes\n-\n\nReal\n--\n";
+        assert_eq!(with(text, Role::Heading), "Real\n--\n");
+        assert_eq!(with(text, Role::Marker), "-|-|--\n");
     }
 
     #[test]

@@ -76,3 +76,9 @@ release and delete this directory. Keep the local changes below exhaustive and a
    `new_with_callbacks` passes none. Off by default, nothing else changes; pile-specific, not for upstream. Tests
    in `syntax/tests.rs` (`a_bare_marker_is_paragraph_text`, `the_provisional_line_reads_as_typed`, the provisional
    spec sweep) and the `parse`, `ranges` and `edits` fuzz targets.
+12. Feature (`mod.rs`, `firstpass.rs`, `scanners.rs`): `Options::ENABLE_LONE_DASH_ITEMS` (W11, Sahil 2026-10-26:
+   `- ` typed under a line made it a heading). A line holding one `-` and nothing after it but spaces or tabs
+   (`scanners::scan_lone_dash`, after the container prefix and indent) is never a setext underline, and an empty
+   `-` item interrupts a paragraph; `--` and longer and `=` still underline. Not CommonMark (there `Foo\n-` and
+   `Foo\n- ` are H2s); Obsidian reads `Foo\n- ` the same way. Off by default, pile-specific, not for upstream. Tests
+   `syntax/tests.rs` `a_lone_dash_is_never_a_setext_underline`.

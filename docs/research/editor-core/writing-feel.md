@@ -254,14 +254,14 @@ a marker) or, if it would reshape other lines, when you finish the line (Enter) 
   muted, before the text, which moves right by their width; the row's height doesn't change (a heading's height is
   its level's either way). `# ` shows its `#` at once. A setext underline and closing `#`s never show. Elsewhere the
   marker doesn't show at all.
-- **W5 — Lines that reshape other lines wait.** On the provisional line a setext underline (`-`…, `=`…,
-  including the nested `  - ` of B3), a thematic break (`---`, `***`, `___`, `- - -`), and an opening fence
+- **W5 — Lines that reshape other lines wait.** On the provisional line a setext underline (`--`…, `=`…; a lone
+  `-` never is one, W11), a thematic break (`---`, `***`, `___`, `- - -`), and an opening fence
   (```` ``` ````, `~~~`) are shown as typed text; the text above stays a paragraph and the lines below stay what
   they were. They take effect on Enter (D16's conversions: the fence closes, the rule gets its paragraph) or when
   the caret leaves the line, and then they look as CommonMark reads them.
 - **W6 — Enter on an underline straight under text writes a blank line above it** (Line mode): a line of only
   `-` or only `=` stops being an underline. `---` becomes a rule (`something\n\n---\n\n`, what a writer typing a
-  separator means, D10), `-` a bare marker (text, W2), `===` text. pile never makes a setext heading out of typing.
+  separator means, D10), `--` and `===` text. pile never makes a setext heading out of typing.
   Leaving the line with an arrow instead leaves the bytes alone, and `something` shows as the heading they are.
 - **W7 — Enter and Backspace on items** (D8, D6, B5):
   - Enter on an item with text: the next item, a task open (unchanged).
@@ -302,6 +302,17 @@ a marker) or, if it would reshape other lines, when you finish the line (Enter) 
     caret entering a marker never changes a height. The cost: a spare row under a line whose drawn text only just
     fits its rows. A shown marker never shows on a page that isn't parsed (`Config::parse` off shows every line as
     written) or in source mode (everything shows).
+- **W11 — A lone `-` is never a setext underline** (Sahil 2026-10-26, reported twice: "typing `- ` on a new line
+  after a line makes the line above it become a heading"; W5 held it only while typed, and leaving the line let
+  CommonMark make `something` an H2). pile's parse (vendored pulldown, `VENDOR.md` change 12) reads a line of one
+  `-` with nothing but spaces after it as an item: `something\n- ` is a paragraph and an empty item, as Obsidian
+  reads it in both views (§1.2) and as Typora makes it (its ⇧⏎ `- ` converts to a list); `something\n-` is a
+  paragraph ending in a bare `-` (W2), as Obsidian's Live Preview shows it. The outline and pile's other readers
+  (`pile::markdown`'s roles, which parse with upstream pulldown) skip such a heading too. `--` and longer and `=`
+  still underline, while typed held by W5 and on leaving read as CommonMark (Obsidian shows `--` as an H2 at once):
+  files with setext headings written elsewhere keep them. The one reading that differs from CommonMark, a
+  single-dash underline, occurs nowhere in Sahil's notes but on the test page that typing made ("What Sahil's
+  notes contain" above). Opening a file changes no byte.
 
 ### What it costs (I4)
 

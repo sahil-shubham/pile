@@ -681,7 +681,9 @@ decisions of 2026-10-25), replayed key by key in `research/editor-core/writing-s
   GPUI app can use it; pile maps its own `Style` into it.
   Two rules from Sahil's first day on it (2026-10-25): **bullets are drawn**, not the font's `•` (Iosevka's is a
   third of its x-height and read as a dot), a disc, ring and square by level at `EditorStyle::bullet_size` (0.32 em,
-  about 0.6 of the x-height, between Obsidian's half and Typora's two thirds), centred on the x-height; and **quiet
+  about 0.6 of the x-height, between Obsidian's half and Typora's two thirds), centred on the x-height of the line's
+  font, so an item with nothing typed yet (GPUI shapes an empty line with no ascent or descent) has its bullet, box
+  and caret where its first letter will put them (Sahil, 2026-10-26); and **quiet
   colours on a highlight** (revealed markers and tags, URLs, struck text) move toward the text's colour until they
   reach 3 : 1 against the highlight as painted (a revealed `<mark style=…>` in the faint marker grey was about
   1.2 : 1 on its own green wash on the dark page), keeping the highlight whole behind its source.
@@ -1081,6 +1083,9 @@ decisions above:
 - **Drag autoscroll** steps on each drag event: GPUI on macOS already repeats the last drag every 16 ms.
 - Decided while building (Sahil to confirm): Typora's selection look (hugging the text, a space-wide stub at a
   selected line break); a steady caret, with the measured macOS blink (650 ms on, 350 ms off) as an option; the
+  caret (the bar or Vim's block, in the page and a thread's card) is drawn only in the window in front, as on macOS:
+  a window behind keeps its caret's place and draws its selection as before (there's no inactive selection colour in
+  the theme), and coming back shows the caret at once with its blink started over (Sahil, 2026-10-26); the
   first click on an inactive window only activates it; pile-editor's keymap is AppKit's `StandardKeyBinding.dict`
   plus Typora's keys, and its clashes with pile's own (⌘0/⌘=/⌘-, ⌘[/⌘], ⌘L, ⌘↩, ⌥↑/⌥↓) are settled at E5; D18's
   events gain `Blurred`, `Scrolled`, `SecondaryClick`, and `set_host_marks` for thread anchors.

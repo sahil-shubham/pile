@@ -226,6 +226,20 @@ fn outline_jumps_to_headings(cx: &mut TestAppContext) {
     assert_eq!(bar.events().len(), 3);
 }
 
+/// W11 (Sahil, 2026-10-26): `- ` typed under a line starts an item; the outline lists no heading for it, as the
+/// page shows none. Two dashes and `=` are still underlines, in files written elsewhere too.
+#[gpui_kit::test]
+fn a_line_over_a_lone_dash_is_no_heading_in_the_outline(cx: &mut TestAppContext) {
+    let (_dir, pile) = pile();
+    let mut bar = launch(cx, &pile);
+    let text = "Groceries\n- \n\nNotes\n-\n\n> Quoted\n> - \n\nReal\n--\n\nTitle\n=\n";
+    bar.update(|s, cx| {
+        s.set_current(None, text, cx);
+        s.set_view(View::Outline, cx);
+    });
+    assert_eq!(bar.rows(), ["  Real", "Title"]);
+}
+
 #[gpui_kit::test]
 fn escape_goes_back_to_the_page(cx: &mut TestAppContext) {
     let (_dir, pile) = pile();

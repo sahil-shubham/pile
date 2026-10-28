@@ -982,6 +982,49 @@ fn an_open_card_is_in_every_frame(cx: &mut TestAppContext) {
     assert_eq!(app.card_on_screen(), Some(drawn));
 }
 
+/// The card's caret, as the page's (Sahil, 2026-10-26): drawn only while its window is in front,
+/// and back where it was when the window comes forward.
+#[gpui_kit::test]
+fn the_cards_caret_shows_only_in_front(cx: &mut TestAppContext) {
+    let disk = Disk::empty();
+    let mut app = launch(cx, &disk.pile);
+    app.come_forward();
+    app.type_text("Trying pile for the first time.");
+    app.keys("cmd-l");
+    app.type_text("What is this?");
+    let note = app.note();
+    assert!(app.focused(&note));
+    let carets = |app: &mut App| {
+        let at = app
+            .cx
+            .update(|cx| note.read(cx).caret_bounds(cx))
+            .expect("the card's caret is in view");
+        app.frame();
+        app.cx
+            .update_window(app.window, |_, window, cx| {
+                let accent: gpui_kit::Background =
+                    pile::style::Style::get(cx).palette.accent.into();
+                let scale = window.scale_factor();
+                window
+                    .painted_quads()
+                    .into_iter()
+                    .filter(|q| {
+                        q.background == accent
+                            && (q.bounds.origin.x.as_f32() / scale - f32::from(at.origin.x)).abs()
+                                < 1.0
+                    })
+                    .count()
+            })
+            .unwrap()
+    };
+    assert_eq!(carets(&mut app), 1, "in front, the card shows its caret");
+    app.go_away();
+    assert_eq!(carets(&mut app), 0, "behind, none");
+    app.come_forward();
+    assert_eq!(carets(&mut app), 1, "in front again");
+    assert!(app.focused(&note), "still in the card");
+}
+
 #[gpui_kit::test]
 fn the_setup_links_to_where_keys_are_made(cx: &mut TestAppContext) {
     let disk = Disk::empty();

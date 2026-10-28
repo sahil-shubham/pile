@@ -119,9 +119,15 @@ impl<'a, 'b> FirstPass<'a, 'b> {
         on
     }
 
-    /// Whether a setext underline is at `ix` (a suffix of the text): never on the provisional line (pile).
+    /// pile (VENDOR.md, change 12): whether a lone `-` at `ix` is an item, never an underline.
+    fn lone_dash_item(&self, ix: usize) -> bool {
+        self.options.contains(Options::ENABLE_LONE_DASH_ITEMS) && scan_lone_dash(&self.text.as_bytes()[ix..])
+    }
+
+    /// Whether a setext underline is at `ix` (a suffix of the text): never on the provisional line, never a lone
+    /// `-` (pile).
     fn setext_at(&self, ix: usize) -> bool {
-        scan_setext_heading(&self.text.as_bytes()[ix..]).is_some() && !self.read_as_typed(ix)
+        scan_setext_heading(&self.text.as_bytes()[ix..]).is_some() && !self.lone_dash_item(ix) && !self.read_as_typed(ix)
     }
 
     /// Returns offset after block.
@@ -2313,6 +2319,7 @@ impl<'a, 'b> FirstPass<'a, 'b> {
     fn line_rules(&self, ix: usize) -> LineRules<'_> {
         LineRules {
             bare_markers_as_text: self.bare_markers_as_text(),
+            lone_dash_items: self.options.contains(Options::ENABLE_LONE_DASH_ITEMS),
             provisional: self.on_provisional(ix).then_some(&self.provisional_read),
         }
     }
@@ -2484,6 +2491,8 @@ fn count_header_cols(
 struct LineRules<'c> {
     /// A bare marker ([`scan_bare_marker`]) interrupts nothing.
     bare_markers_as_text: bool,
+    /// pile (VENDOR.md, change 12): an empty `-` item interrupts a paragraph.
+    lone_dash_items: bool,
     /// The line is the provisional one: a thematic break or a code fence on it interrupts nothing, an empty
     /// item does; the cell is set when that changes the answer.
     provisional: Option<&'c Cell<bool>>,
@@ -2526,6 +2535,8 @@ fn scan_paragraph_interrupt_no_table(
             // numbered lists starting at an index other than 1
             (delim == b'*' || delim == b'-' || delim == b'+' || index == 1)
                 && (scan_blank_line(&bytes[ix..]).is_none()
+                    // pile (change 12): an empty `-` item does, a lone `-` being no underline.
+                    || rules.lone_dash_items && delim == b'-'
                     // pile: on the provisional line an empty item does, as it will once typed in.
                     || rules.provisional.is_some_and(|read| {
                         read.set(true);

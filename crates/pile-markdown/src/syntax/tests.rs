@@ -1173,7 +1173,7 @@ fn a_bare_marker_is_paragraph_text() {
     assert_eq!(kinds("1234567890."), [BlockKind::Paragraph]);
     // The quote's own blank lines, a setext underline and a rule are not bare markers.
     assert_eq!(kinds("> a\n>\n> b"), [BlockKind::Quote]);
-    assert_eq!(kinds("a\n-"), [BlockKind::Heading { level: 2, setext: true }]);
+    assert_eq!(kinds("a\n--"), [BlockKind::Heading { level: 2, setext: true }]);
     assert_eq!(kinds("---"), [BlockKind::Rule]);
     // Its span: the marker, in the block holding it.
     let syntax = parse("- a\n-\n\n>");
@@ -1190,10 +1190,11 @@ fn the_provisional_line_reads_as_typed() {
     let h2 = BlockKind::Heading { level: 2, setext: true };
     let list = BlockKind::List { ordered: false, tight: true };
     let ordered = BlockKind::List { ordered: true, tight: true };
-    // A setext underline is text, the line above stays a paragraph.
-    for underline in ["-", "--", "---", "=", "===", "  ---  "] {
+    // A setext underline is text, the line above stays a paragraph. (A lone `-` never is one, W11: nothing to hold.)
+    for underline in ["--", "---", "=", "===", "  ---  "] {
         assert_eq!(read_as_typed(&format!("something\n{underline}"), 10), (vec![p], Some(10)), "{underline:?}");
     }
+    assert_eq!(read_as_typed("something\n-", 10), (vec![p], None));
     assert_eq!(parse("something\n---").blocks().next().map(|(_, b)| b.kind()), Some(h2));
     // A thematic break is text.
     for rule in ["---", "***", "___", "- - -", "* * *"] {
@@ -1203,23 +1204,56 @@ fn the_provisional_line_reads_as_typed() {
     for fence in ["```", "```js", "~~~", "````"] {
         assert_eq!(read_as_typed(&format!("Intro\n\n{fence}\n\nOutro"), 7), (vec![p, p, p], Some(7)), "{fence:?}");
     }
-    // An empty item under text is an item: `-`, `*`, `+`, `1.`, `1)`; not `2.`.
-    for (item, kind) in [("- ", list), ("* ", list), ("+ ", list), ("1. ", ordered), ("1) ", ordered)] {
+    // An empty item under text is an item: `*`, `+`, `1.`, `1)`; not `2.`. `- ` already is one as the bytes read (W11).
+    for (item, kind) in [("* ", list), ("+ ", list), ("1. ", ordered), ("1) ", ordered)] {
         assert_eq!(read_as_typed(&format!("something\n{item}"), 10), (vec![p, kind], Some(10)), "{item:?}");
     }
+    assert_eq!(read_as_typed("something\n- ", 10), (vec![p, list], None));
     assert_eq!(read_as_typed("something\n2. ", 10), (vec![p], None));
     // A box needs its space; ending its line, `- [ ]` is an item's text, followed by its line break too.
     let item_text = |doc: &str| Syntax::parse_provisional(&Text::from_str(doc), Some(0)).blocks().next().map(|(_, b)| b.nodes().to_vec());
     assert!(item_text("- [ ]\n").is_some_and(|nodes| nodes.iter().any(|n| n.kind == NodeKind::Item { task: None })));
     assert!(parse("- [ ]\n").blocks().next().is_some_and(|(_, b)| b.nodes().iter().any(|n| n.kind == NodeKind::Item { task: Some(false) })));
-    // In containers: a quote, an item (B3).
+    // In containers: a quote, an item (B3: an empty nested `- ` is an item as the bytes read, W11).
     assert_eq!(read_as_typed("> something\n> ---", 12), (vec![BlockKind::Quote], Some(12)));
     let nested = Syntax::parse_provisional(&Text::from_str("- fruit\n  - "), Some(8));
     let items = nested.blocks().map(|(_, b)| b.nodes().iter().filter(|n| matches!(n.kind, NodeKind::Item { .. })).count()).collect::<Vec<_>>();
-    assert_eq!((items, nested.provisional()), (vec![2], Some(8)));
+    assert_eq!((items, nested.provisional()), (vec![2], None));
     // A line with nothing to hold reads as its bytes: no line is reported.
     assert_eq!(read_as_typed("something\nplain", 10), (vec![p], None));
     assert_eq!(read_as_typed("# Title", 0), (vec![BlockKind::Heading { level: 1, setext: false }], None));
+}
+
+/// W11 (Sahil, 2026-10-26: `- ` typed under a line made it a heading): a lone `-`, with or without spaces after
+/// it, is never a setext underline. `- ` is an empty item, which interrupts the paragraph above; `-` is text
+/// (W2). Two or more dashes, and `=`, still underline, in a file written elsewhere too; `*`, `+` and `1.` read as
+/// CommonMark reads them.
+#[test]
+fn a_lone_dash_is_never_a_setext_underline() {
+    let kinds = |doc: &str| parse(doc).blocks().map(|(_, b)| b.kind()).collect::<Vec<_>>();
+    let p = BlockKind::Paragraph;
+    let list = BlockKind::List { ordered: false, tight: true };
+    let h = |level| BlockKind::Heading { level, setext: true };
+    for dash in ["- ", "-  ", "-\t", " - ", "   - ", "- \r\n"] {
+        assert_eq!(kinds(&format!("something\n{dash}")), [p, list], "{dash:?}");
+        assert_eq!(kinds(&format!("two\nlines\n{dash}")), [p, list], "{dash:?}");
+    }
+    assert_eq!(kinds("something\n-"), [p]);
+    assert_eq!(kinds("something\n-\nmore"), [p]);
+    assert_eq!(kinds("something\n- \n- b"), [p, BlockKind::List { ordered: false, tight: true }]);
+    // In a quote and in an item: an item there, the line above unchanged.
+    let nodes = |doc: &str| parse(doc).blocks().flat_map(|(_, b)| b.nodes().iter().map(|n| n.kind).collect::<Vec<_>>()).collect::<Vec<_>>();
+    assert!(!nodes("> something\n> - ").iter().any(|k| matches!(k, NodeKind::Heading { .. })));
+    assert!(nodes("> something\n> - ").iter().any(|k| matches!(k, NodeKind::Item { .. })));
+    assert_eq!(nodes("- fruit\n  - ").iter().filter(|k| matches!(k, NodeKind::Item { .. })).count(), 2);
+    // Real underlines: two dashes or more, any `=`.
+    for (underline, level) in [("--", 2), ("---", 2), ("--  ", 2), ("----------", 2), ("=", 1), ("===", 1)] {
+        assert_eq!(kinds(&format!("Title\n{underline}")), [h(level)], "{underline:?}");
+    }
+    // Other empty items under text read as CommonMark says: paragraph text.
+    for item in ["* ", "+ ", "1. "] {
+        assert_eq!(kinds(&format!("something\n{item}")), [p], "{item:?}");
+    }
 }
 
 #[test]

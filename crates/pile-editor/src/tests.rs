@@ -103,10 +103,14 @@ impl Harness {
         let editor = editor.unwrap();
         let window = handle.into();
         let mut h = Harness { cx, window, editor };
+        // In front, as the window being typed in is: only that window shows the caret, and focus events reach
+        // listeners only there (`gpui/window.rs:3534-3545`).
         h.with_window(|ed, window, cx| {
+            window.activate_window();
             let focus = ed.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
         });
+        h.cx.run_until_parked();
         h.frame();
         h
     }
@@ -236,6 +240,26 @@ impl Harness {
                 })
                 .collect()
         })
+    }
+
+    /// Another window comes in front of this one, as a click on it does.
+    pub(crate) fn go_behind(&mut self) {
+        let other = self
+            .cx
+            .open_window(size(px(200.), px(200.)), |window, cx| {
+                cx.new(|cx| MarkdownEditor::new(Text::from(""), Arc::new(Config::default()), EditorStyle::default(), window, cx))
+            })
+            .unwrap();
+        self.cx.update_window(other.into(), |_, window, _| window.activate_window()).unwrap();
+        self.cx.run_until_parked();
+        self.frame();
+    }
+
+    /// This window comes back in front.
+    pub(crate) fn come_back(&mut self) {
+        self.with_window(|_, window, _| window.activate_window());
+        self.cx.run_until_parked();
+        self.frame();
     }
 }
 
@@ -648,6 +672,54 @@ fn a_blinking_caret_follows_the_system_timing_and_typing_shows_it() {
     h.frame();
     h.input("x");
     assert!(h.read(|ed| ed.caret_visible), "typing shows the caret");
+}
+
+#[test]
+fn a_window_behind_shows_no_caret_and_its_blink_starts_over_in_front() {
+    // Sahil, 2026-10-26: with several windows, only the one in front shows a caret.
+    let mut style = EditorStyle { max_width: None, ..EditorStyle::default() };
+    style.caret.blink = Some(crate::style::Blink::default());
+    let mut h = Harness::with_style("some text", 600., 400., style);
+    h.select(Selection::cursor(4));
+    let caret = h.read(|ed| ed.style.caret.color);
+    let painted = h.quads_with(caret);
+    assert_eq!(painted.len(), 1);
+
+    // Another window comes in front while the caret is on: it goes, and stays gone.
+    h.go_behind();
+    assert_eq!(h.quads_with(caret), vec![], "no caret behind");
+    assert!(!h.read(|ed| ed.is_blinking()), "behind, nothing repaints for the caret");
+    h.cx.advance_clock(Duration::from_millis(1000));
+    h.frame();
+    assert_eq!(h.quads_with(caret), vec![], "at no point of the blink");
+    assert_eq!((h.head(), h.main().is_empty()), (4, true), "the caret keeps its place");
+
+    // Back in front: where it was, blinking.
+    h.come_back();
+    assert!(h.read(|ed| ed.is_blinking()));
+    assert_eq!(h.quads_with(caret), painted);
+
+    // Gone behind mid-blink, while off: back in front it shows at once, for a full 650 ms.
+    h.cx.advance_clock(Duration::from_millis(660));
+    h.frame();
+    assert_eq!(h.quads_with(caret), vec![], "mid-blink, off");
+    h.go_behind();
+    h.come_back();
+    assert_eq!(h.quads_with(caret), painted, "on at once");
+    h.cx.advance_clock(Duration::from_millis(600));
+    h.frame();
+    assert_eq!(h.quads_with(caret), painted, "the blink started over");
+}
+
+#[test]
+fn a_selection_stays_drawn_in_a_window_behind() {
+    let mut h = Harness::new("some text", 600., 400.);
+    h.select(Selection::single(SelRange::range(0, 4)));
+    let selection = h.read(|ed| ed.style.selection);
+    let painted = h.quads_with(selection);
+    assert!(!painted.is_empty());
+    h.go_behind();
+    assert_eq!(h.quads_with(selection), painted);
 }
 
 // --- Host API. ---

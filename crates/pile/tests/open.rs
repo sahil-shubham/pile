@@ -8,6 +8,7 @@ use std::time::Duration;
 use gpui_kit::{AppContext as _, TestAppContext};
 use pile::pad::Shown;
 use pile::sidebar::View;
+use pile::style::Style;
 use pile::windows::{self, PadWindow};
 use pile_core::PileDir;
 use pile_core::page::Page;
@@ -111,6 +112,48 @@ impl App<'_> {
         self.keys(w, "cmd-p");
         self.type_text(w, query);
         self.keys(w, key);
+    }
+
+    /// The quads painted in `w`'s last frame in `colour`, in logical pixels.
+    fn quads(
+        &mut self,
+        w: &PadWindow,
+        colour: impl Fn(&Style) -> gpui_kit::Hsla,
+    ) -> Vec<gpui_kit::Bounds<f32>> {
+        self.cx
+            .update_window(w.window, |_, window, cx| {
+                let background: gpui_kit::Background = colour(Style::get(cx)).into();
+                let scale = window.scale_factor();
+                window
+                    .painted_quads()
+                    .into_iter()
+                    .filter(|q| q.background == background)
+                    .map(|q| gpui_kit::Bounds {
+                        origin: gpui_kit::point(
+                            q.bounds.origin.x.as_f32() / scale,
+                            q.bounds.origin.y.as_f32() / scale,
+                        ),
+                        size: gpui_kit::size(
+                            q.bounds.size.width.as_f32() / scale,
+                            q.bounds.size.height.as_f32() / scale,
+                        ),
+                    })
+                    .collect()
+            })
+            .unwrap()
+    }
+
+    /// The carets painted in `w`: quads in the caret's colour where the page's caret is.
+    fn carets(&mut self, w: &PadWindow) -> Vec<gpui_kit::Bounds<f32>> {
+        let at = self
+            .cx
+            .update(|cx| w.pad.read(cx).caret_bounds(cx))
+            .expect("the caret's place is in view");
+        let x = f32::from(at.origin.x);
+        self.quads(w, |s| s.palette.accent)
+            .into_iter()
+            .filter(|q| (q.origin.x - x).abs() < 1.0)
+            .collect()
     }
 
     fn quit(self) {
@@ -482,6 +525,66 @@ fn cmd_enter_opens_a_new_window_and_a_file_is_shown_in_one(cx: &mut TestAppConte
     app.quit();
 }
 
+/// Two windows on the pile (Sahil, 2026-10-26): only the window in front shows a caret, thin or
+/// Vim's block. The one behind keeps its caret's place and its selection, still drawn, and shows
+/// the caret where it was when it comes back.
+#[gpui_kit::test]
+fn only_the_window_in_front_shows_its_caret(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    disk.write(
+        &disk.pile.root().join("notes/idea.md"),
+        "An idea worth keeping.\n",
+    );
+    let mut app = launch(cx, &disk.pile);
+    let main = app.main();
+    app.pick(&main, "idea", "cmd-enter");
+    let second = app
+        .windows()
+        .into_iter()
+        .find(|w| w.window != main.window)
+        .unwrap();
+    app.activate(&main);
+    app.type_text(&main, "Today.");
+    let at = app.caret(&main);
+    let painted = app.carets(&main);
+    assert_eq!(painted.len(), 1, "the window in front shows its caret");
+
+    app.activate(&second);
+    assert_eq!(
+        app.carets(&second).len(),
+        1,
+        "the window now in front shows its caret"
+    );
+    assert_eq!(app.carets(&main), vec![], "the window behind shows none");
+    app.keys(&second, "shift-right shift-right shift-right");
+    let selection = app.quads(&second, |s| s.palette.selection);
+    assert!(!selection.is_empty());
+
+    app.activate(&main);
+    assert_eq!(app.caret(&main), at, "the caret kept its place");
+    assert_eq!(app.carets(&main), painted, "and shows there again");
+    assert_eq!(
+        app.quads(&second, |s| s.palette.selection),
+        selection,
+        "the selection behind stays drawn"
+    );
+
+    // Vim's Normal mode block, the same.
+    app.cx.dispatch_action(main.window, pile::ToggleVim);
+    app.keys(&main, "escape");
+    let block = app.carets(&main);
+    assert_eq!(block.len(), 1, "the block in front");
+    assert!(
+        block[0].size.width > painted[0].size.width,
+        "a block, not the bar: {block:?}"
+    );
+    app.activate(&second);
+    assert_eq!(app.carets(&main), vec![], "no block behind");
+    app.activate(&main);
+    assert_eq!(app.carets(&main), block, "back where it was");
+    app.quit();
+}
+
 #[gpui_kit::test]
 fn files_that_are_not_text_or_not_pile_pages(cx: &mut TestAppContext) {
     let disk = Disk::new();
@@ -525,7 +628,11 @@ fn log_line(json: &str) -> Vec<u8> {
     for &byte in json.as_bytes() {
         crc ^= u32::from(byte);
         for _ in 0..8 {
-            crc = if crc & 1 == 1 { (crc >> 1) ^ 0x82F6_3B78 } else { crc >> 1 };
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0x82F6_3B78
+            } else {
+                crc >> 1
+            };
         }
     }
     format!("{:08x} {json}\n", !crc).into_bytes()
@@ -536,13 +643,21 @@ fn a_page_a_newer_pile_wrote_opens_read_only_and_its_history_stays_as_it_was(
     cx: &mut TestAppContext,
 ) {
     let disk = Disk::new();
-    let note = disk.write(&disk.pile.root().join("notes/plan.md"), "# Plan\n\nShip it.\n");
+    let note = disk.write(
+        &disk.pile.root().join("notes/plan.md"),
+        "# Plan\n\nShip it.\n",
+    );
     // This device wrote it, then a newer pile on this device went on in a format of its own
     // (`pile_core::format`), with records this build has never seen.
     let (doc, _) = pile_core::Doc::open(note.clone(), &disk.pile, &now()).unwrap();
     doc.close(&now()).unwrap();
     let log = disk.pile.private().join("log");
-    let doc_dir = std::fs::read_dir(&log).unwrap().next().unwrap().unwrap().path();
+    let doc_dir = std::fs::read_dir(&log)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
     let newer = doc_dir.join(disk.pile.writer()).join("2099-01-01.log");
     let mut bytes = log_line(r#"{"k":"snap","s":0,"t":"2099-01-01T00:00:00Z","f":2}"#);
     bytes.extend(log_line(r#"{"k":"mark","s":0,"what":"something new"}"#));
@@ -551,14 +666,22 @@ fn a_page_a_newer_pile_wrote_opens_read_only_and_its_history_stays_as_it_was(
     let mut app = launch(cx, &disk.pile);
     let main = app.main();
     app.open(&note, None);
-    assert_eq!(app.body(&main), "# Plan\n\nShip it.\n", "the file, as it is");
+    assert_eq!(
+        app.body(&main),
+        "# Plan\n\nShip it.\n",
+        "the file, as it is"
+    );
     let notice = app.notice(&main).unwrap_or_default();
     assert!(notice.contains("newer version of pile"), "{notice:?}");
     assert!(app.cx.update(|cx| main.pad.read(cx).read_only()));
     app.type_text(&main, "typing goes nowhere");
     app.wait(1_000);
     assert_eq!(disk.read(&note), "# Plan\n\nShip it.\n");
-    assert_eq!(std::fs::read(&newer).unwrap(), bytes, "nothing cut or added");
+    assert_eq!(
+        std::fs::read(&newer).unwrap(),
+        bytes,
+        "nothing cut or added"
+    );
     app.quit();
 }
 

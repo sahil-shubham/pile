@@ -10,7 +10,8 @@
 //! right-click menu on the page's 12th byte, after the keys. `PILE_SNAPSHOT_VIM=1` turns Vim keys
 //! on (with no Vim config read), so the keys go to pile's Vim first; give the page's text with
 //! `PILE_SNAPSHOT_OPEN` then, as typed text would be Vim's commands. `PILE_SNAPSHOT_PHONE=1` lays
-//! pile out as on the iPhone (touch mode, 390x844 unless sized).
+//! pile out as on the iPhone (touch mode, 390x844 unless sized). The window is in front, as the
+//! one you type in is; `PILE_SNAPSHOT_BEHIND=1` puts another window in front of it at the end.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -114,6 +115,10 @@ fn main() {
             })
         })
         .unwrap();
+    // In front, as the window being typed in is (only that one shows the caret).
+    cx.update_window(handle, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         if !text.is_empty() {
@@ -304,9 +309,13 @@ fn main() {
             cx.update(|cx| match tall {
                 Some(height) => {
                     let pile = pile.clone();
-                    let (window, opened) = gpui_kit::open_window(options(560., height, "Settings", cx), cx, |window, cx| {
-                        cx.new(|cx| pile::settings_page::SettingsPage::new(pile, window, cx))
-                    })
+                    let (window, opened) = gpui_kit::open_window(
+                        options(560., height, "Settings", cx),
+                        cx,
+                        |window, cx| {
+                            cx.new(|cx| pile::settings_page::SettingsPage::new(pile, window, cx))
+                        },
+                    )
                     .unwrap();
                     tall_window = Some(window);
                     page = Some(opened);
@@ -319,8 +328,11 @@ fn main() {
         // (nothing is read from disk), for the escape it maps.
         if let Ok(vimrc) = std::env::var("PILE_SNAPSHOT_VIMRC") {
             let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-            let config =
-                pile_vim::config::Config::parse(pile_vim::config::Syntax::Vimscript, &vimrc, &home.join(".vimrc"));
+            let config = pile_vim::config::Config::parse(
+                pile_vim::config::Syntax::Vimscript,
+                &vimrc,
+                &home.join(".vimrc"),
+            );
             cx.update(|cx| cx.set_global(pile::vim_config::VimConfig(Arc::new(config))));
         }
         // `vim`: at Vim's keys, as Settings → See the keys opens it; another word: at the section of
@@ -416,6 +428,18 @@ fn main() {
     }
     let state = cx.update(|cx| format!("{:?}", pad.read(cx).save_state()));
     println!("save state: {state}");
+    if std::env::var_os("PILE_SNAPSHOT_BEHIND").is_some() {
+        let (other, _) = cx
+            .update(|cx| {
+                let mut options = pile::window_options(true, cx);
+                options.show = false;
+                gpui_kit::open_window(options, cx, |_, cx| cx.new(|_| gpui_kit::EmptyView))
+            })
+            .unwrap();
+        cx.update_window(other, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+    }
     cx.update_window(handle, |_, window, cx| window.render_frame(cx))
         .unwrap();
     let top = cx.update(|cx| pad.read(cx).scroll_top(cx));

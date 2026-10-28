@@ -438,7 +438,8 @@ impl Sidebar {
     }
 }
 
-/// The headings of `text`, ATX and setext, in order.
+/// The headings of `text`, ATX and setext, in order, as the page shows them: a line over a lone `-` is not one
+/// (W11).
 fn headings(text: &str) -> Vec<Heading> {
     let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut out = Vec::new();
@@ -446,7 +447,8 @@ fn headings(text: &str) -> Vec<Heading> {
     for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
         match event {
             Event::Start(Tag::Heading { level, .. }) => {
-                open = Some((level as usize, range.start, String::new()));
+                open = (!pile_markdown::syntax::lone_dash_underline(&text[range.clone()]))
+                    .then(|| (level as usize, range.start, String::new()));
             }
             Event::End(TagEnd::Heading(_)) => {
                 if let Some((level, offset, text)) = open.take() {

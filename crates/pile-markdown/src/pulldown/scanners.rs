@@ -701,6 +701,11 @@ pub(crate) fn scan_bare_marker(data: &[u8]) -> Option<usize> {
     matches!(data.get(n), None | Some(b'\n' | b'\r')).then_some(n)
 }
 
+/// pile (VENDOR.md, change 12): one `-` and nothing after it on its line but spaces or tabs.
+pub(crate) fn scan_lone_dash(data: &[u8]) -> bool {
+    data.first() == Some(&b'-') && scan_blank_line(&data[1..]).is_some()
+}
+
 /// Scan a setext heading underline.
 ///
 /// Returns number of bytes in line (including trailing newline) and level.

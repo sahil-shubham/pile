@@ -246,6 +246,10 @@ pub struct UnitLayout {
     pub cell_width: f32,
     /// The caret's height: the font's ascent plus descent, centred in the row (`e3/interaction.md` §2.2).
     pub text_height: f32,
+    /// The text's ascent and descent: the shaped line's, or the font's where nothing is shaped (an empty line, a
+    /// list item with no text yet), so its baseline and the bullet centred on it sit where its first letter will.
+    ascent: f32,
+    descent: f32,
     pub gutter: Option<Gutter>,
     /// How each visual row sits in `align_width` (a table cell's column alignment); `Left` everywhere else.
     pub align: TextAlign,
@@ -677,8 +681,7 @@ impl UnitLayout {
 
     /// The baseline's offset from a row's top, as GPUI paints the text.
     pub fn baseline(&self) -> f32 {
-        let (ascent, descent) = self.shaped.as_ref().map_or((self.text_height * 0.8, self.text_height * 0.2), |s| (f32::from(s.ascent()), f32::from(s.descent())));
-        atom::baseline(self.line_height, ascent, descent)
+        atom::baseline(self.line_height, self.ascent, self.descent)
     }
 
     /// Each atom's placeholder box (unit-relative, its row's full height) and what it paints.
@@ -2170,9 +2173,14 @@ fn shape(
     (shaped, rows, runs)
 }
 
-/// The caret's height in a shaped line: its font's ascent plus descent, at most the line height.
-fn text_height(shaped: Option<&Rc<WrappedLine>>, size: gpui::Pixels, line_height: f32) -> f32 {
-    shaped.map(|s| f32::from(s.ascent() + s.descent())).filter(|h| *h > 0.0).unwrap_or(f32::from(size) * 1.2).min(line_height)
+/// The ascent and descent of a unit's text: the shaped line's, or with no glyph in it (GPUI measures an empty line
+/// as 0 and 0) the font's at `size`, so an empty line's caret, baseline and bullet don't move when a letter is typed.
+/// Both positive, as a shaped line's are; a font's descent is below the baseline, negative.
+fn metrics(shaped: Option<&WrappedLine>, font: gpui::FontId, size: gpui::Pixels, m: &Measure) -> (f32, f32) {
+    shaped
+        .map(|s| (f32::from(s.ascent()), f32::from(s.descent())))
+        .filter(|(a, d)| a + d > 0.0)
+        .unwrap_or_else(|| (m.text_system.ascent(font, size).into(), -f32::from(m.text_system.descent(font, size))))
 }
 
 /// What a table row in a grid is laid out with: its table, the geometry, its index in the table, and the rows
@@ -2496,7 +2504,8 @@ fn lay_out_unit(
         let reference = m.text_system.shape_line("x".into(), size, &[TextRun { len: 1, ..placeholder_run.clone() }], None);
         atom::raised_line_height(line_height, f32::from(reference.ascent), f32::from(reference.descent), &tall)
     };
-    let text_height = text_height(shaped.as_ref(), size, line_height);
+    let (ascent, descent) = metrics(shaped.as_deref(), font_id, size, m);
+    let text_height = (ascent + descent).min(line_height);
     UnitLayout {
         key,
         display,
@@ -2507,6 +2516,8 @@ fn lay_out_unit(
         space_width,
         cell_width,
         text_height,
+        ascent,
+        descent,
         gutter,
         align: TextAlign::Left,
         align_width: 0.0,
@@ -2586,7 +2597,8 @@ fn lay_out_row(
     if header {
         cell_font.weight = style.heading_weight;
     }
-    let cell_width = m.text_system.ch_advance(m.text_system.resolve_font(&cell_font), size).map_or(f32::from(size) / 2.0, f32::from);
+    let cell_font_id = m.text_system.resolve_font(&cell_font);
+    let cell_width = m.text_system.ch_advance(cell_font_id, size).map_or(f32::from(size) / 2.0, f32::from);
     let mut laid: SmallVec<[CellLayout; 8]> = SmallVec::new();
     for (c, (content, sub, hash)) in prep.cells.iter().enumerate().take(geometry.columns()) {
         let inner = geometry.inner(c, pad_x);
@@ -2606,7 +2618,8 @@ fn lay_out_row(
                     .map(|(r, styles)| style.cell_run(u.style, header, &styles, r.len()))
                     .collect();
                 let (shaped, rows, _runs) = shape(&cell, runs, &[], &host, size, inner.max(f32::from(size)), m);
-                let text_height = text_height(Some(&shaped), size, line_height);
+                let (ascent, descent) = metrics(Some(&*shaped), cell_font_id, size, m);
+                let text_height = (ascent + descent).min(line_height);
                 let unit = Rc::new(UnitLayout {
                     key: key.clone(),
                     display: cell,
@@ -2617,6 +2630,8 @@ fn lay_out_row(
                     space_width,
                     cell_width,
                     text_height,
+                    ascent,
+                    descent,
                     gutter: None,
                     align,
                     align_width: inner,
@@ -2639,7 +2654,7 @@ fn lay_out_row(
     }
     let rows = laid.iter().map(|c| c.unit.rows()).max().unwrap_or(1).max(1);
     let height = rows as f32 * line_height + row_chrome(style);
-    let text_height = laid.first().map_or(line_height, |c| c.unit.text_height);
+    let (text_height, ascent, descent) = laid.first().map_or((line_height, line_height * 0.8, line_height * 0.2), |c| (c.unit.text_height, c.unit.ascent, c.unit.descent));
     let inset: f32 = style.inset(u.style).into();
     let row = RowCells { cells: laid, height, pad_y, header };
     UnitLayout {
@@ -2652,6 +2667,8 @@ fn lay_out_row(
         space_width,
         cell_width,
         text_height,
+        ascent,
+        descent,
         gutter: None,
         align: TextAlign::Left,
         align_width: 0.0,

@@ -252,7 +252,9 @@ impl Element for EditorElement {
         let caret_style = ed.style.caret;
         let mut caret = None;
         let main = state.selection().main();
-        if focused && ed.caret_visible && main.is_empty() && caret_style.shape != CaretShape::Hidden {
+        // The caret, the bar or Vim's block, shows only in the window in front (macOS: an inactive window keeps its
+        // selection but draws no insertion point); where it is stays as it was, so it's back in place on return.
+        if focused && window.is_window_active() && ed.caret_visible && main.is_empty() && caret_style.shape != CaretShape::Hidden {
             let head = main.head();
             let assoc = main.assoc().unwrap_or(Assoc::After);
             if let Some(c) = ed.caret_box(head, assoc, window) {

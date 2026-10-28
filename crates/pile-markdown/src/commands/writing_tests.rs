@@ -278,8 +278,10 @@ fn a_bare_marker_is_text_on_every_line() {
     assert_eq!(shown("> -\n\n‸x"), [">P ⟨-⟩", "·", "P x"]);
     // A table ends at one as at any block, and the line is text.
     assert_eq!(shown("| a |\n|---|\n| b |\n-\n\n‸x")[3], "P ⟨-⟩");
-    // `-` under text is a setext underline, read as the bytes say away from the caret (W5 holds it while typed).
-    assert_eq!(shown("something\n-\n\n‸x"), ["H2 something", "(hidden)", "·", "P x"]);
+    // `-` under text is no setext underline (W11): it continues the paragraph too, away from the caret as well.
+    assert_eq!(shown("something\n-\n\n‸x"), ["P something", "P ⟨-⟩", "·", "P x"]);
+    // Two dashes are one, read as the bytes say away from the caret (W5 holds it while typed).
+    assert_eq!(shown("something\n--\n\n‸x"), ["H2 something", "(hidden)", "·", "P x"]);
 }
 
 // --- W3: a space commits a block marker. ---
@@ -508,15 +510,19 @@ fn a_dash_under_text_never_flips_it_while_typed() {
     under("- ", &["P something", "ul"]);
     under("- a", &["P something", "ul a"]);
     assert_eq!(bytes(&under("- a", &["P something", "ul a"])), "something\n- a");
-    // Left with an arrow, the bytes speak: a setext heading, as in every reader.
+    // Left with an arrow, the bytes say the same (W11, Sahil 2026-10-26): a lone `-` is no underline, so
+    // `something` stays a paragraph and `- ` the empty item it showed as.
     let left = keys(&under("-", &["P something", "P ⟨-⟩"]), "↑");
-    assert_eq!((show(&left), bytes(&left)), (vec!["H2 something".to_string(), "(hidden)".to_string()], "something\n-".to_string()));
+    assert_eq!((show(&left), bytes(&left)), (vec!["P something".to_string(), "P ⟨-⟩".to_string()], "something\n-".to_string()));
     let left = keys(&under("- ", &["P something", "ul"]), "↑");
-    assert_eq!(show(&left), ["H2 something", "(hidden)"]);
-    // W6: Enter writes the blank line above; `-` stays text.
+    assert_eq!((show(&left), bytes(&left)), (vec!["P something".to_string(), "ul".to_string()], "something\n- ".to_string()));
+    assert_eq!(show(&keys(&left, "↓")), ["P something", "ul"]);
+    // Enter on `-` is Enter on text; on `- ` Enter on an empty item, which ends the list with a blank line (W7).
     let entered = keys(&under("-", &["P something", "P ⟨-⟩"]), "⏎");
-    assert_eq!(marked(&entered), "something\n\n-\n‸");
-    assert_eq!(show(&entered), ["P something", "·", "P ⟨-⟩"]);
+    assert_eq!(marked(&entered), "something\n-\n‸");
+    assert_eq!(show(&entered)[..2], ["P something", "P ⟨-⟩"]);
+    let entered = keys(&under("- ", &["P something", "ul"]), "⏎");
+    assert_eq!((marked(&entered), show(&entered)[0].as_str()), ("something\n\n‸".to_string(), "P something"));
 }
 
 #[test]
@@ -574,9 +580,9 @@ fn tab_on_the_empty_bullet_under_an_item_keeps_the_item() {
     assert_eq!((marked(&state), show(&state)), ("- fruit\n  - ‸".to_string(), vec!["ul fruit".to_string(), "ul2".to_string()]));
     let state = keys(&state, "apple");
     assert_eq!(show(&state), ["ul fruit", "ul2 apple"]);
-    // Left empty: what the bytes say, `fruit` a heading in its item.
+    // Left empty: the bytes say the same (W11), the nested empty item under `fruit`.
     let left = keys(&keys(&page(EnterMode::Line, "‸"), "- fruit⏎⇥"), "↑");
-    assert_eq!(show(&left), ["H2 fruit", "(hidden)"]);
+    assert_eq!(show(&left), ["ul fruit", "ul2"]);
 }
 
 // --- W6–W7: Enter and Backspace. ---

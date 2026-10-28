@@ -341,6 +341,16 @@ impl MarkdownEditor {
                 cx.emit(EditorEvent::Blurred);
                 cx.notify();
             }),
+            // The caret shows only in the window in front (`element.rs`): coming back shows it at once and starts the
+            // blink over; going behind stops the blink, so a window behind never repaints for it.
+            cx.observe_window_activation(window, |ed, window, cx| {
+                if window.is_window_active() && ed.focus.is_focused(window) {
+                    ed.restart_blink(cx);
+                } else {
+                    ed.blink_task = None;
+                }
+                cx.notify();
+            }),
         ];
         let oracle = oracle_for(&style, window, 700.0, state.config());
         let heights = HeightTree::new(state.syntax(), state.doc(), &oracle);

@@ -371,7 +371,8 @@ fn committed_for_enter(state: &EditorState) -> Option<EditorState> {
 }
 
 /// W6: Enter on a setext underline straight under text writes a blank line above it first, then does what Enter
-/// does on what the line has become: `---` a rule with a line after it, `-` text (a bare marker), `===` text.
+/// does on what the line has become: `---` a rule with a line after it, `--` and `===` text. (A lone `-` is never
+/// an underline, W11.)
 fn underline_enter(state: &EditorState, line: &Line, leaf: &Option<(NodeKind, Range<usize>)>) -> Option<TransactionSpec> {
     let doc = state.doc();
     let Some((NodeKind::Heading { setext: true, .. }, heading)) = leaf else { return None };

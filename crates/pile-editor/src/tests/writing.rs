@@ -5,6 +5,7 @@
 //! by key, through a window resize, lays out as the same line laid out fresh (`writing-sessions.md` B8).
 
 use gpui::{px, size};
+use pile_markdown::syntax::BlockKind;
 use pile_markdown::{Assoc, Config, EnterMode, Selection};
 
 use super::Harness;
@@ -195,6 +196,42 @@ fn a_commit_above_the_view_keeps_the_view_still() {
     // Scrolled back, the page reads the bytes: a heading over its underline.
     h.wheel(100_000.);
     assert!(row(&mut h) > body, "`something` reads as the heading its bytes make");
+}
+
+/// Sahil, 2026-10-26: `- ` typed on the line under a text line made that line a heading once the caret left. A
+/// lone `-` is never a setext underline (pile's reading, as Obsidian's): `- ` stays the empty item it showed as
+/// it was typed, `-` stays text, and the line above keeps its paragraph row, away from the line and back on it.
+/// Two dashes still underline, as every reader says.
+#[test]
+fn a_dash_typed_under_text_never_makes_the_line_above_a_heading() {
+    let body = |h: &mut Harness| f32::from(h.read(|ed| ed.style.line_height(pile_markdown::decoration::LineKind::Paragraph)));
+    let row = |h: &mut Harness| f32::from(h.caret(0, Assoc::After).size.height);
+    for (typed, gutter, heading) in [("- ", "•", false), ("-", "", false), ("--", "", true)] {
+        let mut h = line_mode("something\n\nend", 700., 400.);
+        h.select(Selection::cursor("something".len()));
+        h.press("enter");
+        h.input(typed);
+        let item = "something\n".len();
+        assert_eq!(h.text(), format!("something\n{typed}\n\nend"));
+        assert!(row(&mut h) <= body(&mut h), "{typed:?}: `something` stays a paragraph while typed under");
+        // Leave the line: click `end`, then come back with the arrows.
+        let end = h.text().len() - 1;
+        let p = h.point_at(end);
+        h.click(p, 1);
+        assert_eq!(h.read(|ed| ed.state().provisional()), None, "the click committed the line");
+        let kind = h.read(|ed| ed.state().syntax().block_at(0).unwrap().2.kind());
+        if heading {
+            assert!(row(&mut h) > body(&mut h), "{typed:?}: two dashes underline `something`");
+            assert_eq!(kind, BlockKind::Heading { level: 2, setext: true });
+            continue;
+        }
+        assert!(row(&mut h) <= body(&mut h), "{typed:?}: `something` keeps its paragraph row once the line is left");
+        assert_eq!(kind, BlockKind::Paragraph, "{typed:?}");
+        assert_eq!(unit_look(&mut h, item + typed.len()).0, gutter, "{typed:?}: what the typed line draws");
+        h.press("up up");
+        assert!(row(&mut h) <= body(&mut h), "{typed:?}: and back on it");
+        assert_eq!(h.text(), format!("something\n{typed}\n\nend"), "no byte changed");
+    }
 }
 
 /// B8 (seen once headful): a quote's first line typed key by key, the window resized partway as the headful

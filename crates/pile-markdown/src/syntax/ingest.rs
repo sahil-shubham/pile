@@ -12,7 +12,8 @@ use crate::colour::Colour;
 use crate::pulldown::{BrokenLink, CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag};
 
 /// pile's parser options, in one place. YAML metadata is structurally absent: frontmatter is pile's own scan
-/// at byte 0 (D7). A bare marker is paragraph text (W2, `research/editor-core/writing-feel.md` §4).
+/// at byte 0 (D7). A bare marker is paragraph text (W2, `research/editor-core/writing-feel.md` §4); a lone `-` is
+/// never a setext underline (W11).
 pub(crate) fn options() -> Options {
     Options::ENABLE_TABLES
         | Options::ENABLE_TASKLISTS
@@ -22,6 +23,7 @@ pub(crate) fn options() -> Options {
         | Options::ENABLE_GFM_AUTOLINKS
         | Options::ENABLE_MATH
         | Options::ENABLE_BARE_MARKERS_AS_TEXT
+        | Options::ENABLE_LONE_DASH_ITEMS
 }
 
 /// A window, parsed: blank bytes before its first block, then blocks tiling the rest.

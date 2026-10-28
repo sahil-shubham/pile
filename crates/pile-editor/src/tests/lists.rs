@@ -126,3 +126,60 @@ fn the_bullet_size_is_the_styles() {
     });
     assert_eq!(width, 8.0, "half of 16 px");
 }
+
+/// The list-marker shapes painted (discs, rings, squares, a task's box), window px, top to bottom.
+fn painted_markers(h: &mut Harness) -> Vec<gpui::Bounds<f32>> {
+    let color = h.read(|ed| ed.style.list_marker);
+    let fill: gpui::Background = color.into();
+    h.with_window(|_, window, _| {
+        let scale = window.scale_factor();
+        let mut quads: Vec<gpui::Bounds<f32>> = window
+            .painted_quads()
+            .into_iter()
+            .filter(|q| q.background == fill || q.border_color == color)
+            .map(|q| gpui::Bounds {
+                origin: gpui::point(q.bounds.origin.x.as_f32() / scale, q.bounds.origin.y.as_f32() / scale),
+                size: gpui::size(q.bounds.size.width.as_f32() / scale, q.bounds.size.height.as_f32() / scale),
+            })
+            .collect();
+        quads.sort_by(|a, b| a.origin.y.total_cmp(&b.origin.y));
+        quads
+    })
+}
+
+/// An item with nothing typed yet draws its bullet (or box) and its caret where they are once a letter is in it
+/// (Sahil, 2026-10-26: "the bullet is not centred vertically until I write something"): an empty line shapes no
+/// glyph, so its height and baseline come from its font, not from 0.
+#[test]
+fn an_empty_items_bullet_sits_where_it_does_with_text() {
+    let cases = [
+        ("- ", "a"),
+        ("* ", "a"),
+        ("+ ", "a"),
+        ("1. ", "a"),
+        ("- [ ] ", "a"),
+        ("- one\n    - two\n    - ", "a"),
+        ("- one\n    - two\n        - three\n        - ", "a"),
+        ("Intro\n\n- one\n- ", "a"),
+    ];
+    for (empty, letter) in cases {
+        let typed = format!("{empty}{letter}");
+        let look = |doc: &str| {
+            let mut h = Harness::new(doc, 600., 400.);
+            h.select(Selection::cursor(empty.len()));
+            let marker = painted_markers(&mut h).last().copied();
+            let caret = h.caret(empty.len(), Assoc::After);
+            (marker, f32::from(caret.origin.y), f32::from(caret.size.height))
+        };
+        let (a, b) = (look(empty), look(&typed));
+        assert!((a.1 - b.1).abs() < 0.5 && (a.2 - b.2).abs() < 0.5, "{empty:?}: the caret's top and height, empty {a:?} vs typed {b:?}");
+        if empty.starts_with("1.") {
+            assert_eq!((a.0, b.0), (None, None), "a number is text, not a shape");
+            continue;
+        }
+        let (Some(e), Some(t)) = (a.0, b.0) else { panic!("{empty:?}: a marker drawn empty {a:?} and typed {b:?}") };
+        for (what, x, y) in [("top", e.origin.y, t.origin.y), ("left", e.origin.x, t.origin.x), ("height", e.size.height, t.size.height)] {
+            assert!((x - y).abs() < 0.5, "{empty:?}: the marker's {what} empty {e:?} vs typed {t:?}");
+        }
+    }
+}

@@ -137,7 +137,8 @@ fn enter_in_lists_and_tasks() {
     check("10. tenth‸", enter, "10. tenth\n11. ‸");
     check("*   star‸", enter, "*   star\n*   ‸");
     check("- [ ] ‸", enter, "‸");
-    // (`- a\n  - ` alone is a setext heading in CommonMark, so the nested case needs a sibling above.)
+    // `- a\n  - ` alone is an empty nested item too (a setext heading in CommonMark; never in pile, W11).
+    check("- a\n  - ‸", enter, "- a\n- ‸");
     check("- a\n  - b\n  - ‸", enter, "- a\n  - b\n- ‸");
     check("1. a\n   1. b\n   2. ‸", enter, "1. a\n   1. b\n2. ‸");
     check("- item\n  - sub\n- ‸", enter, "- item\n  - sub\n\n‸");

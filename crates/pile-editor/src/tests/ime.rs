@@ -498,9 +498,6 @@ fn a_selection_set_from_elsewhere_or_focus_loss_commits() {
     assert_eq!((h.text().as_str(), marked(&mut h), sel(&mut h)), ("abか", None, (0, 0)));
 
     let mut h = Harness::new("ab", 600., 400.);
-    // Focus events reach listeners only in an active window (`gpui/window.rs:3534-3545`).
-    h.with_window(|_, window, _| window.activate_window());
-    h.frame();
     h.select(Selection::cursor(2));
     mark(&mut h, None, "か", Some(1..1));
     h.with_window(|_, window, cx| window.blur(cx));

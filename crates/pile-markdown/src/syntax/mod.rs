@@ -401,6 +401,13 @@ pub fn tag_attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     scan::tag_attribute(tag, name)
 }
 
+/// Whether `heading`, a setext heading's source as a CommonMark reader reports it (its text lines, then its
+/// underline), is underlined by a lone `-`: pile reads that as a paragraph and an item, not a heading (W11). For
+/// pile's readers that parse with upstream pulldown-cmark (the outline, the roles of `pile::markdown`).
+pub fn lone_dash_underline(heading: &str) -> bool {
+    heading.trim_end().rsplit_once('\n').is_some_and(|(_, underline)| underline.ends_with('-') && !underline.ends_with("--"))
+}
+
 /// The options pile parses with, for the fuzz targets' raw parser runs.
 #[cfg(feature = "fuzz")]
 pub(crate) fn parser_options() -> crate::pulldown::Options {
