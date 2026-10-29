@@ -75,7 +75,8 @@ pub fn titlebar<E: IntoElement>(
                 window.start_window_move();
             }
         })
-        .child(gpui_kit::div().id("title").child(title))
+        // Too narrow a window cuts the title short rather than letting it run under the buttons.
+        .child(gpui_kit::div().id("title").min_w_0().truncate().child(title))
         .child(
             gpui_kit::div()
                 .absolute()

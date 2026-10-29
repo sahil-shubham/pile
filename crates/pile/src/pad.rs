@@ -61,11 +61,15 @@ mod gestures;
 mod highlights;
 mod link_menu;
 mod picker;
+mod peek;
 mod thread;
+mod fade;
+mod nav;
 mod week;
 pub mod find;
 
 pub use link_menu::MenuShown;
+pub use peek::PeekShown;
 pub use thread::{PadEvent, ThreadStatus};
 
 const TICK: Duration = Duration::from_millis(100);
@@ -275,6 +279,8 @@ pub struct Pad {
     thread: Option<thread::NoteThread>,
     /// The card under a line of the page, with a thread note in it.
     thread_card: Option<thread::ThreadCard>,
+    /// The note of the link under the caret, in a card under its line (`peek`).
+    peek: peek::Peek,
     /// The threads about the page shown: where each sits, as the page is edited.
     page_threads: thread::PageThreads,
     /// Cards closed while their answer comes in, let go once it's in.
@@ -297,8 +303,10 @@ pub struct Pad {
     page_colours: (gpui_kit::Hsla, gpui_kit::Hsla),
     /// The find bar under the title bar (`find`), while it is open.
     find: Option<find::FindBar>,
-    /// The week of the day page shown, for the title bar's strip (`week`).
-    week: Option<week::Week>,
+    /// The title bar's week strip on a day page or stem: the week listed, how bright (`week`).
+    week: week::Strip,
+    /// Back's and forward's brightness under the pointer (`nav`).
+    nav: nav::Nav,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -425,6 +433,7 @@ impl Pad {
                 }
                 this.sync_image_source(cx);
                 this.update_link_menu(false, window, cx);
+                this.update_peek(window, cx);
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
@@ -633,11 +642,13 @@ impl Pad {
             take_in_polling: false,
             paint_probe: Rc::default(),
             find: None,
-            week: None,
+            week: week::Strip::default(),
+            nav: nav::Nav::default(),
             page_colours: (style.palette.paper, style.palette.ink),
             embedded,
             thread: None,
             thread_card: None,
+            peek: Default::default(),
             page_threads: Default::default(),
             background: Vec::new(),
             vim: crate::vim_keys(cx).then(|| crate::vim_config::new_vim(cx)),
@@ -2714,14 +2725,30 @@ impl Pad {
         self.caret_bounds(cx)
     }
 
-    /// pile's own title bar (`windows::titlebar`): the title, or on a day page its week
-    /// (`week`), and a failed save if there is one.
-    fn titlebar(&self, style: &Style, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = match self.render_week(style, cx) {
+    /// pile's own title bar (`windows::titlebar`): back and forward after the window buttons
+    /// (`nav`), the title, or on a day page or one of its stems that day's week when it fits
+    /// (`week`), and a failed save if there is one. The title keeps clear of the buttons on both
+    /// sides, so it stays centred.
+    fn titlebar(
+        &self,
+        style: &Style,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let beside = if touch::enabled(cx) {
+            px(0.)
+        } else {
+            nav::room_beside(style)
+        };
+        let room = window.viewport_size().width - beside * 2.;
+        let title = match self.render_week(style, room, window, cx) {
             Some(week) => week.into_any_element(),
             None => self.shown_title(cx).into_any_element(),
         };
+        let nav = self.render_nav(style, window, cx);
         crate::windows::titlebar(style, title, self.indicator(style, cx))
+            .px(beside)
+            .children(nav)
     }
 
     /// Focus back on the document; without one (a folder window, a card), on the sidebar or the
@@ -3178,6 +3205,7 @@ impl Render for Pad {
         let line_age = self.line_age(window, cx);
         let touch_menu = self.render_touch_menu(cx);
         let thread_card = self.render_thread_card(column.editor, window, cx);
+        let peek = self.render_peek(column.editor, window, cx);
         let link_menu = self.render_link_menu(&style, window, cx);
         let context_menu = self.render_context_menu(&style, window, cx);
         let footer = self.thread_footer(&style);
@@ -3297,7 +3325,7 @@ impl Render for Pad {
             .on_action(cx.listener(|this, _: &ShowThreads, window, cx| {
                 this.open_sidebar(View::Threads, true, window, cx)
             }))
-            .child(self.titlebar(&style, cx))
+            .child(self.titlebar(&style, window, cx))
             .children(find_bar)
             .children(notice)
             .child(
@@ -3380,6 +3408,7 @@ impl Render for Pad {
                                         )),
                                 )
                                 .children(thread_card)
+                                .children(peek)
                                 .children(footer.map(|footer| {
                                     div()
                                         .absolute()

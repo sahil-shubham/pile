@@ -160,6 +160,88 @@ fn main() {
     );
     report("keystroke_frame_worst", worst.as_secs_f64() * 1e3, "ms", "");
 
+    // The same keystroke with a note's preview open under the caret's line (the caret in a
+    // link's text, `pad/peek.rs`) and closed (the caret at the line's end, off the link), one
+    // frame each, in alternating rounds so a busy machine weighs on both alike.
+    let notes = pile.root().join("notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    std::fs::write(notes.join("Reading.md"), para.repeat(40)).unwrap();
+    let link = "See [books](../notes/Reading.md) here.";
+    cx.update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(link.into())));
+    for key in ["cmd-down", "enter", "cmd-v"] {
+        cx.update_window(handle, |_, window, cx| window.press(key, cx))
+            .unwrap();
+    }
+    let press = |cx: &mut HeadlessAppContext, key: &str, times: usize| {
+        for _ in 0..times {
+            cx.update_window(handle, |_, window, cx| window.press(key, cx))
+                .unwrap();
+        }
+        for _ in 0..3 {
+            cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+            cx.advance_clock(std::time::Duration::from_millis(60));
+            cx.run_until_parked();
+        }
+    };
+    let typed = |cx: &mut HeadlessAppContext, frames: &mut Vec<Duration>| {
+        for _ in 0..10 {
+            let start = Instant::now();
+            cx.update_window(handle, |_, window, cx| {
+                window.input("x", cx);
+                window.render_frame(cx);
+            })
+            .unwrap();
+            frames.push(start.elapsed());
+            cx.advance_clock(std::time::Duration::from_millis(60));
+            cx.run_until_parked();
+        }
+    };
+    let peek = |cx: &mut HeadlessAppContext| cx.update(|cx| pad.read(cx).note_peek(cx));
+    let (mut open, mut closed) = (Vec::new(), Vec::new());
+    let tail = "](../notes/Reading.md) here.".len();
+    for _ in 0..8 {
+        // From the line's end, past what the closed rounds typed there, back into the label.
+        press(&mut cx, "cmd-down", 1);
+        press(&mut cx, "left", tail + closed.len());
+        assert!(
+            peek(&mut cx).is_some_and(|p| p.bounds.is_some()),
+            "the preview is open"
+        );
+        typed(&mut cx, &mut open);
+        assert!(
+            peek(&mut cx).is_some(),
+            "and stays open while typing in the link's text"
+        );
+        press(&mut cx, "cmd-down", 1);
+        assert!(peek(&mut cx).is_none(), "the caret off the link: closed");
+        typed(&mut cx, &mut closed);
+    }
+    report(
+        "keystroke_frame_peek_open_p50",
+        pct(&mut open, 0.5).as_secs_f64() * 1e3,
+        "ms",
+        "",
+    );
+    report(
+        "keystroke_frame_peek_open_p99",
+        pct(&mut open, 0.99).as_secs_f64() * 1e3,
+        "ms",
+        "",
+    );
+    report(
+        "keystroke_frame_peek_closed_p50",
+        pct(&mut closed, 0.5).as_secs_f64() * 1e3,
+        "ms",
+        "",
+    );
+    report(
+        "keystroke_frame_peek_closed_p99",
+        pct(&mut closed, 0.99).as_secs_f64() * 1e3,
+        "ms",
+        "",
+    );
+
     // Typora rows 103 and 112: a 1 MB paste at the end of the page, from ⌘V to its frame; then
     // the page, now over 1 MB, scrolled by the wheel from the top, one frame per wheel event.
     let mut big = String::with_capacity(1024 * 1024 + para.len());

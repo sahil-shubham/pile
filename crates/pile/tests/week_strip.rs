@@ -1,7 +1,8 @@
-//! The week strip on a day page (look.md §20): the title bar shows the day's week, a dot under
-//! each day per note it has, the open day in a chip; clicking a day opens it, stepping days moves
-//! the chip, and the strip brightens under the pointer. Through the real window, its key bindings
-//! and a pile in a temporary folder, on Thursday 29 October 2026.
+//! The week strip on a day page or stem (look.md §20): the title bar shows the day's week, a dot
+//! under each day per note it has, the open note's day in a chip and its dot lit; clicking a day
+//! opens it, stepping days moves the chip, and the strip fades up under the pointer and back.
+//! Through the real window, its key bindings and a pile in a temporary folder, on Thursday 29
+//! October 2026.
 
 use std::time::Duration;
 
@@ -111,8 +112,13 @@ impl App<'_> {
     }
 
     fn shown_monday(&mut self) -> Date {
-        let Some(Shown::Day(open)) = self.shown() else {
-            panic!("a day page is shown");
+        let open = match self.shown() {
+            Some(Shown::Day(open)) => open,
+            // A stem: `days/2026-10-29.work.md`.
+            Some(Shown::File(path)) => path.file_name().unwrap().to_str().unwrap()[..10]
+                .parse()
+                .unwrap(),
+            None => panic!("a note is shown"),
         };
         let back = i64::from(open.weekday().to_monday_zero_offset());
         open.checked_sub(jiff::Span::new().days(back)).unwrap()
@@ -194,11 +200,72 @@ impl App<'_> {
         self.settle();
     }
 
-    fn hover(&mut self, at: gpui_kit::Point<gpui_kit::Pixels>) {
+    /// The dots in the accent, by day and place: the open note's.
+    fn lit(&mut self) -> Vec<(Date, usize)> {
+        let accent = self.cx.update(|cx| Style::get(cx).palette.accent);
+        let mut lit = Vec::new();
+        for day in self.week() {
+            for (i, dot) in self.dots(day).into_iter().enumerate() {
+                if (dot.h - accent.h).abs() < 0.01 && dot.s > 0.3 {
+                    lit.push((day, i));
+                }
+            }
+        }
+        lit
+    }
+
+    /// Opens `name` in `days/`, as Finder or ⌘P would: in the main window, in place.
+    fn open_note(&mut self, name: &str) {
+        let path = self.pile.days().join(name);
+        self.cx.update(|cx| pile::windows::open(&path, None, cx));
+        self.settle();
+        assert_eq!(self.shown(), Some(Shown::File(path)));
+    }
+
+    /// Moves the pointer to `at`, without letting any time pass.
+    fn pointer(&mut self, at: gpui_kit::Point<gpui_kit::Pixels>) {
         self.visual()
             .simulate_mouse_move(at, None, Modifiers::none());
-        self.settle();
+        self.cx.run_until_parked();
     }
+
+    /// Lets `ms` pass a frame (16 ms) at a time, drawing each frame asked for.
+    fn frames(&mut self, ms: u64) {
+        let mut left = ms;
+        while left > 0 {
+            let step = left.min(16);
+            self.cx
+                .executor()
+                .advance_clock(Duration::from_millis(step));
+            self.next_frame();
+            left -= step;
+        }
+    }
+
+    /// Whether nothing asks for frame after frame: once what's pending is drawn (a redraw also
+    /// leaves the input method's place to update on the next frame), no more is asked for.
+    fn still(&mut self) -> bool {
+        self.next_frame();
+        self.next_frame() == 0
+    }
+
+    /// Draws the next frame if one was asked for; how many things asked.
+    fn next_frame(&mut self) -> usize {
+        let asked = self
+            .cx
+            .update_window(self.window, |_, window, cx| window.simulate_next_frame(cx))
+            .unwrap();
+        self.cx.run_until_parked();
+        asked
+    }
+}
+
+/// Whether `c` lies strictly between `a` and `b`, channel by channel.
+fn between(c: Hsla, a: Hsla, b: Hsla) -> bool {
+    let (c, a, b) = (c.to_rgb(), a.to_rgb(), b.to_rgb());
+    [(c.r, a.r, b.r), (c.g, a.g, b.g), (c.b, a.b, b.b)]
+        .into_iter()
+        .all(|(c, a, b)| a.min(b) < c && c < a.max(b))
 }
 
 fn inside(b: &Bounds<f32>, at: Bounds<gpui_kit::Pixels>) -> bool {
@@ -289,22 +356,19 @@ fn clicking_a_day_opens_it(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn stepping_days_moves_the_chip_and_today_keeps_its_mark(cx: &mut TestAppContext) {
+fn stepping_days_moves_the_chip_and_the_open_notes_dot(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let mut app = launch(cx, dir.path());
     app.input("Today.");
-    let accent = app.cx.update(|cx| Style::get(cx).palette.accent);
-    let today_dot = app.dots(TODAY);
-    assert_eq!(today_dot.len(), 1);
-    assert_eq!(today_dot[0].h, accent.h, "today's mark is the accent");
+    assert_eq!(app.lit(), [(TODAY, 0)], "today's page is the note open");
 
     app.keys("alt-cmd-[");
     assert_eq!(app.shown(), Some(Shown::Day(d(28))));
     assert_eq!(app.chip(), [d(28)]);
     assert_eq!(
-        app.dots(TODAY),
-        today_dot,
-        "today stays marked while another day is open"
+        app.lit(),
+        [(d(28), 0)],
+        "today's dot goes back to the rest's colour"
     );
 
     app.keys("alt-cmd-[");
@@ -322,7 +386,44 @@ fn stepping_days_moves_the_chip_and_today_keeps_its_mark(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
-fn the_strip_is_dim_until_the_pointer_is_over_it(cx: &mut TestAppContext) {
+fn each_dot_is_a_note_and_the_open_one_is_lit(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(cx, dir.path());
+    // Today's page, once written in, then a stem of it: the page's dot is the open one.
+    app.input("Morning. [[.work");
+    app.keys("enter");
+    assert_eq!(app.dots(TODAY).len(), 2);
+    assert_eq!(app.lit(), [(TODAY, 0)]);
+
+    // The stem open in the window: the same week, today's chip, its own dot lit, the page's not.
+    app.open_note("2026-10-29.work.md");
+    assert_eq!(app.week().len(), 7);
+    assert_eq!(app.chip(), [TODAY]);
+    assert_eq!(app.lit(), [(TODAY, 1)]);
+
+    // Friday's page and its stems in order: page, reading, trip, trip.packing, work. The
+    // second is the second dot; the fifth, past the four drawn, lights the fourth.
+    app.open_note("2026-10-30.reading.md");
+    assert_eq!(app.chip(), [d(30)]);
+    assert_eq!(app.lit(), [(d(30), 1)]);
+    app.open_note("2026-10-30.trip.packing.md");
+    assert_eq!(app.lit(), [(d(30), 3)]);
+    app.open_note("2026-10-30.work.md");
+    assert_eq!(app.dots(d(30)).len(), 4);
+    assert_eq!(app.lit(), [(d(30), 3)]);
+
+    // A stem with no page that day: its one dot.
+    app.open_note("2026-10-31.call.md");
+    assert_eq!(app.lit(), [(d(31), 0)]);
+    // Clicking its day opens the day's page, which has nothing yet: no dot is lit.
+    app.click(d(31));
+    assert_eq!(app.shown(), Some(Shown::Day(d(31))));
+    assert_eq!(app.lit(), []);
+    set_now(None);
+}
+
+#[gpui_kit::test]
+fn the_strip_fades_up_under_the_pointer_and_back(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let mut app = launch(cx, dir.path());
     let (muted, ink) = app.cx.update(|cx| {
@@ -332,20 +433,51 @@ fn the_strip_is_dim_until_the_pointer_is_over_it(cx: &mut TestAppContext) {
     let page = app
         .cx
         .update(|cx| app.pad.read(cx).view_bounds(cx).center());
-    app.hover(page);
+    let over = app.day(d(28)).unwrap().center();
+    app.pointer(page);
     assert_eq!(
         app.dots(d(30)),
         [muted; 4],
         "dim while the pointer is on the page"
     );
+    assert!(app.still(), "at rest, nothing asks for frames");
 
-    let over = app.day(d(28)).unwrap().center();
-    app.hover(over);
+    // Onto the strip: dim as it starts, between halfway, full once it's done.
+    app.pointer(over);
+    assert_eq!(app.dots(d(30)), [muted; 4]);
+    app.frames(75);
+    let half = app.dots(d(30))[0];
+    assert!(
+        between(half, muted, ink),
+        "{half:?} between {muted:?} and {ink:?}"
+    );
+    assert!(!app.still(), "while it fades, each frame asks for the next");
+    app.frames(100);
     assert_eq!(app.dots(d(30)), [ink; 4], "the whole week at full strength");
-    assert_eq!(app.dots(d(28)), [ink; 2]);
+    assert_eq!(app.dots(d(28)), [ink, ink]);
+    assert!(app.still(), "done: no more frames");
 
-    app.hover(page);
+    // Off and straight back on: it turns from where it is, without a jump.
+    app.pointer(page);
+    app.frames(60);
+    let going = app.dots(d(30))[0];
+    assert!(between(going, muted, ink), "{going:?}");
+    app.pointer(over);
+    assert_eq!(app.dots(d(30))[0], going, "it carries on from there");
+    app.frames(200);
+    assert_eq!(app.dots(d(30)), [ink; 4]);
+
+    // Off for good: dim again, and still.
+    app.pointer(page);
+    app.frames(250);
     assert_eq!(app.dots(d(30)), [muted; 4], "dim again");
+    assert!(app.still());
+
+    // Reduce Motion: no fade, straight to full.
+    app.cx.update(|cx| cx.set_reduce_motion(true));
+    app.pointer(over);
+    assert_eq!(app.dots(d(30)), [ink; 4]);
+    assert!(app.still());
     set_now(None);
 }
 
@@ -362,11 +494,6 @@ fn a_page_other_than_a_day_keeps_its_title(cx: &mut TestAppContext) {
     assert_eq!(app.shown(), Some(Shown::File(note)));
     assert!(app.visual().debug_bounds("week").is_none(), "no strip");
     assert_eq!(app.cx.update(|cx| app.pad.read(cx).title()), "Reading.md");
-    // A stem of a day opened as a note is no day page either.
-    let stem = app.pile.days().join("2026-10-28.work.md");
-    app.cx.update(|cx| pile::windows::open(&stem, None, cx));
-    app.settle();
-    assert!(app.visual().debug_bounds("week").is_none());
     set_now(None);
 }
 

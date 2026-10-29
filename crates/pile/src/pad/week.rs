@@ -1,46 +1,59 @@
-//! The week strip (look.md §20): on a day page the title bar shows that day's week, Monday to
-//! Sunday, instead of its date. Each day is a label to click, with a dot under it per note that
-//! day has. The strip is dim until the pointer is over it, so it reads as the quiet title it
-//! replaces; the open day sits in a tinted chip and today is in the accent, whichever day is open.
-//! The full date stays the window's title (Window menu, Mission Control).
+//! The week strip (look.md §20): on a day page, or one of its stems, the title bar shows that
+//! day's week, Monday to Sunday, instead of the title. Each day is a label to click, with a dot
+//! under it per note that day has. The strip is dim until the pointer is over it, so it reads as
+//! the quiet title it replaces, and it fades between the two rather than switching; the open
+//! note's day sits in a tinted chip, today's label is in the accent whichever day is open, and
+//! the open note's own dot is the accent. The full date stays the window's title (Window menu,
+//! Mission Control).
 //!
 //! Mac only. On the iPhone the week takes the top bar's whole width in Iosevka and more in Menlo
 //! (the phone's fallback), each day narrower than a finger, and a phone has no pointer to
 //! brighten it: its top bar keeps the date.
 //!
 //! A day's notes are its page, once it exists (pile makes it on the first keystroke), and its
-//! stems (`days/2026-10-14.work.md`, a stem's stems too; `docs/PLAN-stems.md`). They're counted
-//! from one listing of `days/`, names only, whenever a day page is shown, a stem is made, or the
-//! window comes back to the front; the open day's page counts as soon as it has writing.
+//! stems (`days/2026-10-14.work.md`, a stem's stems too; `docs/PLAN-stems.md`). Each dot is one
+//! of them, in a fixed order: the page, then the stems by name, each stem's own stems right after
+//! it (`trip`, `trip.packing`, `trip-x`), letters compared ignoring case as the Mac's file system
+//! does. They're listed from one reading of `days/`, names only, whenever a day page or stem is
+//! shown, a stem is made, or the window comes back to the front; the open day's page counts as
+//! soon as it has writing.
 
+use std::cmp::Ordering;
 use std::path::Path;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    ClickEvent, Context, Div, FontWeight, MouseButton, SharedString, Stateful, Window, div, px,
+    ClickEvent, Context, Div, FontWeight, MouseButton, Pixels, SharedString, Stateful, Window, div,
+    px,
 };
 use jiff::Span;
 use jiff::civil::Date;
 use pile_core::pile::day_of;
 use pile_core::time::now;
 
+use super::fade::{Fade, mix};
 use super::{Pad, Shown};
 use crate::style::Style;
 
 /// The most dots a day shows: four mean four notes or more.
 const MOST_DOTS: usize = 4;
+/// Inside a day's label, left and right; between two days.
+const DAY_PADDING: Pixels = px(6.);
+const DAY_GAP: Pixels = px(2.);
 
-/// The group the strip's days brighten with while the pointer is over it.
-const GROUP: &str = "week";
+/// The strip's state in a window: the week listed, and how bright it is.
+#[derive(Default)]
+pub(super) struct Strip {
+    week: Option<Week>,
+    fade: Fade,
+}
 
-/// The week of the day page shown, as last listed.
+/// The week of the note shown, as last listed.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Week {
+struct Week {
     monday: Date,
-    /// Notes on disk per day, Monday first.
-    notes: [usize; 7],
-    /// Which days' pages are on disk, Monday first.
-    pages: [bool; 7],
+    /// Each day's notes by file name, Monday first, in dot order (`order`).
+    notes: [Vec<String>; 7],
 }
 
 impl Week {
@@ -49,23 +62,25 @@ impl Week {
         let monday = monday_of(date);
         let mut week = Week {
             monday,
-            notes: [0; 7],
-            pages: [false; 7],
+            notes: Default::default(),
         };
         let Ok(entries) = std::fs::read_dir(days) else {
             return week;
         };
         for entry in entries.flatten() {
             let name = entry.file_name();
-            let Some((day, page)) = name.to_str().and_then(note_of) else {
+            let Some(name) = name.to_str() else {
                 continue;
             };
-            if let Some(i) = index_in(monday, day)
+            if let Some((day, _)) = note_of(name)
+                && let Some(i) = index_in(monday, day)
                 && !entry.file_type().is_ok_and(|t| t.is_dir())
             {
-                week.notes[i] += 1;
-                week.pages[i] |= page;
+                week.notes[i].push(name.to_owned());
             }
+        }
+        for notes in &mut week.notes {
+            notes.sort_by(|a, b| order(a, b));
         }
         week
     }
@@ -100,6 +115,17 @@ fn note_of(name: &str) -> Option<(Date, bool)> {
     Some((date.parse().ok()?, page))
 }
 
+/// The order of one day's notes (names `note_of` takes): the page, then the stems by the parts
+/// of their names, so each stem's own stems follow it; case aside, as the Mac's file system
+/// names them.
+fn order(a: &str, b: &str) -> Ordering {
+    let parts = |name: &str| -> Vec<String> {
+        let stem = &name[10..name.len() - ".md".len()];
+        stem.split('.').skip(1).map(str::to_lowercase).collect()
+    };
+    parts(a).cmp(&parts(b)).then_with(|| a.cmp(b))
+}
+
 /// What a day's label says: "Thu 29", and "Sun 1 Nov" for a month's first day that isn't the
 /// week's first, so a week across two months says where the new one starts.
 fn label(date: Date, first: bool) -> String {
@@ -111,20 +137,42 @@ fn label(date: Date, first: bool) -> String {
 }
 
 impl Pad {
-    /// Lists the week of the day page shown (none for any other page). Not in touch mode: the
-    /// iPhone's top bar keeps the date (look.md §20).
+    /// The note shown, if it's a note of a day in the main window: its day and file name.
+    fn open_note(&self) -> Option<(Date, String)> {
+        if !self.is_main() {
+            return None;
+        }
+        match self.shown.as_ref()? {
+            Shown::Day(date) => Some((*date, format!("{date}.md"))),
+            Shown::File(path) => {
+                if path.parent() != Some(self.pile.days().as_path()) {
+                    return None;
+                }
+                let name = path.file_name()?.to_str()?;
+                let (day, _) = note_of(name)?;
+                Some((day, name.to_owned()))
+            }
+        }
+    }
+
+    /// Lists the week of the day page or stem shown (none for any other page). Not in touch
+    /// mode: the iPhone's top bar keeps the date (look.md §20).
     pub(super) fn list_week(&mut self, cx: &gpui_kit::App) {
-        self.week = match &self.shown {
-            Some(Shown::Day(date)) if !crate::touch::enabled(cx) => {
-                Some(Week::list(&self.pile.days(), *date))
+        self.week.week = match self.open_note() {
+            Some((day, _)) if !crate::touch::enabled(cx) => {
+                Some(Week::list(&self.pile.days(), day))
             }
             _ => None,
         };
+        // Gone from the title bar, it can't know the pointer left it: it comes back at rest.
+        if self.week.week.is_none() {
+            self.week.fade = Fade::default();
+        }
     }
 
     /// Lists the week again if `path` is a note of one of its days (a stem just made).
     pub(super) fn week_note_made(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let Some(week) = &self.week else {
+        let Some(week) = &self.week.week else {
             return;
         };
         let of_week = path.parent() == Some(self.pile.days().as_path())
@@ -139,54 +187,84 @@ impl Pad {
         }
     }
 
-    /// How many notes each day of the week has, Monday first: as listed, and the open day's page
-    /// once it has writing, before its file is made.
-    fn week_notes(&self, cx: &gpui_kit::App) -> Option<[usize; 7]> {
-        let week = self.week.as_ref()?;
-        let Some(Shown::Day(open)) = &self.shown else {
-            return None;
-        };
-        let mut notes = week.notes;
-        if let Some(i) = index_in(week.monday, *open)
-            && !week.pages[i]
-            && self.editor.read(cx).text().len() > self.body_start(cx)
-        {
-            notes[i] += 1;
-        }
-        Some(notes)
+    /// The pointer came onto the strip or left it: it brightens or dims from where it is now,
+    /// at once with Reduce Motion on.
+    fn hover_week(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        self.week.fade.toward(hovered, now, cx.reduce_motion());
+        cx.notify();
     }
 
-    /// The strip for the title bar, while a day page is shown.
+    /// Each day's notes, Monday first, in dot order: as listed, and the open day's page once it
+    /// has writing, before its file is made.
+    fn week_notes(
+        &self,
+        week: &Week,
+        open: &(Date, String),
+        cx: &gpui_kit::App,
+    ) -> [Vec<String>; 7] {
+        let mut notes = week.notes.clone();
+        let (day, name) = open;
+        if let Some(i) = index_in(week.monday, *day)
+            && *name == format!("{day}.md")
+            && !notes[i].contains(name)
+            && self.editor.read(cx).text().len() > self.body_start(cx)
+        {
+            notes[i].insert(0, name.clone());
+        }
+        notes
+    }
+
+    /// The strip for the title bar, while a day page or stem is shown and the strip fits in
+    /// `room` (else the title bar shows the date). Asks for the next frame only while it's fading.
     pub(super) fn render_week(
         &self,
         style: &Style,
+        room: Pixels,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
-        let Some(Shown::Day(open)) = self.shown else {
+        let week = self.week.week.as_ref()?;
+        let open = self.open_note()?;
+        // The page's font is monospaced: a label is as wide as its characters.
+        let cell = style.space.cell * (style.type_.small_size / style.type_.body_size);
+        let width: Pixels = week
+            .days()
+            .enumerate()
+            .map(|(i, date)| cell * label(date, i == 0).chars().count() as f32 + DAY_PADDING * 2.)
+            .sum::<Pixels>()
+            + DAY_GAP * 6.;
+        if width > room {
             return None;
-        };
-        let week = self.week.as_ref()?;
-        let notes = self.week_notes(cx)?;
+        }
+        let notes = self.week_notes(week, &open, cx);
+        let (level, fading) = self.week.fade.level(cx.background_executor().now());
+        if fading {
+            window.request_animation_frame();
+        }
         let today = day_of(&now());
         let p = style.palette;
+        // Dim at rest, full under the pointer, and between them while it fades: the text's
+        // colour, and the accent for today's label and the open note's dot.
+        let plain = mix(p.muted, p.ink, level);
+        let accent = mix(p.accent.opacity(0.7), p.accent, level);
         let days = week
             .days()
             .zip(notes)
             .enumerate()
-            .map(|(i, (date, count))| {
-                // Dim at rest, full while the pointer is over the strip: today in the accent, the
-                // other days in the text's colour. The dots follow their day's label.
-                let (rest, full) = if date == today {
-                    (p.accent.opacity(0.7), p.accent)
-                } else {
-                    (p.muted, p.ink)
-                };
-                let dots = (0..count.min(MOST_DOTS)).map(move |_| {
-                    div()
-                        .size(px(3.))
-                        .rounded_full()
-                        .bg(rest)
-                        .group_hover(GROUP, move |s| s.bg(full))
+            .map(|(i, (date, notes))| {
+                let shown = notes.len().min(MOST_DOTS);
+                // The open note's dot; past the last dot shown, the last.
+                let lit = (date == open.0)
+                    .then(|| notes.iter().position(|n| *n == open.1))
+                    .flatten()
+                    .map(|at| at.min(shown - 1));
+                let dots = (0..shown).map(move |d| {
+                    div().size(px(3.)).rounded_full().bg(if lit == Some(d) {
+                        accent
+                    } else {
+                        plain
+                    })
                 });
                 div()
                     .id(("week-day", i))
@@ -194,14 +272,13 @@ impl Pad {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .px(px(6.))
+                    .px(DAY_PADDING)
                     .pt(px(2.))
                     .pb(px(3.))
                     .rounded(px(5.))
-                    .when(date == open, |d| d.bg(p.faint.opacity(0.22)))
+                    .when(date == open.0, |d| d.bg(p.faint.opacity(0.22)))
                     .when(date == today, |d| d.font_weight(FontWeight::BOLD))
-                    .text_color(rest)
-                    .group_hover(GROUP, move |s| s.text_color(full))
+                    .text_color(if date == today { accent } else { plain })
                     .line_height(px(15.))
                     .child(SharedString::from(label(date, i == 0)))
                     .child(div().mt(px(2.)).h(px(3.)).flex().gap(px(2.)).children(dots))
@@ -215,10 +292,10 @@ impl Pad {
             div()
                 .id("week")
                 .debug_selector(|| "week".to_owned())
-                .group(GROUP)
                 .flex()
                 .items_center()
-                .gap(px(2.))
+                .gap(DAY_GAP)
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.hover_week(*hovered, cx)))
                 .children(days),
         )
     }
@@ -253,6 +330,30 @@ mod tests {
         ] {
             assert_eq!(note_of(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn a_days_notes_go_page_first_then_stems_with_their_own_stems_after_them() {
+        let mut notes = [
+            "2026-10-14.trip-x.md",
+            "2026-10-14.work.md",
+            "2026-10-14.trip.packing.md",
+            "2026-10-14.Reading.md",
+            "2026-10-14.md",
+            "2026-10-14.trip.md",
+        ];
+        notes.sort_by(|a, b| order(a, b));
+        assert_eq!(
+            notes,
+            [
+                "2026-10-14.md",
+                "2026-10-14.Reading.md",
+                "2026-10-14.trip.md",
+                "2026-10-14.trip.packing.md",
+                "2026-10-14.trip-x.md",
+                "2026-10-14.work.md",
+            ]
+        );
     }
 
     #[test]

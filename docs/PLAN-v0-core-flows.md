@@ -96,7 +96,7 @@ current folder opening in their own window (`research/notes-corpus.md` §B 3.8).
 - **Inside the main window**:
   - ⌘P, the sidebar or a Finder open of a file under `~/Pile` shows that file in place.
   - ⌘[ / ⌘] go back and forward through what you've viewed, like a browser; each document keeps its caret (the
-    view scrolls to it).
+    view scrolls to it). Also Go → Back / Forward, and the ‹ › buttons in the title bar.
   - ⌘T returns to today (from any window). ⌥⌘[ / ⌥⌘] step to the previous/next day that has a page.
 - **Files outside `~/Pile`** (Finder, `pile path`, drag onto the Dock icon) open in the window whose folder holds
   them (the closest one), or in **a new window rooted at the file's folder**; ⌘P and the sidebar search that
@@ -118,17 +118,29 @@ current folder opening in their own window (`research/notes-corpus.md` §B 3.8).
   the main window doesn't quit; ⌘Q does, and the Dock icon brings it back on today.
 - **No system title bar.** pile draws its own *(Built)*:
   - 40 px tall and the page's colour, with the window buttons inset at (16, 14).
-  - The day ("Friday, 9 October 2026", or the file name) in the centre, in the small muted size.
-  - **On a day page, its week instead** *(Built, 2026-10-29, look.md §20)*: `Mon 26 … Sun 1 Nov`, Monday to
-    Sunday, the first day of a new month with its month. Dim (muted) until the pointer is over it, then full
-    strength. The open day sits in a tinted chip; today is bold in the accent whichever day is open. Under each
-    day, a dot per note it has: its page once it exists (pile makes it on the first keystroke; the open day's
-    counts from its first letter) and its stems (`days/2026-10-14.work.md`, a stem's stems too), up to four:
-    **four dots mean four notes or more**. Counted from one listing of `days/`, names only, when a day is shown,
-    a stem is made, or the window comes back to the front. Clicking a day opens it, empty days too (nothing is
-    made until you write); ⌥⌘[ / ⌥⌘] (Vim too) move the chip. Pressing a day doesn't move the window; the rest
-    of the bar still does. The full date stays the window's title. The iPhone keeps the date: seven days fill its
-    top bar edge to edge, narrower than a finger, and there's no pointer to brighten them.
+  - **Back and forward** ‹ › right after the window buttons, on every page *(Built, 2026-10-29)*: what ⌘[ / ⌘] do,
+    with the key in a tooltip ("Back  ⌘["). Muted like the dim week strip, they fade up to full strength under the
+    pointer the same way, with a faint tint behind. With nothing to go back or forward to, one is fainter, doesn't
+    light up, and a press there moves the window like the rest of the bar. Mac only (the iPhone has no window
+    buttons beside them and no pointer).
+  - The day ("Friday, 9 October 2026", or the file name) in the centre, in the small muted size, kept clear of the
+    buttons on both sides (cut short with "…" in a window too narrow for it).
+  - **On a day page or one of its stems, that day's week instead** *(Built, 2026-10-29, look.md §20)*:
+    `Mon 26 … Sun 1 Nov`, Monday to Sunday, the first day of a new month with its month. Dim (muted) at rest; it
+    fades to full strength while the pointer is over it (150 ms, easing out, so it answers at once) and back when
+    it leaves (200 ms, easing in and out, so a pointer passing by barely stirs it); turned back halfway, it goes on
+    from where it is. Frames are asked for only while it fades. With macOS's Reduce Motion it switches at once
+    (read when pile starts). The open note's day sits in a tinted chip; today's label is bold in the accent
+    whichever day is open. Under each day, **a dot per note**, in order: its page once it exists (pile makes it on
+    the first keystroke; the open day's counts from its first letter), then its stems by name
+    (`days/2026-10-14.work.md`), each stem's own stems right after it (`trip`, `trip.packing`, `trip-x`), case
+    aside. Up to four: **four dots mean four notes or more**. The open note's dot is the accent, every other dot
+    the strip's colour; a note past the fourth lights the fourth. Listed from one reading of `days/`, names only,
+    when a day page or stem is shown, a stem is made, or the window comes back to the front. Clicking a day opens
+    its page, empty days too (nothing is made until you write); ⌥⌘[ / ⌥⌘] (Vim too) move the chip. Pressing a day
+    doesn't move the window; the rest of the bar still does. A window too narrow for the week beside the buttons
+    shows the date. The full date stays the window's title. The iPhone keeps the date: seven days fill its top bar
+    edge to edge, narrower than a finger, and there's no pointer to brighten them.
   - The save state on the right (§5).
   - Dragging it moves the window; double-clicking zooms, as the system title bar would.
 
@@ -286,6 +298,9 @@ Images live in the folder, not wherever they came from, and a note refers to the
   there's no room below. Moving off the line hides it. A missing image says "Image not found: …" there instead.
   The editor draws every row at one height, so images can't take space between lines (that's the parked editor
   plan).
+- **Notes too** *(built 2026-10-29, `PLAN-stems.md` "Peeking at a link")*: the caret on a link to a note shows the
+  note, read-only, in the same kind of card under the line (over the text, above when there's no room below),
+  with its title and path; off the link it goes. The link the caret is on decides, not the line.
 - **Memory:** the preview decodes its one image itself, at most 1,600 px on its long side (~6 MB), off the UI
   thread, and frees it from the GPU when the caret moves on. GPUI's own image loader would keep every image it
   ever showed.

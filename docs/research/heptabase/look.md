@@ -101,6 +101,14 @@ doesn't drag the window; the rest of the bar does. A week across two months name
 edge with days narrower than a finger, wider still in Menlo, and with no pointer it would never brighten. Code:
 `crates/pile/src/pad/week.rs`; tests: `crates/pile/tests/week_strip.rs`.
 
+**Second round (2026-10-29), from Sahil using it:** the strip fades between dim and full instead of switching
+(150 ms easing out as the pointer arrives, 200 ms easing in and out as it leaves, turned back from wherever it is;
+at once with Reduce Motion), and each dot names a note: the page first, then the stems by name with each stem's
+stems after it. The open note's dot is the accent and no other; a note past the fourth dot lights the fourth.
+Opening a stem (`2026-10-29.work.md`) shows its day's week with that day's chip and the stem's dot lit. Beside it,
+back and forward buttons after the window buttons, faded the same way (`crates/pile/src/pad/nav.rs`,
+`crates/pile/tests/back_forward.rs`); a window too narrow for the week beside them shows the date.
+
 ## 21. Files tab shows "Thu 29 · first line"; Outline falls back to top-level bullets
 
 ![Sidebar: Files and Outline, today and after](look/21-files-outline.png)

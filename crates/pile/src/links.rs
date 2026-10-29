@@ -387,37 +387,8 @@ pub fn link_at(text: &str, offset: usize) -> Option<Target> {
     let line = &text[line_start..line_end];
     let at = offset - line_start;
 
-    // Wiki links first: CommonMark reads `[[Name]]` as text with brackets.
-    let mut rest = 0;
-    while let Some(open) = line[rest..].find("[[") {
-        let start = rest + open;
-        let Some(close) = line[start + 2..].find("]]").map(|n| start + 2 + n) else {
-            break;
-        };
-        let embed = start > 0 && line.as_bytes()[start - 1] == b'!';
-        if !embed && (start..close + 2).contains(&at) {
-            let inner = &line[start + 2..close];
-            let name = inner.split(['|', '#']).next().unwrap_or("").trim();
-            return (!name.is_empty()).then(|| Target::Wiki(name.to_owned()));
-        }
-        rest = close + 2;
-    }
-
-    for (event, range) in Parser::new_ext(line, Options::empty()).into_offset_iter() {
-        if let Event::Start(Tag::Link { dest_url, .. }) = event
-            && range.contains(&at)
-            && !dest_url.is_empty()
-        {
-            let dest = dest_url.to_string();
-            let web = ["http://", "https://", "mailto:"]
-                .iter()
-                .any(|scheme| dest.starts_with(scheme));
-            return Some(if web {
-                Target::Url(dest)
-            } else {
-                Target::Path(dest)
-            });
-        }
+    if let Some((target, _)) = written_link_at(line, at) {
+        return Some(target);
     }
 
     // A bare address: found on the line, then checked against the whole text's code and
@@ -439,6 +410,53 @@ pub fn link_at(text: &str, offset: usize) -> Option<Target> {
         r.has(Role::Code) || r.has(Role::CodeBlock) || r.has(Role::Meta)
     };
     on_line(&quiet).map(|url| Target::Url(line[url].to_owned()))
+}
+
+/// The wiki link or Markdown link (not an image, not an embed) at byte `at` of `line`, from its
+/// opening bracket to its closing one, with the part of the note it names after a `#`
+/// (`[[Name#Heading]]`, `[x](a.md#heading)`). Bare addresses aren't looked for.
+pub fn written_link_at(line: &str, at: usize) -> Option<(Target, Option<String>)> {
+    // Wiki links first: CommonMark reads `[[Name]]` as text with brackets.
+    let mut rest = 0;
+    while let Some(open) = line[rest..].find("[[") {
+        let start = rest + open;
+        let Some(close) = line[start + 2..].find("]]").map(|n| start + 2 + n) else {
+            break;
+        };
+        let embed = start > 0 && line.as_bytes()[start - 1] == b'!';
+        if !embed && (start..close + 2).contains(&at) {
+            let inner = line[start + 2..close].split('|').next().unwrap_or("");
+            let (name, part) = match inner.split_once('#') {
+                Some((name, part)) => (name, Some(part.trim()).filter(|p| !p.is_empty())),
+                None => (inner, None),
+            };
+            let name = name.trim();
+            return (!name.is_empty())
+                .then(|| (Target::Wiki(name.to_owned()), part.map(str::to_owned)));
+        }
+        rest = close + 2;
+    }
+
+    for (event, range) in Parser::new_ext(line, Options::empty()).into_offset_iter() {
+        if let Event::Start(Tag::Link { dest_url, .. }) = event
+            && range.contains(&at)
+            && !dest_url.is_empty()
+        {
+            let dest = dest_url.to_string();
+            let web = ["http://", "https://", "mailto:"]
+                .iter()
+                .any(|scheme| dest.starts_with(scheme));
+            if web {
+                return Some((Target::Url(dest), None));
+            }
+            let part = dest
+                .split_once('#')
+                .map(|(_, part)| percent_decode(part))
+                .filter(|p| !p.is_empty());
+            return Some((Target::Path(dest), part));
+        }
+    }
+    None
 }
 
 /// The first bare web address (`https://…`, `http://…`, `mailto:…@…`) in `text` at or after
@@ -512,11 +530,13 @@ pub enum Follow {
     NotFound(String),
 }
 
-/// Where `target`, on a note in `note_dir`, in a window on `root`, leads. `notes` (the folder's
-/// notes, when listed) find a link whose path no longer leads anywhere by its file name, and a
-/// wiki link by its name. Obsidian's day links (`[[Oct 01, 2024]]`) lead to that day's page.
+/// Where `target`, on the note `note` in `note_dir`, in a window on `root`, leads. `notes` (the
+/// folder's notes, when listed) find a link whose path no longer leads anywhere by its file name,
+/// and a wiki link by its name. Obsidian's day links (`[[Oct 01, 2024]]`) lead to that day's page;
+/// a wiki link to a name with a leading dot (`[[.work]]`) to the stem of `note` beside it.
 pub fn resolve(
     target: &Target,
+    note: Option<&Path>,
     note_dir: &Path,
     root: &Path,
     days: &Path,
@@ -560,6 +580,11 @@ pub fn resolve(
                 if page.is_file() {
                     return Follow::Open(page);
                 }
+            }
+            if let Wanted::Stem(stem) = Wanted::parse(name) {
+                return path_for(&Wanted::Stem(stem), note, root)
+                    .filter(|p| p.is_file())
+                    .map_or_else(|| Follow::NotFound(name.clone()), Follow::Open);
             }
             let path = Path::new(name);
             let direct = [root.join(path), root.join(format!("{name}.md"))]
@@ -920,7 +945,7 @@ mod tests {
             std::fs::write(root.join(f), "x").unwrap();
         }
         let listed = list_notes(root);
-        let go = |t: Target| resolve(&t, &days, root, &days, Some(&listed));
+        let go = |t: Target| resolve(&t, None, &days, root, &days, Some(&listed));
         assert_eq!(
             go(Target::Path("../notes/Bio Hackathon.md".into())),
             Follow::Open(root.join("notes/Bio Hackathon.md"))

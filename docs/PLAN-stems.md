@@ -83,14 +83,36 @@ rename-everywhere) broke the trust that your files are yours. pile never rewrite
   back. **`gD`** (Vim), **⌘⇧-click**: in a new window on the same folder (built 2026-10-16). A note another window
   already shows gets that window brought forward instead.
 - **What's followed:** Markdown links to local files (relative to the note, `<…>` and `%20` decoded); wiki links
-  `[[Name]]`, `[[Name|label]]`, `[[Name#heading]]` by name anywhere in the folder; Obsidian's day links
-  (`[[Oct 01, 2024]]`) to the matching `days/` page. Web links open in the browser, bare ones too (`https://…`
-  pasted as is, read as GitHub reads them; not in code).
+  `[[Name]]`, `[[Name|label]]`, `[[Name#heading]]` by name anywhere in the folder, `[[.work]]` to this note's stem;
+  Obsidian's day links (`[[Oct 01, 2024]]`) to the matching `days/` page. Web links open in the browser, bare ones
+  too (`https://…` pasted as is, read as GitHub reads them; not in code).
 - **When the path no longer leads anywhere** (the note was moved or renamed in Finder): found by its file name
   anywhere in the folder (as images are). If that fails, a notice says "No note at …" (built); offering the picker
   prefilled with its name is still to come.
 - **Looks:** Markdown link text in the accent colour and underlined, the path faint (built, as for every link). Still to come: a
   link to a note that doesn't exist, dimmer.
+
+## Peeking at a link
+
+*(Built 2026-10-29: `crates/pile/src/pad/peek.rs`, `crates/pile/tests/note_peek.rs`.)* No key and no click: while the
+caret is on a link to a note (any mode, Vim's Normal too), the note shows in a card under the caret's line, the way an
+image under the caret's line does, and the caret off the link hides it. Of several links on a line, the one the caret
+is on decides.
+
+- **What peeks:** everything `gd` follows that leads to a Markdown file (wiki links, `[[x#heading]]`, Obsidian day
+  links, `[[.work]]`, Markdown links to `.md`). Web links and links to other files show nothing; images keep their own
+  preview. A link that leads nowhere shows one quiet line, "No note named … yet" (`gd` says "No note at …" and makes
+  nothing, so the card promises nothing either).
+- **The card:** the note's title (first heading, a day's date, else its file name) and path in a header, the note in
+  the page's own styles at body size, up to 12 rows, fading and scrolling inside past that; `[[x#heading]]` starts at
+  the heading. A footer names the keys that open it (`gd` · `gD` / ⌘⇧-click with Vim, ⌥↩ / ⌘-click · ⌘⇧-click
+  without; none on the iPhone). Read-only: a file has one writer, and an editable peek would be a second.
+- **Where:** over the page, under the line (above it when there's no room below), as wide as the column; it takes no
+  room, so no row's height depends on the caret (PLAN-editor I4). While a thread card is open there's no peek (the
+  card is what's under that line). On a line that also shows an image preview, the note's card lies over it.
+- **Cheap:** found and read off the UI thread, at most 16 KB (from the heading, for a link to one, looked for in the
+  first 1 MB), kept by path and modification time; while it shows, the file's time is looked at again once a second
+  off the UI thread, so a note changed in another window or by sync shows as it is now. Private mode (D25) applies.
 
 ## Stemming a selection
 
@@ -126,7 +148,7 @@ rename-everywhere) broke the trust that your files are yours. pile never rewrite
 | **S1 Follow** | Find links (Markdown + wiki + Obsidian dates) at the caret; resolve (relative → by name → Obsidian day → not found); `gd`, ⌘-click, ⌘⇧-click; missing links dimmer | Built except the dimmer missing links and the picker fallback. Tests: resolution; following each kind; a missing note's notice; back returns; `gD` / ⌘⇧-click into a new window |
 | **S2 Type** | `[[` list; name rules; New note makes the file; Markdown link written; caret moves, Esc, Vim | Built. Tests: each row of the names table; the note made once, never over a file; caret rules; undo |
 | **S3 Stem** | `Space n` / ⌥⌘N with and without a selection; move, dedent, append to an existing note | Tests: the page changes only in the moved range; the note gets the lines; the crash order; undo brings lines back |
-| **S4 Shape** | Title bar parent, `gp`; `Space l` connections in the picker; picker labels | Tests: parent from names; links in found by search; labels |
+| **S4 Shape** | Title bar parent, `gp`; `Space l` connections in the picker; picker labels; **peek**: the note of the link under the caret in a card under its line | Peek built 2026-10-29 (`tests/note_peek.rs`: shows, switches between two links on a line, hides off the link, missing note's quiet card, heading links start there, rows don't move, Vim Normal, follows the file on disk). Still to come: parent from names; links in found by search; labels |
 
 Each tranche ships on its own, with flow tests through the real (headless) window, as everything since the picker.
 No testing in Sahil's running pile without asking.

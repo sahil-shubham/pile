@@ -30,7 +30,7 @@ S3 (lines 95–107) and S4 (109–118) and in [model.md §3.2–3.4](model.md#32
 |---|---|---|---|
 | Stem the selection | **⌥⌘N** | **`Space n` in Visual mode** | ⌥⌘N: bound nowhere (pile's keys [`lib.rs:148-230`](../../../crates/pile/src/lib.rs#L148-L230), the editor's [`pile-editor/src/keymap.rs`](../../../crates/pile-editor/src/keymap.rs), gpui-base). `Space n` is **already "New note"** ([`pile-vim/src/lib.rs:175-188`](../../../crates/pile-vim/src/lib.rs#L175-L188), opened at [`pad.rs:1546`](../../../crates/pile/src/pad.rs#L1546)), in Normal *and* Visual mode ([`pile-vim/src/lib.rs:1047-1051`](../../../crates/pile-vim/src/lib.rs#L1047-L1051)); `PLAN-stems.md:97` predates that. So: in Visual mode, with lines selected, `Space n` stems them; in Normal mode it stays "New note". Same meaning, "a new note", the selection decides what goes in it |
 | Open a linked note | ⌘-click (built) | `gd` (built) | [`pile-vim/src/lib.rs:448`](../../../crates/pile-vim/src/lib.rs#L448); ⌘-click [`pile-editor/src/editor.rs:1630-1634`](../../../crates/pile-editor/src/editor.rs#L1630-L1634) |
-| Peek a link | **⌥-click** | **`K`** | ⌥-click: the page's editor only acts on ⌘-click over a link ([`editor.rs:1630`](../../../crates/pile-editor/src/editor.rs#L1630)); ⌥ is ignored, so it's free. `K` is refused today as "looking up the word" ([`pile-vim/src/lib.rs:236`](../../../crates/pile-vim/src/lib.rs#L236)); Neovim users know `K` as "show me what this is" |
+| Peek a link | **The caret on it** (built 2026-10-29) | same, in any mode | Decided with Sahil 2026-10-29: no key and no click, as image previews. The caret on a link to a note shows the note under the line; off it, it goes (`crates/pile/src/pad/peek.rs`, `PLAN-stems.md` "Peeking at a link"). ⌥-click and `K` stay free |
 | Peek from the picker | **⌥↩** | same | The picker binds ↩ and ⌘↩ ([`quick_open.rs:121-122`](../../../crates/pile/src/quick_open.rs#L121-L122)); its field (gpui-base) binds ↩, ⇧↩, ⌘↩ ([`vendor/gpui-base/src/input/base/state.rs:156-179`](../../../vendor/gpui-base/src/input/base/state.rs#L156-L179)). ⌥↩ is free there. **But in the page ⌥↩ already follows the link** ([`lib.rs:228`](../../../crates/pile/src/lib.rs#L228), and ⌥⇧↩ in a new window, `:229`), so ⌥↩ means "peek" in the picker and "open" in the page. Heptabase has the same split (⌥↩ = side panel in search). See question 4 |
 | Insert a link from the picker | **⌘⇧↩** | same | Free in the picker and its field (same lines as above) |
 | Connections tab | **⌃⌘4** | **`Space l`** | ⌃⌘1–3 are Files, Outline, Threads ([`lib.rs:184-186`](../../../crates/pile/src/lib.rs#L184-L186)); 4 is free. `l` isn't a leader key ([`pile-vim/src/lib.rs:180-189`](../../../crates/pile-vim/src/lib.rs#L180-L189)) |
@@ -72,8 +72,9 @@ text). A notice: "Moved 3 lines to notes/Think slow, act fast.md · gd opens it 
 
 ![1.4](method/1-4-result.png)
 
-**1.5 · Peek to check.** ⌥-click the link (Vim: `K` on it): the new note opens in a card under the line, the same card
-threads use. Esc closes it; `gd` or ⌘-click goes to the note.
+**1.5 · Peek to check.** Put the caret on the link (any mode, Vim too; *built 2026-10-29: caret-driven, no key*): the
+new note shows in a card under the line, read-only. Moving the caret off the link closes it; `gd` or ⌘-click goes to
+the note.
 
 ![1.5](method/1-5-peek.png)
 
@@ -228,10 +229,11 @@ Nothing on disk changes in this storyboard.
 
 Reading a note while writing another, without leaving it; and gathering links into a draft from ⌘P.
 
-**4.1 · ⌥-click a link** (Vim: `K` on it). In a draft, *Kiosk pilot plan*, the linked note opens in a card under the
-line: its name and path at the top, the note below, "Esc to go back · gd to open it · ⌘⇧-click in a new window" at the
-foot. It covers the lines below, as the thread card does (the editor can't open space between lines,
-`PLAN-threads.md:23-24`). ⌥-click another link moves the card there.
+**4.1 · The caret on a link** (*built 2026-10-29: caret-driven, no ⌥-click or `K`*). In a draft, *Kiosk pilot plan*,
+the linked note shows in a card under the line: its title and path at the top, the note below (read-only, about 12
+rows, fading and scrolling inside), the keys that open it at the foot ("gd to open · gD or ⌘⇧-click in a new window"
+with Vim). It covers the lines below, as the thread card and the image preview do (the editor can't open space
+between lines, `PLAN-threads.md:23-24`). The caret onto another link moves the card there; off every link, it goes.
 
 ![4.1](method/4-1-peek.png)
 
@@ -266,7 +268,7 @@ Write in the day → stem what matters → a note collects links → write a dra
 |---|---|
 | ![5.1](method/5-1-write.png) **5.1 Write in the day.** Reading notes and a meeting as they come; no names, no filing. | ![5.2](method/5-2-stem.png) **5.2 Stem what matters.** Select, ⌥⌘N, name it; the lines move to a note, a one-sentence link stays. A thread's answer stems the same way. |
 | ![5.3](method/5-3-again.png) **5.3 Days later, the same idea.** Monday's line about Tom's numbers goes into the note that already exists; Monday keeps a link. | ![5.4](method/5-4-collects.png) **5.4 The note collects.** Its lines came from two days and a thread; the Links tab shows each place. Nobody kept that list. |
-| ![5.5](method/5-5-draft.png) **5.5 Start a draft from links.** ⌘N, headings for the outline, ⌘P and ⌘⇧↩ under each to bring in the notes it draws on. | ![5.6](method/5-6-write-from.png) **5.6 Write from it, with peeks open.** ⌥-click a link to read the note under it, write your own paragraph above, delete the link once the paragraph stands alone. ⌘L on a paragraph asks the agent to check it. |
+| ![5.5](method/5-5-draft.png) **5.5 Start a draft from links.** ⌘N, headings for the outline, ⌘P and ⌘⇧↩ under each to bring in the notes it draws on. | ![5.6](method/5-6-write-from.png) **5.6 Write from it, with peeks open.** Put the caret on a link to read the note under it (built 2026-10-29, caret-driven), write your own paragraph above, delete the link once the paragraph stands alone. ⌘L on a paragraph asks the agent to check it. |
 
 At the end of the week the files are: two day pages that read as short notes with links; `notes/Think slow, act
 fast.md`, `notes/Reference class forecasting.md` (lines from two days and a thread); a thread note pointing at the
@@ -299,8 +301,8 @@ Not in the plans; each is drawn above so you can judge it.
 2. **⌥⌘N with nothing selected:** the plan inserts only a link at the caret (`PLAN-stems.md:102`). ⌘⇧↩ in the picker
    now does that too. Keep both, or make ⌥⌘N with nothing selected stem the caret's line (one line is the common case,
    frame 1.7)?
-3. **Peek: read-only or editable?** (model.md open question 2.) The mockups show the thread card's editor, which would
-   make it editable.
+3. ~~**Peek: read-only or editable?**~~ Read-only (built 2026-10-29): a file has one writer in pile, and an editable
+   peek would be a second. `gd` opens the note to write in it.
 4. **⌥↩ means "peek" in the picker but "open the link" in the page** ([`lib.rs:228`](../../../crates/pile/src/lib.rs#L228)).
    Accept the split (Heptabase has it too), or move peek in the picker to another key? And should a keyboard peek
    exist in the page for non-Vim use (⌥⌘↩ is free there; only the find bar uses it,

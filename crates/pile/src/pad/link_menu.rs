@@ -58,7 +58,7 @@ pub(super) struct Links {
     menu: Option<LinkMenu>,
     dismissed: Option<usize>,
     /// The folder's Markdown files, listed off the UI thread, and when.
-    notes: Option<(Arc<Vec<Note>>, Instant)>,
+    pub(super) notes: Option<(Arc<Vec<Note>>, Instant)>,
     listing: bool,
     matcher: Matcher,
 }
@@ -174,7 +174,7 @@ impl Pad {
 
     /// Lists the folder's notes off the UI thread; then refreshes the list, and follows `then`'s
     /// link (into a new window if it says so) if a follow was waiting on them.
-    fn list_notes(
+    pub(super) fn list_notes(
         &mut self,
         then: Option<(links::Target, bool)>,
         window: &mut Window,
@@ -196,6 +196,7 @@ impl Pad {
                     this.refresh_link_items();
                     cx.notify();
                 }
+                this.peek_names_listed(window, cx);
                 if let Some((target, new_window)) = then {
                     this.follow(target, new_window, true, window, cx);
                 }
@@ -369,7 +370,15 @@ impl Pad {
     ) {
         let notes = self.links.notes.as_ref().map(|(n, _)| n.as_slice());
         let days = self.pile.days();
-        match links::resolve(&target, &self.note_dir(), &self.root, &days, notes) {
+        let note = self.path();
+        match links::resolve(
+            &target,
+            note.as_deref(),
+            &self.note_dir(),
+            &self.root,
+            &days,
+            notes,
+        ) {
             Follow::Open(path) if new_window => self.open_in_new_window(path, None, cx),
             Follow::Open(path) => self.open_here(path, None, window, cx),
             Follow::Url(url) => cx.open_url(&url),

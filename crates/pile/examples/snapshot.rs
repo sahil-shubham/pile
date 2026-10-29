@@ -13,7 +13,9 @@
 //! pile out as on the iPhone (touch mode, 390x844 unless sized). The window is in front, as the
 //! one you type in is; `PILE_SNAPSHOT_BEHIND=1` puts another window in front of it at the end.
 //! `PILE_SNAPSHOT_POINTER=450,20` moves the pointer there (points from the window's top left)
-//! before the screenshot, for what changes under it (the week strip on a day page).
+//! before the screenshot, for what changes under it (the week strip, the back and forward
+//! buttons); `PILE_SNAPSHOT_POINTER_MS=75` takes the picture that long after (default 400, past
+//! any fade).
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -455,6 +457,12 @@ fn main() {
             window.dispatch_event(moved.to_platform_input(), cx);
         })
         .unwrap();
+        cx.run_until_parked();
+        let ms = std::env::var("PILE_SNAPSHOT_POINTER_MS")
+            .ok()
+            .and_then(|ms| ms.parse().ok())
+            .unwrap_or(400);
+        cx.advance_clock(std::time::Duration::from_millis(ms));
         cx.run_until_parked();
     }
     cx.update_window(handle, |_, window, cx| window.render_frame(cx))
