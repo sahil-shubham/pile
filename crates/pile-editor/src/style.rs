@@ -225,9 +225,12 @@ impl EditorStyle {
         self.padding_top.unwrap_or(self.padding)
     }
 
-    /// The run for `len` bytes of a line styled `line` under the inline `styles` (outermost first).
+    /// The run for `len` bytes of a line styled `line` under the inline `styles` (outermost first). A link's text
+    /// is underlined as well as coloured, so a link reads as one in a heading or on a highlight, whatever the
+    /// line's colour; its syntax and destination, when they show, are not (a marker or URL inside it ends it).
     pub fn text_run(&self, line: LineStyle, styles: &[InlineStyle], len: usize) -> TextRun {
         let mut highlight = None;
+        let mut link = false;
         let mut run = TextRun { len, font: self.base_font(line.kind), color: self.text, ..TextRun::default() };
         match line.kind {
             LineKind::Heading(_) => run.color = self.heading,
@@ -264,16 +267,32 @@ impl EditorStyle {
                     run.font.family = self.code_font_family.clone();
                     run.color = self.code_text;
                 }
-                InlineStyle::Link => run.color = self.link,
-                InlineStyle::Image => run.color = self.image,
-                InlineStyle::Url => run.color = self.url,
-                InlineStyle::Marker => run.color = self.marker,
+                InlineStyle::Link => {
+                    run.color = self.link;
+                    link = true;
+                }
+                InlineStyle::Image => {
+                    run.color = self.image;
+                    link = false;
+                }
+                InlineStyle::Url => {
+                    run.color = self.url;
+                    link = false;
+                }
+                InlineStyle::Marker => {
+                    run.color = self.marker;
+                    link = false;
+                }
                 InlineStyle::Definition | InlineStyle::Html => run.color = self.muted,
                 InlineStyle::Underline => run.underline = Some(UnderlineStyle { thickness: px(1.), color: None, wavy: false }),
                 // A line is shaped at one size (GPUI's runs carry no size or baseline shift), so `<sub>`/`<sup>`
                 // text shows in the line's size; only its tags hide.
                 InlineStyle::Sub | InlineStyle::Sup => {}
             }
+        }
+        // Drawn in the run's own colour: the link's, or code's inside a link.
+        if link {
+            run.underline = Some(UnderlineStyle { thickness: px(1.), color: None, wavy: false });
         }
         // On a highlight, quiet colours (a revealed marker or tag, a URL, struck text) would sink into it: pile's
         // faint marker grey on its dark green wash is about 1.2 : 1 (Sahil's screenshot, 2026-10-25). They move
@@ -387,6 +406,22 @@ mod tests {
         assert_eq!(run.color, style.marker);
         assert_eq!(run.font.weight, FontWeight::BOLD);
         assert_eq!(run.len, 3);
+    }
+
+    #[test]
+    fn a_links_text_is_underlined_in_its_colour_but_not_its_syntax() {
+        let style = EditorStyle::default();
+        for kind in [LineKind::Paragraph, LineKind::Heading(2)] {
+            let text = style.text_run(line(kind), &[InlineStyle::Link], 4);
+            assert_eq!(text.color, style.link, "{kind:?}");
+            assert_eq!(text.underline.map(|u| u.color), Some(None), "{kind:?}: underlined in the run's colour");
+            let bold = style.text_run(line(kind), &[InlineStyle::Link, InlineStyle::Strong], 4);
+            assert!(bold.underline.is_some(), "{kind:?}: bold inside a link is the link");
+            for syntax in [InlineStyle::Marker, InlineStyle::Url] {
+                assert_eq!(style.text_run(line(kind), &[InlineStyle::Link, syntax], 1).underline, None, "{kind:?} {syntax:?}");
+            }
+            assert_eq!(style.text_run(line(kind), &[], 4).underline, None, "{kind:?}: text outside a link");
+        }
     }
 
     #[test]

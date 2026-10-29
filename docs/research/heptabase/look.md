@@ -8,7 +8,7 @@ heading, a highlight and an image added. Nothing in the journal or in pile's cod
 the thread card comes from the snapshot's stand-in model, not a real one. Mac only: none of these would look
 different enough on the phone to change the decision.
 
-## 17. Headings in ink, not the accent blue
+## 17. Headings in ink, not the accent blue (built 2026-10-29)
 
 ![Headings: today, ink, ink plus underlined links; light and dark](look/17-headings.png)
 
@@ -25,6 +25,13 @@ heading line gets an underline, `crates/pile-editor/src/style.rs:267`).
 
 **Trade-off:** the page loses its only colour when there's no link or highlight on screen. It looks quieter in
 light mode and plainer in dark mode. The caret stays blue.
+
+**Built (2026-10-29), as the third column:** Sahil chose ink headings with the links underlined. Headings are the
+text's colour on the page, in source mode, in a thread's card and in the ⌘P preview, light and dark, Mac and iPhone
+(`heading: p.ink`, `Style::markdown`'s heading role). Every link's text is the accent and underlined, in a heading or
+not: Markdown links, wiki links, Obsidian day links, bare and `<…>` addresses (`EditorStyle::text_run`; the preview's
+link role). A link's syntax and destination, shown while the caret is in it, stay faint and aren't underlined, and
+private mode's made-up words keep the look. Tests: `crates/pile/tests/headings.rs` reads the window's pixels.
 
 ## 18. The page column capped at about 72 characters
 
@@ -66,7 +73,7 @@ same fill (`pad.rs:2351`).
 - Without a shadow, the card's top edge relies on the fill alone to separate it from the line it hangs from. It does
   in light mode; in dark mode with no ring it's faint.
 
-## 20. Week strip on a day page
+## 20. Week strip on a day page (built 2026-10-29)
 
 ![Title bar: today, the week strip on Thu 29, stepped back to Wed 28, dark](look/20-week-strip.png)
 
@@ -82,6 +89,17 @@ this quick version: showing it only on hover or while stepping, and clicking a d
 ("Thursday, 29 October 2026") is gone while it shows. Sahil already noticed the year was missing once (journal, 25
 Oct). The title bar is also where you drag the window, so a hover trigger would make the strip appear every time you
 move the window `[INFERENCE]`. Showing it while stepping, or on a click on the date, avoids that.
+
+**Built (2026-10-29), with Sahil's changes** ("dimmer when I am not hovering, and the dot below the date can be for
+the number of notes for that day"): on a day page the title bar always shows the week, dim (muted) until the
+pointer is over it, then full strength; the open day in a tinted chip, today bold in the accent even when another
+day is open. Under each day a dot per note: its page once it has writing, and its stems (`2026-10-28.work.md`), up
+to four, so four dots mean four notes or more. Counted from one listing of `days/` (names only) when a day is shown,
+a stem is made, or the window comes forward. Clicking a day opens it; ⌥⌘[ / ⌥⌘] move the chip. Pressing a day
+doesn't drag the window; the rest of the bar does. A week across two months names the new one where it starts
+(`Sun 1 Nov`); the full date stays the window's title. The iPhone keeps the date: the week fills its top bar edge to
+edge with days narrower than a finger, wider still in Menlo, and with no pointer it would never brighten. Code:
+`crates/pile/src/pad/week.rs`; tests: `crates/pile/tests/week_strip.rs`.
 
 ## 21. Files tab shows "Thu 29 · first line"; Outline falls back to top-level bullets
 

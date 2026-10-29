@@ -314,6 +314,7 @@ impl Pad {
                         modified: Some(std::time::SystemTime::now()),
                     });
                 }
+                self.week_note_made(path, cx);
                 true
             }
             Err(error) => {

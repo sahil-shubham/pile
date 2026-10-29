@@ -119,6 +119,16 @@ current folder opening in their own window (`research/notes-corpus.md` §B 3.8).
 - **No system title bar.** pile draws its own *(Built)*:
   - 40 px tall and the page's colour, with the window buttons inset at (16, 14).
   - The day ("Friday, 9 October 2026", or the file name) in the centre, in the small muted size.
+  - **On a day page, its week instead** *(Built, 2026-10-29, look.md §20)*: `Mon 26 … Sun 1 Nov`, Monday to
+    Sunday, the first day of a new month with its month. Dim (muted) until the pointer is over it, then full
+    strength. The open day sits in a tinted chip; today is bold in the accent whichever day is open. Under each
+    day, a dot per note it has: its page once it exists (pile makes it on the first keystroke; the open day's
+    counts from its first letter) and its stems (`days/2026-10-14.work.md`, a stem's stems too), up to four:
+    **four dots mean four notes or more**. Counted from one listing of `days/`, names only, when a day is shown,
+    a stem is made, or the window comes back to the front. Clicking a day opens it, empty days too (nothing is
+    made until you write); ⌥⌘[ / ⌥⌘] (Vim too) move the chip. Pressing a day doesn't move the window; the rest
+    of the bar still does. The full date stays the window's title. The iPhone keeps the date: seven days fill its
+    top bar edge to edge, narrower than a finger, and there's no pointer to brighten them.
   - The save state on the right (§5).
   - Dragging it moves the window; double-clicking zooms, as the system title bar would.
 
@@ -144,11 +154,11 @@ hidden.)*
 | Markdown | Looks like |
 |---|---|
 | `---` frontmatter at the top of a file | Muted, as data: never styled as headings or quotes *(built)* |
-| `# Heading` | `#` dimmed; heading text bold + accent colour. Same size as body text (base `Editor` has one line height; that's also iA Writer's look) |
+| `# Heading` | `#` dimmed; heading text bold, in the text's colour (ink, not the accent: size and weight mark a heading, and blue means only a link, look.md §17, built 2026-10-29). Same size as body text (base `Editor` has one line height; that's also iA Writer's look) |
 | `**bold**`, `_italic_`, `~~strike~~` | Rendered bold / italic / struck; the markers dimmed |
 | `` `code` `` | Tinted background; markers dimmed |
-| `[text](url)` | Text in link colour; `(url)` dimmed; ⌘-click (or Vim `gd`) follows it *(following built, `PLAN-stems.md`)* |
-| `https://…`, `<https://…>` | In link colour, ⌘-click (or Vim `gd`) opens it in the browser. A bare address ends as GitHub ends it: trailing punctuation and an unmatched `)` aren't part of it; not inside code *(built)* |
+| `[text](url)` | Text in link colour and underlined, in a heading too (only the linked words); `(url)` dimmed and not underlined; ⌘-click (or Vim `gd`) follows it *(following built, `PLAN-stems.md`)* |
+| `https://…`, `<https://…>` | In link colour and underlined (not the `<` `>`), ⌘-click (or Vim `gd`) opens it in the browser. A bare address ends as GitHub ends it: trailing punctuation and an unmatched `)` aren't part of it; not inside code *(built)* |
 | `- item`, `1. item`, `- [ ] task` | Markers dimmed; done tasks dimmed and struck. A wrapped item continues under its text, past the marker; a guide line runs beside each nesting level, through wrapped rows, and stops where the list ends (blank lines carry only the guides shared above and below) *(built; gpui-base patches, `vendor/README.md`)* |
 | `![alt](path)`, `![[name.png\|500]]` | Its own colour, not a marker's grey: the alt text or name in violet, `![`, `](path)`, `![[`, `\|500]]` in a quieter violet, so an image line doesn't read as prose. Obsidian embeds count only for image files (`![[a note]]` is left alone) and not inside code *(built)* |
 | `> quote` | `>` dimmed; text in a quieter colour |

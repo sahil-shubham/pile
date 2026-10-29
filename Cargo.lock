@@ -5671,6 +5671,7 @@ dependencies = [
  "futures",
  "getrandom 0.2.17",
  "gpui-kit",
+ "gpui-pre-apple",
  "image",
  "jiff",
  "jpeg-decoder",

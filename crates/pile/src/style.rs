@@ -9,7 +9,7 @@ use gpui_kit::base::ThemeAppearance;
 use gpui_kit::base::input::HighlightStyleResolver;
 use gpui_kit::{
     App, FontStyle, FontWeight, Global, HighlightStyle, Hsla, Pixels, Point, SharedString,
-    StrikethroughStyle, Window, WindowAppearance, point, px, rgb,
+    StrikethroughStyle, UnderlineStyle, Window, WindowAppearance, point, px, rgb,
 };
 use pile_editor::{Blink, CaretShape, CaretStyle, EditorStyle};
 use pile_markdown::ViewMode;
@@ -221,7 +221,8 @@ impl Style {
     }
 
     /// How each markdown role looks in text pile styles itself (the picker's preview). Markers
-    /// are quiet; nothing changes size.
+    /// are quiet; nothing changes size. Headings are bold ink, as on the page; links are the
+    /// accent and underlined, so a link in a heading shows as one.
     pub fn markdown(&self) -> MarkdownStyles {
         let p = &self.palette;
         let struck = StrikethroughStyle {
@@ -235,7 +236,7 @@ impl Style {
                 Role::Heading,
                 HighlightStyle {
                     font_weight: Some(FontWeight::BOLD),
-                    ..HighlightStyle::color(p.accent)
+                    ..HighlightStyle::color(p.ink)
                 },
             ),
             (Role::Strong, FontWeight::BOLD.into()),
@@ -261,7 +262,17 @@ impl Style {
                     ..Default::default()
                 },
             ),
-            (Role::Link, HighlightStyle::color(p.accent)),
+            (
+                Role::Link,
+                HighlightStyle {
+                    underline: Some(UnderlineStyle {
+                        thickness: px(1.),
+                        color: None,
+                        wavy: false,
+                    }),
+                    ..HighlightStyle::color(p.accent)
+                },
+            ),
             (Role::Url, HighlightStyle::color(p.faint)),
             // An image reference: the name in the image colour, its syntax and path the same colour,
             // quieter. Not faint like markers, so the line reads as a picture, not a sentence. The
@@ -316,10 +327,11 @@ impl Style {
     /// The page's look for pile-editor's `MarkdownEditor` (docs/PLAN-editor.md D18, E5), in pile's
     /// fonts and colours. The page (`ViewMode::Page`) sizes its headings on Typora's scale (2,
     /// 1.5, 1.25 em, then the text's size) from pile's text size; source (`ViewMode::Source`) is
-    /// what the page looked like before: one size for everything, headings bold and accent, quiet
-    /// markers. A steady thin caret either way. The column's width and place stay
-    /// `Pad::column`'s, so the editor fills its box: no padding, no maximum width (a window's
-    /// page gives itself room above its first line, `Pad::editor_style`).
+    /// one size for everything. Either way headings are bold ink, so size and weight mark them
+    /// and the accent means only a link (look.md §17), with quiet markers and a steady thin caret.
+    /// The column's width and place stay `Pad::column`'s, so the editor fills its box: no padding,
+    /// no maximum width (a window's page gives itself room above its first line,
+    /// `Pad::editor_style`).
     pub fn markdown_editor(&self, mode: ViewMode) -> EditorStyle {
         let p = &self.palette;
         let family = self.type_.body_family.clone();
@@ -338,7 +350,7 @@ impl Style {
             heading_line_height,
             heading_weight: FontWeight::BOLD,
             text: p.ink,
-            heading: p.accent,
+            heading: p.ink,
             muted: p.muted,
             background: p.paper,
             marker: p.faint,
@@ -538,7 +550,7 @@ mod tests {
                 assert_eq!(faint, p.faint);
             }
             assert_eq!(e.code_background, p.faint.opacity(0.22));
-            assert_eq!(e.heading, p.accent);
+            assert_eq!(e.heading, p.ink, "headings in ink: the accent is for links");
             assert_eq!(e.link, p.accent);
             assert_eq!(e.caret.color, p.accent);
             assert_eq!(e.selection, p.selection);

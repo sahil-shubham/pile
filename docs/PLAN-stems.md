@@ -89,7 +89,7 @@ rename-everywhere) broke the trust that your files are yours. pile never rewrite
 - **When the path no longer leads anywhere** (the note was moved or renamed in Finder): found by its file name
   anywhere in the folder (as images are). If that fails, a notice says "No note at …" (built); offering the picker
   prefilled with its name is still to come.
-- **Looks:** Markdown link text in the accent colour, the path faint (built, as for every link). Still to come: a
+- **Looks:** Markdown link text in the accent colour and underlined, the path faint (built, as for every link). Still to come: a
   link to a note that doesn't exist, dimmer.
 
 ## Stemming a selection

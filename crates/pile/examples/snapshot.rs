@@ -12,6 +12,8 @@
 //! `PILE_SNAPSHOT_OPEN` then, as typed text would be Vim's commands. `PILE_SNAPSHOT_PHONE=1` lays
 //! pile out as on the iPhone (touch mode, 390x844 unless sized). The window is in front, as the
 //! one you type in is; `PILE_SNAPSHOT_BEHIND=1` puts another window in front of it at the end.
+//! `PILE_SNAPSHOT_POINTER=450,20` moves the pointer there (points from the window's top left)
+//! before the screenshot, for what changes under it (the week strip on a day page).
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -438,6 +440,21 @@ fn main() {
             .unwrap();
         cx.update_window(other, |_, window, _| window.activate_window())
             .unwrap();
+        cx.run_until_parked();
+    }
+    if let Some((x, y)) = std::env::var("PILE_SNAPSHOT_POINTER").ok().and_then(|s| {
+        let (x, y) = s.split_once(',')?;
+        Some((x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?))
+    }) {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let moved = gpui_kit::MouseMoveEvent {
+                position: gpui_kit::point(px(x), px(y)),
+                ..Default::default()
+            };
+            window.dispatch_event(moved.to_platform_input(), cx);
+        })
+        .unwrap();
         cx.run_until_parked();
     }
     cx.update_window(handle, |_, window, cx| window.render_frame(cx))

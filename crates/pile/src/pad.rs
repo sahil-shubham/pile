@@ -62,6 +62,7 @@ mod highlights;
 mod link_menu;
 mod picker;
 mod thread;
+mod week;
 pub mod find;
 
 pub use link_menu::MenuShown;
@@ -296,6 +297,8 @@ pub struct Pad {
     page_colours: (gpui_kit::Hsla, gpui_kit::Hsla),
     /// The find bar under the title bar (`find`), while it is open.
     find: Option<find::FindBar>,
+    /// The week of the day page shown, for the title bar's strip (`week`).
+    week: Option<week::Week>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -430,6 +433,8 @@ impl Pad {
                     if this.follows_today && this.shown != Some(Shown::Day(day_of(&now()))) {
                         this.go_today(window, cx);
                     } else {
+                        // Notes made elsewhere (Finder, another app) show in the week's dots.
+                        this.list_week(cx);
                         this.take_in_elsewhere(window, cx);
                     }
                 } else {
@@ -628,6 +633,7 @@ impl Pad {
             take_in_polling: false,
             paint_probe: Rc::default(),
             find: None,
+            week: None,
             page_colours: (style.palette.paper, style.palette.ink),
             embedded,
             thread: None,
@@ -1180,6 +1186,7 @@ impl Pad {
                 _ => text.len()..text.len(),
             });
         self.shown = shown;
+        self.list_week(cx);
         match notice {
             Some(text) => self.say(text, Lasts::WithPage, cx),
             None => self.notice = None,
@@ -2707,9 +2714,14 @@ impl Pad {
         self.caret_bounds(cx)
     }
 
-    /// pile's own title bar (`windows::titlebar`): the title, and a failed save if there is one.
-    fn titlebar(&self, style: &Style, cx: &App) -> impl IntoElement {
-        crate::windows::titlebar(style, self.shown_title(cx), self.indicator(style, cx))
+    /// pile's own title bar (`windows::titlebar`): the title, or on a day page its week
+    /// (`week`), and a failed save if there is one.
+    fn titlebar(&self, style: &Style, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = match self.render_week(style, cx) {
+            Some(week) => week.into_any_element(),
+            None => self.shown_title(cx).into_any_element(),
+        };
+        crate::windows::titlebar(style, title, self.indicator(style, cx))
     }
 
     /// Focus back on the document; without one (a folder window, a card), on the sidebar or the

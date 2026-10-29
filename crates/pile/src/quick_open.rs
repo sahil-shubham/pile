@@ -1662,12 +1662,18 @@ fn role_runs(roles: &[Roles]) -> Vec<(Range<usize>, Roles)> {
     out
 }
 
+/// The style of text with `roles`, layered in `Role::ALL`'s order. A link's syntax (`[`, `<`) is
+/// in the link's role as well as the marker's: it stays quiet, without the link's underline.
 fn style_of(roles: Roles, resolver: &dyn HighlightStyleResolver) -> HighlightStyle {
-    Role::ALL
+    let mut style = Role::ALL
         .iter()
         .filter(|role| roles.has(**role))
         .filter_map(|role| resolver.style(role.name()))
-        .fold(HighlightStyle::default(), HighlightStyle::highlight)
+        .fold(HighlightStyle::default(), HighlightStyle::highlight);
+    if roles.has(Role::Marker) {
+        style.underline = None;
+    }
+    style
 }
 
 /// Recent files first, in recent order; then newest modified first.
