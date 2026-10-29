@@ -47,6 +47,8 @@ Claims for `docs/GUARANTEES.md`, each with the assumptions that bound it:
 | G7 | Another app's write to a file is never overwritten without first being recorded as edits | The swap-rename and FSEvents path (`PLAN-sync.md`) |
 | G8 | Corrupt, rolled-back, forked or replayed bucket data is rejected, never applied | The key isn't compromised; devices holding it are trusted (`PLAN-sync.md` threat model) |
 
+G2's order is enforced and tested on every path that writes a page (`crates/pile-core/src/doc.rs`): `save_unless_changed` flushes the log (`doc.rs:610`) before `save::replace` (`:616`), and `create_page` (`:302`) and `create_from_elsewhere` (`:934`) before `save::write_new`; `save`, `take`, the first keystroke, recovery on open and `close` all write through `save_unless_changed`. The `save` record after the file is in place is left to the next flush: if a power cut loses it, the file holds the log's latest state, which `look` and `DocLog::open` treat as pile's own, and open records the lost `save` again (`log.rs:858`). Tested by `a_power_cut_right_after_the_file_is_replaced_leaves_a_file_the_history_reproduces` (`doc.rs`) and `crash_between_rename_and_save_record_is_clean` (`log.rs`), which cut each log segment back to its last flushed length (`log::power_cut`). Found by the Verus pilot (`docs/research/formal/verus.md`); before the fix the log was flushed only after the folder flush.
+
 "Never lost" means: unless every copy is gone, or an assumption above fails. The doc says that out loud.
 
 ## 2. Where each technique goes

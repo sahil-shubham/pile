@@ -295,16 +295,17 @@ impl Doc {
         let page = Page::new(ulid, now);
         let text = page.text() + body;
         // The log first, as for a day page's first keystroke: its history starts empty and the
-        // frontmatter is pile's first edit.
+        // frontmatter is pile's first edit. Flushed before the file is written (write-ahead); the
+        // `save` after it is left to the next flush (`DocLog::open` records it if it's lost).
         let (mut log, _) = DocLog::open(&pile.private(), pile.writer(), &id, path, now)?;
         log.record(&text, Src::Meta, now, now)?;
+        log.sync()?;
         // Written without replacing anything, even a file that appeared since the check (its
         // history, under a fresh id, is then simply never used).
         let Some(saved) = save::write_new(path, text.as_bytes())? else {
             return Ok(None);
         };
         log.saved(path, saved, By::Pile, now)?;
-        log.sync()?;
         Ok(Some(id))
     }
 
@@ -600,11 +601,13 @@ impl Doc {
     /// `Saving::ChangedOutside`, and `incoming` takes the change in. Fails with
     /// `ErrorKind::NotFound` when the file was moved or deleted outside pile (`gone`).
     pub fn save_unless_changed(&mut self, now: &Zoned) -> io::Result<Saving> {
-        // Write-ahead: what the page holds is in the log before it's in the file.
+        // Write-ahead: what the page holds is in the log, flushed, before it's in the file, so
+        // the file never holds text the log can't reproduce, whenever the power goes.
         self.catch_up(now)?;
         if self.log.is_none() || !self.unsaved {
             return Ok(Saving::Nothing);
         }
+        self.log.as_ref().expect("checked above").sync()?;
         let text = self.page.text();
         let hash = state_hash(&text);
         let known = self.disk.as_ref().map(|disk| disk.hash.as_str());
@@ -623,9 +626,10 @@ impl Doc {
         // own text for a change from outside.
         self.disk = Some(OnDisk { hash, text: None });
         replaced.synced?;
+        // Left to the next flush: lost, the file still holds the log's latest state, which
+        // `look` and `DocLog::open` take as pile's own (the latter records the `save` again).
         let log = self.log.as_mut().expect("checked above");
         log.saved(&self.path, replaced.saved, By::Pile, now)?;
-        log.sync()?;
         self.unsaved = false;
         if let (Some(id), Some(disk)) = (&self.path_id, &self.disk) {
             index::note(&self.private, id, &self.path, &disk.hash);
@@ -926,11 +930,12 @@ pub fn create_from_elsewhere(
     v.sort();
     let text = merged.text().to_owned();
     let mut log = DocLog::start(&private, pile.writer(), doc_id, path, &text, Some(v), now)?;
+    // Write-ahead, as `save_unless_changed`.
+    log.sync()?;
     let Some(saved) = save::write_new(path, text.as_bytes())? else {
         return Ok(false);
     };
     log.saved(path, saved, By::Pile, now)?;
-    log.sync()?;
     if doc_id.starts_with("path-") {
         index::note(&private, doc_id, path, &state_hash(&text));
     }
@@ -2253,6 +2258,48 @@ mod tests {
         assert_eq!(read(&path), "a\nb\n", "nothing doubled");
         assert_eq!(doc.text(), "a\nb\n");
         assert_eq!(from_outside(&pile, &path), "");
+    }
+
+    #[test]
+    fn a_power_cut_right_after_the_file_is_replaced_leaves_a_file_the_history_reproduces() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, pile, _) = setup();
+        let t1 = at("2026-10-08T09:00[Asia/Kolkata]");
+        // The next day: recording the save needs a new segment, in a folder that can't take one,
+        // so the save stops right after the file is in place, where the power is then cut.
+        let t2 = at("2026-10-09T09:00[Asia/Kolkata]");
+        let path = dir.path().join("note.md");
+        write(&path, "a\n");
+        let (mut doc, _) = Doc::open(path.clone(), &pile, &t1).unwrap();
+        doc.update("a\nb\n", Src::Key, &t1, &t1).unwrap();
+        let segments = pile
+            .private()
+            .join("log")
+            .join(plain_id(&pile, &path))
+            .join(W);
+        let mode = |m| std::fs::set_permissions(&segments, std::fs::Permissions::from_mode(m));
+        mode(0o500).unwrap();
+        let failed = doc.save(&t2);
+        mode(0o755).unwrap();
+        assert!(failed.is_err(), "the file is written, its record isn't");
+        assert_eq!(read(&path), "a\nb\n");
+        drop(doc);
+        log::power_cut::cut(&pile.private().join("log"));
+
+        let t3 = at("2026-10-09T09:05[Asia/Kolkata]");
+        let (doc, opened) = Doc::open(path.clone(), &pile, &t3).unwrap();
+        assert_eq!(opened, Opened::Normal);
+        assert_eq!(doc.text(), "a\nb\n", "no text lost");
+        assert_eq!(
+            from_outside(&pile, &path),
+            "",
+            "the history holds the file's text as typed here, not as a change from outside"
+        );
+        assert_eq!(
+            doc.log.as_ref().unwrap().last_save().unwrap().1,
+            state_hash("a\nb\n"),
+            "the lost `save` is recorded on reopening"
+        );
     }
 
     #[test]

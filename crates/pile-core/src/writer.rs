@@ -2,10 +2,11 @@
 //!
 //! The UI thread never waits on the disk. It sends commands (the text after a burst of typing, a
 //! request to save, to sync, to close) and gets results back as events. The thread runs commands
-//! strictly in order, so the write-ahead order holds: a change is appended to the log before any
-//! save that includes it, and the save record follows the atomic rename. Taking in other devices'
-//! edits is the one place the thread waits on the UI instead: it works the merge out, and records
-//! it only once the editor has applied it to the text it last sent (`TakeIn`).
+//! strictly in order, so the write-ahead order holds: a change is appended to the log, and the
+//! log flushed, before any save that includes it, and the save record follows the atomic rename
+//! (`Doc::save_unless_changed`). Taking in other devices' edits is the one place the thread waits
+//! on the UI instead: it works the merge out, and records it only once the editor has applied it
+//! to the text it last sent (`TakeIn`).
 //!
 //! This is the classic Unix arrangement for durable writes: a single writer owns the files, the
 //! log is append-only and `fsync`ed in batches (group commit), the page is replaced by

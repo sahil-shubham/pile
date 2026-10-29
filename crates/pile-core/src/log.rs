@@ -855,7 +855,16 @@ impl DocLog {
             None => Recovery::Unsaved {
                 saved_seq: log.state.saved.as_ref().map(|s| s.0),
             },
-            Some(f) if state_hash(&f) == l_hash => Recovery::Clean,
+            Some(f) if state_hash(&f) == l_hash => {
+                // The file holds the latest state, but the `save` saying so was lost (a power
+                // cut after the file was replaced: a save flushes the history before it writes
+                // the file, and leaves its `save` record to the next flush). Recorded now, as if
+                // it had landed.
+                if !l_is_saved {
+                    log.saved(path, save::stat(path)?, By::Pile, now)?;
+                }
+                Recovery::Clean
+            }
             Some(f) => {
                 let f_hash = state_hash(&f);
                 if log.state.saved.as_ref().is_some_and(|(_, h)| *h == f_hash) {
@@ -1271,6 +1280,13 @@ impl DocLog {
     pub fn sync(&self) -> io::Result<()> {
         if let Some(segment) = &self.file {
             save::full_sync(&segment.file)?;
+            #[cfg(test)]
+            if let Some(day) = self.segment {
+                power_cut::synced(
+                    self.dir.join(format!("{day}.log")),
+                    segment.file.metadata()?.len(),
+                );
+            }
         }
         self.mark()
     }
@@ -1463,6 +1479,44 @@ pub fn state_at(
         return Ok(None);
     };
     Ok(replay(&objects, &records, |r| after(r)).map(|(state, _)| (state.seq, state.text)))
+}
+
+/// What a power cut leaves of the history, in tests: each segment as `DocLog::sync` last flushed
+/// it on this thread.
+#[cfg(test)]
+pub(crate) mod power_cut {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        static SYNCED: RefCell<HashMap<PathBuf, u64>> = RefCell::new(HashMap::new());
+    }
+
+    pub(super) fn synced(segment: PathBuf, len: u64) {
+        SYNCED.with(|synced| synced.borrow_mut().insert(segment, len));
+    }
+
+    /// Loses every segment's bytes under `dir` written since they were last flushed; a segment
+    /// never flushed is lost whole. The history must be closed.
+    pub(crate) fn cut(dir: &Path) {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                cut(&path);
+            } else if path.extension().is_some_and(|ext| ext == "log") {
+                match SYNCED.with(|synced| synced.borrow().get(&path).copied()) {
+                    Some(len) => fs::OpenOptions::new()
+                        .write(true)
+                        .open(&path)
+                        .and_then(|file| file.set_len(len))
+                        .unwrap(),
+                    None => fs::remove_file(&path).unwrap(),
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1813,11 +1867,19 @@ mod tests {
         let (mut log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 0)).unwrap();
         log.record("typed", Src::Key, &day1(9, 1), &day1(9, 1))
             .unwrap();
-        save::write_atomic(&f.page, b"typed").unwrap();
-        drop(log); // crash before the save record
+        log.sync().unwrap();
+        save(&mut log, &f.page, &day1(9, 1));
+        drop(log);
+        power_cut::cut(&f.private.join("log")); // the save record is lost
 
-        let (_, recovery) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 2)).unwrap();
+        let (log, recovery) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 2)).unwrap();
         assert_eq!(recovery, Recovery::Clean);
+        assert_eq!(log.text(), "typed");
+        assert_eq!(
+            log.last_save().unwrap().1,
+            state_hash("typed"),
+            "the lost save record is made again"
+        );
     }
 
     #[test]

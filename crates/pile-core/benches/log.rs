@@ -64,12 +64,17 @@ fn main() {
         "log_record_p99_us",
     );
 
+    // As `Doc::save_unless_changed` saves: the log flushed (write-ahead), the file replaced, the
+    // save recorded and left to the next flush.
     let mut saves = Vec::new();
-    for _ in 0..30 {
+    for i in 0..30 {
+        let at = text.len() - 40;
+        text.insert_str(at, ["a", "bc", " de"][i % 3]);
+        log.record(&text, Src::Key, &now, &now).unwrap();
         let start = Instant::now();
+        log.sync().unwrap();
         let saved = save::write_atomic(&file, text.as_bytes()).unwrap();
         log.saved(&file, saved, pile_core::By::Pile, &now).unwrap();
-        log.sync().unwrap();
         saves.push(start.elapsed());
     }
     let p50 = pct(&mut saves, 0.5);
