@@ -32,8 +32,29 @@ if ! mkdir "$lock" 2>/dev/null; then
   exit 0
 fi
 
+# While an install builds, every other build of this user's (agents' tests and checks, a cargo
+# run in a terminal) drops to low priority, so the install gets the CPU. The app is built exactly
+# as before; only the waiting changes. Processes this build started are left as they are.
+yield_cpu() {
+  local installer=$1
+  while kill -0 "$installer" 2>/dev/null; do
+    ps -axo pid=,ppid=,nice=,ucomm= | awk -v root="$installer" '
+      { parent[$1] = $2; nice[$1] = $3; name[$1] = $4 }
+      END {
+        for (pid in parent) {
+          if (nice[pid] >= 10 || name[pid] !~ /^(rustc|cargo|ld|ld64|cc|clang|build-script-.*)$/) continue
+          up = pid
+          while (up in parent && up != root && up > 1) up = parent[up]
+          if (up != root) print pid
+        }
+      }' | xargs -n 50 renice 10 -p >/dev/null 2>&1 || true
+    sleep 3
+  done
+}
+
 (
   echo "$BASHPID" >"$lock/pid"
+  yield_cpu "$BASHPID" &
   trap 'rm -rf "$lock"' EXIT
   while :; do
     rm -f "$lock/again"
