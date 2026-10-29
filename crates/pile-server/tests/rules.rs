@@ -165,6 +165,23 @@ impl World {
         assert_eq!(got.state, JoinState::Active);
         handover::open(&invite, &new.public(), &one_time, &unb64(&got.sealed.unwrap()).unwrap()).unwrap()
     }
+
+    /// A device looking for news under `m/` with the ETag it keeps, as its sync does: the
+    /// names listed, or `None` for 304.
+    fn look(&mut self, key: &DeviceKey, etag: &mut String) -> Option<Vec<String>> {
+        let a = self.send(key, "GET", "/v1/list?prefix=m/", b"", &[("If-None-Match", etag.as_str())]);
+        *etag = a.header("ETag").unwrap().to_owned();
+        match a.status {
+            304 => None,
+            200 => Some(a.json()["names"].as_array().unwrap().iter().map(|n| n["name"].as_str().unwrap().to_owned()).collect()),
+            s => panic!("a listing answered {s}: {:?}", a.json()),
+        }
+    }
+
+    /// The rings since the `from`th, as (event, except).
+    fn rung_since(&self, from: usize) -> Vec<(Event, Option<DeviceId>)> {
+        self.rung.0.lock().unwrap()[from..].to_vec()
+    }
 }
 
 fn mac() -> DeviceKey {
@@ -459,7 +476,7 @@ fn a_listing_comes_in_pages() {
 #[test]
 fn a_manifest_change_whose_end_was_lost_keeps_listings_honest_and_is_finished_after_the_grace() {
     use pile_server::Control;
-    use pile_server::control::PENDING_GRACE;
+    use pile_server::control::{Change, PENDING_GRACE};
     let (mac, phone) = (mac(), phone());
     let mut w = World::with_first(&mac);
     w.add(&mac, &phone, 7);
@@ -468,7 +485,7 @@ fn a_manifest_change_whose_end_was_lost_keeps_listings_honest_and_is_finished_af
     // The Mac's next write is begun and lands in the bucket, and then its request is dropped
     // (the client hung up): the generation never hears of it.
     let name = format!("m/{H}/000000000002");
-    block_on(w.server.control.manifest_begin(mac.id(), &name, w.now)).unwrap();
+    block_on(w.server.control.manifest_begin(mac.id(), &name, Change::Write, w.now)).unwrap();
     assert!(block_on(pile_server::put_note(&w.bucket, &name, b"m2".to_vec())).unwrap());
     let rung_before = w.rung.0.lock().unwrap().len();
 
@@ -479,8 +496,8 @@ fn a_manifest_change_whose_end_was_lost_keeps_listings_honest_and_is_finished_af
     w.now += PENDING_GRACE;
     assert_eq!(w.send(&phone, "GET", "/v1/list?prefix=m/", b"", &[("If-None-Match", &etag)]).status, 200);
 
-    // Past the grace it's finished as if the write had answered: the generation moves on and
-    // the others are rung.
+    // Past the grace the bucket shows it, so it's finished as if the write had answered: the
+    // generation moves on and the others are rung.
     w.now += 1;
     let after = w.send(&phone, "GET", "/v1/list?prefix=m/", b"", &[("If-None-Match", &etag)]);
     assert_eq!(after.status, 200);
@@ -490,6 +507,94 @@ fn a_manifest_change_whose_end_was_lost_keeps_listings_honest_and_is_finished_af
     assert_eq!(rung, vec![(Event::Manifests { generation: next.trim_matches('"').to_owned(), by: mac.id().to_string() }, Some(mac.id()))]);
     // And nothing new is nothing new again.
     assert_eq!(w.send(&phone, "GET", "/v1/list?prefix=m/", b"", &[("If-None-Match", &next)]).status, 304);
+}
+
+#[test]
+fn a_manifest_change_still_on_its_way_is_not_finished_before_the_bucket_shows_it() {
+    use pile_server::Control;
+    use pile_server::control::{Change, PENDING_GRACE};
+    // Two ways a change used to be finished before its write landed: an upload slower than the
+    // grace, and a fresh control plane (a new Durable Object instance) taking over a change
+    // its last instance stored as pending. Either way, the phone lists between, the write
+    // lands, its end is lost, and the phone must not be told "nothing new" while it lacks it.
+    for fresh_instance in [false, true] {
+        let (mac, phone) = (mac(), phone());
+        let mut w = World::with_first(&mac);
+        w.add(&mac, &phone, 7);
+        assert_eq!(w.put(&mac, &format!("m/{H}/000000000001"), b"m1").status, 201);
+        let mut etag = String::new();
+        assert!(w.look(&phone, &mut etag).is_some());
+        let rung_before = w.rung.0.lock().unwrap().len();
+
+        let name = format!("m/{H}/000000000002");
+        block_on(w.server.control.manifest_begin(mac.id(), &name, Change::Write, w.now)).unwrap();
+        if fresh_instance {
+            let pending = w.server.control.pending();
+            let notes = block_on(w.server.control.notes());
+            let (control, _) = block_on(LocalControl::load_reconciled(w.bucket.clone(), w.rung.clone(), w.now, 2, notes)).unwrap();
+            control.restore_pending(pending);
+            w.server.control = control;
+        } else {
+            w.now += PENDING_GRACE + 1;
+        }
+        // The phone looks while the body is still on its way: nothing new is listed yet.
+        let seen = w.look(&phone, &mut etag).expect("a change is pending: no 304");
+        assert!(!seen.contains(&name));
+        // The write lands, and its end is lost.
+        assert!(block_on(pile_server::put_note(&w.bucket, &name, b"m2".to_vec())).unwrap());
+        let seen = w.look(&phone, &mut etag);
+        assert!(seen.is_some_and(|n| n.contains(&name)), "fresh instance: {fresh_instance}: the phone was told nothing new");
+
+        // Past the grace the bucket shows it, so it's finished: the generation moves on, the
+        // others are rung once, and nothing new is nothing new again.
+        w.now += PENDING_GRACE + 1;
+        assert!(w.look(&phone, &mut etag).is_some_and(|n| n.contains(&name)));
+        let generation = etag.trim_matches('"').to_owned();
+        assert_eq!(w.rung_since(rung_before), vec![(Event::Manifests { generation, by: mac.id().to_string() }, Some(mac.id()))]);
+        assert_eq!(w.look(&phone, &mut etag), None);
+    }
+}
+
+#[test]
+fn a_stale_change_waits_for_the_bucket_to_show_it_done() {
+    use pile_server::Control;
+    use pile_server::control::{Change, PENDING_GRACE};
+    let (mac, phone) = (mac(), phone());
+    let mut w = World::with_first(&mac);
+    w.add(&mac, &phone, 7);
+    let old = format!("m/{H}/000000000001");
+    assert_eq!(w.put(&mac, &old, b"m1").status, 201);
+    let mut etag = String::new();
+    assert!(w.look(&phone, &mut etag).is_some());
+    let rung_before = w.rung.0.lock().unwrap().len();
+
+    // A removal whose delete hasn't reached the bucket past the grace stays pending.
+    block_on(w.server.control.manifest_begin(mac.id(), &old, Change::Removal, w.now)).unwrap();
+    w.now += PENDING_GRACE + 1;
+    assert!(w.look(&phone, &mut etag).is_some_and(|n| n.contains(&old)));
+    // It lands, its end lost: listed gone at once, and finished (unrung, as a removal is)
+    // once the bucket shows it, a grace after it was last asked.
+    block_on(pile_server::Bucket::delete(&*w.bucket, &old)).unwrap();
+    assert_eq!(w.look(&phone, &mut etag), Some(vec![]));
+    w.now += PENDING_GRACE + 1;
+    let before = etag.clone();
+    assert_eq!(w.look(&phone, &mut etag), Some(vec![]));
+    assert_eq!(api::Gen::parse(&etag), api::Gen::parse(&before).map(|g| g.next()));
+    assert_eq!(w.look(&phone, &mut etag), None);
+
+    // A write whose request died before the bucket took it: never shown, so never finished
+    // on time alone. Listings answer in full until it's sent again, which ends it.
+    let name = format!("m/{H}/000000000002");
+    block_on(w.server.control.manifest_begin(mac.id(), &name, Change::Write, w.now)).unwrap();
+    for _ in 0..3 {
+        w.now += PENDING_GRACE + 1;
+        assert_eq!(w.look(&phone, &mut etag), Some(vec![]));
+    }
+    assert_eq!(w.put(&mac, &name, b"m2").status, 201);
+    assert_eq!(w.look(&phone, &mut etag), Some(vec![name.clone()]));
+    assert_eq!(w.look(&phone, &mut etag), None);
+    let rung: Vec<_> = w.rung_since(rung_before).into_iter().map(|(e, _)| e).collect();
+    assert_eq!(rung.len(), 1, "only the write that landed rang: {rung:?}");
 }
 
 #[test]

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use futures::executor::block_on;
 use pile_quint_replay::{Pile, Step, pick_bool, pick_str, trace};
 use pile_server::Control;
-use pile_server::control::PENDING_GRACE;
+use pile_server::control::{Change, PENDING_GRACE};
 use serde::Deserialize;
 
 const H: &str = "0123456789abcdef0123456789abcdef";
@@ -57,7 +57,7 @@ impl Real {
             "init" => {}
             "begin" => {
                 let name = Real::name(self.written + 1);
-                block_on(self.pile.server().control.manifest_begin(a, &name, self.pile.now)).unwrap();
+                block_on(self.pile.server().control.manifest_begin(a, &name, Change::Write, self.pile.now)).unwrap();
                 self.writing = Some((name, false));
             }
             "write" => {

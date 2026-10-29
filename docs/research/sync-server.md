@@ -19,7 +19,7 @@ holds the key, the bucket format unchanged, S3 and folder paths untouched.
 | Crate | What | Tests |
 |---|---|---|
 | `crates/pile-protocol` | No I/O, builds for wasm32. Device keys (Ed25519, id = SHA-256 of the key, 16 bytes); request signing; the replay window; invites (`pile:j1.<base64url>`) and the six-digit comparison code both devices show; HPKE (RFC 9180, X25519/HKDF-SHA256/ChaCha20-Poly1305, base and PSK); the sealed key hand-over; the bucket's name rules; the API's JSON; a terminal QR code (`qr` feature, `qrcodegen`) | 23: RFC 8032 and RFC 9180 A.2.1/A.2.2 vectors, a signing vector cross-checked with Node's `crypto.sign` and `shasum`, a pinned invite code |
-| `crates/pile-server` | The rules, against three traits: `Bucket` (get, put-if-absent with the signed SHA-256, list, delete), `Bell`, `Control`. `Registry` (devices, invites, removals, prefix bindings, nonces, manifest generation) kept as write-once notes in `s/`; `LocalControl` (with the manifest changes begun and not finished); `Gateway` (routes, signatures, name rules, bucket ops); an in-memory bucket | 15 (`tests/rules.rs`: every name rule allowed and refused; invites expired, used, raced, guessed to death; only the inviter confirms; removal at once, told, hung up, can't rejoin as itself; replay and stale; 304 listings; paging; a manifest change whose end was lost; the cursor never naming `s/`; a fresh control plane taking the bucket's notes over its copy) |
+| `crates/pile-server` | The rules, against three traits: `Bucket` (get, put-if-absent with the signed SHA-256, list, delete), `Bell`, `Control`. `Registry` (devices, invites, removals, prefix bindings, nonces, manifest generation) kept as write-once notes in `s/`; `LocalControl` (with the manifest changes begun and not finished); `Gateway` (routes, signatures, name rules, bucket ops); an in-memory bucket | 17 (`tests/rules.rs`: every name rule allowed and refused; invites expired, used, raced, guessed to death; only the inviter confirms; removal at once, told, hung up, can't rejoin as itself; replay and stale; 304 listings; paging; a manifest change whose end was lost; one still on its way past the grace or a fresh instance, and one never landing, finished only once the bucket shows it; the cursor never naming `s/`; a fresh control plane taking the bucket's notes over its copy) |
 | `crates/pile-server-native` | `pile-server --folder <dir> \| --s3 [--listen] [--url] [--setup] [--setup-file]`: axum over a folder (streamed, hashed, `link` into place) or S3 (spooled and checked, then `If-None-Match: *`; a bucket that overwrites is refused at start), the doorbell as in-process WebSockets, counters for every request and bucket operation, faults a test can cause inside it (an answer dropped after the write, a doorbell held after its check); makes a setup code (an hour) when it has no device, shown only on a terminal | 4 (the write-once check; the setup code kept out of a non-terminal's output, in a 0600 file), and through pile-sync's tests |
 | `crates/pile-sync/src/server.rs` | `ServerStore` (the `Store` trait over the server, so `Sync` runs unchanged; signs with server time; keeps the `m/` listing between syncs; follows no redirect), `Doorbell` (WebSocket thread asleep until its next 30 s ping, stopped by shutting its socket; reconnects, from a second again only after a connection that stayed up 30 s; `next`: 5 min with it, 30 s from the moment it drops without), `ServerConnection` (Keychain, `quest.pile.sync.server`, beside the bucket connection) | 3 unit, `tests/server.rs` (15), `simulation.rs` (the seeded three-device run, now also through the server), `budget.rs` |
 | `crates/pile/src/sync_server.rs` | `pile sync server setup \| invite <device> [--has-key] \| join \| devices \| remove <device> \| kit \| now \| watch \| status \| forget`; the invite prints its QR code, and both sides show the comparison code before the key goes | smoke-run by hand against `pile-server` (setup, now, status, devices, forget) |
@@ -68,7 +68,8 @@ away and comes back on the same address loses nothing and the doorbell finds it.
 
 ### Fixed after review
 
-Two reviews of the proof of concept found these; each fix has a test that fails without it.
+Two reviews of the proof of concept found these, and the formal-methods pilots one more (`docs/research/formal/`);
+each fix has a test that fails without it.
 
 - **A manifest change whose end was lost** (the Worker out of time, the Durable Object not answering, a native
   client hanging up between the bucket's write and the generation's bump, which axum takes as dropping the request)
@@ -76,12 +77,31 @@ Two reviews of the proof of concept found these; each fix has a test that fails 
   control plane before the bucket is touched (`Control::manifest_begin`, stored by the DO before it answers; if it
   can't be, the request fails first) and finished after, whatever the bucket said (`manifests_changed`; a 412 or an
   error finishes it too, without ringing). While any change is pending, no listing of `m/` answers 304; one pending
-  longer than `PENDING_GRACE` (30 s) is finished by the next request the control plane sees, as if its end had come
-  (the generation moves on, the others are rung): the write either landed or didn't, and a generation moved for
-  nothing costs one listing. A DO instance that starts with pending changes stored finishes them at once. Tests:
-  `rules.rs` (a begin with no end: no 304, then after the grace a bump and a ring; a refused write still ends its
-  change), `tests/server.rs` (the native server dropping an `m/` write's request after the bucket took it: the other
-  device lists it at once, and is rung after the grace).
+  longer than `PENDING_GRACE` (30 s) is finished by the next request the control plane sees once the bucket shows it
+  done (below), as if its end had come (the generation moves on, the others are rung). Tests: `rules.rs` (a begin
+  with no end: no 304, then after the grace a bump and a ring; a refused write still ends its change),
+  `tests/server.rs` (the native server dropping an `m/` write's request after the bucket took it: the other device
+  lists it at once, and is rung after the grace).
+- **A change finished before its write landed** (found by the Lean, Quint, Stateright and FizzBee pilots
+  independently; Quint's trace replayed through `itf` and Stateright's `manifest_replay` both showed it on the real
+  `Gateway`). The fix above finished a stale change on time alone, assuming its write had landed or never would by
+  then. Two routes broke that: an upload slower than the grace (the body streams into the bucket after
+  `manifest_begin`), and a fresh DO instance, which finished the stored pending changes at once while the Worker's
+  write was still on its way. Another device listing in between kept the new generation without the manifest; the
+  write then landed, its end was lost, and that device was told 304 until some other manifest changed. Now a stale
+  change is finished only once the bucket shows it done (a write's name there, a removal's gone: one listing of that
+  name, `control.rs` `finish_stale`), and asked about again a grace later if it isn't; a fresh instance keeps the
+  stored changes pending, with when they began. The generation therefore never moves past a change before a listing
+  would show it, whatever the timing; the pilots' other fix (a bucket-write deadline shorter than the grace) was not
+  taken, because it still assumes timing: a deadline stops the gateway waiting, not a write the bucket already took,
+  and nothing bounds how long a Worker's request lives. The cost is in one case only: a change whose request died
+  before the bucket took it stays pending, so listings of `m/` answer in full rather than 304, until it's sent again
+  (a device publishes the next number after its last in the bucket, `pile-sync` `push_dirty`, so its next sync sends
+  the same name). A removal finished so doesn't ring, as an answered one doesn't. Tests: `rules.rs`
+  (`a_manifest_change_still_on_its_way_is_not_finished_before_the_bucket_shows_it`: both routes, the second device
+  listing between, failed before; `a_stale_change_waits_for_the_bucket_to_show_it_done`: a removal, and a write that
+  never lands). Stateright's `manifest_replay` on the fixed code: the device past the grace now lists the manifest at
+  t+41 (it was 304 for good).
 - **The bucket is the registry**: a DO instance's copy could miss a note R2 has (a put lost between the two, a reset),
   and a removed device would come back. `LocalControl::load_reconciled` builds the registry from R2's `s/` listing,
   reading only what the copy lacks and dropping what R2 doesn't have (R2 is written first, so that was never

@@ -22,7 +22,7 @@ use futures::executor::block_on;
 use pile_protocol::api::Gen;
 use pile_protocol::device::DeviceId;
 use pile_protocol::request::Signed;
-use pile_server::control::{Call, Control, Grant};
+use pile_server::control::{Call, Change, Control, Grant};
 use pile_server::memory::Memory;
 use pile_server::registry::{Op, Refused};
 use pile_server::{Bucket, Gateway, LocalControl, Object, Page, Put, PutError, Registry, Silent};
@@ -70,7 +70,7 @@ impl<C: Control> Control for Old<C> {
     async fn auth(&self, signed: &Signed, op: Op<'_>, now: i64) -> Result<Grant, Refused> {
         self.0.auth(signed, op, now).await
     }
-    async fn manifest_begin(&self, _: DeviceId, _: &str, _: i64) -> Result<(), Refused> {
+    async fn manifest_begin(&self, _: DeviceId, _: &str, _: Change, _: i64) -> Result<(), Refused> {
         Ok(())
     }
     async fn manifests_changed(&self, by: DeviceId, name: &str, ring: bool, now: i64) -> Option<Gen> {

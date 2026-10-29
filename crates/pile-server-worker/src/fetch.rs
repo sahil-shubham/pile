@@ -12,7 +12,7 @@ use js_sys::Uint8Array;
 use pile_protocol::api::{Code, Gen};
 use pile_protocol::device::DeviceId;
 use pile_protocol::request::Signed;
-use pile_server::control::{Call, Control, Grant, wire};
+use pile_server::control::{Call, Change, Control, Grant, wire};
 use pile_server::gateway::{Route, refusal, route};
 use pile_server::registry::{Op, Refused};
 use pile_server::{Gateway, Head, Request as PileRequest, Response as PileResponse};
@@ -142,14 +142,15 @@ impl Control for DoControl {
     }
 
     /// Answered once the object has stored the change as pending: one it doesn't hear the end
-    /// of is finished on its own after a while, so no listing is taken as current meanwhile.
-    async fn manifest_begin(&self, by: DeviceId, name: &str, now: i64) -> std::result::Result<(), Refused> {
-        let begin = wire::Begin { by: by.to_string(), name: name.to_owned(), now };
+    /// of is finished on its own once the bucket shows it done, so no listing is taken as
+    /// current meanwhile.
+    async fn manifest_begin(&self, by: DeviceId, name: &str, change: Change, now: i64) -> std::result::Result<(), Refused> {
+        let begin = wire::Begin { by: by.to_string(), name: name.to_owned(), change, now };
         self.ask("/manifest-begin", &begin).await.map(drop)
     }
 
     /// The generation after a manifest written or removed; `None` if the object didn't say
-    /// (the change stays pending there until it's finished on its own).
+    /// (the change stays pending there until the bucket shows it done).
     async fn manifests_changed(&self, by: DeviceId, name: &str, ring: bool, now: i64) -> Option<Gen> {
         let changed = wire::Changed { by: by.to_string(), name: name.to_owned(), ring, now };
         let (_, body) = self.ask("/manifests", &changed).await.ok()?;

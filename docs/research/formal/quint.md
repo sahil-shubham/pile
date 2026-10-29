@@ -151,6 +151,11 @@ code, then comparing the real state with the model's after every step.
 | `registry::the_built_design_follows_its_model` | 12 random traces of the fixed model (≤ 15 steps, `quint run --mbt --n-traces 12`): the real code agrees at every step | pass, 0.8–4.5 s (machine load) |
 | `manifests::a_change_finished_by_the_grace_then_losing_its_end_leaves_a_reader_on_304` | The built design's stuck trace (6 states, generated with `--step stepNative`, the native server's shape), against the real `LocalControl`/`Gateway`: after it, C's listing answers 304 three times, each past the grace, while the bucket holds a manifest C never listed | pass: **the bug is real** |
 
+Since the fix (a stale pending change is finished only once the bucket shows it, `crates/pile-server/src/control.rs`),
+the last test fails at its step check: the real code no longer clears the pending change as the built design's model
+did, which is the point of the fix. It stays as the record of the bug; the regression test is
+`crates/pile-server/tests/rules.rs` `a_manifest_change_still_on_its_way_is_not_finished_before_the_bucket_shows_it`.
+
 `cargo test` here: 1 m 44 s cold build, 2.3 s warm. 537 lines of Rust in all. Quint Connect would replace most of
 `lib.rs` (it runs Quint and drives a `Driver` trait); plain `itf` was used as the assignment asked.
 

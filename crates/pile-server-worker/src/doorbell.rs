@@ -78,7 +78,8 @@ impl Inner {
     /// The control plane, loaded once per instance: the bucket's `s/` is what it is (one
     /// listing), with only the notes the storage's copy lacks read from it, so a note whose
     /// copy was lost (the object reset between the bucket's write and the storage's) still
-    /// counts; the pending manifest changes put back (and finished, as this is a new epoch);
+    /// counts; the pending manifest changes put back (still pending: a Worker's write may yet
+    /// land, so each is finished by its end or once the bucket shows it done);
     /// and the setup invite (`PILE_SETUP`) put in if it isn't there.
     async fn control(&self) -> std::result::Result<&Control, String> {
         if let Some(control) = self.control.get() {
@@ -101,7 +102,7 @@ impl Inner {
         for problem in problems {
             console_error!("pile: {problem}");
         }
-        control.restore_pending(self.pending().await?).await;
+        control.restore_pending(self.pending().await?);
         if let Ok(text) = self.env.secret("PILE_SETUP") {
             match Setup::parse(&text.to_string()) {
                 Some(setup) => {

@@ -9,8 +9,9 @@
 //!   never a read first; its read one read;
 //! - a listing under `m/` answers 304 without touching the bucket when no manifest was
 //!   written or removed since the listing whose `ETag` the device sends (`api::Gen`), and no
-//!   change is pending (begun with `Control::manifest_begin`, not yet finished), so a device
-//!   looking for news costs no bucket operation when there's none;
+//!   change is pending (begun with `Control::manifest_begin`, not yet finished: by its end,
+//!   or once the bucket shows it done), so a device looking for news costs no bucket
+//!   operation when there's none;
 //! - a write or removal under `m/` says the generation after it (`api::MANIFESTS`), so the
 //!   device can bring its own listing up to date instead of listing again;
 //! - a listing never says anything of the server's own notes (`s/`): not their names, not a
@@ -23,7 +24,7 @@ use pile_protocol::request::{self, EMPTY_SHA256, Signed, Unsigned};
 use crate::Head;
 use pile_protocol::{MAX_BODY, PROTOCOLS};
 
-use crate::control::{Call, Control, Grant};
+use crate::control::{Call, Change, Control, Grant};
 use crate::registry::{Op, Refused};
 use crate::{Body, Bucket, Put, PutError, Request, Response};
 
@@ -202,7 +203,7 @@ impl<B: Bucket, C: Control> Gateway<B, C> {
                 let grant = self.control.auth(&signed, op, now).await?;
                 let manifest = matches!(kind, Kind::Manifest { .. });
                 if manifest {
-                    self.control.manifest_begin(grant.device, &name, now).await?;
+                    self.control.manifest_begin(grant.device, &name, Change::Write, now).await?;
                 }
                 let put = self.bucket.put_new(&name, body, len, signed.content_sha256).await;
                 // Whatever the bucket said, the pending change is finished (a generation moved
@@ -238,7 +239,7 @@ impl<B: Bucket, C: Control> Gateway<B, C> {
                 let grant = self.control.auth(&signed, op, now).await?;
                 let manifest = matches!(kind, Kind::Manifest { .. });
                 if manifest {
-                    self.control.manifest_begin(grant.device, &name, now).await?;
+                    self.control.manifest_begin(grant.device, &name, Change::Removal, now).await?;
                 }
                 let deleted = self.bucket.delete(&name).await;
                 let mut response = empty(204, now);

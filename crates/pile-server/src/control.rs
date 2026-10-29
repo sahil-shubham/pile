@@ -7,8 +7,12 @@
 //! change is pending), `manifests_changed` after (the generation moves on, the others are
 //! rung). If the second never comes (the request was dropped between them: a client that
 //! hung up, a Worker that ran out of time), the pending entry keeps listings of `m/` from
-//! answering 304, and after `PENDING_GRACE` it's finished as if the second had come: the write
-//! either landed or didn't, and a generation moved for nothing costs one listing.
+//! answering 304. Past `PENDING_GRACE` it's finished as if the second had come, but only once
+//! the bucket shows the change done (a write's name there, a removal's gone): a write still
+//! on its way (a slow upload, or one that outlived a Durable Object instance) can land later,
+//! and a generation moved before it would leave a device that listed between told "nothing
+//! new" from then on. A change the bucket never shows (its request died before the bucket
+//! took it) stays pending until it's sent again, costing listings their 304, never a manifest.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -22,7 +26,8 @@ use serde::{Deserialize, Serialize};
 use crate::registry::{Op, Refused, Registry, Setup};
 use crate::{Bell, Bucket, get_note, list_all};
 
-/// How long a begun change under `m/` may wait for its `manifests_changed`.
+/// How long a begun change under `m/` may wait for its `manifests_changed` before the bucket
+/// is asked whether it's done; and how long until it's asked again, if it isn't.
 pub const PENDING_GRACE: i64 = 30;
 
 /// A device the registry let through, and the manifests' generation when it did.
@@ -34,12 +39,35 @@ pub struct Grant {
     pub pending: bool,
 }
 
+/// What a change under `m/` does to its name.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Change {
+    /// A write: done once the bucket has the name.
+    #[default]
+    Write,
+    /// A removal: done once the bucket hasn't.
+    Removal,
+}
+
 /// A change under `m/` begun and not yet finished, as a Durable Object keeps it.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Pending {
     pub name: String,
     pub by: String,
+    /// A copy stored before changes said what they were reads as a write.
+    #[serde(default)]
+    pub change: Change,
+    /// When it was begun, or the bucket last didn't show it done.
     pub since: i64,
+}
+
+/// A pending change in memory: `Pending` without its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Begun {
+    by: DeviceId,
+    change: Change,
+    since: i64,
 }
 
 /// The control plane's requests, past the signature check.
@@ -59,10 +87,10 @@ pub enum Call {
 pub trait Control {
     /// A device's signed request, for `op`.
     fn auth(&self, signed: &Signed, op: Op<'_>, now: i64) -> impl Future<Output = Result<Grant, Refused>>;
-    /// Before a write or removal of `name` under `m/` by `by`: recorded (durably, where that
-    /// means anything) before it answers; an error fails the request before the bucket is
-    /// touched.
-    fn manifest_begin(&self, by: DeviceId, name: &str, now: i64) -> impl Future<Output = Result<(), Refused>>;
+    /// Before a write or removal (`change`) of `name` under `m/` by `by`: recorded (durably,
+    /// where that means anything) before it answers; an error fails the request before the
+    /// bucket is touched.
+    fn manifest_begin(&self, by: DeviceId, name: &str, change: Change, now: i64) -> impl Future<Output = Result<(), Refused>>;
     /// After it, whatever the bucket said: the pending entry is cleared, the generation moves
     /// on, and the others are rung if `ring`. The generation after it; `None` if it isn't
     /// known (a control plane that didn't answer).
@@ -75,8 +103,8 @@ pub struct LocalControl<B, L> {
     bucket: B,
     bell: L,
     registry: Mutex<Registry>,
-    /// Changes under `m/` begun and not finished: name → (by, since).
-    pending: std::sync::Mutex<BTreeMap<String, (DeviceId, i64)>>,
+    /// Changes under `m/` begun and not finished, by name.
+    pending: std::sync::Mutex<BTreeMap<String, Begun>>,
 }
 
 fn json<T: Serialize>(status: u16, value: &T) -> Result<(u16, Vec<u8>), Refused> {
@@ -146,19 +174,27 @@ impl<B: Bucket, L: Bell> LocalControl<B, L> {
         self.registry.lock().await.notes().map(|(n, b)| (n.clone(), b.clone())).collect()
     }
 
-    /// The changes under `m/` begun and not finished, for a Durable Object to keep.
-    pub fn pending(&self) -> Vec<Pending> {
-        let pending = self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        pending.iter().map(|(name, (by, since))| Pending { name: name.clone(), by: by.to_string(), since: *since }).collect()
+    fn begun(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Begun>> {
+        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Changes a Durable Object kept from an instance before this one: finished at once (this
-    /// instance's generations have a new epoch anyway, so a device's next listing is a whole
-    /// one), each ringing the others as a finished change would.
-    pub async fn restore_pending(&self, pending: Vec<Pending>) {
-        let mut registry = self.registry.lock().await;
-        for by in pending.iter().filter_map(|p| DeviceId::parse(&p.by)) {
-            self.finish(&mut registry, by, true);
+    /// The changes under `m/` begun and not finished, for a Durable Object to keep.
+    pub fn pending(&self) -> Vec<Pending> {
+        let begun = self.begun();
+        begun.iter().map(|(name, b)| Pending { name: name.clone(), by: b.by.to_string(), change: b.change, since: b.since }).collect()
+    }
+
+    /// Changes a Durable Object kept from an instance before this one: pending again, as they
+    /// were. Their writes may still be on their way (a Worker's request outlives the instance
+    /// it asked), so they're finished as any other: by their end, or once the bucket shows
+    /// them done. (This instance's generations have a new epoch, so every device's next
+    /// listing is a whole one meanwhile.)
+    pub fn restore_pending(&self, pending: Vec<Pending>) {
+        let mut begun = self.begun();
+        for p in pending {
+            if let Some(by) = DeviceId::parse(&p.by) {
+                begun.insert(p.name, Begun { by, change: p.change, since: p.since });
+            }
         }
     }
 
@@ -171,50 +207,67 @@ impl<B: Bucket, L: Bell> LocalControl<B, L> {
         generation
     }
 
-    /// Finishes every pending change older than `PENDING_GRACE`: whether any is left.
-    fn finish_stale(&self, registry: &mut Registry, now: i64) -> bool {
-        let stale: Vec<DeviceId> = {
-            let mut pending = self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut stale = Vec::new();
-            pending.retain(|_, (by, since)| {
-                let keep = now - *since <= PENDING_GRACE;
-                if !keep {
-                    stale.push(*by);
+    /// Asks the bucket about every pending change older than `PENDING_GRACE`: one it shows
+    /// done is finished (a write rings, as its end would have), one it doesn't is asked about
+    /// again a grace later. Whether any is left pending.
+    ///
+    /// Never on time alone: a write may land any time before its request ends, and a request
+    /// has no bound here (an upload stalls; a Worker's request outlives the instance it
+    /// began with). Moving the generation before the write lands would let a device list
+    /// between and keep that generation with the manifest missing; finished only once the
+    /// bucket shows it, any listing under the new generation lists it.
+    async fn finish_stale(&self, registry: &mut Registry, now: i64) -> bool {
+        let stale: Vec<(String, Begun)> =
+            self.begun().iter().filter(|(_, b)| now - b.since > PENDING_GRACE).map(|(n, b)| (n.clone(), *b)).collect();
+        for (name, begun) in stale {
+            // A bucket that doesn't answer shows nothing: asked again later.
+            let done = holds(&self.bucket, &name).await.is_ok_and(|there| there == (begun.change == Change::Write));
+            let mut pending = self.begun();
+            match pending.get_mut(&name) {
+                // Begun again while the bucket was asked: that one's own.
+                Some(b) if *b != begun => {}
+                Some(_) if done => {
+                    pending.remove(&name);
+                    drop(pending);
+                    self.finish(registry, begun.by, begun.change == Change::Write);
                 }
-                keep
-            });
-            stale
-        };
-        for by in stale {
-            self.finish(registry, by, true);
+                Some(b) => b.since = now,
+                None => {}
+            }
         }
-        !self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_empty()
+        !self.begun().is_empty()
     }
+}
+
+/// Whether the bucket has `name`: a listing of one name from it.
+async fn holds<B: Bucket>(bucket: &B, name: &str) -> io::Result<bool> {
+    let page = bucket.list(name, None, 1).await?;
+    Ok(page.names.first().is_some_and(|(n, _)| n == name))
 }
 
 impl<B: Bucket, L: Bell> Control for LocalControl<B, L> {
     async fn auth(&self, signed: &Signed, op: Op<'_>, now: i64) -> Result<Grant, Refused> {
         let mut registry = self.registry.lock().await;
         let device = registry.auth(&self.bucket, signed, op, now).await?;
-        let pending = self.finish_stale(&mut registry, now);
+        let pending = self.finish_stale(&mut registry, now).await;
         Ok(Grant { device, generation: registry.generation(), pending })
     }
 
-    async fn manifest_begin(&self, by: DeviceId, name: &str, now: i64) -> Result<(), Refused> {
-        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(name.to_owned(), (by, now));
+    async fn manifest_begin(&self, by: DeviceId, name: &str, change: Change, now: i64) -> Result<(), Refused> {
+        self.begun().insert(name.to_owned(), Begun { by, change, since: now });
         Ok(())
     }
 
     async fn manifests_changed(&self, by: DeviceId, name: &str, ring: bool, _now: i64) -> Option<Gen> {
         let mut registry = self.registry.lock().await;
-        self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(name);
+        self.begun().remove(name);
         Some(self.finish(&mut registry, by, ring))
     }
 
     async fn call(&self, call: &Call, signed: &Signed, bytes: &[u8], now: i64) -> Result<(u16, Vec<u8>), Refused> {
         let mut registry = self.registry.lock().await;
         let r = &mut *registry;
-        self.finish_stale(r, now);
+        self.finish_stale(r, now).await;
         match call {
             Call::Join => {
                 let join: api::Join = body(bytes)?;
@@ -326,6 +379,7 @@ pub mod wire {
     pub struct Begin {
         pub by: String,
         pub name: String,
+        pub change: Change,
         pub now: i64,
     }
 
@@ -391,7 +445,7 @@ pub mod wire {
             "/manifest-begin" => {
                 let begin: Begin = serde_json::from_slice(bytes).map_err(parse_err)?;
                 let by = DeviceId::parse(&begin.by).ok_or("a malformed device")?;
-                Answer::of(control.manifest_begin(by, &begin.name, begin.now).await.map(|()| (200, b"{}".to_vec())))
+                Answer::of(control.manifest_begin(by, &begin.name, begin.change, begin.now).await.map(|()| (200, b"{}".to_vec())))
             }
             "/manifests" => {
                 let changed: Changed = serde_json::from_slice(bytes).map_err(parse_err)?;
