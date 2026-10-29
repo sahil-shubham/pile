@@ -54,7 +54,9 @@ yield_cpu() {
 
 (
   echo "$BASHPID" >"$lock/pid"
-  yield_cpu "$BASHPID" &
+  # $BASHPID is read before `&` forks: in the forked loop it would be the loop's own.
+  installer=$BASHPID
+  yield_cpu "$installer" &
   trap 'rm -rf "$lock"' EXIT
   while :; do
     rm -f "$lock/again"
