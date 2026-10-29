@@ -1,0 +1,100 @@
+---
+# Benchmark 1, liveness: a manifest lands in R2 but the Durable Object never hears of it.
+#   fizz --preinit-hook 'DESIGN = "old"'      manifests.fizz  fails: 304 forever
+#   fizz --preinit-hook 'DESIGN = "fixed"'    manifests.fizz  fails: a DO reset mid-upload
+#   fizz --preinit-hook 'DESIGN = "proposed"' manifests.fizz  passes
+#   add '; GRACE_OUTLIVES_REQUESTS = False' to see the timing assumption the fix rests on
+# Code: crates/pile-server/src/control.rs:26 (PENDING_GRACE), :65-69 (manifest_begin,
+#       manifests_changed), :158-163 (restore_pending finishes at once), :175 (finish_stale);
+#       crates/pile-server-worker/src/fetch.rs:146-156; doorbell.rs:104.
+deadlock_detection: false
+options:
+  max_actions: 8
+action_options:
+  "Worker.Write":
+    max_actions: 1
+    # The Worker dies as a whole (crash-role Worker#0), which clears `writing`.
+    crash_on_yield: false
+---
+
+DESIGN = "fixed"
+# PENDING_GRACE (30 s) is longer than any Worker request that began a change.
+GRACE_OUTLIVES_REQUESTS = True
+
+# The DO's memory is lost when it resets; `pending` is in its storage.
+@state(ephemeral=['loaded'])
+role DO:
+    action Init:
+        self.loaded = False
+        self.pending = False   # a manifest change begun and not finished
+
+    atomic func ensure_loaded():
+        if not self.loaded:
+            self.loaded = True
+            # A new instance starts a new epoch: no generation B cached matches it.
+            b_current = False
+            if self.pending and DESIGN == "fixed":
+                self.pending = False   # restore_pending: finished at once
+            # "proposed": kept pending, finished by the grace like any other
+
+    # Control::manifest_begin: stored before it answers.
+    atomic func begin():
+        self.ensure_loaded()
+        self.pending = True
+
+    # Control::manifests_changed: the generation moves on and B is rung.
+    atomic func changed():
+        self.ensure_loaded()
+        self.pending = False
+        b_current = False
+
+    # B's listing of m/: 304 only if B's generation is current and nothing is pending.
+    atomic func list():
+        self.ensure_loaded()
+        if self.pending or not b_current:
+            seen_m = r2_m
+            b_current = not self.pending
+            return 200
+        return 304
+
+    # finish_stale: a change pending longer than PENDING_GRACE is finished by the next request.
+    atomic fair action GraceEnds:
+        require self.pending
+        require not (GRACE_OUTLIVES_REQUESTS and worker.writing)
+        self.pending = False
+        b_current = False
+
+# The Worker handling device A's PUT m/...; any call to the DO can be lost.
+@state(ephemeral=['writing'])
+role Worker:
+    action Init:
+        self.writing = False
+
+    action Write:
+        self.writing = True
+        if DESIGN != "old":
+            do.begin()
+        r2_m = 1                 # R2 put of the manifest
+        do.changed()
+        self.writing = False
+
+# Device B keeps syncing: its listing comes back 200 or 304.
+atomic fair action Poll:
+    status = do.list()
+
+action Init:
+    r2_m = 0          # manifests in R2 (one write is enough)
+    seen_m = 0        # what B has taken
+    b_current = True  # B's cached listing generation is the DO's current one
+    do = DO()
+    worker = Worker()
+
+# Every manifest written is eventually seen by every device that keeps syncing.
+# (`(seen_m < r2_m) leadsto (seen_m == r2_m)` on main; v0.5.4 has only the prefixed forms,
+# which say the same here because r2_m only grows, once.)
+always eventually assertion EveryManifestSeen:
+    return seen_m == r2_m
+
+# Not vacuous: the write does land.
+exists assertion WriteLands:
+    return r2_m == 1

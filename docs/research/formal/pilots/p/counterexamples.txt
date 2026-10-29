@@ -1,0 +1,72 @@
+Counterexamples found by the P checker (P 3.1.0), condensed from its trace logs: one line per
+event a machine took from its queue ("Machine[state] <- event"), the checker's data choices, and the
+failing assertion. The full logs (~100-400 lines each, plus a .trace.json and a replayable
+.schedule) are written by `p check` into PCheckerOutput/BugFinding/.
+
+== Benchmark 1, OLD registry, a failed copy then a reset (tcOldRegistryCopyFails, seed 1) ==
+  RegistryObject[Serving] <- eRemove (dev 2)
+  ObjectStorage[Serve] <- eSnapshot                 the fresh instance loads its own copy
+  NoteBucket[Serve] <- eNotePut (dev 2)             R2 takes the removal note
+  RegistryObject[WritingBucket] <- eNotePutDone     answered ok (OLD: before the copy)
+  ObjectStorage[Serve] <- eStore (epoch 0, dev 2)
+  ObjectStorage chooses True                        the copy fails; only logged
+  Remover[Removing] <- eRemoveResp (dev 2, ok)      removal acknowledged
+  Knocker[Knocking] <- eAuthResp (dev 2, refused)   memory still knows
+  ObjectStorage[Serve] <- eReset                    the runtime resets the object
+  RegistryObject[Serving] <- eAuth (dev 2)
+  ObjectStorage[Serve] <- eSnapshot -> ()           the copy has no removal
+  !! Registry.p:252 device 2 let in after its removal was acknowledged
+
+== Benchmark 1, OLD registry, a reset between the two writes, no copy failure (tcOldRegistryReset) ==
+  RegistryObject[Serving] <- eRemove (dev 2)
+  NoteBucket[Serve] <- eNotePut (dev 2)
+  ObjectStorage[Serve] <- eReset                    reset lands before the copy
+  RegistryObject[WritingBucket] <- eNotePutDone     answered ok
+  ObjectStorage[Serve] <- eStore (epoch 0, dev 2)   from the dead instance: dropped
+  Remover[Removing] <- eRemoveResp (dev 2, ok)
+  RegistryObject[Serving] <- eInstanceReset
+  RegistryObject[Serving] <- eAuth (dev 2)
+  ObjectStorage[Serve] <- eSnapshot -> ()
+  !! Registry.p:252 device 2 let in after its removal was acknowledged
+
+== Benchmark 1, OLD manifests: written, notification lost (tcOldManifests, -ms 2000) ==
+  Pusher: manifest 1 written, eChanged moves the generation to 1; Poller lists, eSeen <1>
+  Pusher chooses True                               this request will be dropped
+  ManifestBucket[Serve] <- eManifestPut (m 2); announces eManifestStored 2
+  Pusher[Pushing] <- ePutResult (not ok)           dropped before eChanged
+  ManifestBucket[Serve] <- eManifestPut (m 2)      the retry: written false ("taken")
+  Control[Serve] <- eChanged (m 2, written false)  OLD moves nothing for a taken name
+  Poller <- eGrant (generation 1, nothing pending) -> 304, ~5,000 times
+  !! EveryManifestIsSeen detected potential liveness bug in hot state 'Waiting'
+     (still hot past the fair-schedule threshold; 20,000 fair steps with -ms 2000)
+
+== Benchmark 2, the save path as pile-core does it today (tcSaveCurrent, PEx) ==
+  Disk[Up] <- eLogAppend (EDIT 1)                   write() only, no flush (log.rs:776-789)
+  Pile chooses False                                the 2 s group commit hasn't landed
+  Disk[Up] <- eWriteTemp (1); eSyncTemp             temp file + F_FULLFSYNC (save.rs:146-153)
+  Disk[Up] <- eSwap                                 RENAME_SWAP (save.rs:238)
+  Disk[Up] <- eUnlinkTemp
+  Disk[Up] <- ePowerLoss
+  Disk chooses 1 (renames survive), 2 (log: unflushed records lost)
+  Disk announces eRecovered <page 1, fileAtCrash 1, durableLog {0}>
+  !! G2: the page on disk held text 1, which the durable log {0} can't reproduce
+     (recovery then records pile's own text as an outside edit, log.rs:866-869: nothing is
+     lost, but the history says another app wrote it)
+
+== Benchmark 2, injected bug: "saved" shown before any flush (tcSaveAckEarly) ==
+  Disk[Up] <- eLogAppend (EDIT 1); Pile announces eAcked 1
+  Disk[Up] <- ePowerLoss; Disk chooses 0 (no unflushed record survives)
+  !! save 1 was acknowledged, but after recovery the page holds 0
+
+== Benchmark 2, folder fsync that doesn't persist the rename (tcSaveWeakDir, assumption) ==
+  ... full WAL save of text 1, Save record flushed, Pile announces eAcked 1
+  Disk[Up] <- ePowerLoss; the swap and unlink are lost, the log survives
+  recovery: F = 0, L = 1, S = 1: F matches neither, so F is taken as an outside edit
+  !! save 1 was acknowledged, but after recovery the page holds 0
+
+== Benchmark 2, another app writing through a file it opened before the swap (tcSaveOtherApp) ==
+  OtherApp opens the page: inode 1
+  Pile: eWriteTemp, eSyncTemp, eSwap (inode 1 now under the temp name), compares it: unchanged
+  OtherApp writes text 9 into inode 1 (now the temp)
+  Pile: eUnlinkTemp (inode 1 and text 9 gone), eDirSync, Save record, ack
+  !! G7: another app's write was overwritten without being recorded

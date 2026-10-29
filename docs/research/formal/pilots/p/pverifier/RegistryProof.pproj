@@ -1,0 +1,9 @@
+<!-- PVerifier proof of the fixed registry (benchmark 1, safety). Needs uclid and z3 on PATH. -->
+<Project>
+<ProjectName>RegistryProof</ProjectName>
+<InputFiles>
+	<PFile>./RegistryProof.p</PFile>
+</InputFiles>
+<OutputDir>./PGenerated/</OutputDir>
+<Target>PVerifier</Target>
+</Project>

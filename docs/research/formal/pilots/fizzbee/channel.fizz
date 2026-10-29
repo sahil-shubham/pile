@@ -1,0 +1,110 @@
+---
+# Area B probe: the pad -> writer channel as a protocol (not the real threads).
+#   fizz channel.fizz                                         passes
+#   fizz --preinit-hook 'BUG = "no_resend"' channel.fizz      a failed batch never resent
+#   fizz --preinit-hook 'BUG = "stale_held"' channel.fizz     batches after a failed one counted:
+#                                                             passes, the resend covers it
+#   fizz --preinit-hook 'BUG = "rejected_counted"' channel.fizz  a rejected batch counted as
+#                                                             saved, no Failed: caught
+# Code: crates/pile/src/pad.rs:1309-1337 (Saved/Failed), :1735-1771 (flush, send_text);
+#       crates/pile-core/src/writer.rs:264-347 (run, Updates).
+deadlock_detection: false
+options:
+  # No tight global bound: a run cut at max_actions ends in a stutter, which the
+  # liveness check takes for a real run that stops (a false failure).
+  max_actions: 100
+  crash_on_yield: false
+action_options:
+  Type:
+    max_actions: 2
+---
+
+BUG = "none"
+
+action Init:
+    # pad.rs
+    typed = 0              # edits typed; the editor's text is set(range(typed))
+    flushed = 0            # edits sent so far
+    sent = 0               # updates sent (self.sent)
+    save_requested = 0
+    resend = False
+    save_state = "none"
+    # the two channels (FIFO)
+    cmds = []
+    events = []
+    # writer.rs
+    page = set()           # edits the page holds
+    received = 0
+    held = 0
+    stale = False
+    failures = 0
+
+atomic action Type:
+    typed = typed + 1
+    save_state = "none"
+
+# Pad::flush and send_text: a batch of ops, or the whole text while resending.
+atomic fair action Flush:
+    require flushed < typed
+    if resend:
+        cmds.append(("replace", typed))
+    else:
+        cmds.append(("apply", flushed, typed))
+    flushed = typed
+    sent = sent + 1
+
+atomic fair action RequestSave:
+    require sent > save_requested and flushed == typed
+    cmds.append(("save", 0, 0))
+    save_requested = sent
+
+# The writer thread, one command at a time (writer.rs run).
+atomic fair action Writer:
+    require len(cmds) > 0
+    cmd = cmds.pop(0)
+    if cmd[0] == "apply":
+        received = received + 1
+        fits = True
+        if failures < 1:
+            fits = oneof [True, False]
+        if fits:
+            page = page | set(range(cmd[1], cmd[2]))
+            if not stale or BUG == "stale_held":
+                held = received
+        elif BUG == "rejected_counted":
+            held = received
+        else:
+            failures = failures + 1
+            stale = True
+            events.append(("failed", 0))
+    elif cmd[0] == "replace":
+        received = received + 1
+        page = set(range(cmd[1]))
+        held = received
+        stale = False
+    else:
+        events.append(("saved", held))
+
+# Pad::take_disk_events.
+atomic fair action PadEvents:
+    require len(events) > 0
+    ev = events.pop(0)
+    if ev[0] == "saved":
+        if ev[1] == sent and flushed == typed:
+            save_state = "saved"
+        if ev[1] == sent:
+            resend = False
+    else:
+        save_state = "failed"
+        if not resend and BUG != "no_resend":
+            resend = True
+            cmds.append(("replace", typed))
+            sent = sent + 1
+
+# "Saved" is shown only when the page holds everything typed.
+always assertion SavedMeansHeld:
+    return save_state != "saved" or page == set(range(typed))
+
+# Once typing stops, the page comes to hold everything typed.
+eventually always assertion PageCatchesUp:
+    return page == set(range(typed))

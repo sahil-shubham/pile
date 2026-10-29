@@ -1,0 +1,172 @@
+---
+# Benchmark 2: one save of a page under power loss.
+#   fizz save.fizz                                          passes (log flushed first)
+#   fizz --preinit-hook 'ORDER = "as_built"' save.fizz      fails WriteAhead (doc.rs:604-628)
+#   fizz --preinit-hook 'ORDER = "skip_tmp_sync"' save.fizz fails NeverMixed
+#   fizz --preinit-hook 'ORDER = "ack_before_log_flush"' save.fizz  fails AckedTextKept
+#   fizz --preinit-hook 'ORDER = "ack_before_dir_sync"' save.fizz   fails FileCurrentWhenSaved only
+# Power loss is FizzBee's role crash of Mac#0: every ephemeral field (the OS cache and
+# pile's memory) goes back to its Init value and the save thread dies. "Partly kept" is
+# modelled at each write: the OS may write it back early, whole or (for the temp file) in part.
+# A pile crash alone is a thread crash (crash_on_yield): the OS cache survives it.
+deadlock_detection: false
+options:
+  max_actions: 4
+action_options:
+  # One save: the writer is one thread, and a second save would write into the temp
+  # file's inode that is now the page.
+  "Mac.Save":
+    max_actions: 1
+---
+
+ORDER = "log_first"
+
+OLD = 0
+NEW = 1
+PARTIAL = 2   # some of the new bytes, some missing: a mix
+EMPTY = 3     # a file created but none of its data on disk
+
+@state(ephemeral=['log_cache', 'tmp_cache', 'dir_cache', 'booted'])
+role Mac:
+    action Init:
+        # On disk (durable). The page's name points at the old file, holding OLD.
+        self.log_disk = [OLD]   # records that reach the disk, in order
+        self.tmp_disk = EMPTY   # the temp file's data on disk
+        self.dir_disk = "old"   # which file the page's name points at, on disk
+        # In the OS cache, not yet on disk (ephemeral).
+        self.log_cache = []
+        self.tmp_cache = None
+        self.dir_cache = None
+        self.booted = False
+
+    # Opening a pile recovers from what is on disk (doc.rs open_as); nothing to repair here.
+    atomic action Boot:
+        require not self.booted
+        self.booted = True
+
+    # Every oneof below assigns in each branch: v0.5.4 drops a branch that writes nothing
+    # after an earlier write in the same atomic step (fizzbee issue #441).
+    atomic func append_log(v):
+        # Early write-back only of a record with none unflushed before it: a later record
+        # after a lost one is cut by the scan anyway (log.rs:429, G3).
+        where = "cache"
+        if len(self.log_cache) == 0:
+            where = oneof ["cache", "disk"]
+        if where == "disk":
+            self.log_disk.append(v)
+        else:
+            self.log_cache.append(v)
+
+    atomic func flush_log():
+        # F_FULLFSYNC on the segment (log.rs:1271)
+        self.log_disk.extend(self.log_cache)
+        self.log_cache = []
+
+    atomic func write_tmp(v):
+        # What reaches the disk before any flush: nothing, part of it, or all of it.
+        kept = oneof [EMPTY, PARTIAL, v]
+        self.tmp_cache, self.tmp_disk = v, kept
+
+    atomic func sync_tmp():
+        # full_sync(&file), save.rs:153
+        if self.tmp_cache != None:
+            self.tmp_disk = self.tmp_cache
+            self.tmp_cache = None
+
+    atomic func swap():
+        # renamex_np(RENAME_SWAP), save.rs:238: atomic, but on disk only once the folder is.
+        early = oneof [False, True]
+        if early:
+            self.dir_cache, self.dir_disk = None, "tmp"
+        else:
+            self.dir_cache, self.dir_disk = "tmp", self.dir_disk
+
+    atomic func sync_dir():
+        # File::open(dir).sync_all(), save.rs:169
+        if self.dir_cache != None:
+            self.dir_disk = self.dir_cache
+            self.dir_cache = None
+
+    # The user types NEW; the writer records it and saves the page (writer.rs:282-285).
+    action Save:
+        require self.booted and not saved
+        if ORDER == "ack_before_log_flush":
+            self.append_log(NEW)
+            saved = True
+            self.flush_log()
+            self.write_tmp(NEW)
+            self.sync_tmp()
+            self.swap()
+            self.sync_dir()
+        elif ORDER == "as_built":
+            # doc.rs:604 catch_up writes the record; :613 replace; :628 log.sync after it.
+            self.append_log(NEW)
+            self.write_tmp(NEW)
+            self.sync_tmp()
+            self.swap()
+            self.sync_dir()
+            self.flush_log()
+            saved = True
+        else:
+            self.append_log(NEW)
+            self.flush_log()
+            self.write_tmp(NEW)
+            if ORDER != "skip_tmp_sync":
+                self.sync_tmp()
+            self.swap()
+            if ORDER == "ack_before_dir_sync":
+                saved = True
+            self.sync_dir()
+            saved = True
+
+action Init:
+    saved = False   # Event::Saved sent: the save is acknowledged
+    mac = Mac()
+
+# What the page's file holds on disk: what a power loss right now would leave.
+func page_on_disk():
+    if mac.dir_disk == "old":
+        return OLD
+    return mac.tmp_disk
+
+# What pile shows after recovery: the log's text, or the file's when the log lacks it
+# (then taken in as an edit from outside, doc.rs recovery).
+func recovered():
+    page = page_on_disk()
+    if NEW in mac.log_disk or page == NEW:
+        return NEW
+    return OLD
+
+# G1: an acknowledged save's text survives a power loss at any point.
+always assertion AckedTextKept:
+    text = recovered()
+    return (not saved) or text == NEW
+
+# The page is the old text or the new, never a mix or an empty file.
+always assertion NeverMixed:
+    page = page_on_disk()
+    return page == OLD or page == NEW
+
+# G2: the file never holds text the log can't reproduce.
+always assertion WriteAhead:
+    page = page_on_disk()
+    return page != NEW or NEW in mac.log_disk
+
+# Event::Saved means "the file now holds" it (writer.rs:134).
+always assertion FileCurrentWhenSaved:
+    page = page_on_disk()
+    return (not saved) or page == NEW
+
+# Not vacuous: the save completes, and power can fail after it.
+exists assertion SavedThenPowerLost:
+    return saved and not mac.booted
+
+# Each "partly kept" branch is reached (guards against fizzbee issue #441).
+exists assertion RenameOnlyInCache:
+    return mac.dir_cache == "tmp"
+
+exists assertion TempFilePartlyOnDisk:
+    return mac.tmp_disk == PARTIAL
+
+exists assertion RecordOnlyInCache:
+    return len(mac.log_cache) > 0

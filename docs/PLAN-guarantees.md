@@ -3,6 +3,12 @@
 Status: **Discussed with Sahil 2026-10-24; parked until most of the editor work (`PLAN-editor.md`) is done.** Nothing
 here is built yet. When work starts, it starts with the seams (§6) and `GUARANTEES.md` (§1).
 
+**2026-10-29, proposed for Sahil's approval:** one modelling framework, **Quint**, after a bake-off of six candidates
+on pile's own problems (`research/formal/README.md`). It replaces the mixed set of tools in §2–§5: Quint specs for
+saving, sync and the server, their traces replayed through the real Rust; Shuttle (a Rust test library, not a second
+spec language) for the UI ↔ writer threads; the merge engine keeps its exhaustive checks and oracles, with Lean noted
+as the only route to a proof for every history, not adopted. Kani, Verus, Aeneas and TLAPS are not planned.
+
 ## What Sahil asked for
 
 > The headache of what is saved and what isn't is abstracted away by pile. I don't need to worry what happens to a

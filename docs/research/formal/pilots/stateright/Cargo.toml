@@ -1,0 +1,23 @@
+# Stateright pilot for pile (docs/research/formal/stateright.md). Not part of pile's workspace.
+# Build with the target outside the repo:
+#   CARGO_TARGET_DIR=~/.cache/pile-formal/stateright/target cargo run --release --bin <name>
+[package]
+name = "pile-stateright-pilot"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+stateright = "0.31"
+# Area D, the real code as the model: the rules crate is I/O-free and takes a Bucket and a Bell.
+pile-server = { path = "../../../../../crates/pile-server" }
+pile-protocol = { path = "../../../../../crates/pile-protocol" }
+# Area E probe: the real merge engine and its slow reference inside the checker.
+pile-merge = { path = "../../../../../crates/pile-merge" }
+futures = { version = "0.3", default-features = false, features = ["std", "executor"] }
+serde_json = "1"
+
+[profile.release]
+debug = false

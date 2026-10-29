@@ -1,0 +1,9 @@
+<!-- P pilot for pile's save path: benchmark 2 (power loss, write-ahead, other apps) -->
+<Project>
+<ProjectName>PileSaving</ProjectName>
+<InputFiles>
+	<PFile>./Saving.p</PFile>
+	<PFile>./Tests.p</PFile>
+</InputFiles>
+<OutputDir>./PGenerated/</OutputDir>
+</Project>

@@ -1,0 +1,8 @@
+<!-- PObserve spec over pile's edit log -->
+<Project>
+<ProjectName>EditLog</ProjectName>
+<InputFiles>
+	<PFile>./PSpec/</PFile>
+</InputFiles>
+<OutputDir>./PGenerated/</OutputDir>
+</Project>

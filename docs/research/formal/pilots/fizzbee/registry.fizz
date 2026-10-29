@@ -1,0 +1,89 @@
+---
+# Benchmark 1, safety: the device registry kept in two stores.
+# R2's `s/` notes are the registry; the Durable Object (DO) keeps a copy in its
+# own storage and the registry in memory. Run with
+#   fizz --preinit-hook 'DESIGN = "old"'   registry.fizz   (finds both bugs)
+#   fizz --preinit-hook 'DESIGN = "fixed"' registry.fizz   (passes)
+# Code: crates/pile-server/src/control.rs:106 (load_reconciled),
+#       crates/pile-server/src/registry.rs:592 (remove),
+#       crates/pile-server-worker/src/doorbell.rs:83-104 (control), :149 (keep).
+deadlock_detection: false
+options:
+  max_actions: 6
+action_options:
+  # A DO runs a request handler to its end unless the object itself resets
+  # (crash-role DO#0 below), so no thread-only crash inside it.
+  "DO.Remove":
+    crash_on_yield: false
+    max_actions: 2
+  "DO.Authorize":
+    crash_on_yield: false
+    max_actions: 2
+---
+
+DESIGN = "fixed"
+STRONG = True   # False: check only the acknowledged-removal property
+
+# What an instance keeps in memory is lost when the object resets; its storage is not.
+@state(ephemeral=['loaded', 'mem_removed', 'removing'])
+role DO:
+    action Init:
+        self.storage_removed = False  # the removal note's copy in DO storage
+        self.loaded = False           # this instance has built its registry
+        self.mem_removed = False      # the registry in memory says B is removed
+        self.removing = False         # a removal request is mid-way on this instance
+
+    atomic func ensure_loaded():
+        if not self.loaded:
+            if DESIGN == "old":
+                # The copy is never empty (device notes are copied at join), so the
+                # old object took it as the registry and never read R2 again.
+                self.mem_removed = self.storage_removed
+            else:
+                # load_reconciled: R2's listing is the truth; the copy only saves reads.
+                self.mem_removed = r2_removed
+                self.storage_removed = r2_removed
+            self.loaded = True
+
+    # POST /v1/devices/B/remove, sent by device A.
+    action Remove:
+        require not acked
+        self.removing = True
+        self.ensure_loaded()
+        r2_removed = True                 # put-if-absent s/r/B.json (a retry finds it there)
+        self.mem_removed = True
+        copied = oneof [True, False]      # the DO storage put
+        if copied:
+            self.storage_removed = True
+        if DESIGN == "old" or copied:
+            acked = True                  # old: a failed copy was only logged
+        # fixed: keep() failed, so the request answers 503 and nothing is acknowledged
+        self.removing = False
+
+    # Any signed request from device B.
+    action Authorize:
+        self.ensure_loaded()
+        if not self.mem_removed:
+            if acked:
+                readmitted = True
+
+action Init:
+    r2_removed = False
+    acked = False
+    readmitted = False
+    do = DO()
+
+# The task's property: once a removal is acknowledged, B is never let in again.
+always assertion AckedRemovalHolds:
+    return not readmitted
+
+# Stronger, and what "the bucket is the registry" promises: an instance that
+# serves requests holds every removal R2 holds, once no removal is mid-way.
+always assertion BucketIsTheRegistry:
+    if STRONG and r2_removed and do.loaded and not do.removing:
+        return do.mem_removed
+    return True
+
+# Not vacuous: some run acknowledges the removal and then starts a fresh instance.
+exists assertion AckedThenFreshInstance:
+    return acked and not do.loaded

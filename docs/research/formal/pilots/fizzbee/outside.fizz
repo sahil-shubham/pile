@@ -1,0 +1,74 @@
+---
+# Area A, G7: another app writes the page between any two of pile's steps.
+#   fizz outside.fizz                                 APFS swap-and-check: passes
+#   fizz --preinit-hook 'FS = "fat"' outside.fizz     check-then-rename: the window
+#                                                     save.rs:117-119 documents is found
+# No power loss here: the question is only who wins the name.
+deadlock_detection: false
+options:
+  max_actions: 3
+  crash_on_yield: false
+action_options:
+  OtherApp:
+    max_actions: 1
+  # pile's writer is one thread, one save at a time.
+  Save:
+    max_actions: 1
+---
+
+FS = "apfs"
+
+P0 = "pile-old"    # what pile last wrote or read there (Doc::disk, doc.rs:610)
+P1 = "pile-new"
+X = "other-app"
+
+action Init:
+    files = {"a": P0}        # file id -> its text
+    names = {"page": "a"}    # name -> file id
+    recorded = False         # X taken into the log as an outside edit (Doc::incoming)
+    other_wrote = False
+    done = False
+
+# Another editor saves: atomically (its own temp file renamed over the name) or in place.
+atomic action OtherApp:
+    oneof:
+        atomic:
+            files["o"] = X
+            names["page"] = "o"
+        atomic:
+            files[names["page"]] = X
+    other_wrote = True
+
+# Doc::save_unless_changed -> save::replace, then Doc::incoming if it refused.
+action Save:
+    require not done
+    files["t"] = P1
+    names["tmp"] = "t"
+    if FS == "apfs":
+        # renamex_np(RENAME_SWAP), then check what was swapped out (save.rs:244-249).
+        names["page"], names["tmp"] = names["tmp"], names["page"]
+        held = files[names["tmp"]]
+        if held != P0:
+            names["page"], names["tmp"] = names["tmp"], names["page"]
+            recorded = True
+    else:
+        # FAT/exFAT: check, then rename over (save.rs:117-119).
+        held = files[names["page"]]
+        if held == P0:
+            names["page"] = names["tmp"]
+        else:
+            recorded = True
+    names.pop("tmp")
+    done = True
+
+# Pile notices any change at the name later (FSEvents) and records it.
+atomic action Notice:
+    require done and files[names["page"]] == X
+    recorded = True
+
+# G7: X is at the page's name, or recorded; never silently gone.
+always assertion OtherAppsWriteKept:
+    if not other_wrote or recorded:
+        return True
+    reachable = [files[names[n]] for n in names]
+    return X in reachable or not done

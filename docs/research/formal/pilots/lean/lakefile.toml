@@ -1,0 +1,11 @@
+name = "pilot"
+defaultTargets = ["Pilot", "check"]
+
+# No dependencies: core Lean 4 and its Std only (no Mathlib).
+
+[[lean_lib]]
+name = "Pilot"
+
+[[lean_exe]]
+name = "check"
+root = "Main"

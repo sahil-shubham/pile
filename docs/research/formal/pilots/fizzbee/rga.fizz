@@ -1,0 +1,69 @@
+---
+# Area E probe: is a sequence CRDT's convergence natural to state and cheap to check here?
+# A plain RGA (inserts only), not pile-merge's eg-walker: N replicas, each making up to
+# EDITS inserts anywhere, every op delivered to every replica in causal order.
+#   fizz rga.fizz                                    passes
+#   fizz --preinit-hook 'BUG = "no_tiebreak"' rga.fizz  ids compared by counter only: caught
+deadlock_detection: false
+options:
+  max_actions: 100
+  crash_on_yield: false
+---
+
+N = 2
+EDITS = 2
+BUG = "none"
+
+# Where `op` goes in `doc`: after its parent, past every element with a greater id
+# (those were inserted later at that place, or belong to them). `atomic`: a plain `func`
+# called from an atomic action still yields at the call, and other actions interleave.
+atomic func position(doc, op):
+    i = 0
+    if op["after"] != "root":
+        i = doc.index(op["after"]) + 1
+    for j in range(i, len(doc)):
+        other = doc[j]
+        later = other > op["id"]
+        if BUG == "no_tiebreak":
+            later = other[0] > op["id"][0]
+        if later:
+            i = j + 1
+        else:
+            break
+    return i
+
+action Init:
+    docs = [[] for r in range(N)]       # each replica's text: a list of element ids
+    logs = [[] for r in range(N)]       # ops each replica made, in order
+    got = [[0 for s in range(N)] for r in range(N)]  # how many of s's ops r has applied
+    clock = [0 for r in range(N)]
+
+atomic action Insert:
+    r = oneof range(N)
+    require len(logs[r]) < EDITS
+    after = oneof (["root"] + docs[r])
+    clock[r] = clock[r] + 1
+    op = {"id": (clock[r], r), "after": after}
+    i = position(docs[r], op)
+    docs[r].insert(i, op["id"])
+    logs[r].append(op)
+    got[r][r] = got[r][r] + 1
+
+atomic action Deliver:
+    r = oneof range(N)
+    s = oneof range(N)
+    require r != s and got[r][s] < len(logs[s])
+    op = logs[s][got[r][s]]
+    require op["after"] == "root" or op["after"] in docs[r]
+    clock[r] = max(clock[r], op["id"][0])
+    i = position(docs[r], op)
+    docs[r].insert(i, op["id"])
+    got[r][s] = got[r][s] + 1
+
+# Convergence (G4 for this algorithm): replicas holding the same ops hold the same text.
+always assertion Converges:
+    for r in range(N):
+        for q in range(N):
+            if got[r] == got[q] and docs[r] != docs[q]:
+                return False
+    return True

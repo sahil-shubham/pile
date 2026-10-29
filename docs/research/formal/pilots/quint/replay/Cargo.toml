@@ -1,0 +1,17 @@
+[package]
+name = "pile-quint-replay"
+description = "Quint traces (ITF) replayed against pile-server's real rules: docs/research/formal/quint.md"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Not one of pile's crates: a pilot beside the specs, its own workspace.
+[workspace]
+
+[dependencies]
+futures = { version = "0.3", default-features = false, features = ["std", "executor"] }
+itf = "0.4"
+pile-protocol = { path = "../../../../../../crates/pile-protocol" }
+pile-server = { path = "../../../../../../crates/pile-server" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

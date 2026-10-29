@@ -1,0 +1,98 @@
+Aeneas probe: crates/pile-merge/src/reference.rs -> Lean (2026-10-29)
+=====================================================================
+
+Versions (prebuilt GitHub nightlies, macos-aarch64)
+  charon  nightly-2026.10.29 (published 2026-10-29T10:34Z), `charon version` = 0.1.301 (437c3f99)
+  aeneas  nightly-2026.10.29-de16f3c (published 2026-10-29T04:10Z)
+  rustc   nightly-2026-09-17 = rustc 1.100.0-nightly (923c95cdf 2026-09-16)  (pinned in charon's rust-toolchain)
+  Lean lib shipped with aeneas: leanprover/lean4:v4.35.0, depends on Mathlib (NOT built or downloaded here;
+  the .lean output was not type-checked, only read).
+
+Disk (all under ~/.cache/pile-formal/aeneas)
+  charon tarball unpacked      38 MB
+  aeneas tarball unpacked     543 MB (466 MB of it is backends/lean/.lake, a prebuilt Aeneas olean cache)
+  rustup nightly (minimal)    470 MB (private RUSTUP_HOME; deleted at the end)
+  scratch crates + .llbc       26 MB (.llbc ~5 MB each)
+  peak total                 ~1.08 GB
+
+Scratch crate (no change under crates/): lib.rs = crates/pile-merge/src/lib.rs:25-170 with
+`pub mod reference;` only (doc/oplog/walk/scenario dropped), reference.rs = lines 1-341 (tests
+dropped), edition 2024, no deps.
+
+Commands (per variant)
+  RUSTUP_HOME=$A/rustup CARGO_HOME=$A/cargo rustup toolchain install nightly-2026-09-17 --profile minimal
+  charon cargo --preset=aeneas --start-from 'crate::reference' --dest-file out/crate.llbc
+  aeneas -backend lean -dest lean out/crate.llbc
+  (charon warns `cargo-miri` missing and falls back to the default sysroot: std bodies stay opaque,
+  which is what Aeneas wants anyway.)
+
+Timings (wall)                   charon   aeneas   output
+  v1 unmodified                  1.9 s    35.7 s   3149 lines, 6 distinct [Error]s, 55 axioms, 2 sorry
+  v2 loops, no BTreeMap/closures 1.3 s    64.9 s   2367 lines, 1 [Error] (is_valid), 13 axioms, 0 sorry
+  v3 v2 + bytes instead of str   2.4 s    81.5 s   2401 lines, 0 axioms, 0 sorry
+
+v1: unmodified reference.rs - verbatim errors
+  [Error] Returns inside of nested loops are not supported yet
+    Source: 'src/reference.rs', lines 84:4-206:5        -> `add` emitted as `axiom reference.Reference.add`
+  [Error] Internal error, please file an issue
+    Source: 'src/reference.rs', lines 317:8-333:9       -> `split_runs` body is `sorry`
+  [Error] Arrow types are not supported yet
+    Source: lib.rs:37-39 (`chars().any(char::is_control)`) -> `axiom Writer.is_valid`
+  [Error] Unimplemented: found an occurrence of a lifetime constraint relating
+          a higher-ranked lifetime to a free lifetime.   (core slice Iter/IterMut::find, reached from
+          reference.rs:47 and :279-285)                  -> a `sorry` field in the IterMut Iterator instance
+  [Warn ] ... trait decl 'core::iter::traits::iterator::Iterator', could not find the information for
+          item 'zip' | 'map' | 'filter' | 'collect' | 'any' | 'find' | 'position' | 'eq' ...
+          The model defined in the Lean library seems to be missing the corresponding field.
+  Bodies emitted but resting on axioms (no Aeneas model): BTreeMap (type, get, contains_key, index,
+  insert, default, clone), Iterator::{filter,map,any,find,position,eq,zip}, Option::{map_or,
+  ok_or_else}, String::from_utf8, String/Str eq/cmp/clone/is_empty, slice::sort, slice::{first,last},
+  `>>` on &u64, `|=` with &u64, `!` on &bool.
+
+  Per item in reference.rs (v1):
+    is_continuation 338-340 ............ clean
+    Bits::set 36-41 .................... clean (Vec::resize modeled)
+    Bits::has 32-34, union 43-50 ....... body, but via is_some_and closure / zip / `>>` and `|=` on refs
+    new 69, edits 74 ................... body (new: BTreeMap::default axiom)
+    contains 78-80 ..................... body = BTreeMap::contains_key axiom
+    add 84-206 ......................... NOT translated (axiom): returns inside nested loops
+    integrate 209-249 .................. body + loop fn; `position` closure -> Iterator::position axiom
+    visible 252-260, text_seen 262-269 . body over filter/map/collect/any axioms (+ from_utf8)
+    heads 272-288 ...................... body over zip/filter/map/collect + sort + BTreeMap index axioms
+    text 291-297 ....................... clean
+    text_at 300-310 .................... body; ok_or_else, BTreeMap::get axioms
+    split_runs 315-335 ................. NOT translated (sorry): Aeneas internal error
+
+v2 rewrite (same algorithm; ~490 lines): BTreeMap<K,V> -> Vec<(K,V)> with linear lookup/upsert
+  (by_id, next_seq); every closure/iterator chain -> `while` loop; `add`'s loops-with-early-return
+  (parents lookup with `?`, redundant-parent check, delete-text compare, `find`) moved into helper
+  fns (parent_indices, sorted, implied, version, there_matches, first_seen_from); `boundary` closure
+  -> method; `checked_add().filter()` -> explicit compare; integrate's `position` closure -> free fns
+  (position/left_pos/right_pos, still panicking when absent); `order_key() <` -> key_lt; first/last
+  -> indexing; matches! -> match; dropped Debug/Display/Error/Hash and Op::apply (unused by reference).
+  Result: everything in reference.rs translated with bodies. Remaining:
+  [Error] Early returns inside of loops are not supported yet  (my byte-loop Writer::is_valid, which had
+          `return false` inside a `while` over `self.0.as_bytes()`; other fns with early returns in a
+          single loop went through) and axioms for String::{as_bytes,len,is_empty,eq,clone,from_utf8},
+          Str/Box<str> cmp/eq/clone, slice::sort. Aeneas models `String` as an opaque type.
+v3 rewrite: Writer(Box<str>) -> Writer(Vec<u8>) with hand-written lexicographic cmp/eq; Op text
+  String -> Vec<u8>; text()/text_at() return Vec<u8> (no from_utf8: UTF-8 validity becomes a proof
+  obligation); heads' sort -> insertion sort with Vec::insert; is_valid as a flag loop (exact
+  char::is_control check on UTF-8 bytes); text.is_empty() -> len()==0.
+  Result: 0 errors, 0 axioms, 0 sorry. Every function has a body.
+
+Files here
+  original_excerpt.lean  v1 excerpts: the axioms above, `add` axiom, `split_runs` sorry
+  rewrite_excerpt.lean   v3 excerpts: Bits, position (loop), integrate (loop body + wrapper), part of add
+  Full outputs and the rewritten sources stay in ~/.cache/pile-formal/aeneas/{work,work2,work3}.
+
+Shape of the output (what a proof would work with)
+  - Vec T = structure over Slice T = (List T, length <= Usize.max); index/push/insert are `Result`
+    (fail on out-of-bounds / overflow); usize/u32/u64 arithmetic is checked (`i + 1#usize` can fail).
+  - each Rust loop -> `X_loop.body : state -> Result (ControlFlow state out)` plus `X_loop` defined
+    with the library `loop` combinator, itself a `partial_fixpoint` (no termination proof needed to
+    define it; divergence is a `Result` outcome). Nested loops become separate nested loop fns.
+  - &mut self methods return the updated Reference (functional state passing, no heap model).
+  - panics/expect -> `fail panic`; a loop that ends in panic yields a `massert` guard.
+  - `?` appears as core.result.Result.Insts.CoreOpsTry.branch + match; `add`'s continuation after
+    each `if` is duplicated per branch (add = 317 Lean lines).

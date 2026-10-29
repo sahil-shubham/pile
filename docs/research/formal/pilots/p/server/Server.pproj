@@ -1,0 +1,10 @@
+<!-- P pilot for pile's sync server: benchmark 1 (registry safety, manifest liveness) -->
+<Project>
+<ProjectName>PileServer</ProjectName>
+<InputFiles>
+	<PFile>./Registry.p</PFile>
+	<PFile>./Manifests.p</PFile>
+	<PFile>./Tests.p</PFile>
+</InputFiles>
+<OutputDir>./PGenerated/</OutputDir>
+</Project>
