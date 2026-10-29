@@ -9,6 +9,8 @@ can"). Five slices, each with sources, reasoning, lessons marked Adopt / Adapt /
 | [model.md](model.md) | Objects (cards, whiteboards, journal, tags, tabs), the journal → card → whiteboard → writing path, screen, keys, sharing, onboarding |
 | [reading-ai.md](reading-ai.md) | Reading method, highlights, sources in (clipper, PDFs, video), every AI feature, what the AI may read and change, pricing |
 | [business.md](business.md) | Dated timeline (≈600 roadmap rows), pricing history, funding and team, data/sync stance, import/export, roadmap communication, community, support, complaints |
+| [method.md](method.md) | Storyboards (25 frames, HTML mockups in pile's style) for stem a selection, answer → stem, connections, peek and the method end to end |
+| [look.md](look.md) | Real renders of pile with each Look variant (17–21) beside today's |
 | [hands-on.md](hands-on.md) | Public gallery boards in the viewer, tutorials 101–103 step by step, the visual language; screenshots in `img/` |
 
 ## The picture in five lines
