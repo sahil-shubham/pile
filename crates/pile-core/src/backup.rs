@@ -32,7 +32,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
-use crate::save::{full_sync, write_atomic};
+use crate::save::{create_dirs, full_sync, write_atomic};
 
 const VERSION: u32 = 1;
 /// The pile's id, in `.pile/`.
@@ -125,8 +125,8 @@ pub fn snapshot(root: &Path, folder: &Path, now: Timestamp) -> io::Result<Outcom
     let store = folder.join(store_name(&root, &pile_id(&root)?));
     let objects = store.join("objects");
     let snapshots = store.join("snapshots");
-    fs::create_dir_all(&objects).map_err(|e| at(e, &objects))?;
-    fs::create_dir_all(&snapshots).map_err(|e| at(e, &snapshots))?;
+    create_dirs(&objects).map_err(|e| at(e, &objects))?;
+    create_dirs(&snapshots).map_err(|e| at(e, &snapshots))?;
 
     let latest = latest_manifest(&snapshots)?;
     // Objects a manifest names were on disk before it was written.
@@ -669,9 +669,11 @@ fn write_once(dest: &Path, bytes: &[u8], full: bool) -> io::Result<bool> {
     result.map_err(|e| at(e, dest))
 }
 
+/// Flushes the names made in `dir` (`full_sync`): a plain `fsync` of an APFS folder doesn't
+/// reach the disk, and a manifest naming an object whose name was lost can't be restored.
 fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)
-        .and_then(|d| d.sync_all())
+        .and_then(|d| full_sync(&d))
         .map_err(|e| at(e, dir))
 }
 

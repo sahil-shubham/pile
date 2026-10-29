@@ -1,5 +1,8 @@
-//! Atomic, durable file writes: temp file in the same folder, full sync, rename, sync the folder.
-//! A crash leaves the old file or the new one, never half of one.
+//! Atomic, durable file writes: temp file in the same folder, full sync, rename, full sync the
+//! folder. A crash leaves the old file or the new one, never half of one.
+//!
+//! The folder gets the same full sync as the file: on APFS a plain `fsync` of a folder after a
+//! rename returns in microseconds without reaching the disk, so a power cut can undo the rename.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -21,8 +24,8 @@ pub struct Saved {
     pub len: u64,
 }
 
-/// Flushes file data to stable storage. On macOS `fsync` doesn't force the drive cache;
-/// `F_FULLFSYNC` does.
+/// Flushes a file's data, or a folder's entries (a rename into it), to stable storage. On macOS
+/// `fsync` doesn't force the drive cache; `F_FULLFSYNC` does, and APFS takes it on a folder too.
 pub fn full_sync(file: &File) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -34,6 +37,24 @@ pub fn full_sync(file: &File) -> io::Result<()> {
         // Some filesystems (network, FUSE) refuse F_FULLFSYNC; fall back to fsync.
     }
     file.sync_all()
+}
+
+/// Makes `dir` and any folders missing above it, flushing the folder each new one is made in
+/// (`full_sync`): a file flushed into a folder whose own entry was lost is lost with it.
+pub fn create_dirs(dir: &Path) -> io::Result<()> {
+    if dir.as_os_str().is_empty() || dir.is_dir() {
+        return Ok(());
+    }
+    let parent = match dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    create_dirs(parent)?;
+    match fs::create_dir(dir) {
+        Ok(()) => full_sync(&File::open(parent)?),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 pub fn stat(path: &Path) -> io::Result<Saved> {
@@ -64,7 +85,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<Saved> {
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
-    fs::create_dir_all(dir)?;
+    create_dirs(dir)?;
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
@@ -85,7 +106,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<Saved> {
         full_sync(&file)?;
         drop(file);
         fs::rename(&tmp, path)?;
-        File::open(dir)?.sync_all()
+        full_sync(&File::open(dir)?)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -125,7 +146,7 @@ pub fn replace(
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
-    fs::create_dir_all(dir)?;
+    create_dirs(dir)?;
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
@@ -166,7 +187,7 @@ pub fn replace(
     }
     Ok(Some(Replaced {
         saved: written,
-        synced: File::open(dir).and_then(|dir| dir.sync_all()),
+        synced: File::open(dir).and_then(|dir| full_sync(&dir)),
     }))
 }
 
@@ -306,7 +327,7 @@ pub fn write_new(path: &Path, bytes: &[u8]) -> io::Result<Option<Saved>> {
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
-    fs::create_dir_all(dir)?;
+    create_dirs(dir)?;
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
@@ -323,7 +344,7 @@ pub fn write_new(path: &Path, bytes: &[u8]) -> io::Result<Option<Saved>> {
         drop(file);
         let created = rename_new(&tmp, path)?;
         if created {
-            File::open(dir)?.sync_all()?;
+            full_sync(&File::open(dir)?)?;
         }
         Ok(created)
     })();

@@ -2303,6 +2303,32 @@ mod tests {
     }
 
     #[test]
+    fn a_power_cut_that_loses_the_rename_brings_back_the_newer_text_from_the_history() {
+        let (dir, pile, _) = setup();
+        let t1 = at("2026-10-08T09:00[Asia/Kolkata]");
+        let path = dir.path().join("note.md");
+        write(&path, "a\n");
+        let (mut doc, _) = Doc::open(path.clone(), &pile, &t1).unwrap();
+        // The file as it was before the save, same inode and all: what the folder points at
+        // again if the power goes before the rename reaches the disk.
+        let before = dir.path().join(".before");
+        std::fs::hard_link(&path, &before).unwrap();
+        doc.update("a\nb\n", Src::Key, &t1, &t1).unwrap();
+        assert!(doc.save(&t1).unwrap());
+        assert_eq!(read(&path), "a\nb\n");
+        drop(doc);
+        log::power_cut::cut(&pile.private().join("log"));
+        std::fs::rename(&before, &path).unwrap();
+
+        let t2 = at("2026-10-08T09:05[Asia/Kolkata]");
+        let (doc, opened) = Doc::open(path.clone(), &pile, &t2).unwrap();
+        assert_eq!(opened, Opened::Recovered);
+        assert_eq!(doc.text(), "a\nb\n", "the history had it before the file did");
+        assert_eq!(read(&path), "a\nb\n", "written again");
+        assert_eq!(from_outside(&pile, &path), "", "the older file isn't a change from outside");
+    }
+
+    #[test]
     fn a_file_made_outside_before_the_first_keystroke_keeps_both() {
         let (_dir, pile, day) = setup();
         let t = at("2026-10-08T09:00[Asia/Kolkata]");

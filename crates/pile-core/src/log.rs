@@ -694,7 +694,7 @@ fn unmoved(doc: &Path) -> io::Result<Vec<PathBuf>> {
 /// Moves a document's history from before log v2 into this device's writer folder, file by
 /// file, never replacing anything: a file whose name is taken there is set aside where it is.
 fn move_unmoved(doc: &Path, writer: &Path, files: Vec<PathBuf>) -> io::Result<()> {
-    fs::create_dir_all(writer)?;
+    save::create_dirs(writer)?;
     for file in files {
         let target = writer.join(file.file_name().expect("a file name"));
         if target.try_exists()? {
@@ -703,8 +703,8 @@ fn move_unmoved(doc: &Path, writer: &Path, files: Vec<PathBuf>) -> io::Result<()
             fs::rename(&file, &target)?;
         }
     }
-    File::open(writer)?.sync_all()?;
-    File::open(doc)?.sync_all()
+    save::full_sync(&File::open(writer)?)?;
+    save::full_sync(&File::open(doc)?)
 }
 
 fn set_aside(path: &Path) -> io::Result<()> {
@@ -799,6 +799,9 @@ pub struct DocLog {
     noted: u64,
     /// Written since the last marker for other processes (`dirty::mark`), left on flushing.
     unmarked: AtomicBool,
+    /// The open segment is new and its folder not yet flushed: its name reaches the disk with
+    /// the next flush, or records flushed into it would be lost with it.
+    unentered: AtomicBool,
 }
 
 impl DocLog {
@@ -959,6 +962,8 @@ impl DocLog {
                 }
                 log.file = Some(Segment::new(file));
                 log.segment = segment_date(path);
+                // Made, perhaps, by a run that stopped before flushing its folder.
+                log.unentered.store(true, Ordering::Relaxed);
             }
             return Ok(Some(log));
         }
@@ -1009,6 +1014,7 @@ impl DocLog {
             state,
             noted: 0,
             unmarked: AtomicBool::new(false),
+            unentered: AtomicBool::new(false),
         }
     }
 
@@ -1044,7 +1050,7 @@ impl DocLog {
             return Ok(());
         }
         let today = now.date();
-        fs::create_dir_all(&self.dir)?;
+        save::create_dirs(&self.dir)?;
         let path = self.dir.join(format!("{today}.log"));
         if path.exists() {
             set_aside(&path)?;
@@ -1055,6 +1061,7 @@ impl DocLog {
                 .append(true)
                 .open(&path)?,
         ));
+        self.unentered.store(true, Ordering::Relaxed);
         self.segment = Some(today);
         self.write_snap_at(now, why, v, true)
     }
@@ -1276,16 +1283,24 @@ impl DocLog {
         self.write(&record)
     }
 
-    /// Forces everything written so far to stable storage (`F_FULLFSYNC`).
+    /// Forces everything written so far to stable storage (`F_FULLFSYNC`), and a new segment's
+    /// name in its folder.
     pub fn sync(&self) -> io::Result<()> {
         if let Some(segment) = &self.file {
             save::full_sync(&segment.file)?;
+            if self.unentered.swap(false, Ordering::Relaxed)
+                && let Err(e) = File::open(&self.dir).and_then(|dir| save::full_sync(&dir))
+            {
+                self.unentered.store(true, Ordering::Relaxed);
+                return Err(e);
+            }
             #[cfg(test)]
             if let Some(day) = self.segment {
-                power_cut::synced(
-                    self.dir.join(format!("{day}.log")),
-                    segment.file.metadata()?.len(),
-                );
+                let path = self.dir.join(format!("{day}.log"));
+                if !self.unentered.load(Ordering::Relaxed) {
+                    power_cut::entered(path.clone());
+                }
+                power_cut::synced(path, segment.file.metadata()?.len());
             }
         }
         self.mark()
@@ -1430,7 +1445,7 @@ pub fn rename_history(private: &Path, from: &str, to: &str) -> io::Result<()> {
         ));
     }
     fs::rename(&from, &to)?;
-    File::open(private.join("log"))?.sync_all()?;
+    save::full_sync(&File::open(private.join("log"))?)?;
     // Both ids' histories changed for sync: one is gone, the other new.
     for id in [&from, &to] {
         if let Some(id) = id.file_name().and_then(|n| n.to_str()) {
@@ -1482,37 +1497,45 @@ pub fn state_at(
 }
 
 /// What a power cut leaves of the history, in tests: each segment as `DocLog::sync` last flushed
-/// it on this thread.
+/// it on this thread, and only if its folder was flushed since it was made (or found).
 #[cfg(test)]
 pub(crate) mod power_cut {
     use std::cell::RefCell;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::fs;
     use std::path::{Path, PathBuf};
 
     thread_local! {
         static SYNCED: RefCell<HashMap<PathBuf, u64>> = RefCell::new(HashMap::new());
+        static ENTERED: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
     }
 
     pub(super) fn synced(segment: PathBuf, len: u64) {
         SYNCED.with(|synced| synced.borrow_mut().insert(segment, len));
     }
 
+    /// The segment's name is in its folder on the disk.
+    pub(super) fn entered(segment: PathBuf) {
+        ENTERED.with(|entered| entered.borrow_mut().insert(segment));
+    }
+
     /// Loses every segment's bytes under `dir` written since they were last flushed; a segment
-    /// never flushed is lost whole. The history must be closed.
+    /// never flushed, or whose name never reached the disk, is lost whole. The history must be
+    /// closed.
     pub(crate) fn cut(dir: &Path) {
         for entry in fs::read_dir(dir).unwrap().flatten() {
             let path = entry.path();
             if path.is_dir() {
                 cut(&path);
             } else if path.extension().is_some_and(|ext| ext == "log") {
+                let entered = ENTERED.with(|entered| entered.borrow().contains(&path));
                 match SYNCED.with(|synced| synced.borrow().get(&path).copied()) {
-                    Some(len) => fs::OpenOptions::new()
+                    Some(len) if entered => fs::OpenOptions::new()
                         .write(true)
                         .open(&path)
                         .and_then(|file| file.set_len(len))
                         .unwrap(),
-                    None => fs::remove_file(&path).unwrap(),
+                    _ => fs::remove_file(&path).unwrap(),
                 }
             }
         }
@@ -1880,6 +1903,27 @@ mod tests {
             state_hash("typed"),
             "the lost save record is made again"
         );
+    }
+
+    #[test]
+    fn a_new_days_segment_keeps_what_was_flushed_into_it_through_a_power_cut() {
+        let f = fixture();
+        let (mut log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 0)).unwrap();
+        log.record("day one", Src::Key, &day1(9, 1), &day1(9, 1))
+            .unwrap();
+        log.sync().unwrap();
+        let day2 = at("2026-10-09T09:00[Asia/Kolkata]");
+        log.record("day one, day two", Src::Key, &day2, &day2)
+            .unwrap();
+        assert!(segment(&f, "2026-10-09").exists(), "a new segment");
+        log.sync().unwrap();
+        drop(log);
+        // Its name is lost too unless the flush also flushed its folder.
+        power_cut::cut(&f.private.join("log"));
+
+        let (log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day2).unwrap();
+        assert!(segment(&f, "2026-10-09").exists());
+        assert_eq!(log.text(), "day one, day two");
     }
 
     #[test]
