@@ -1,6 +1,6 @@
 # Formal methods for pile: one framework, chosen
 
-Decided for review by Sahil, 2026-10-29. Six candidates were tried on the same two problems from pile's own code, then
+Approved by Sahil, 2026-10-29. Six candidates were tried on the same two problems from pile's own code, then
 judged against the five parts of pile that can lose or corrupt data. Reports and pilots are beside this file:
 [quint.md](quint.md), [p.md](p.md), [stateright.md](stateright.md), [fizzbee.md](fizzbee.md), [verus.md](verus.md),
 [lean.md](lean.md); pilots in `pilots/<tool>/`.
@@ -24,7 +24,7 @@ Two things stay outside it on purpose, and neither is a second modelling framewo
 ## Why Quint
 
 | | Quint | P | Stateright | FizzBee | Verus | Lean |
-|---|---|---|---|---|---|---|
+|----------|-------------|------------|-----------|--------|---------|-------|
 | **A** Saving and the edit log | Adequate | Adequate | Adequate | Adequate | **Strong** (proves the real save code) | Adequate |
 | **B** UI ↔ writer threads | Weak | Weak | Weak | Weak | Adequate on paper | Weak |
 | **C** Sync protocol | **Strong** | **Strong** | Adequate | Adequate | Weak | Adequate |
@@ -59,11 +59,9 @@ What it costs, said plainly:
 
 Why not the others as the one framework:
 - **P** matches Quint on C and D and has two things Quint lacks (unbounded proofs through PVerifier; PObserve checked
-  all 72,650 records of Sahil's real edit log in 4 s). But its exhaustive checker passed the buggy liveness design, it
-  has no tie to Rust, its solver hasn't shipped since 2020, and it's 1.1 GB of .NET and Java.
+  all 72,650 records of Sahil's real edit log in 4 s). But its exhaustive checker passed the buggy liveness design, it has no tie to Rust, its solver hasn't shipped since 2020, and it's 1.1 GB of .NET and Java.
 - **Stateright** let pile's real server code be the model, which is excellent for D. But it can't check "eventually"
-  (a naive model made the buggy design pass), has one maintainer and no release in 15 months, and its models are about
-  twice as long.
+  (a naive model made the buggy design pass), has one maintainer and no release in 15 months, and its models are about twice as long.
 - **FizzBee** was the easiest to write, but it can't prove anything, an open issue silently dropped states in a pilot,
   and it's slow (3 replicas × 2 inserts didn't finish in an hour).
 - **Verus** proves the actual save code, which nothing else does. But it never searches for bugs or prints a trace (it

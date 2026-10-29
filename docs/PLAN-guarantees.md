@@ -3,7 +3,7 @@
 Status: **Discussed with Sahil 2026-10-24; parked until most of the editor work (`PLAN-editor.md`) is done.** Nothing
 here is built yet. When work starts, it starts with the seams (§6) and `GUARANTEES.md` (§1).
 
-**2026-10-29, proposed for Sahil's approval:** one modelling framework, **Quint**, after a bake-off of six candidates
+**2026-10-29, approved by Sahil:** one modelling framework, **Quint**, after a bake-off of six candidates
 on pile's own problems (`research/formal/README.md`). It replaces the mixed set of tools in §2–§5: Quint specs for
 saving, sync and the server, their traces replayed through the real Rust; Shuttle (a Rust test library, not a second
 spec language) for the UI ↔ writer threads; the merge engine keeps its exhaustive checks and oracles, with Lean noted
