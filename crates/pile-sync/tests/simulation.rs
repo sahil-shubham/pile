@@ -72,7 +72,7 @@ struct Cut {
 /// The folder bucket, cut off on cue. Which names fail depends only on the names, so a seed
 /// cuts off the same requests whatever order they go in.
 struct Bucket {
-    inner: FolderStore,
+    inner: Box<dyn Store>,
     cut: Mutex<Option<Cut>>,
 }
 
@@ -124,7 +124,12 @@ impl Store for Bucket {
 struct Sim {
     devices: Vec<(Device, Formats)>,
     bucket_dir: tempfile::TempDir,
-    store: Bucket,
+    /// The bucket, as each device reaches it: the folder itself, or pile's own server over it,
+    /// each device signing with a key of its own.
+    stores: Vec<Bucket>,
+    /// The folder, read straight.
+    raw: FolderStore,
+    server: Option<pile_server_native::Running>,
     keys: Keys,
     rng: Rng,
     t: Zoned,
@@ -135,11 +140,14 @@ struct Sim {
 }
 
 impl Sim {
-    fn new(seed: u64) -> Sim {
+    fn new(seed: u64, through_server: bool) -> Sim {
         let bucket = tempfile::tempdir().unwrap();
-        let store = Bucket {
-            inner: FolderStore::new(bucket.path()),
-            cut: Mutex::new(None),
+        let master = [seed as u8; 32];
+        let (server, inner): (_, Vec<Box<dyn Store>>) = if through_server {
+            let (server, stores) = common::server_with(bucket.path(), &master, 3);
+            (Some(server), stores.into_iter().map(|s| Box::new(s) as Box<dyn Store>).collect())
+        } else {
+            (None, (0..3).map(|_| Box::new(FolderStore::new(bucket.path())) as Box<dyn Store>).collect())
         };
         Sim {
             // The Mac and the phone run a newer build than the iPad.
@@ -148,9 +156,11 @@ impl Sim {
                 (Device::new(B, "iPhone"), NEWER),
                 (Device::new(C, "iPad"), Formats::BUILD),
             ],
+            stores: inner.into_iter().map(|inner| Bucket { inner, cut: Mutex::new(None) }).collect(),
+            raw: FolderStore::new(bucket.path()),
             bucket_dir: bucket,
-            store,
-            keys: Keys::new(&[seed as u8; 32]),
+            server,
+            keys: Keys::new(&master),
             rng: Rng::new(seed),
             t: "2026-10-26T09:00:00[Asia/Kolkata]".parse().unwrap(),
             typed: BTreeSet::new(),
@@ -162,7 +172,7 @@ impl Sim {
 
     fn sync_of<'a>(&'a self, i: usize) -> Sync<'a> {
         let (device, formats) = &self.devices[i];
-        Sync::new(&device.pile, &self.store, &self.keys, device.name).with_formats(*formats)
+        Sync::new(&device.pile, &self.stores[i], &self.keys, device.name).with_formats(*formats)
     }
 
     fn run(&self, i: usize) -> io::Result<Report> {
@@ -206,7 +216,7 @@ impl Sim {
     fn manifests(&self, writer: &str) -> Vec<(u64, String)> {
         let prefix = self.prefix(writer);
         let mut out: Vec<(u64, String)> = self
-            .store
+            .raw
             .list(&prefix)
             .unwrap()
             .into_iter()
@@ -228,7 +238,7 @@ impl Sim {
 
     /// A manifest's plaintext, as the bucket holds it; `None` for one written over.
     fn try_open(&self, name: &str) -> Option<serde_json::Value> {
-        let sealed = self.store.inner.get(name).unwrap()?;
+        let sealed = self.raw.get(name).unwrap()?;
         serde_json::from_slice(&self.keys.open(name, &sealed).ok()?).ok()
     }
 
@@ -263,7 +273,7 @@ impl Sim {
                 } else {
                     ["c/", "m/"][self.rng.below(2) as usize]
                 };
-                *self.store.cut.lock().unwrap() = Some(Cut {
+                *self.stores[i].cut.lock().unwrap() = Some(Cut {
                     put,
                     prefix,
                     digits: self.rng.next() as u16,
@@ -271,7 +281,7 @@ impl Sim {
                 });
                 // Cut off: an error, or nothing it touched was cut.
                 let _ = self.run(i);
-                *self.store.cut.lock().unwrap() = None;
+                *self.stores[i].cut.lock().unwrap() = None;
                 if self.rng.below(2) == 0 {
                     pile_core::dirty::put_back_all(&self.devices[i].0.pile.private());
                 }
@@ -298,8 +308,12 @@ impl Sim {
             self.rng.below(own.len() as u64) as usize
         };
         let (seq, name) = own[at].clone();
-        if self.rng.below(2) == 0 {
-            self.store.delete(&name).unwrap();
+        if self.server.is_some() {
+            // Through the server nothing is written over, and only a device removes its own
+            // manifests: this one does (as a pruning gone wrong would).
+            self.stores[i].inner.delete(&name).unwrap();
+        } else if self.rng.below(2) == 0 {
+            self.raw.delete(&name).unwrap();
         } else {
             fs::write(self.bucket_dir.path().join(&name), b"written over").unwrap();
         }
@@ -341,7 +355,9 @@ impl Sim {
         let body = format!("{}{line}", doc.body());
         doc.update(&body, Src::Key, &self.t, &self.t).unwrap();
         doc.close(&self.t).unwrap();
-        let err = Sync::new(&clone, &self.store, &self.keys, "copy")
+        // Through the server the copy signs as the device it was copied from (its Keychain
+        // came along, as a restored backup's does).
+        let err = Sync::new(&clone, &self.stores[i], &self.keys, "copy")
             .with_formats(self.devices[i].1)
             .run(&self.t)
             .unwrap_err();
@@ -373,8 +389,8 @@ fn pages(root: &Path) -> BTreeSet<PathBuf> {
 }
 
 /// One seeded run; how many rollbacks devices were told of.
-fn simulate(seed: u64, steps: usize) -> usize {
-    let mut sim = Sim::new(seed);
+fn simulate(seed: u64, steps: usize, through_server: bool) -> usize {
+    let mut sim = Sim::new(seed, through_server);
 
     // The newer builds start before the iPad is seen: the Mac's first manifest is in the newer
     // format, which the iPad says it can't read, and takes nothing of.
@@ -516,12 +532,22 @@ fn simulate(seed: u64, steps: usize) -> usize {
     sim.rollbacks
 }
 
-#[test]
-fn three_devices_converge_and_lose_nothing_through_cuts_deletions_a_copy_and_an_older_build() {
-    let seeds: Vec<u64> = match std::env::var("PILE_SIM_SEED") {
+fn seeds() -> Vec<u64> {
+    match std::env::var("PILE_SIM_SEED") {
         Ok(s) => vec![s.parse().unwrap()],
         Err(_) => (1..=12).collect(),
-    };
-    let rollbacks: usize = seeds.into_iter().map(|seed| simulate(seed, 70)).sum();
+    }
+}
+
+#[test]
+fn three_devices_converge_and_lose_nothing_through_cuts_deletions_a_copy_and_an_older_build() {
+    let rollbacks: usize = seeds().into_iter().map(|seed| simulate(seed, 70, false)).sum();
     assert!(rollbacks > 0, "some seed deleted a manifest a device had taken");
+}
+
+/// The same, each device through pile's own server with its own key.
+#[test]
+fn three_devices_converge_and_lose_nothing_through_pile_s_own_server() {
+    let rollbacks: usize = seeds().into_iter().map(|seed| simulate(seed, 70, true)).sum();
+    assert!(rollbacks > 0, "some seed removed a manifest a device had taken");
 }

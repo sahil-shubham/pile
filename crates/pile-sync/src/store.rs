@@ -172,17 +172,29 @@ impl S3Store {
 
 /// An HTTPS client with the system's trust store, answering every status as a response.
 pub(crate) fn agent() -> ureq::Agent {
+    configured(None)
+}
+
+/// `agent`, answering a redirect as it is instead of following it: pile's own server never
+/// sends one, and a signed request (and its body) goes to the server it was signed for only.
+pub(crate) fn agent_without_redirects() -> ureq::Agent {
+    configured(Some(0))
+}
+
+fn configured(redirects: Option<u32>) -> ureq::Agent {
     let tls = ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::NativeTls)
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .build();
-    ureq::Agent::config_builder()
+    let mut config = ureq::Agent::config_builder()
         .tls_config(tls)
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_global(Some(Duration::from_secs(120)))
-        .build()
-        .into()
+        .timeout_global(Some(Duration::from_secs(120)));
+    if let Some(redirects) = redirects {
+        config = config.max_redirects(redirects).max_redirects_will_error(false);
+    }
+    config.build().into()
 }
 
 /// An S3 error answers `<Error><Code>…</Code><Message>…</Message></Error>`: those, when it's

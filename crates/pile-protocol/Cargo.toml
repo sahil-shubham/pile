@@ -1,0 +1,29 @@
+[package]
+name = "pile-protocol"
+description = "What pile's devices and pile's own server say to each other (docs/research/sync-server.md §4): device keys, signed requests, one-time invites, the sealed key hand-over, the bucket's name rules"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# No I/O and no clock: the app, the native server and the Worker (wasm32) all build it, so the
+# signing and sealing can't drift between them. Randomness is the caller's (`random`, for the
+# app), so the Worker build pulls no entropy source.
+[dependencies]
+base64 = "0.22"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+ed25519-dalek = { version = "2.2", default-features = false, features = ["std", "fast", "zeroize"] }
+getrandom = { version = "0.2", optional = true }
+hkdf = "0.12"
+hmac = "0.12"
+qrcodegen = { version = "1.8", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
+
+[features]
+# Fresh device keys, nonces and invites (the app and the native server's setup code).
+random = ["dep:getrandom"]
+# An invite as a QR code drawn in a terminal.
+qr = ["dep:qrcodegen"]

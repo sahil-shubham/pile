@@ -1,10 +1,195 @@
 # pile's own server ("the Worker"): a plan
 
-Research and plan, 2026-10-29, for Sahil. No code changed. Every price and limit links to the page it came from, read
+Research and plan, 2026-10-29, for Sahil; the proof of concept built since is in the next section. Every price and limit links to the page it came from, read
 today; repo facts carry a `file:line`; `[INFERENCE]` marks what I reasoned or estimated but didn't verify. It builds on
 `docs/PLAN-sync.md` (*Devices*, *Recovery kit*, *Sync 5, hardened*), `docs/research/sync-release.md` §2.3 row 6 and §3.4
 (where this idea first appeared), `docs/research/sync-offering.md` (the hosted service and shares) and
 `docs/research/recovery-kit.md`.
+
+## The proof of concept, built (2026-10-29, later)
+
+Everything below §0 is still the plan; this section says what now exists, what changed from the plan while building
+it, what it costs, and what's left for a real Cloudflare account. Sahil's decisions used: Rust (one core, two
+builds), bytes through the server, updates by consent each time, recovery by words plus a Cloudflare sign-in (the
+48-hour words-only path isn't built), any device may remove another (recorded, every device told), the server never
+holds the key, the bucket format unchanged, S3 and folder paths untouched.
+
+### What's built
+
+| Crate | What | Tests |
+|---|---|---|
+| `crates/pile-protocol` | No I/O, builds for wasm32. Device keys (Ed25519, id = SHA-256 of the key, 16 bytes); request signing; the replay window; invites (`pile:j1.<base64url>`) and the six-digit comparison code both devices show; HPKE (RFC 9180, X25519/HKDF-SHA256/ChaCha20-Poly1305, base and PSK); the sealed key hand-over; the bucket's name rules; the API's JSON; a terminal QR code (`qr` feature, `qrcodegen`) | 23: RFC 8032 and RFC 9180 A.2.1/A.2.2 vectors, a signing vector cross-checked with Node's `crypto.sign` and `shasum`, a pinned invite code |
+| `crates/pile-server` | The rules, against three traits: `Bucket` (get, put-if-absent with the signed SHA-256, list, delete), `Bell`, `Control`. `Registry` (devices, invites, removals, prefix bindings, nonces, manifest generation) kept as write-once notes in `s/`; `LocalControl` (with the manifest changes begun and not finished); `Gateway` (routes, signatures, name rules, bucket ops); an in-memory bucket | 15 (`tests/rules.rs`: every name rule allowed and refused; invites expired, used, raced, guessed to death; only the inviter confirms; removal at once, told, hung up, can't rejoin as itself; replay and stale; 304 listings; paging; a manifest change whose end was lost; the cursor never naming `s/`; a fresh control plane taking the bucket's notes over its copy) |
+| `crates/pile-server-native` | `pile-server --folder <dir> \| --s3 [--listen] [--url] [--setup] [--setup-file]`: axum over a folder (streamed, hashed, `link` into place) or S3 (spooled and checked, then `If-None-Match: *`; a bucket that overwrites is refused at start), the doorbell as in-process WebSockets, counters for every request and bucket operation, faults a test can cause inside it (an answer dropped after the write, a doorbell held after its check); makes a setup code (an hour) when it has no device, shown only on a terminal | 4 (the write-once check; the setup code kept out of a non-terminal's output, in a 0600 file), and through pile-sync's tests |
+| `crates/pile-sync/src/server.rs` | `ServerStore` (the `Store` trait over the server, so `Sync` runs unchanged; signs with server time; keeps the `m/` listing between syncs; follows no redirect), `Doorbell` (WebSocket thread asleep until its next 30 s ping, stopped by shutting its socket; reconnects, from a second again only after a connection that stayed up 30 s; `next`: 5 min with it, 30 s from the moment it drops without), `ServerConnection` (Keychain, `quest.pile.sync.server`, beside the bucket connection) | 3 unit, `tests/server.rs` (15), `simulation.rs` (the seeded three-device run, now also through the server), `budget.rs` |
+| `crates/pile/src/sync_server.rs` | `pile sync server setup \| invite <device> [--has-key] \| join \| devices \| remove <device> \| kit \| now \| watch \| status \| forget`; the invite prints its QR code, and both sides show the comparison code before the key goes | smoke-run by hand against `pile-server` (setup, now, status, devices, forget) |
+| `crates/pile-server-worker` | The Worker build: `Gateway` over an R2 binding (`put` with `onlyIf: If-None-Match: *` and the signed `sha256`; bodies streamed as JS streams, never copied into wasm), a Durable Object (SQLite class) holding `LocalControl` and the hibernating doorbell (`accept_websocket_with_tags`, never `accept()`), its registry copied note by note into DO storage and reconciled with the bucket's `s/` on each new instance. Panics reset the wasm instance (worker-build's reset-state shim, no nightly). 1,285,624 bytes of wasm after bindgen, **368,426 gzipped** (the `phase0` build 1,304,559 / 374,093). The bundle is built without wrangler, Node or esbuild (cargo → `wasm-bindgen-cli-support` → worker-build's shim, uploaded as separate modules); the deploy tool talks to the REST API through one guarded client. A `phase0` feature adds bypass and race routes for the checks below. Run once locally in miniflare/workerd (outside the repo, deleted after): setup, invite, travel, race, a checksum refusal, a 32 MiB write in 1.1 s, the doorbell 8 ms after 12 s idle, removal, the DO waking from its copy and from the bucket alone | 10 (stand-in Cloudflare: every guard refuses with zero requests sent; deploy, undo after each failed step, cleanup, no deploy over a Worker or phase 0 in front of devices, the lock read; the real bundle's modules) |
+
+Proven locally, without Cloudflare (`cargo test -p pile-sync --test server --test simulation --test budget`): two and
+three devices sync through `pile-server` over a temp folder (`common::travels_between`, three devices writing one page,
+and the twelve-seed simulation with cuts, lost answers, restarts, a cloned device and an older build, each device with
+its own key); the bucket holds nothing readable, and still opens straight as a folder (`FolderStore`) with the
+words' key; invites expired, used, raced (two phones at once: one wins) and guessed (five wrong proofs kill it) are
+refused, and one whose comparison code the person doesn't confirm hands nothing over; a removed device is refused on
+its very next request and its doorbell is told and closed, even when the removal lands while the doorbell is opening;
+a request sent twice is refused; the doorbell wakes the other device in well under a second, and not the one that
+wrote; a write the server made and then dropped before answering (the request cut inside the server, after the
+bucket took it) converges, and a manifest dropped so is listed at once and rung after the grace; a server that goes
+away and comes back on the same address loses nothing and the doorbell finds it.
+
+### What changed from the plan while building it
+
+- **The body is signed** (§4.2 said it needn't be): `Pile-Content-SHA256` is in the signature, and the Worker hands
+  it to R2's `put(…, {sha256})`, which refuses bytes that don't match, so a 32 MiB write still costs the Worker no
+  hashing. The native server hashes as it streams. Headers: `Pile-Key`, `Pile-Time`, `Pile-Nonce`,
+  `Pile-Content-SHA256`, `Pile-Signature` over `pile-request-1\nMETHOD\ntarget\ntime\nnonce\nsha256`.
+- **Replays are refused, not only harmless**: ±120 s (not 5 minutes), signed with the server's clock (every answer
+  carries `Pile-Time`; a stale request is sent again once at it, so device clocks needn't be right), and each
+  device's nonces remembered for the window. Memory only: a server (or a Durable Object waking) takes nothing signed
+  before it started, less 2 s for the request that woke it. The one gap: a Durable Object restarted (not
+  hibernated) within 2 s of a request could take that request once more, which by design does nothing new (writes
+  are write-once, removals and invites idempotent).
+- **The QR code has no one-time key**: HPKE's PSK mode, the PSK derived from the invite's secret, does what the
+  inviting device's one-time X25519 key would (the joining device knows the key came from the device that showed the
+  code, not from the server), and frees 32 bytes. A code is 8 + base64url(33 + address) characters: Sahil's style of
+  address makes 104; the longest address that still fits a version 8-M QR code (152) is 75 bytes.
+- **Two proofs per join, and a code for the person**: the server keeps only a verifier derived from the secret and
+  checks a join proof with it (five wrong ones end the invite); the inviting device checks a second proof the server
+  can't make, then both devices show six digits (`invite::compare_code`, SHA-256 of `pile compare 1` and the join's
+  transcript: the invite, the joining key, its one-time key) and the person says they match before anything is handed
+  over. That catches the one thing the proofs can't: someone else who saw the QR code and joined first. Every invite
+  but the setup code waits for the inviting device's confirmation, a "has the key" one too.
+- **A device's manifest prefix is bound at its first manifest**, not at joining (a joining device has no key yet, and
+  the prefix is a keyed hash), and no other active device's can be taken.
+- **On Cloudflare the device list lives in the Durable Object**, one per pile, that the Worker asks once per request
+  (the signature is checked in the Worker first, so junk costs it nothing): that's what makes removal and replay
+  refusal exact across Worker isolates. The DO keeps a copy of the `s/` notes in its own storage, and on each new
+  instance takes the bucket's `s/` as the truth (one R2 listing, reading only the notes its copy lacks).
+
+### Fixed after review
+
+Two reviews of the proof of concept found these; each fix has a test that fails without it.
+
+- **A manifest change whose end was lost** (the Worker out of time, the Durable Object not answering, a native
+  client hanging up between the bucket's write and the generation's bump, which axum takes as dropping the request)
+  used to leave every other device's listing answering 304 for that write. Now a change under `m/` is begun with the
+  control plane before the bucket is touched (`Control::manifest_begin`, stored by the DO before it answers; if it
+  can't be, the request fails first) and finished after, whatever the bucket said (`manifests_changed`; a 412 or an
+  error finishes it too, without ringing). While any change is pending, no listing of `m/` answers 304; one pending
+  longer than `PENDING_GRACE` (30 s) is finished by the next request the control plane sees, as if its end had come
+  (the generation moves on, the others are rung): the write either landed or didn't, and a generation moved for
+  nothing costs one listing. A DO instance that starts with pending changes stored finishes them at once. Tests:
+  `rules.rs` (a begin with no end: no 304, then after the grace a bump and a ring; a refused write still ends its
+  change), `tests/server.rs` (the native server dropping an `m/` write's request after the bucket took it: the other
+  device lists it at once, and is rung after the grace).
+- **The bucket is the registry**: a DO instance's copy could miss a note R2 has (a put lost between the two, a reset),
+  and a removed device would come back. `LocalControl::load_reconciled` builds the registry from R2's `s/` listing,
+  reading only what the copy lacks and dropping what R2 doesn't have (R2 is written first, so that was never
+  written). Every DO request now waits until its copy (notes and pending changes) is stored, and fails (503) if it
+  can't be. Checked in workerd (miniflare 4, outside the repo): a device removed, its removal's copy deleted from the
+  object's storage, the object restarted: still refused, its doorbell doesn't open, and the copy is restored from R2.
+- **A removal while a doorbell opens**: natively the doorbell now listens before its check, so a removal landing
+  between the two still hangs it up (`tests/server.rs`, with the server holding the doorbell after its check while
+  the removal goes through); on the Worker the object checks the device is still active as it takes the socket, with
+  nothing awaited in between.
+- **Joins spend nothing for nobody**: the join's nonce is taken only once its invite resolves, so made-up invites
+  from made-up keys leave nothing in the replay window.
+- **`pile-server --s3` checks the bucket writes once** at start (a `probe/` name written twice must be refused the
+  second time, then removed) and refuses to start on one that overwrites.
+- **Setup codes**: an hour, not 24; made only when the server has no device or with `--setup`; printed (with the QR
+  code) only when the output is a terminal, otherwise written to a file only its user can read (`--setup-file`, or
+  `<folder>/.pile-setup-code`, which the server never lists or serves), and `--s3` without a terminal needs
+  `--setup-file`; never logged. On the Worker the setup verifier is a `secret_text` binding (not shown in the
+  dashboard), also an hour.
+- **Listings say nothing of `s/`**: the server's notes were filtered out of a page, but a page's `next` could be one
+  of their names. The gateway now skips the range itself (a page ending inside `s/` ends at its last other name, and
+  one that's all `s/` lists on past it), and a cursor inside `s/` starts past it.
+- **Plain `http://`** is taken only to this machine (`localhost`, `127.x`, `[::1]`) or a Tailscale MagicDNS name
+  (`*.ts.net`), no longer to any `100.64.0.0/10` address (carrier-grade NAT uses that range too). `ServerStore` follows
+  no redirect: a signed request goes only where it was signed for. The server connection is kept as the bucket
+  connection is: the login keychain on a Mac, this-device-only on the iPhone.
+- **`pile sync server kit`** shows the 24 words of the server connection's key and the server's address, after the
+  same question `pile sync kit` asks; `setup` with a new key says to run it and keep the words.
+- **`pile sync server watch`** keeps one `ServerStore` and one set of keys across syncs, so the kept `m/` listing makes
+  an idle sync touch no bucket; when the doorbell drops, the 30 s fallback starts from the drop
+  (`Doorbell::next`), not after the 5 minutes the open doorbell allowed.
+- **The doorbell's thread sleeps**: it reads until its next ping is due instead of waking five times a second, and is
+  stopped by shutting its socket down (and its reconnect wait by a condition variable). Its backoff starts again from
+  a second only after a connection that stayed up 30 s, so a server that takes the socket and drops it isn't asked
+  every second.
+- **The lost-201 test** now loses the answer inside the native server (a fault that drops the request after the
+  bucket write, before the response), not in a client wrapper.
+- **The budget counts the doorbell's second DO request** (the socket handed to the object after the check) and both of
+  a manifest change's (begun, finished).
+- **Deploy and the Phase 0 suite**: no deploy uploads over a script that's there; the `phase0` build is refused onto a
+  bucket that holds devices (`s/` not empty), and `deploy` no longer offers `--phase0` (only the suite deploys it).
+  The test client takes only `http://` to exactly `127.0.0.1` or `localhost` with a port (the URL's host, not a
+  string prefix); undo asks the bucket itself whether it's there (a lock read can 404 on a bucket with no lock). The
+  doorbell check asks the object's instance id (made in its constructor, `GET /phase0/instance`) before the idle (now
+  30 s) and after the ring, and records whether the object was evicted (hibernated) in between or stayed in memory.
+
+Not built: per-IP rate limits (§4.8). A join costs the server a little only once its invite resolves, and a guessed
+invite dies after five wrong proofs, but nothing yet slows one address sending many requests.
+
+### The request budget
+
+Measured by `crates/pile-sync/tests/budget.rs` (`cargo test -p pile-sync --test budget -- --nocapture`): each kind of
+sync is run between two devices and counted, request by request: *before* as requests to the bucket (a folder store
+counting puts, gets, lists, removals, billed as S3/R2 would: puts and lists Class A, gets Class B, removals free);
+*after* as requests to `pile-server` and the bucket operations it made (each request is a Worker request; a Durable
+Object request for its check, plus two for each manifest written or removed, begun and finished, plus one for each
+doorbell opened, its socket handed to the object after the check).
+Days are those costs times the assumptions in `Day`: a **normal day** has pile open 8 h on the Mac and 1 h on the
+phone (8 sessions), 30 + 10 bursts of writing; a **heavy day** 14 h and 4 h (25 sessions), 300 + 60 bursts. Before
+looks for news every 30 s while open; after every 5 minutes (the doorbell does the rest) and once per session.
+
+| | Before: bucket requests | Before: R2 Class A / B | After: Worker requests | After: DO requests | After: R2 Class A / B |
+|---|---|---|---|---|---|
+| One look for news, nothing new | 2 | 2 / 0 | 2 | 2 | **0 / 0** |
+| Sending one burst of writing | 4 | 4 / 0 | 4 | 6 | 2 / 0 |
+| Taking it in on the other device | 4 | 2 / 2 | 4 | 4 | 1 / 2 |
+| **A normal writing day** | 2,336 | 2,256 / 80 | **563** | 652 | **120 / 80** |
+| **A heavy day** | 5,810 | 5,090 / 720 | **3,390** | 4,136 | **1,080 / 720** |
+| First sync of a 20 MB pile (once) | 867 | 867 / 0 | 867 | 869 | 867 / 0 |
+| A phone joining it (once) | 874 | 7 / 866 | 880 | 882 | 9 / 866 |
+
+Against the free limits (Workers [100,000 requests a day](https://developers.cloudflare.com/workers/platform/limits/);
+Durable Objects [100,000 requests and 13,000 GB-s a day, idle hibernating sockets unbilled, protocol pings free](https://developers.cloudflare.com/durable-objects/platform/pricing/);
+R2 [10 GB, 1 M Class A and 10 M Class B a month, listings are Class A](https://developers.cloudflare.com/r2/pricing/),
+all read 2026-10-29): a normal day is 0.6 % of the Worker day, 0.7 % of the DO day, and 3,600 Class A a month (0.4 %,
+against 6.8 % today); a heavy day 3.4 % / 4.1 % and 32,400 Class A a month (3.2 %, against 15 % today). The saving is the polling:
+a listing is Class A, today each device lists twice every 30 s, and through the server a look for news that finds
+none is answered 304 from the manifests' generation without touching R2. A first sync and a join are one request per
+object either way (867 objects for 20 MB: chunks and snapshots); the free day takes about 115 such piles. Not yet
+measured: CPU per request on the Worker (Phase 0), and the doorbell's real reconnect rate on a phone.
+
+### Phase 0: the Cloudflare checks
+
+Built and ready (`crates/pile-server-worker`, deploy tool `cargo run -p pile-server-worker --bin deploy --
+deploy|undo|cleanup|status`, suite `crates/pile-sync/tests/worker.rs`), not run: no account here. It runs on Sahil's
+main account with guards: everything it makes is `pile-poc-<random>` and one guarded client refuses, before sending,
+to touch any other name (`pile-j0urnal1` included); the account's workers.dev subdomain is only read; buckets are
+listed only by `name_contains=pile-poc-`; the lock test uses a 1-day `Age` rule, never `Indefinite`; every run ends
+in undo, and `cleanup` removes only `pile-poc-*` leftovers; credentials come from `CLOUDFLARE_ACCOUNT_ID` and
+`CLOUDFLARE_API_TOKEN` (or `~/.config/pile-poc/cloudflare.env`) and are never printed or written. Volume is kept
+small (one 32 MiB write in all; the totals are printed). Run:
+`cargo test -p pile-sync --test worker -- --ignored --nocapture`. Each check writes its finding below.
+
+- Deploy: <!-- phase0:deploy -->Not run yet.<!-- /phase0:deploy -->
+- Two devices travel through the Worker: <!-- phase0:travel -->Not run yet.<!-- /phase0:travel -->
+- R2 binding put with If-None-Match refuses a second write atomically: <!-- phase0:race -->Not run yet.<!-- /phase0:race -->
+- The bucket lock applies through the binding: <!-- phase0:lock -->Not run yet.<!-- /phase0:lock -->
+- CPU per 32 MiB proxied write: <!-- phase0:cpu -->Not run yet.<!-- /phase0:cpu -->
+- The DO doorbell delivers to a hibernated socket: <!-- phase0:bell -->Not run yet.<!-- /phase0:bell -->
+- A removed device is refused: <!-- phase0:remove -->Not run yet.<!-- /phase0:remove -->
+- Undo (Worker, DO namespace and bucket gone): <!-- phase0:undo -->Not run yet.<!-- /phase0:undo -->
+- Requests the suite made: <!-- phase0:totals -->Not run yet.<!-- /phase0:totals -->
+
+What Sahil provides for the run: an API token on the account with **Account → Workers Scripts: Edit** and **Account →
+Workers R2 Storage: Edit** (and, only for the CPU figure, **Account Analytics: Read**); the account id; both in
+`~/.config/pile-poc/cloudflare.env` (`CLOUDFLARE_ACCOUNT_ID=…`, `CLOUDFLARE_API_TOKEN=…`) or the environment; an
+existing workers.dev subdomain on the account (the tool only reads it, and stops if there is none); R2 enabled. No
+wrangler, no Node.
 
 ## Does it only work on Cloudflare?
 

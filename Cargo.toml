@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/pile-core", "crates/pile-agent", "crates/pile", "crates/pile-ios", "crates/pile-markdown", "crates/pile-editor", "crates/pile-merge", "crates/pile-sync", "crates/pile-vim"]
+members = ["crates/pile-core", "crates/pile-agent", "crates/pile", "crates/pile-ios", "crates/pile-markdown", "crates/pile-editor", "crates/pile-merge", "crates/pile-sync", "crates/pile-vim", "crates/pile-protocol", "crates/pile-server", "crates/pile-server-native", "crates/pile-server-worker"]
 # Vendored crates are patched dependencies, not workspace members.
 exclude = ["vendor"]
 
@@ -35,6 +35,12 @@ codegen-units = 1
 # the page down (docs/PLAN-editor.md D23 layer 4).
 panic = "unwind"
 strip = "symbols"
+
+# The Worker (wasm32): small, and not stripped, since stripping drops the wasm's
+# `target_features` section, by which wasm-bindgen knows it uses reference types.
+[profile.release.package.pile-server-worker]
+opt-level = "s"
+strip = false
 
 # Release code with symbols, for profilers (samply). `cargo build --profile profiling`.
 [profile.profiling]

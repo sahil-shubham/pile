@@ -38,6 +38,7 @@ pub mod connection;
 pub mod devices;
 pub mod crypto;
 pub mod phrase;
+pub mod server;
 pub mod store;
 #[cfg(test)]
 mod test_http;

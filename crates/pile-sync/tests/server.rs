@@ -1,0 +1,476 @@
+//! Sync through pile's own server (`docs/research/sync-server.md` §9, tests): the native
+//! server over a temp folder on a random port of 127.0.0.1, each device a `ServerStore` of its
+//! own, signing with its own key. The scenario every store carries (`common::travels`), three
+//! devices, joining by invite, removal, a request sent again, the doorbell, faults on the way,
+//! and what it all costs in requests (the request budget).
+
+mod common;
+
+use std::io;
+use std::time::{Duration, Instant};
+
+use common::{Device, MAC, PHONE, files};
+use pile_protocol::api::Event;
+use pile_protocol::device::DeviceKey;
+use pile_protocol::invite::{self, Invite};
+use pile_protocol::{request, sha256};
+use pile_server_native::{Options, Running, Tally};
+use pile_sync::server::{Doorbell, ServerStore};
+use pile_sync::{FolderStore, Keys, Store, Sync};
+
+const WAIT: Duration = common::JOIN_WAIT;
+
+/// A pile's server over a folder, with its first device joined by the setup code.
+struct Pile {
+    dir: tempfile::TempDir,
+    server: Running,
+    master: [u8; 32],
+    keys: Keys,
+    first: ServerStore,
+}
+
+impl Pile {
+    fn new() -> Pile {
+        let dir = tempfile::tempdir().unwrap();
+        let master = [0x42; 32];
+        let (server, mut stores) = common::server_with(dir.path(), &master, 1);
+        Pile { dir, server, master, keys: Keys::new(&master), first: stores.remove(0) }
+    }
+
+    /// A device `by` invites, joined and confirmed, with the key handed over.
+    fn add(&self, by: &ServerStore, name: &str) -> ServerStore {
+        self.add_key(by, name, DeviceKey::generate().unwrap())
+    }
+
+    /// `add`, the new device signing with `key`.
+    fn add_key(&self, by: &ServerStore, name: &str, key: DeviceKey) -> ServerStore {
+        common::invited(by, name, key, &self.master)
+    }
+
+    /// Every object's bytes, as the bucket (the server's folder) holds them.
+    fn seen(&self) -> Vec<Vec<u8>> {
+        files(self.dir.path()).into_iter().map(|p| std::fs::read(p).unwrap()).collect()
+    }
+
+    fn counts(&self) -> Tally {
+        self.server.counts()
+    }
+}
+
+#[test]
+fn a_pile_travels_between_two_devices_through_the_server_and_its_bucket_reads_as_noise() {
+    let pile = Pile::new();
+    let phone = pile.add(&pile.first, "iPhone");
+    common::travels_between(&pile.first, &phone, &pile.keys, || pile.seen());
+    // The bucket is the format every device writes: a device can always read it without the
+    // server (a folder here, as `FolderStore`).
+    let plain = FolderStore::new(pile.dir.path());
+    assert!(pile_sync::connection::opens_pile(&plain, &pile.keys).unwrap());
+    // The server's own notes hold public keys, times and sealed names: nothing of the pile, and
+    // not the device's name in the clear.
+    for (name, bytes) in files(pile.dir.path()).into_iter().map(|p| (p.clone(), std::fs::read(p).unwrap())) {
+        assert!(!bytes.windows(6).any(|w| w == b"iPhone"), "{} names the device", name.display());
+    }
+}
+
+#[test]
+fn three_devices_write_and_agree_through_the_server() {
+    let pile = Pile::new();
+    let phone = pile.add(&pile.first, "iPhone");
+    // The phone invites the iPad: any device can.
+    let ipad = pile.add(&phone, "iPad");
+    let devices: Vec<(Device, &ServerStore)> = vec![
+        (Device::new(MAC, "Mac"), &pile.first),
+        (Device::new(PHONE, "iPhone"), &phone),
+        (Device::new("01JA00000000000000000000CC", "iPad"), &ipad),
+    ];
+    for (i, (device, _)) in devices.iter().enumerate() {
+        device.write("shared.md", |_| String::new());
+        device.write(&format!("own-{i}.md"), |_| format!("{} alone\n", device.name));
+    }
+    for round in 0..3 {
+        for (i, (device, store)) in devices.iter().enumerate() {
+            if round == 0 {
+                device.write("shared.md", |b| format!("{b}{} was here\n", device.name));
+            }
+            let _ = i;
+            device.sync(*store, &pile.keys);
+        }
+    }
+    let text = devices[0].0.read("shared.md").unwrap();
+    for (device, _) in &devices {
+        assert_eq!(device.read("shared.md").as_deref(), Some(&*text), "{}", device.name);
+        for i in 0..3 {
+            assert!(device.read(&format!("own-{i}.md")).is_some(), "{} has own-{i}", device.name);
+        }
+    }
+    for name in ["Mac", "iPhone", "iPad"] {
+        assert!(text.contains(&format!("{name} was here")), "{text}");
+    }
+    // Each device's name, as the others read it from the server's list.
+    let names: Vec<Option<String>> =
+        pile.first.devices().unwrap().devices.iter().map(|d| ServerStore::device_name(&pile.keys, d)).collect();
+    assert!(names.contains(&Some("iPad".into())) && names.contains(&Some("iPhone".into())), "{names:?}");
+}
+
+#[test]
+fn an_invite_is_used_once_and_an_expired_raced_or_guessed_one_is_refused() {
+    let pile = Pile::new();
+    let invitation = pile.first.invite(false, "iPhone", &pile.keys).unwrap();
+
+    // Raced: two phones with the same code at once. One wins; the other is told it's used.
+    let results: Vec<io::Result<(ServerStore, Option<[u8; 32]>)>> = std::thread::scope(|s| {
+        let racers: Vec<_> = (0..2)
+            .map(|_| s.spawn(|| ServerStore::join(&invitation.invite, DeviceKey::generate().unwrap(), WAIT, |_| {})))
+            .collect();
+        pile.first.confirm(&invitation, Some(&pile.master), WAIT, |_| true).unwrap();
+        racers.into_iter().map(|r| r.join().unwrap()).collect()
+    });
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1);
+    let lost = results.iter().find_map(|r| r.as_ref().err()).unwrap();
+    assert!(lost.to_string().contains("used"), "{lost}");
+    // Used: a third, later, too.
+    let late = ServerStore::join(&invitation.invite, DeviceKey::generate().unwrap(), WAIT, |_| {}).unwrap_err();
+    assert!(late.to_string().contains("used"), "{late}");
+
+    // Guessed: the right id with a made-up secret, until the invite dies.
+    let guessed = pile.first.invite(false, "iPad", &pile.keys).unwrap();
+    let wrong = Invite { secret: [7; 16], ..guessed.invite.clone() };
+    for _ in 1..invite::MISSES {
+        let e = ServerStore::join(&wrong, DeviceKey::generate().unwrap(), WAIT, |_| {}).unwrap_err();
+        assert!(e.to_string().contains("wrong-proof"), "{e}");
+    }
+    let e = ServerStore::join(&wrong, DeviceKey::generate().unwrap(), WAIT, |_| {}).unwrap_err();
+    assert!(e.to_string().contains("dead"), "{e}");
+    let e = ServerStore::join(&guessed.invite, DeviceKey::generate().unwrap(), WAIT, |_| {}).unwrap_err();
+    assert!(e.to_string().contains("dead"), "the right code after: {e}");
+
+    // Expired: ten minutes on, nobody joins.
+    let expired = pile.first.invite(false, "Watch", &pile.keys).unwrap();
+    pile.server.started.clock.advance(invite::LIFETIME + 1);
+    let e = ServerStore::join(&expired.invite, DeviceKey::generate().unwrap(), WAIT, |_| {}).unwrap_err();
+    assert!(e.to_string().contains("expired"), "{e}");
+}
+
+#[test]
+fn a_device_moving_to_the_server_joins_with_the_key_it_has_and_nothing_is_handed_over() {
+    let pile = Pile::new();
+    let invitation = pile.first.invite(true, "iPhone", &pile.keys).unwrap();
+    let (store, key) = std::thread::scope(|s| {
+        let joining = s.spawn(|| ServerStore::join(&invitation.invite, DeviceKey::generate().unwrap(), WAIT, |_| {}).unwrap());
+        pile.first.confirm(&invitation, None, WAIT, |_| true).unwrap();
+        joining.join().unwrap()
+    });
+    assert_eq!(key, None);
+    assert!(store.put_new("c/0123456789abcdef0123456789abcdef", b"x").unwrap());
+}
+
+#[test]
+fn a_device_whose_comparison_code_doesnt_match_is_not_confirmed_and_gets_no_key() {
+    let pile = Pile::new();
+    let invitation = pile.first.invite(false, "iPhone", &pile.keys).unwrap();
+    let (shown, seen) = std::sync::mpsc::channel();
+    let (joined, confirmed) = std::thread::scope(|s| {
+        let joining = s.spawn(|| {
+            ServerStore::join(&invitation.invite, DeviceKey::generate().unwrap(), Duration::from_secs(2), |code| {
+                shown.send(code.to_owned()).unwrap()
+            })
+        });
+        // The person sees a different code on the phone than on this device, and says no.
+        let confirmed = pile.first.confirm(&invitation, Some(&pile.master), WAIT, |code| {
+            let on_the_phone = seen.recv_timeout(WAIT).unwrap();
+            assert_eq!(on_the_phone, code, "both devices work the code out alike");
+            false
+        });
+        (joining.join().unwrap(), confirmed)
+    });
+    let refused = confirmed.unwrap_err();
+    assert!(refused.to_string().contains("not confirmed"), "{refused}");
+    let waited = joined.unwrap_err();
+    assert_eq!(waited.kind(), io::ErrorKind::TimedOut, "{waited}");
+    // The invite is claimed and unconfirmed: the phone isn't a device.
+    let devices = pile.first.devices().unwrap();
+    assert_eq!(devices.devices.len(), 1, "{devices:?}");
+}
+
+#[test]
+fn a_removed_device_is_refused_at_once_and_its_doorbell_is_told() {
+    let pile = Pile::new();
+    let phone = pile.add(&pile.first, "iPhone");
+    let (mac, iphone) = (Device::new(MAC, "Mac"), Device::new(PHONE, "iPhone"));
+    mac.write("a.md", |_| "from the mac\n".into());
+    mac.sync(&pile.first, &pile.keys);
+    iphone.sync(&phone, &pile.keys);
+    let bell = Doorbell::open(&phone);
+    wait_open(&bell);
+
+    // The Mac removes the phone (it was stolen).
+    let devices = pile.first.remove(phone.device()).unwrap();
+    let removed = devices.devices.iter().find(|d| d.id == phone.device().to_string()).unwrap();
+    assert_eq!(removed.removed.as_ref().unwrap().by, pile.first.device().to_string());
+
+    // Its very next request is refused, and says so.
+    iphone.write("a.md", |b| format!("{b}from the thief\n"));
+    let e = Sync::new(&iphone.pile, &phone, &pile.keys, "iPhone").run(&common::now()).unwrap_err();
+    assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+    assert!(e.to_string().contains("removed from pile's server"), "{e}");
+    // Its doorbell heard it and stopped.
+    let heard = until(&bell, |e| matches!(e, Event::Removed { .. }));
+    assert_eq!(heard, Some(Event::Removed { device: phone.device().to_string(), by: pile.first.device().to_string() }));
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!bell.is_open());
+    // Nothing it wrote reached the bucket.
+    let mac_again = mac.sync(&pile.first, &pile.keys);
+    assert!(mac_again.updated.is_empty() && mac.read("a.md").as_deref() == Some("from the mac\n"));
+}
+
+#[test]
+fn a_request_sent_again_is_refused() {
+    let pile = Pile::new();
+    let key = DeviceKey::generate().unwrap();
+    pile.add_key(&pile.first, "iPhone", key.clone());
+    // A request, signed once and sent twice, as someone who saw it in passing would.
+    let target = "/v1/list?prefix=c/";
+    let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let headers = request::sign(&key, "GET", target, time, &[3; 16], &sha256(b""));
+    let send = || {
+        let mut r = ureq::get(&format!("{}{target}", pile.server.url()));
+        for (n, v) in &headers {
+            r = r.header(*n, v);
+        }
+        r.config().http_status_as_error(false).build().call().unwrap()
+    };
+    assert_eq!(send().status().as_u16(), 200);
+    let again = send();
+    assert_eq!(again.status().as_u16(), 401);
+    assert!(again.into_body().read_to_string().unwrap().contains("replayed"));
+}
+
+fn wait_open(bell: &Doorbell) {
+    let until = Instant::now() + WAIT;
+    while !bell.is_open() {
+        assert!(Instant::now() < until, "the doorbell didn't open");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The first event `wanted` takes, within `WAIT`.
+fn until(bell: &Doorbell, wanted: impl Fn(&Event) -> bool) -> Option<Event> {
+    let end = Instant::now() + WAIT;
+    while Instant::now() < end {
+        if let Some(event) = bell.wait(Duration::from_millis(100))
+            && wanted(&event)
+        {
+            return Some(event);
+        }
+    }
+    None
+}
+
+#[test]
+fn the_doorbell_wakes_the_other_device_within_a_second_and_not_the_one_that_wrote() {
+    let pile = Pile::new();
+    let phone = pile.add(&pile.first, "iPhone");
+    let (mac, iphone) = (Device::new(MAC, "Mac"), Device::new(PHONE, "iPhone"));
+    mac.sync(&pile.first, &pile.keys);
+    iphone.sync(&phone, &pile.keys);
+    let (bell, own) = (Doorbell::open(&phone), Doorbell::open(&pile.first));
+    wait_open(&bell);
+    wait_open(&own);
+    assert_eq!(bell.poll_every(), pile_sync::server::POLL_WITH_BELL);
+
+    mac.write("a.md", |_| "rung\n".into());
+    mac.sync(&pile.first, &pile.keys);
+    let published = Instant::now();
+    let event = until(&bell, |e| matches!(e, Event::Manifests { .. })).expect("the phone was rung");
+    assert!(published.elapsed() < Duration::from_secs(1), "{:?}", published.elapsed());
+    assert!(matches!(event, Event::Manifests { by, .. } if by == pile.first.device().to_string()));
+    // The ring is all the phone needs: it pulls, and has it.
+    iphone.sync(&phone, &pile.keys);
+    assert_eq!(iphone.read("a.md").as_deref(), Some("rung\n"));
+    // The Mac isn't rung for its own writing.
+    assert_eq!(until_for(&own, Duration::from_millis(300), |e| matches!(e, Event::Manifests { .. })), None);
+    assert!(pile.counts().delivered >= 1);
+}
+
+#[test]
+fn a_doorbell_that_sleeps_until_its_next_ping_still_stops_at_once() {
+    let pile = Pile::new();
+    let bell = Doorbell::open(&pile.first);
+    wait_open(&bell);
+    // Its thread is in a read that would last until the next ping, 30 s off.
+    std::thread::sleep(Duration::from_millis(300));
+    let stopping = Instant::now();
+    drop(bell);
+    assert!(stopping.elapsed() < Duration::from_secs(1), "{:?}", stopping.elapsed());
+
+    // And while it waits to reconnect.
+    let bell = Doorbell::open(&pile.first);
+    wait_open(&bell);
+    pile.server.stop();
+    let closed = Instant::now() + WAIT;
+    while bell.is_open() {
+        assert!(Instant::now() < closed, "the doorbell noticed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let stopping = Instant::now();
+    drop(bell);
+    assert!(stopping.elapsed() < Duration::from_secs(1), "{:?}", stopping.elapsed());
+}
+
+#[test]
+fn an_idle_sync_costs_two_requests_and_nothing_of_the_bucket() {
+    let pile = Pile::new();
+    let phone = pile.add(&pile.first, "iPhone");
+    let (mac, iphone) = (Device::new(MAC, "Mac"), Device::new(PHONE, "iPhone"));
+    mac.write("a.md", |_| "text\n".into());
+    for _ in 0..2 {
+        mac.sync(&pile.first, &pile.keys);
+        iphone.sync(&phone, &pile.keys);
+    }
+    let before = pile.counts();
+    let report = iphone.sync(&phone, &pile.keys);
+    assert_eq!((report.sent, report.updated.len()), (0, 0));
+    let spent = pile.counts() - before;
+    // Its own manifests, then everyone's: both answered 304 from the generation.
+    assert_eq!((spent.requests, spent.unchanged), (2, 2), "{spent:?}");
+    assert_eq!((spent.class_a(), spent.class_b(), spent.bucket_deletes), (0, 0, 0), "{spent:?}");
+}
+
+#[test]
+fn a_write_whose_answer_was_lost_on_the_way_back_from_the_server_is_taken_as_written() {
+    for what in ["o/", "c/", "m/"] {
+        let pile = Pile::new();
+        let phone = pile.add(&pile.first, "iPhone");
+        let (mac, iphone) = (Device::new(MAC, "Mac"), Device::new(PHONE, "iPhone"));
+        iphone.sync(&phone, &pile.keys);
+        // The server writes it to the bucket, and the request is dropped before it answers.
+        pile.server.started.faults.lose_answer(what);
+        mac.write("note.md", |_| "first\n".into());
+        assert!(Sync::new(&mac.pile, &pile.first, &pile.keys, "Mac").run(&common::now()).is_err(), "{what}");
+        if what == "m/" {
+            // The manifest is in the bucket though the generation never heard of it: the
+            // phone's listing isn't told "nothing new".
+            iphone.sync(&phone, &pile.keys);
+            assert_eq!(iphone.read("note.md").as_deref(), Some("first\n"), "{what}");
+        }
+        mac.write("note.md", |b| format!("{b}second\n"));
+        mac.sync(&pile.first, &pile.keys);
+        iphone.sync(&phone, &pile.keys);
+        assert_eq!(iphone.read("note.md").as_deref(), Some("first\nsecond\n"), "{what}");
+        mac.sync(&pile.first, &pile.keys);
+        assert_eq!(mac.sync(&pile.first, &pile.keys).sent, 0, "{what}: quiet");
+    }
+}
+
+#[test]
+fn a_manifest_write_dropped_after_the_bucket_took_it_rings_the_others_once_the_grace_is_over() {
+    let pile = Pile::new();
+    let phone = pile.add(&pile.first, "iPhone");
+    let (mac, iphone) = (Device::new(MAC, "Mac"), Device::new(PHONE, "iPhone"));
+    mac.sync(&pile.first, &pile.keys);
+    iphone.sync(&phone, &pile.keys);
+    let bell = Doorbell::open(&phone);
+    wait_open(&bell);
+    pile.server.started.faults.lose_answer("m/");
+    mac.write("a.md", |_| "dropped\n".into());
+    assert!(Sync::new(&mac.pile, &pile.first, &pile.keys, "Mac").run(&common::now()).is_err());
+    // Nobody was rung: the request ended before it could.
+    assert_eq!(until_for(&bell, Duration::from_millis(300), |e| matches!(e, Event::Manifests { .. })), None);
+
+    // Past the grace, the next request the server checks finishes it, and the phone is rung.
+    pile.server.started.clock.advance(pile_server::control::PENDING_GRACE + 1);
+    pile.first.devices().unwrap();
+    let rung = until(&bell, |e| matches!(e, Event::Manifests { .. })).expect("the phone was rung");
+    assert!(matches!(rung, Event::Manifests { by, .. } if by == pile.first.device().to_string()));
+    iphone.sync(&phone, &pile.keys);
+    assert_eq!(iphone.read("a.md").as_deref(), Some("dropped\n"));
+    // And then an idle sync is two 304s again.
+    let before = pile.counts();
+    iphone.sync(&phone, &pile.keys);
+    let spent = pile.counts() - before;
+    assert_eq!((spent.requests, spent.unchanged), (2, 2), "{spent:?}");
+}
+
+#[test]
+fn a_device_removed_while_its_doorbell_opens_is_hung_up_on() {
+    let pile = Pile::new();
+    let phone = pile.add(&pile.first, "iPhone");
+    // The phone's doorbell passes its check, and waits there while the Mac removes the phone.
+    let held = pile.server.started.faults.hold_doorbell();
+    let bell = Doorbell::open(&phone);
+    held.checked.recv_timeout(WAIT).expect("the doorbell reached its check");
+    pile.first.remove(phone.device()).unwrap();
+    drop(held);
+    let heard = until(&bell, |e| matches!(e, Event::Removed { .. }));
+    assert_eq!(heard, Some(Event::Removed { device: phone.device().to_string(), by: pile.first.device().to_string() }));
+    let closed = Instant::now() + WAIT;
+    while bell.is_open() {
+        assert!(Instant::now() < closed, "the doorbell was hung up on");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_setup_code_works_for_an_hour() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Running::folder(dir.path(), Options::default()).unwrap();
+    let setup = server.started.setup.clone().unwrap();
+    server.started.clock.advance(pile_server_native::SETUP_LIFETIME + 1);
+    let e = ServerStore::setup(&setup, DeviceKey::generate().unwrap()).unwrap_err();
+    assert!(e.to_string().contains("expired"), "{e}");
+}
+
+#[test]
+fn a_server_that_goes_away_and_comes_back_loses_nothing_and_the_doorbell_finds_it_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Running::folder(dir.path(), Options::default()).unwrap();
+    let (addr, url) = (server.started.addr, server.url().to_owned());
+    let master = [0x42; 32];
+    let keys = Keys::new(&master);
+    let first = ServerStore::setup(server.started.setup.as_ref().unwrap(), DeviceKey::generate().unwrap()).unwrap();
+    let invitation = first.invite(false, "iPhone", &keys).unwrap();
+    let phone = std::thread::scope(|s| {
+        let joining = s.spawn(|| ServerStore::join(&invitation.invite, DeviceKey::generate().unwrap(), WAIT, |_| {}).unwrap().0);
+        first.confirm(&invitation, Some(&master), WAIT, |_| true).unwrap();
+        joining.join().unwrap()
+    });
+    let (mac, iphone) = (Device::new(MAC, "Mac"), Device::new(PHONE, "iPhone"));
+    mac.write("a.md", |_| "before\n".into());
+    mac.sync(&first, &keys);
+    let bell = Doorbell::open(&phone);
+    wait_open(&bell);
+
+    // Down: writing goes on, syncing says why it can't.
+    server.stop();
+    mac.write("a.md", |b| format!("{b}while it was down\n"));
+    let e = Sync::new(&mac.pile, &first, &keys, "Mac").run(&common::now()).unwrap_err();
+    assert!(e.to_string().contains("can't reach pile's server"), "{e}");
+    let closed = Instant::now() + WAIT;
+    while bell.is_open() {
+        assert!(Instant::now() < closed, "the doorbell noticed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Back, on the same address: its devices and invites are in the bucket's notes.
+    let back = Running::spawn(&addr.to_string(), pile_server_native::Folder::new(dir.path()), Options { url: Some(url), ..Options::default() }).unwrap();
+    assert!(back.started.setup.is_none(), "it has devices: no setup code");
+    wait_open(&bell);
+    mac.sync(&first, &keys);
+    assert!(until(&bell, |e| matches!(e, Event::Manifests { .. })).is_some());
+    iphone.sync(&phone, &keys);
+    assert_eq!(iphone.read("a.md").as_deref(), Some("before\nwhile it was down\n"));
+}
+
+fn until_for(bell: &Doorbell, wait: Duration, wanted: impl Fn(&Event) -> bool) -> Option<Event> {
+    let end = Instant::now() + wait;
+    while Instant::now() < end {
+        if let Some(event) = bell.wait(Duration::from_millis(50))
+            && wanted(&event)
+        {
+            return Some(event);
+        }
+    }
+    None
+}

@@ -1,0 +1,149 @@
+//! `cargo run -p pile-server-worker --bin deploy -- <command>`: the proof of concept's Worker
+//! on the Cloudflare account `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` name (from the
+//! environment, else `~/.config/pile-poc/cloudflare.env`). Only ever `pile-poc-*` things; see
+//! `pile_server_worker::deploy::guard`.
+//!
+//! - `deploy`: a new Worker and its bucket; prints its address and the first
+//!   device's setup code, as text and as a QR code. The phase 0 build is never deployed
+//!   from here, only by the Phase 0 suite (crates/pile-sync/tests/worker.rs);
+//! - `undo [<name>]`: takes one back (the last deploy's, from `target/pile-poc/last.json`);
+//! - `cleanup`: takes back every `pile-poc-*` Worker and bucket the account has;
+//! - `status`: what's there.
+
+#[cfg(not(target_arch = "wasm32"))]
+fn main() -> std::process::ExitCode {
+    native::main()
+}
+
+#[cfg(target_arch = "wasm32")]
+fn main() {}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native {
+    use std::process::ExitCode;
+
+    use pile_server_worker::deploy::guard::{Credentials, Guarded};
+    use pile_server_worker::deploy::{self, Account, Record, bundle};
+
+    const USAGE: &str = "usage: deploy -- deploy | undo [<name>] | cleanup | status";
+
+    pub fn main() -> ExitCode {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        if !matches!(args.as_slice(), ["deploy"] | ["undo"] | ["undo", _] | ["cleanup"] | ["status"]) {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+        let credentials = match Credentials::load() {
+            Ok(credentials) => credentials,
+            Err(missing) => {
+                eprintln!("{missing}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let account = Account::new(Guarded::new(credentials));
+        let ok = match args.as_slice() {
+            ["deploy"] => run_deploy(&account),
+            ["undo", rest @ ..] => run_undo(&account, rest.first().copied()),
+            ["cleanup"] => run_cleanup(&account),
+            _ => run_status(&account),
+        };
+        println!(
+            "Cloudflare API calls: {}; requests to the Worker: {}.",
+            account.guarded.calls(),
+            account.worker_requests()
+        );
+        if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+    }
+
+    /// The plain build only: the phase 0 build (its routes past the gate) is the suite's alone.
+    fn run_deploy(account: &Account) -> bool {
+        match deploy::deploy(account, false, || bundle::build(true, &[])) {
+            Ok(deployed) => {
+                let code = deployed.setup.code();
+                println!("The Worker {} is up at {}", deployed.name, deployed.url);
+                println!(
+                    "wasm: {} bytes, {} gzipped; took {:.1} s",
+                    deployed.wasm_size,
+                    deployed.wasm_gzip_size,
+                    deployed.took.as_secs_f64()
+                );
+                println!("The first device's setup code (for {} minutes):\n{code}", deploy::SETUP_LIFETIME / 60);
+                if let Some((version, qr)) = pile_protocol::qr::terminal(&code) {
+                    println!("{qr}(QR version {version})");
+                }
+                println!("Take it back with: cargo run -p pile-server-worker --bin deploy -- undo");
+                true
+            }
+            Err(stopped) => {
+                eprintln!("{stopped}");
+                false
+            }
+        }
+    }
+
+    fn run_undo(account: &Account, name: Option<&str>) -> bool {
+        let name = match name.map(str::to_owned).or_else(|| Record::read(account).map(|r| r.name)) {
+            Some(name) => name,
+            None => {
+                eprintln!("Nothing to undo: {} names no deploy. Name one: undo <pile-poc-…>", account.record.display());
+                return false;
+            }
+        };
+        match deploy::undo(account, &name) {
+            Ok(undone) => {
+                println!("{name}: {undone}");
+                undone.left.is_empty()
+            }
+            Err(refused) => {
+                eprintln!("{refused}");
+                false
+            }
+        }
+    }
+
+    fn run_cleanup(account: &Account) -> bool {
+        match deploy::cleanup(account) {
+            Ok(undone) if undone.is_empty() => {
+                println!("No pile-poc-* Worker or bucket on this account.");
+                true
+            }
+            Ok(undone) => {
+                for one in &undone {
+                    println!("{}: {one}", one.name);
+                }
+                undone.iter().all(|u| u.left.is_empty())
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                false
+            }
+        }
+    }
+
+    fn run_status(account: &Account) -> bool {
+        match deploy::status(account) {
+            Ok(status) => {
+                match &status.subdomain {
+                    Some(sub) => println!("workers.dev subdomain: {sub}.workers.dev"),
+                    None => println!("workers.dev subdomain: none (pick one in the dashboard before deploying)"),
+                }
+                println!("pile-poc-* Workers: {}", list(&status.scripts));
+                println!("pile-poc-* buckets: {}", list(&status.buckets));
+                match &status.last {
+                    Some(r) => println!("last deploy: {} at {}{}", r.name, r.url, if r.phase0 { " (phase0)" } else { "" }),
+                    None => println!("last deploy: none recorded"),
+                }
+                true
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                false
+            }
+        }
+    }
+
+    fn list(names: &[String]) -> String {
+        if names.is_empty() { "none".into() } else { names.join(", ") }
+    }
+}

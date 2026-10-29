@@ -29,7 +29,7 @@ use crate::windows;
 
 /// The Keychain item a device keeps its connection under: one pile per device for now
 /// (`PILE_SYNC_ACCOUNT` names another, for trying sync on a scratch pile without touching it).
-fn account() -> String {
+pub(crate) fn account() -> String {
     std::env::var("PILE_SYNC_ACCOUNT").unwrap_or_else(|_| "default".into())
 }
 pub const EVERY: Duration = Duration::from_secs(30);
@@ -694,7 +694,7 @@ pub fn finished_adding(cx: &mut App, from: &Connection, name: &str) {
 
 // ---- `pile sync …` --------------------------------------------------------------------------
 
-const USAGE: &str = "usage: pile sync connect | invite <device> | link | kit | join | now | status | forget\n\
+const USAGE: &str = "usage: pile sync connect | invite <device> | link | kit | join | now | status | forget | server …\n\
 connect   ask for an S3-compatible bucket's details (its endpoint, or a Cloudflare account id for R2; the region; \
 the bucket; an access key id and secret), and its recovery words if it already holds a pile; check it, and keep it \
 in the Keychain (with a new encryption key for an empty bucket)\n\
@@ -706,7 +706,8 @@ kit       print the 24 recovery words that open this pile's bucket if every devi
 join      connect this device with a link another printed (asked for, not typed after `join`)\n\
 now       sync this pile once and say what happened\n\
 status    say whether this device is connected, and where to\n\
-forget    remove this device's connection (nothing in the bucket or the pile changes)";
+forget    remove this device's connection (nothing in the bucket or the pile changes)\n\
+server    sync through pile's own server instead (a proof of concept): `pile sync server` says how";
 
 pub fn cli(args: &[String]) -> i32 {
     match cli_run(args) {
@@ -820,14 +821,7 @@ fn cli_run(args: &[String]) -> Result<(), String> {
                     connection.bucket
                 ),
             }
-            for (row, chunk) in words.chunks(4).enumerate() {
-                let line: Vec<String> = chunk
-                    .iter()
-                    .enumerate()
-                    .map(|(i, w)| format!("{:>2} {w:<10}", row * 4 + i + 1))
-                    .collect();
-                println!("{}", line.join(" ").trim_end());
-            }
+            print_words(&words);
             eprintln!(
                 "Write them on paper and keep it with your important papers: with your Cloudflare \
                  login, they bring your notes back if every device is lost. Never type them \
@@ -904,6 +898,7 @@ fn cli_run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("forget") => Connection::forget(&account()).map_err(|e| e.to_string()),
+        Some("server") => crate::sync_server::cli(&args[1..]),
         _ => Err(USAGE.into()),
     }
 }
@@ -988,7 +983,7 @@ fn ask(prompt: &str) -> Result<String, String> {
     Ok(line)
 }
 
-fn ask_or_blank(prompt: &str) -> Result<String, String> {
+pub(crate) fn ask_or_blank(prompt: &str) -> Result<String, String> {
     print!("{prompt}");
     io::stdout().flush().map_err(|e| e.to_string())?;
     let mut line = String::new();
@@ -999,8 +994,20 @@ fn ask_or_blank(prompt: &str) -> Result<String, String> {
     Ok(line.trim().to_owned())
 }
 
+/// The 24 recovery words, four to a line and numbered, as a kit shows them.
+pub(crate) fn print_words(words: &[&str]) {
+    for (row, chunk) in words.chunks(4).enumerate() {
+        let line: Vec<String> = chunk
+            .iter()
+            .enumerate()
+            .map(|(i, w)| format!("{:>2} {w:<10}", row * 4 + i + 1))
+            .collect();
+        println!("{}", line.join(" ").trim_end());
+    }
+}
+
 /// Like `ask`, without echoing what's typed.
-fn ask_secret(prompt: &str) -> Result<String, String> {
+pub(crate) fn ask_secret(prompt: &str) -> Result<String, String> {
     let line = ask_secret_or_blank(prompt)?;
     if line.is_empty() {
         return Err("nothing entered".into());
@@ -1009,7 +1016,7 @@ fn ask_secret(prompt: &str) -> Result<String, String> {
 }
 
 /// Like `ask_or_blank`, without echoing what's typed.
-fn ask_secret_or_blank(prompt: &str) -> Result<String, String> {
+pub(crate) fn ask_secret_or_blank(prompt: &str) -> Result<String, String> {
     let quiet = std::process::Command::new("/bin/stty")
         .arg("-echo")
         .status()

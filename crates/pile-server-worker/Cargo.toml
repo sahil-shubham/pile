@@ -1,0 +1,48 @@
+[package]
+name = "pile-server-worker"
+description = "pile's own server as a Cloudflare Worker (R2 binding, a Durable Object doorbell), and the tool that deploys it to a pile-poc-* Worker for the proof of concept (docs/research/sync-server.md §3, §5.1, §9)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# The Worker is the cdylib built for wasm32; the deploy tool and its guards are the rlib and the
+# `deploy` binary, built natively. Each side's dependencies are its own target's.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# The Phase 0 suite's extra routes (`/phase0/`): writes straight to the R2 binding, past the
+# gate, to show what the bucket itself refuses. Only the suite deploys it.
+phase0 = []
+
+[dependencies]
+pile-protocol = { path = "../pile-protocol" }
+pile-server = { path = "../pile-server" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+futures = { version = "0.3", default-features = false, features = ["std", "async-await"] }
+js-sys = "0.3.106"
+# The same wasm-bindgen the deploy tool's bindgen is (`wasm-bindgen-cli-support` below): the
+# two must match exactly.
+wasm-bindgen = "=0.2.129"
+web-sys = { version = "0.3.106", features = ["Headers", "ReadableStream", "ReadableStreamDefaultReader", "Request", "RequestInit", "Response", "ResponseInit", "Url", "WebSocket"] }
+worker = "0.8.7"
+worker-sys = "0.8.7"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+flate2 = "1"
+getrandom = "0.2"
+jiff = "0.2.38"
+pile-protocol = { path = "../pile-protocol", features = ["random", "qr"] }
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+wasm-bindgen-cli-support = "=0.2.129"
+
+[[bin]]
+name = "deploy"
+path = "src/bin/deploy.rs"
+
+[dev-dependencies]
+tempfile = "3.27.0"

@@ -22,6 +22,7 @@ pub mod sidebar;
 pub mod snapshots_cli;
 pub mod style;
 pub mod sync;
+pub mod sync_server;
 pub mod thread;
 pub mod touch;
 pub mod vim_config;

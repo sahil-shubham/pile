@@ -9,6 +9,7 @@ license.workspace = true
 pile-core.workspace = true
 pile-agent.workspace = true
 pile-sync.workspace = true
+pile-protocol = { path = "../pile-protocol", features = ["qr", "random"] }
 # Vim keys for the page (`pile_vim`), applied by the pad through the editor.
 pile-vim.workspace = true
 # The page's editor-to-be (docs/PLAN-editor.md, E5): `Style::markdown_editor` maps pile's style into it.

@@ -1,0 +1,24 @@
+[package]
+name = "pile-server-native"
+description = "pile's own server as one ordinary program: axum over a folder or any S3 bucket, with an in-process doorbell (docs/research/sync-server.md §3, §5.2)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pile-server"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
+futures = { version = "0.3", default-features = false, features = ["std"] }
+pile-protocol = { path = "../pile-protocol", features = ["random", "qr"] }
+pile-server = { path = "../pile-server" }
+rusty-s3 = { version = "0.10", default-features = false, features = ["rustcrypto", "full"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3.27.0"
+tokio = { version = "1.53", features = ["rt-multi-thread", "net", "fs", "io-util", "macros", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["io"] }
+ureq = { version = "3", default-features = false, features = ["native-tls"] }

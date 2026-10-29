@@ -76,9 +76,70 @@ pub fn files(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// How long a device waits for the device inviting it (and back) in tests.
+pub const JOIN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A device that `by` invites, signing with `key`, joined and confirmed with `master` handed
+/// over to it, as a QR code and a tap on each side would; the person checks the comparison
+/// code is the same on both.
+pub fn invited(
+    by: &pile_sync::server::ServerStore,
+    name: &str,
+    key: pile_protocol::device::DeviceKey,
+    master: &[u8; 32],
+) -> pile_sync::server::ServerStore {
+    use pile_sync::server::ServerStore;
+    let invitation = by.invite(false, name, &Keys::new(master)).unwrap();
+    let (shown, seen) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        let joining = s.spawn(|| {
+            ServerStore::join(&invitation.invite, key, JOIN_WAIT, |code| shown.send(code.to_owned()).unwrap()).unwrap()
+        });
+        let device = by
+            .confirm(&invitation, Some(master), JOIN_WAIT, |code| seen.recv_timeout(JOIN_WAIT).as_deref() == Ok(code))
+            .unwrap();
+        let (store, handed) = joining.join().unwrap();
+        assert_eq!(store.device(), device);
+        assert_eq!(handed.as_ref(), Some(master), "the key handed over is the pile's");
+        store
+    })
+}
+
+/// pile's own server over the folder `dir`, and a store for each of `n` devices: the first
+/// joined by the setup code, the others invited by it.
+pub fn server_with(
+    dir: &Path,
+    master: &[u8; 32],
+    n: usize,
+) -> (pile_server_native::Running, Vec<pile_sync::server::ServerStore>) {
+    use pile_protocol::device::DeviceKey;
+    use pile_sync::server::ServerStore;
+    let server = pile_server_native::Running::folder(dir, pile_server_native::Options::default()).unwrap();
+    let setup = server.started.setup.clone().expect("a new server makes a setup code");
+    let first = ServerStore::setup(&setup, DeviceKey::generate().unwrap()).unwrap();
+    let mut stores = vec![first];
+    for i in 1..n {
+        let store = invited(&stores[0], &format!("device {i}"), DeviceKey::generate().unwrap(), master);
+        stores.push(store);
+    }
+    (server, stores)
+}
+
 /// A pile travels from the Mac to an empty phone, writing on both merges, and the bucket shows
 /// nothing readable (`seen`: every object's bytes, as the bucket holds them).
 pub fn travels(store: &dyn Store, keys: &Keys, seen: impl Fn() -> Vec<Vec<u8>>) {
+    travels_between(store, store, keys, seen);
+}
+
+/// `travels`, each device through a store of its own onto the same bucket: pile's own server,
+/// where each device signs with its own key.
+pub fn travels_between(
+    mac_store: &dyn Store,
+    phone_store: &dyn Store,
+    keys: &Keys,
+    seen: impl Fn() -> Vec<Vec<u8>>,
+) {
+    let (store, phone_store) = (mac_store, phone_store);
     let mac = Device::new(MAC, "Sahil's MacBook Pro");
     let phone = Device::new(PHONE, "iPhone");
 
@@ -93,7 +154,7 @@ pub fn travels(store: &dyn Store, keys: &Keys, seen: impl Fn() -> Vec<Vec<u8>>) 
     mac.sync(store, keys);
 
     // The phone has none of it, and gets all of it.
-    let report = phone.sync(store, keys);
+    let report = phone.sync(phone_store, keys);
     assert_eq!(report.made.len(), 2, "{report:?}");
     assert_eq!(phone.read("notes/lease.md"), mac.read("notes/lease.md"));
     assert_eq!(phone.read("notes/river.md"), mac.read("notes/river.md"));
@@ -102,9 +163,9 @@ pub fn travels(store: &dyn Store, keys: &Keys, seen: impl Fn() -> Vec<Vec<u8>>) 
     mac.write("notes/river.md", |b| format!("{b}Walked home after.\n"));
     phone.write("notes/river.md", |b| format!("Saturday.\n{b}"));
     phone.write("notes/new.md", |_| "Written on the phone.\n".into());
-    phone.sync(store, keys);
+    phone.sync(phone_store, keys);
     mac.sync(store, keys);
-    phone.sync(store, keys);
+    phone.sync(phone_store, keys);
     let both = "Saturday.\nThe river was low and gold.\nWalked home after.\n";
     assert_eq!(mac.read("notes/river.md").as_deref(), Some(both));
     assert_eq!(phone.read("notes/river.md").as_deref(), Some(both));
@@ -125,13 +186,13 @@ pub fn travels(store: &dyn Store, keys: &Keys, seen: impl Fn() -> Vec<Vec<u8>>) 
 
     // What's left to say is said once; then both go quiet.
     mac.sync(store, keys);
-    phone.sync(store, keys);
+    phone.sync(phone_store, keys);
     let quiet = mac.sync(store, keys);
     assert_eq!(
         (quiet.sent, quiet.updated.len(), quiet.made.len()),
         (0, 0, 0)
     );
-    let quiet = phone.sync(store, keys);
+    let quiet = phone.sync(phone_store, keys);
     assert_eq!(
         (quiet.sent, quiet.updated.len(), quiet.made.len()),
         (0, 0, 0)

@@ -1,0 +1,19 @@
+[package]
+name = "pile-server"
+description = "pile's own server, the rules: the device list, invites, removal, the bucket gate and the doorbell, written against a Bucket and a Bell (docs/research/sync-server.md §3)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+# No runtime, no I/O of its own: the native build (axum) and the Worker build (wasm) each give it
+# a bucket, a doorbell and a clock.
+[dependencies]
+futures = { version = "0.3", default-features = false, features = ["std"] }
+pile-protocol = { path = "../pile-protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+futures = { version = "0.3", default-features = false, features = ["std", "executor"] }
+pile-protocol = { path = "../pile-protocol", features = ["random"] }

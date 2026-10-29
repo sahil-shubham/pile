@@ -35,6 +35,8 @@ pub struct Reply {
     pub status: u16,
     pub content_type: &'static str,
     pub body: Vec<u8>,
+    /// A `Location` header, for a redirect.
+    pub location: Option<String>,
 }
 
 impl Reply {
@@ -43,6 +45,7 @@ impl Reply {
             status,
             content_type: "text/plain",
             body: body.into(),
+            location: None,
         }
     }
 
@@ -51,6 +54,15 @@ impl Reply {
             status,
             content_type: "application/json",
             body: body.to_string().into_bytes(),
+            location: None,
+        }
+    }
+
+    /// `302 Found` to `to`.
+    pub fn redirect(to: &str) -> Reply {
+        Reply {
+            location: Some(to.to_owned()),
+            ..Reply::new(302, "")
         }
     }
 
@@ -93,8 +105,9 @@ pub fn serve(handler: impl Fn(&Request) -> Reply + Send + Sync + 'static) -> Ser
             if reply.status == 0 {
                 continue;
             }
+            let location = reply.location.as_ref().map_or(String::new(), |l| format!("Location: {l}\r\n"));
             let head = format!(
-                "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 {} X\r\nContent-Type: {}\r\nContent-Length: {}\r\n{location}Connection: close\r\n\r\n",
                 reply.status,
                 reply.content_type,
                 reply.body.len()

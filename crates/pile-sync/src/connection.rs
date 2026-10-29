@@ -965,7 +965,7 @@ pub fn device_name() -> String {
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-mod keychain {
+pub(crate) mod keychain {
     use std::io;
 
     use security_framework::passwords::{delete_generic_password, get_generic_password};
@@ -1081,7 +1081,7 @@ mod keychain {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-mod keychain {
+pub(crate) mod keychain {
     use std::io;
 
     pub fn get(_: &str, _: &str) -> io::Result<Option<Vec<u8>>> {
