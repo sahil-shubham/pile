@@ -1,0 +1,16 @@
+# Kani pilot: harnesses over pile's unmodified pile-protocol and pile-server code.
+# Not a workspace member; run with `cargo kani` (see src/lib.rs).
+[package]
+name = "pile-kani-pilot"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+pile-protocol = { path = "../../../../../../crates/pile-protocol" }
+pile-server = { path = "../../../../../../crates/pile-server" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

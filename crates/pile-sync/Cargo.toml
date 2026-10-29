@@ -30,6 +30,8 @@ core-foundation = "0.10"
 security-framework-sys = "2"
 
 [dev-dependencies]
+# The simulated disk (`pile_core::disk::sim`), for the durability tests of a segment's append.
+pile-core = { workspace = true, features = ["sim"] }
 pile-server = { path = "../pile-server" }
 pile-server-native = { path = "../pile-server-native" }
 # The Phase 0 suite (tests/worker.rs): the deploy tool and its guarded Cloudflare client.

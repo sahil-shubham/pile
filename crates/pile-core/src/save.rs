@@ -3,17 +3,18 @@
 //!
 //! The folder gets the same full sync as the file: on APFS a plain `fsync` of a folder after a
 //! rename returns in microseconds without reaching the disk, so a power cut can undo the rename.
+//! Every file operation goes through `disk`, so this runs over the simulated disk in tests.
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use jiff::Timestamp;
+
+use crate::disk::{self, EntryOps, FileOps, Meta, Open};
 
 /// A file as pile wrote or found it: enough to tell, without reading it, that it's still the same
 /// file holding the same bytes.
@@ -24,50 +25,108 @@ pub struct Saved {
     pub len: u64,
 }
 
-/// Flushes a file's data, or a folder's entries (a rename into it), to stable storage. On macOS
-/// `fsync` doesn't force the drive cache; `F_FULLFSYNC` does, and APFS takes it on a folder too.
-pub fn full_sync(file: &File) -> io::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::fd::AsRawFd;
-        // SAFETY: fcntl on a valid, owned descriptor.
-        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } != -1 {
-            return Ok(());
-        }
-        // Some filesystems (network, FUSE) refuse F_FULLFSYNC; fall back to fsync.
-    }
-    file.sync_all()
-}
-
 /// Makes `dir` and any folders missing above it, flushing the folder each new one is made in
-/// (`full_sync`): a file flushed into a folder whose own entry was lost is lost with it.
+/// (`FileOps::full_sync`): a file flushed into a folder whose own entry was lost is lost with it.
+/// A folder made here whose flush failed is flushed again the next time any `create_dirs` reaches
+/// it (`UNENTERED`), before anything is written into it.
 pub fn create_dirs(dir: &Path) -> io::Result<()> {
-    if dir.as_os_str().is_empty() || dir.is_dir() {
+    if dir.as_os_str().is_empty() {
         return Ok(());
     }
-    let parent = match dir.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    create_dirs(parent)?;
-    match fs::create_dir(dir) {
-        Ok(()) => full_sync(&File::open(parent)?),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+    if disk::is_dir(dir) {
+        return enter_unentered(dir);
+    }
+    create_dirs(parent_of(dir))?;
+    match disk::create_dir(dir) {
+        Ok(()) => {
+            made(dir);
+            enter(dir)
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && disk::is_dir(dir) => {
+            enter_unentered(dir)
+        }
         Err(e) => Err(e),
     }
 }
 
-pub fn stat(path: &Path) -> io::Result<Saved> {
-    fs::metadata(path).map(|meta| saved(&meta))
+/// Names made (folders by `create_dirs`; a backup's object folders and objects) that may not be
+/// on the disk: flushing the folder they're in failed, or hasn't happened yet. Anything flushed
+/// into a folder whose name is lost is lost with it, so `create_dirs` reaching one, or the next
+/// backup, flushes the folder it's in again. Only this process's: one killed between making a
+/// folder and flushing its parent leaves an entry the next run doesn't know of
+/// (`docs/PLAN-guarantees.md` §1).
+static UNENTERED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// The folder `path` is in (`.` for a bare name).
+fn parent_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
 }
 
-fn saved(meta: &fs::Metadata) -> Saved {
-    Saved {
-        ino: meta.ino(),
-        mtime: Timestamp::new(meta.mtime(), meta.mtime_nsec() as i32)
-            .unwrap_or(Timestamp::UNIX_EPOCH),
-        len: meta.len(),
+/// Notes `path` as just made: its name isn't on the disk until the folder it's in is flushed.
+pub(crate) fn made(path: &Path) {
+    UNENTERED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path.to_owned());
+}
+
+/// Flushes the folder `path` is in, so its name is on the disk.
+fn enter(path: &Path) -> io::Result<()> {
+    let parent = parent_of(path);
+    disk::sync_dir(parent)?;
+    entered_in(parent);
+    Ok(())
+}
+
+/// `folder` was flushed: the names made in it are on the disk.
+pub(crate) fn entered_in(folder: &Path) {
+    UNENTERED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|path| parent_of(path) != folder);
+}
+
+/// Flushes the folders holding names made but not yet on the disk, for names that are `scope`,
+/// above it or below it, outermost first.
+pub(crate) fn enter_unentered(scope: &Path) -> io::Result<()> {
+    let folders: BTreeSet<PathBuf> = {
+        let unentered = UNENTERED.lock().unwrap_or_else(|e| e.into_inner());
+        if unentered.is_empty() {
+            return Ok(());
+        }
+        unentered
+            .iter()
+            .filter(|path| scope.starts_with(path) || path.starts_with(scope))
+            .map(|path| parent_of(path).to_owned())
+            .collect()
+    };
+    for folder in folders {
+        disk::sync_dir(&folder)?;
+        entered_in(&folder);
     }
+    Ok(())
+}
+
+pub fn stat(path: &Path) -> io::Result<Saved> {
+    disk::metadata(path).map(|meta| saved(&meta))
+}
+
+fn saved(meta: &Meta) -> Saved {
+    Saved {
+        ino: meta.ino,
+        mtime: Timestamp::new(meta.mtime, meta.mtime_nsec as i32).unwrap_or(Timestamp::UNIX_EPOCH),
+        len: meta.len,
+    }
+}
+
+/// The permission bits of the file at `path`, or 0o644 when there's none.
+fn mode_of(path: &Path) -> u32 {
+    disk::metadata(path)
+        .map(|meta| meta.mode)
+        .unwrap_or(0o644)
 }
 
 /// A temp file beside `name` in `dir` that no other write uses: this process's id and a count
@@ -90,26 +149,19 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<Saved> {
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
     let tmp = temp_path(dir, name, TEMP);
-    let mode = fs::metadata(path)
-        .map(|m| m.permissions().mode())
-        .unwrap_or(0o644);
+    let mode = mode_of(path);
 
     let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(mode)
-            .open(&tmp)?;
+        let mut file = disk::open(&tmp, &Open::write().create().truncate().mode(mode))?;
         file.write_all(bytes)?;
-        file.set_permissions(fs::Permissions::from_mode(mode))?;
-        full_sync(&file)?;
+        file.set_mode(mode)?;
+        file.full_sync()?;
         drop(file);
-        fs::rename(&tmp, path)?;
-        full_sync(&File::open(dir)?)
+        disk::rename(&tmp, path)?;
+        disk::sync_dir(dir)
     })();
     if result.is_err() {
-        let _ = fs::remove_file(&tmp);
+        let _ = disk::remove_file(&tmp);
     }
     result?;
     stat(path)
@@ -123,6 +175,40 @@ pub struct Replaced {
     /// Syncing the folder afterwards. The file is in place either way; until this succeeds, a
     /// crash could still bring back what was there.
     pub synced: io::Result<()>,
+}
+
+/// A swap `replace` couldn't undo (`swap_in`): the file holds the new text, and what was there
+/// (another app's write) is kept beside it at `kept`. The error `replace` fails with carries it
+/// (`displaced`), so the caller can take that write in rather than lose it.
+#[derive(Debug)]
+pub struct Displaced {
+    pub kept: PathBuf,
+    error: io::Error,
+}
+
+impl std::fmt::Display for Displaced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}; what was there is kept at {}",
+            self.error,
+            self.kept.display()
+        )
+    }
+}
+
+impl std::error::Error for Displaced {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+/// Where the file a failed `replace` displaced is kept, when that's why it failed (`Displaced`).
+pub fn displaced(error: &io::Error) -> Option<&Path> {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<Displaced>())
+        .map(|displaced| displaced.kept.as_path())
 }
 
 /// Replaces the file at `path` with `bytes`, atomically, only while what's there is what
@@ -150,30 +236,31 @@ pub fn replace(
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
-    // Temp files an earlier save couldn't remove go first.
-    let left = LEFT_BEHIND
+    // Temp files an earlier save couldn't remove go first: those only, never another temp
+    // beside the file (one may hold another app's text a failed save displaced).
+    let mut left = Vec::new();
+    LEFT_BEHIND
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(path);
-    if left {
-        clear_temps(path);
+        .retain(|(of, tmp)| {
+            let mine = of == path;
+            if mine {
+                left.push(tmp.clone());
+            }
+            !mine
+        });
+    for tmp in left {
+        discard(&tmp, path);
     }
     let tmp = temp_path(dir, name, TEMP);
-    let mode = fs::metadata(path)
-        .map(|m| m.permissions().mode())
-        .unwrap_or(0o644);
+    let mode = mode_of(path);
     let written = (|| -> io::Result<Saved> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(mode)
-            .open(&tmp)?;
+        let mut file = disk::open(&tmp, &Open::write().create().truncate().mode(mode))?;
         file.write_all(bytes)?;
-        file.set_permissions(fs::Permissions::from_mode(mode))?;
-        full_sync(&file)?;
+        file.set_mode(mode)?;
+        file.full_sync()?;
         // Renaming keeps the inode and the modification time.
-        file.metadata().map(|meta| saved(&meta))
+        file.meta().map(|meta| saved(&meta))
     })();
     let written = match written {
         Ok(written) => written,
@@ -187,21 +274,21 @@ pub fn replace(
     }
     Ok(Some(Replaced {
         saved: written,
-        synced: File::open(dir).and_then(|dir| full_sync(&dir)),
+        synced: disk::sync_dir(dir),
     }))
 }
 
 /// What `temp_path` names `replace`'s and `write_atomic`'s temp files with.
 const TEMP: &str = ".pile-tmp";
 
-/// Files whose temp files a save couldn't remove (`discard`): the next save of the file clears
-/// them (`replace`).
-static LEFT_BEHIND: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+/// Temp files a save couldn't remove (`discard`), with the file each was a save of: the next
+/// save of that file removes them (`replace`).
+static LEFT_BEHIND: Mutex<BTreeSet<(PathBuf, PathBuf)>> = Mutex::new(BTreeSet::new());
 
 /// Removes `tmp`, a temp file of a save of `path`. One that won't go is said on stderr and
-/// cleared on the next save of `path` or when it's opened again (`clear_temps`).
+/// removed on the next save of `path`, or looked at when it's opened again (`temps`).
 fn discard(tmp: &Path, path: &Path) {
-    match fs::remove_file(tmp) {
+    match disk::remove_file(tmp) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => {
             eprintln!(
                 "pile: couldn't remove {}: {error}; trying again on the next save",
@@ -210,35 +297,65 @@ fn discard(tmp: &Path, path: &Path) {
             LEFT_BEHIND
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(path.to_owned());
+                .insert((path.to_owned(), tmp.to_owned()));
         }
         _ => {}
     }
 }
 
-/// Removes temp files saves of `path` left beside it (a crash mid-save, a removal that failed):
-/// only names `temp_path` gives, `.<name>.<process>-<count>.pile-tmp`.
-pub fn clear_temps(path: &Path) {
+/// Removes `tmp`, a temp file saves of `path` left beside it (`temps`) that holds nothing to
+/// keep.
+pub fn remove_temp(tmp: &Path, path: &Path) {
+    discard(tmp, path);
+}
+
+/// Where text that was in `path` is kept beside it, under a name no cleaning removes
+/// (`.<name>.<process>-<count>.pile-kept`).
+fn kept_path(path: &Path) -> Option<PathBuf> {
+    let (dir, name) = (path.parent()?, path.file_name()?);
+    Some(temp_path(dir, name, KEPT))
+}
+
+/// What `kept_path` names kept files with.
+const KEPT: &str = ".pile-kept";
+
+/// Keeps `tmp`, a temp file saves of `path` left beside it (`temps`) holding text pile can't
+/// account for, under a name no cleaning removes (`kept_path`), flushed into its folder. Returns
+/// where it is.
+pub fn keep_temp(tmp: &Path, path: &Path) -> io::Result<PathBuf> {
+    let kept = kept_path(path)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+    disk::rename(tmp, &kept)?;
+    disk::sync_dir(parent_of(path))?;
+    Ok(kept)
+}
+
+/// Temp files saves of `path` left beside it (a crash mid-save, a removal that failed, a swap
+/// that couldn't be undone and then couldn't be kept): only names `temp_path` gives,
+/// `.<name>.<process>-<count>.pile-tmp`. Each holds pile's text, or what another app wrote to
+/// `path`: the caller tells which (`Doc::open`), then removes it (`remove_temp`) or keeps it
+/// (`keep_temp`).
+pub fn temps(path: &Path) -> Vec<PathBuf> {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        return;
+        return Vec::new();
     };
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+    let Ok(entries) = disk::read_dir(dir) else {
+        return Vec::new();
     };
     let prefix = format!(".{}.", name.to_string_lossy());
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    for entry in entries.flatten() {
-        let file = entry.file_name();
-        let file = file.to_string_lossy();
-        let ours = file
-            .strip_prefix(&prefix)
-            .and_then(|rest| rest.strip_suffix(TEMP))
-            .and_then(|middle| middle.split_once('-'))
-            .is_some_and(|(process, count)| digits(process) && digits(count));
-        if ours {
-            discard(&entry.path(), path);
-        }
-    }
+    entries
+        .flatten()
+        .filter(|entry| {
+            EntryOps::file_name(entry)
+                .to_string_lossy()
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix(TEMP))
+                .and_then(|middle| middle.split_once('-'))
+                .is_some_and(|(process, count)| digits(process) && digits(count))
+        })
+        .map(|entry| EntryOps::path(&entry))
+        .collect()
 }
 
 /// Moves `tmp` to `path` if what's at `path` is `expected` (`replace`), and removes whatever is
@@ -248,67 +365,53 @@ fn swap_in(
     path: &Path,
     expected: &impl Fn(Option<&Path>) -> io::Result<bool>,
 ) -> io::Result<bool> {
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        let swap = |a: &Path, b: &Path| -> io::Result<()> {
-            let a = CString::new(a.as_os_str().as_bytes())?;
-            let b = CString::new(b.as_os_str().as_bytes())?;
-            // SAFETY: both are valid NUL-terminated paths that outlive the call.
-            if unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_SWAP) } == 0 {
-                Ok(())
-            } else {
-                Err(io::Error::last_os_error())
+    match disk::rename_swap(tmp, path) {
+        Ok(()) => {
+            // `tmp` now holds what `path` held until this moment.
+            let held = expected(Some(tmp));
+            if !matches!(held, Ok(true))
+                && let Err(error) = disk::rename_swap(tmp, path)
+            {
+                // Couldn't put it back: it's kept beside, under a name no cleaning removes, and
+                // the error says where, so the caller takes it in (`Displaced`).
+                let kept = kept_path(path).unwrap_or_else(|| tmp.to_owned());
+                let kept = if disk::rename(tmp, &kept).is_ok() {
+                    kept
+                } else {
+                    tmp.to_owned()
+                };
+                return Err(io::Error::new(error.kind(), Displaced { kept, error }));
             }
-        };
-        match swap(tmp, path) {
-            Ok(()) => {
-                // `tmp` now holds what `path` held until this moment.
-                let held = expected(Some(tmp));
-                if !matches!(held, Ok(true))
-                    && let Err(error) = swap(tmp, path)
-                {
-                    // Couldn't put it back: it's kept beside, under a name no cleaning removes.
-                    let kept = match (path.parent(), path.file_name()) {
-                        (Some(dir), Some(name)) => temp_path(dir, name, ".pile-kept"),
-                        _ => tmp.to_owned(),
-                    };
-                    let at = if fs::rename(tmp, &kept).is_ok() {
-                        kept
-                    } else {
-                        tmp.to_owned()
-                    };
-                    return Err(io::Error::new(
-                        error.kind(),
-                        format!("{error}; what was there is kept at {}", at.display()),
-                    ));
-                }
-                discard(tmp, path);
-                return held;
+            discard(tmp, path);
+            if !matches!(held, Ok(true)) {
+                // Swapped back: the folder is flushed so the undo reaches the disk with the swap.
+                // Else a power cut may keep the swap and lose the undo, putting pile's text over
+                // what another app wrote, with nothing else flushing the folder after.
+                disk::sync_dir(parent_of(path))?;
             }
-            Err(error) => match error.raw_os_error() {
-                // Nothing at `path`: below.
-                Some(libc::ENOENT) => {}
-                // Volumes without swapping (FAT, exFAT, some network ones): check, then rename,
-                // below.
-                Some(libc::ENOTSUP | libc::EINVAL) => {}
-                _ => {
-                    discard(tmp, path);
-                    return Err(error);
-                }
-            },
+            return held;
         }
+        Err(error) => match error.raw_os_error() {
+            // Nothing at `path`: below.
+            Some(libc::ENOENT) => {}
+            // Volumes without swapping (FAT, exFAT, some network ones), and systems without
+            // `renamex_np`: check, then rename, below.
+            Some(libc::ENOTSUP | libc::EINVAL) => {}
+            _ => {
+                discard(tmp, path);
+                return Err(error);
+            }
+        },
     }
     let moved = (|| {
-        let there = fs::symlink_metadata(path).is_ok();
+        let there = disk::symlink_metadata(path).is_ok();
         if !expected(there.then_some(path))? {
             return Ok(false);
         }
         if there {
             // A write landing between the check above and this rename is lost: the one window
             // left, on volumes that can't swap.
-            fs::rename(tmp, path).map(|()| true)
+            disk::rename(tmp, path).map(|()| true)
         } else {
             // Never over a file that appeared since.
             rename_new(tmp, path)
@@ -333,23 +436,18 @@ pub fn write_new(path: &Path, bytes: &[u8]) -> io::Result<Option<Saved>> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
     let tmp = temp_path(dir, name, ".pile-new");
     let result = (|| -> io::Result<bool> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o644)
-            .open(&tmp)?;
+        let mut file = disk::open(&tmp, &Open::write().create().truncate().mode(0o644))?;
         file.write_all(bytes)?;
-        full_sync(&file)?;
+        file.full_sync()?;
         drop(file);
         let created = rename_new(&tmp, path)?;
         if created {
-            full_sync(&File::open(dir)?)?;
+            disk::sync_dir(dir)?;
         }
         Ok(created)
     })();
     if !matches!(result, Ok(true)) {
-        let _ = fs::remove_file(&tmp);
+        let _ = disk::remove_file(&tmp);
     }
     if result? {
         stat(path).map(Some)
@@ -363,43 +461,37 @@ pub fn write_new(path: &Path, bytes: &[u8]) -> io::Result<Option<Saved>> {
 /// only where nothing is), else a file created only where nothing is (`O_EXCL`) and filled from
 /// `from`, which a crash part way leaves part written.
 pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<bool> {
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        let from = CString::new(from.as_os_str().as_bytes())?;
-        let to = CString::new(to.as_os_str().as_bytes())?;
-        // SAFETY: both are valid NUL-terminated paths that outlive the call.
-        if unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } == 0 {
-            return Ok(true);
-        }
-        let error = io::Error::last_os_error();
-        match error.raw_os_error() {
+    match disk::rename_excl(from, to) {
+        Ok(()) => return Ok(true),
+        Err(error) => match error.raw_os_error() {
             Some(libc::EEXIST) => return Ok(false),
-            // Volumes without an exclusive rename (some network and FAT ones): below.
+            // Volumes without an exclusive rename (some network and FAT ones), and systems
+            // without `renamex_np`: below.
             Some(libc::ENOTSUP | libc::EINVAL) => {}
             _ => return Err(error),
-        }
+        },
     }
-    match fs::hard_link(from, to) {
-        Ok(()) => return fs::remove_file(from).map(|()| true),
+    match disk::hard_link(from, to) {
+        Ok(()) => return disk::remove_file(from).map(|()| true),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
         // Volumes without hard links: below.
         Err(_) => {}
     }
-    let mut file = match OpenOptions::new().write(true).create_new(true).open(to) {
+    let mut file = match disk::open(to, &Open::write().create_new()) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
         Err(error) => return Err(error),
     };
-    io::copy(&mut File::open(from)?, &mut file)?;
-    full_sync(&file)?;
-    fs::remove_file(from).map(|()| true)
+    io::copy(&mut disk::open(from, &Open::read())?, &mut file)?;
+    file.full_sync()?;
+    disk::remove_file(from).map(|()| true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn writes_creates_and_keeps_mode() {
@@ -472,29 +564,25 @@ mod tests {
     }
 
     #[test]
-    fn temp_files_a_save_left_are_cleared_and_nothing_else() {
+    fn only_temp_files_a_save_left_are_found() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("page.md");
         fs::write(&path, b"page").unwrap();
-        let left = [".page.md.4242-0.pile-tmp", ".page.md.1-17.pile-tmp"];
-        let kept = [
+        let left = [".page.md.1-17.pile-tmp", ".page.md.4242-0.pile-tmp"];
+        let other = [
             ".page.md.4242-1.pile-kept",
             ".page.md.backup.pile-tmp",
             ".other.md.4242-0.pile-tmp",
             "page.md.4242-0.pile-tmp",
         ];
-        for name in left.iter().chain(&kept) {
+        for name in left.iter().chain(&other) {
             fs::write(dir.path().join(name), b"old").unwrap();
         }
-        clear_temps(&path);
-        let mut there: Vec<_> = fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        let mut found: Vec<_> = temps(&path)
+            .iter()
+            .map(|t| t.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        there.sort();
-        let mut want: Vec<_> = kept.iter().map(|k| k.to_string()).collect();
-        want.push("page.md".into());
-        want.sort();
-        assert_eq!(there, want);
+        found.sort();
+        assert_eq!(found, left);
     }
 }

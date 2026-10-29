@@ -121,7 +121,7 @@ pub fn merge_edits(private: &Path, doc_id: &str) -> io::Result<Vec<Edit>> {
 
 /// The writers with a folder in a document's history (`log/<doc-id>/<writer>`).
 pub fn writer_names(doc: &Path) -> io::Result<Vec<String>> {
-    let entries = match std::fs::read_dir(doc) {
+    let entries = match crate::disk::read_dir(doc) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
@@ -129,8 +129,11 @@ pub fn writer_names(doc: &Path) -> io::Result<Vec<String>> {
     let mut names = Vec::new();
     for entry in entries {
         let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if entry.file_type()?.is_dir() && device::is_writer(&name) {
+        let name = crate::disk::EntryOps::file_name(&entry)
+            .to_string_lossy()
+            .into_owned();
+        if crate::disk::EntryOps::kind(&entry)? == crate::disk::Kind::Dir && device::is_writer(&name)
+        {
             names.push(name);
         }
     }

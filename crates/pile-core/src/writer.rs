@@ -12,17 +12,27 @@
 //! log is append-only and `fsync`ed in batches (group commit), the page is replaced by
 //! write-to-temp + rename, and recovery on open is the normal path rather than a special case.
 //! *When* to save (debounce, sync interval) is the caller's policy; this module is the mechanism.
+//!
+//! The editor's half of the channel is `Outbox`: what goes for a batch of the editor's changes
+//! (the changes, or the whole text after a failure) and what the writer's events mean. Both halves
+//! run, with their real threads and channels, under Shuttle's schedulers in
+//! `tests/writer_shuttle.rs` (the thread primitives come from `crate::sync`); the protocol they
+//! implement is `specs/writer.qnt`.
 
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::thread::JoinHandle;
 
 use jiff::Zoned;
-use parking_lot::{Condvar, Mutex};
 
 use crate::doc::{Doc, Outside, Saving};
 use crate::log::{Op, Src};
+use crate::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use crate::sync::thread::{self, JoinHandle};
+use crate::sync::{Condvar, Mutex};
 use crate::time::now;
+
+mod outbox;
+
+pub use outbox::{Heard, Outbox};
 
 enum Command {
     /// The body as it now reads, the source of the change, and when the change began.
@@ -87,6 +97,11 @@ pub struct Arrival {
     /// The file changed outside pile, and this is that change (`Doc::incoming`): it's taken
     /// even when it changes nothing on the page, so the page is saved again.
     pub outside: Option<Outside>,
+    /// How many updates the writer held when it worked this out (as `Event::Saved` counts
+    /// them): `ops` fit the editor's text only when that's every update sent. Fewer: an update
+    /// failed, the writer's text may lack it, and the editor's whole text is on its way (after
+    /// `Event::Failed`), so the take-in is called off and asked for again.
+    pub held: u64,
 }
 
 /// A take-in the writer has been asked for (`Writer::take_in`). Until it's applied or dropped the
@@ -138,8 +153,10 @@ pub enum Event {
     /// The file changed outside pile, so a save wrote nothing over it: take it in
     /// (`Writer::take_in`), and the page is saved with it.
     ChangedOutside,
-    /// Something failed; the writing is still in the log (or the editor) and the next save retries.
-    Failed(String),
+    /// Something failed; the writing is still in the log (or the editor) and the next save
+    /// retries. `updates`: how many updates had arrived when it failed, the failed one included,
+    /// so the caller knows whether what it sent since comes after the failure (`Outbox::heard`).
+    Failed { reason: String, updates: u64 },
 }
 
 pub struct Writer {
@@ -154,7 +171,7 @@ impl Writer {
     /// Moves `doc` to its own thread. `events` is called on that thread for each result.
     pub fn spawn(doc: Doc, events: impl FnMut(Event) + Send + 'static) -> Writer {
         let (commands, inbox) = mpsc::channel();
-        let thread = std::thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("pile-writer".into())
             .spawn(move || run(doc, inbox, events))
             .expect("spawn the writer thread");
@@ -252,15 +269,22 @@ impl Drop for Writer {
 }
 
 fn run(mut doc: Doc, inbox: Receiver<Command>, mut events: impl FnMut(Event)) {
-    let report = |result: std::io::Result<()>, events: &mut dyn FnMut(Event)| {
+    let failed = |error: std::io::Error, updates: &Updates| Event::Failed {
+        reason: error.to_string(),
+        updates: updates.received,
+    };
+    let report = |result: std::io::Result<()>, updates: &Updates, events: &mut dyn FnMut(Event)| {
         if let Err(error) = result {
-            events(Event::Failed(error.to_string()));
+            events(failed(error, updates));
         }
     };
-    let saved = |result: std::io::Result<Saving>, held: u64, at: Zoned| match result {
+    let saved = |result: std::io::Result<Saving>, updates: &Updates, at: Zoned| match result {
         Ok(Saving::ChangedOutside) => Event::ChangedOutside,
-        Ok(Saving::Wrote | Saving::Nothing) => Event::Saved { updates: held, at },
-        Err(error) => Event::Failed(error.to_string()),
+        Ok(Saving::Wrote | Saving::Nothing) => Event::Saved {
+            updates: updates.held,
+            at,
+        },
+        Err(error) => failed(error, updates),
     };
     let mut updates = Updates::default();
     for command in &inbox {
@@ -282,9 +306,9 @@ fn run(mut doc: Doc, inbox: Receiver<Command>, mut events: impl FnMut(Event)) {
             }
             Command::Save => {
                 let at = now();
-                events(saved(doc.save_unless_changed(&at), updates.held, at));
+                events(saved(doc.save_unless_changed(&at), &updates, at));
             }
-            Command::Sync => report(doc.sync(&now()), &mut events),
+            Command::Sync => report(doc.sync(&now()), &updates, &mut events),
             Command::Barrier(done) => {
                 let _ = done.send(());
             }
@@ -294,10 +318,11 @@ fn run(mut doc: Doc, inbox: Receiver<Command>, mut events: impl FnMut(Event)) {
                         ops: incoming.ops().to_vec(),
                         problems: incoming.problems().to_vec(),
                         outside: incoming.outside().cloned(),
+                        held: updates.held,
                     };
                     if reply.send(Ok(arrival)).is_ok() && decision.wait() {
                         let at = now();
-                        events(saved(doc.take(incoming, &at), updates.held, at));
+                        events(saved(doc.take(incoming, &at), &updates, at));
                     }
                 }
                 Ok(None) => {
@@ -309,7 +334,7 @@ fn run(mut doc: Doc, inbox: Receiver<Command>, mut events: impl FnMut(Event)) {
             },
         }
     }
-    report(doc.close(&now()), &mut events);
+    report(doc.close(&now()), &updates, &mut events);
 }
 
 /// The updates (`update`s and `apply` batches) sent to this writer: how many arrived, and how many
@@ -343,7 +368,10 @@ impl Updates {
             Ok(()) => {}
             Err(error) => {
                 self.stale = true;
-                events(Event::Failed(error.to_string()));
+                events(Event::Failed {
+                    reason: error.to_string(),
+                    updates: self.received,
+                });
             }
         }
         // Creating a page writes it at once; say so.
@@ -434,7 +462,7 @@ mod tests {
         writer.update("kept, and more".into(), Src::Key, now());
         writer.save();
         writer.settle();
-        assert!(matches!(seen.lock().last(), Some(Event::Failed(_))));
+        assert!(matches!(seen.lock().last(), Some(Event::Failed { .. })));
 
         std::fs::set_permissions(&days, std::fs::Permissions::from_mode(0o755)).unwrap();
         writer.save();
@@ -471,7 +499,7 @@ mod tests {
                 matches!(seen.first(), Some(Event::Saved { updates: 1, .. })),
                 "creation is a save"
             );
-            assert!(seen.iter().any(|e| matches!(e, Event::Failed(_))));
+            assert!(seen.iter().any(|e| matches!(e, Event::Failed { .. })));
             assert!(
                 matches!(seen.last(), Some(Event::Saved { updates: 2, .. })),
                 "the rejected third batch isn't saved: {seen:?}"

@@ -1,0 +1,787 @@
+// pile's sync server (crates/pile-server, run natively or as a Cloudflare Worker with a Durable
+// Object): the design as built at commit 2b9773f, as four models, each with the server's claims
+// about it and the older designs it replaced. specs/README.md lists every check and what it shows.
+//
+//   registry          S1  a removed device is never let in again
+//   invites           S2  an invite makes one device, and a guesser gets MISSES tries
+//   confidentiality   S3  the server never holds the pile's key, an invite's secret or any text
+//   manifests         S4  every manifest change is eventually listed by every device that keeps
+//                         listing (G5's part on the server)
+//
+// Each design switch is a constant; the modules at the end are the instances checked.
+
+// S1. The device list lives in two stores: write-once notes in the bucket (R2, `s/`), and on
+// Cloudflare the Durable Object's copy of them in its own storage, with the registry in memory
+// (crates/pile-server-worker/src/doorbell.rs). An instance can be reset between any two steps,
+// and a bucket write it sent can land after it's gone.
+module registry {
+  // Before the review: a fresh instance loads its own copy whenever it isn't empty, never
+  // re-reading the bucket. Built: it rebuilds from the bucket's listing, reading only the notes
+  // its copy lacks (LocalControl::load_reconciled, crates/pile-server/src/control.rs:134).
+  const LOAD_FROM_COPY: bool
+  // Before the review: a removal is acknowledged though its copy wasn't stored (the failure
+  // only logged). Built: every request is answered only once the copy holds what it changed,
+  // and fails with 503 if it can't be stored (doorbell.rs:241-243).
+  const ACK_ON_COPY_FAILURE: bool
+
+  type Device = str
+  // A note in `s/`: "join" (the device joined) or "rm" (`s/r/<device>.json`, registry.rs:598).
+  type Note = { kind: str, device: Device }
+  // The one removal request in flight: "none", or "written" (the bucket and memory hold its
+  // note; nothing answered yet).
+  type Req = { stage: str, by: Device, target: Device }
+  type Auth = { device: Device, granted: bool }
+
+  pure val DEVICES = Set("A", "B", "C")
+  pure val JOINS = DEVICES.map(d => { kind: "join", device: d })
+  pure def rm(d: Device): Note = { kind: "rm", device: d }
+  pure val NO_REQ: Req = { stage: "none", by: "", target: "" }
+  pure val NO_AUTH: Auth = { device: "", granted: false }
+
+  // Whether `notes` say `d` is one of the pile's and not removed (Registry::is_active).
+  pure def isActive(notes: Set[Note], d: Device): bool =
+    notes.contains({ kind: "join", device: d }) and not(notes.contains(rm(d)))
+
+  var r2: Set[Note]          // the bucket's `s/`: write-once, never deleted
+  var copy: Set[Note]        // the Durable Object's copy (survives resets)
+  var live: bool             // an instance is running, its registry loaded
+  var mem: Set[Note]         // that instance's registry
+  var req: Req
+  var acked: Set[Device]     // removals the removing device was told succeeded
+  var lastAuth: Auth         // the latest request's answer
+  var late: Set[Note]        // notes sent to the bucket by an instance that went away first
+  var loadedFrom: Set[Note]  // the bucket's `s/` as the running instance listed it
+
+  // What a fresh instance loads. Built: every note the bucket lists (the copy's bytes where it
+  // has them); a note only in the copy is dropped, since the bucket is written first.
+  def loaded: Set[Note] = if (LOAD_FROM_COPY and copy.size() > 0) copy else r2
+
+  action init = all {
+    r2' = JOINS, copy' = JOINS, live' = true, mem' = JOINS, req' = NO_REQ, acked' = Set(),
+    lastAuth' = NO_AUTH, late' = Set(), loadedFrom' = JOINS,
+  }
+
+  // A device asks to remove another (Registry::remove → Registry::write, registry.rs:592,
+  // :293): the note goes to the bucket (put-if-absent; if it's there already, what's there is
+  // read back) and then into memory.
+  action removeWrite(by: Device, target: Device): bool = all {
+    live, req.stage == "none", by != target, isActive(mem, by), isActive(mem, target),
+    r2' = r2.union(Set(rm(target))),
+    mem' = mem.union(Set(rm(target))),
+    req' = { stage: "written", by: by, target: target },
+    copy' = copy, live' = live, acked' = acked, lastAuth' = NO_AUTH, late' = late, loadedFrom' = loadedFrom,
+  }
+
+  // The same request, cut while its bucket write is on its way: the instance goes (reset,
+  // eviction, a panic), the write may still land. The remover sees an error.
+  action removeCut(by: Device, target: Device): bool = all {
+    live, req.stage == "none", by != target, isActive(mem, by), isActive(mem, target),
+    late' = late.union(Set(rm(target))),
+    live' = false, mem' = Set(), req' = NO_REQ,
+    r2' = r2, copy' = copy, acked' = acked, lastAuth' = NO_AUTH, loadedFrom' = loadedFrom,
+  }
+
+  // A write from an instance that's gone lands in the bucket.
+  action lateLands(n: Note): bool = all {
+    late.contains(n),
+    r2' = r2.union(Set(n)), late' = late.exclude(Set(n)),
+    copy' = copy, live' = live, mem' = mem, req' = req, acked' = acked, lastAuth' = NO_AUTH, loadedFrom' = loadedFrom,
+  }
+
+  // The Durable Object stores its copy (`keep`, doorbell.rs:150), then answers. `copied`:
+  // whether storing worked.
+  action answer(copied: bool): bool = all {
+    live, req.stage == "written",
+    copy' = if (copied) mem else copy,
+    acked' = if (copied or ACK_ON_COPY_FAILURE) acked.union(Set(req.target)) else acked,
+    req' = NO_REQ,
+    r2' = r2, live' = live, mem' = mem, lastAuth' = NO_AUTH, late' = late, loadedFrom' = loadedFrom,
+  }
+
+  // The instance goes away: memory and the request in flight are gone (its client sees an
+  // error), both stores stay.
+  action reset = all {
+    live,
+    live' = false, mem' = Set(), req' = NO_REQ,
+    r2' = r2, copy' = copy, acked' = acked, lastAuth' = NO_AUTH, late' = late, loadedFrom' = loadedFrom,
+  }
+
+  // A fresh instance loads before any request is let in (block_concurrency_while,
+  // doorbell.rs:206) and stores its copy as it loaded it (`keep`, doorbell.rs:116).
+  action load = all {
+    not(live),
+    live' = true, mem' = loaded, copy' = loaded, loadedFrom' = r2,
+    r2' = r2, req' = req, acked' = acked, lastAuth' = NO_AUTH, late' = late,
+  }
+
+  // A signed request from `d`: let in or refused (Registry::auth → active, registry.rs:342).
+  action auth(d: Device): bool = all {
+    live,
+    lastAuth' = { device: d, granted: isActive(mem, d) },
+    r2' = r2, copy' = copy, live' = live, mem' = mem, req' = req, acked' = acked, late' = late, loadedFrom' = loadedFrom,
+  }
+
+  action step = any {
+    nondet by = DEVICES.oneOf()
+    nondet target = DEVICES.oneOf()
+    any { removeWrite(by, target), removeCut(by, target) },
+    nondet copied = Set(true, false).oneOf()
+    answer(copied),
+    reset,
+    load,
+    nondet d = DEVICES.oneOf()
+    any { auth(d), lateLands(rm(d)) },
+  }
+
+  // S1 (the claim): a device whose removal was acknowledged is refused by every instance, from
+  // then on.
+  val RemovedStaysOut: bool = acked.forall(d => not(live and isActive(mem, d)))
+
+  // S1 as a request sees it: no request from a device whose removal was acknowledged is let in.
+  val NoRemovedLetIn: bool = not(lastAuth.granted and acked.contains(lastAuth.device))
+
+  // S1a: an acknowledged removal is in both stores: the answer waits for the copy.
+  val AckedIsStored: bool = acked.forall(d => r2.contains(rm(d)) and copy.contains(rm(d)))
+
+  // S1b: a removal the bucket held when an instance loaded is in force in it, acknowledged or
+  // not (a remover that saw an error still removed the device).
+  val LoadedIsInForce: bool = live implies DEVICES.forall(d => loadedFrom.contains(rm(d)) implies not(isActive(mem, d)))
+
+  // Not claimed, and checked to FAIL on the design as built (a known gap): a removal the bucket
+  // holds is in force at once. A removal whose bucket write lands after a fresh instance listed
+  // the bucket isn't in force in that instance until the removal is sent again or the next
+  // instance loads; its remover was told it failed.
+  val BucketIsTruth: bool = DEVICES.forall(d => r2.contains(rm(d)) implies not(live and isActive(mem, d)))
+
+  // For runs of any length (design as built): true initially and kept by every step from any
+  // state satisfying it, so RemovedStaysOut, AckedIsStored and LoadedIsInForce hold however long
+  // the run (`quint verify --inductive-invariant IndInv`, Apalache). Three devices.
+  pure val NOTES = JOINS.union(DEVICES.map(d => rm(d)))
+  pure val REQS = Set(NO_REQ).union(tuples(DEVICES, DEVICES).map(((b, t)) => { stage: "written", by: b, target: t }))
+  pure val AUTHS = Set(NO_AUTH).union(tuples(DEVICES, Set(true, false)).map(((d, g)) => { device: d, granted: g }))
+  val IndInv: bool = and {
+    // Apalache reads an inductive invariant as a start state: every variable bound first.
+    r2.in(NOTES.powerset()), copy.in(NOTES.powerset()), mem.in(NOTES.powerset()),
+    late.in(NOTES.powerset()), loadedFrom.in(NOTES.powerset()),
+    live.in(Set(true, false)), acked.in(DEVICES.powerset()), req.in(REQS), lastAuth.in(AUTHS),
+    JOINS.subseteq(r2),
+    loadedFrom.subseteq(r2),
+    late.forall(n => n.kind == "rm"),
+    acked.forall(d => r2.contains(rm(d)) and copy.contains(rm(d))),
+    live implies (loadedFrom.subseteq(mem) and mem.subseteq(r2) and JOINS.subseteq(mem)),
+    live implies acked.forall(d => mem.contains(rm(d))),
+    not(live) implies (mem == Set() and req == NO_REQ),
+    req.stage == "written" implies (live and mem.contains(rm(req.target))),
+    lastAuth.granted implies not(acked.contains(lastAuth.device)),
+  }
+}
+
+// S2. One invite, made by device "A", through the real join (Registry::join, :confirm,
+// :join_status, registry.rs:442-570). "N" and "M" both read its code (a code seen by two
+// people); "X" didn't, so its proof is never right. The notes are write-once in the bucket; an
+// instance can be reset, and a bucket write it sent can land after it's gone.
+module invites {
+  // Built: the claim is written put-if-absent (`If-None-Match: *`) and the winner is whoever's
+  // claim the bucket holds (registry.rs:481-485). BLIND_CLAIM: written over whatever is there,
+  // the writer taking itself for the winner.
+  const BLIND_CLAIM: bool
+  // Built: each wrong proof is a note in the bucket (`.miss.<n>`, registry.rs:472).
+  // MISSES_IN_MEMORY: counted in the instance's memory only.
+  const MISSES_IN_MEMORY: bool
+
+  type Device = str
+  pure val HOLDERS = Set("N", "M")
+  pure val GUESSER = "X"
+  pure val JOINERS = HOLDERS.union(Set(GUESSER))
+  pure val MISSES = 5 // invite::MISSES
+
+  // The invite's notes: its claim ("" for none), its confirmation, its wrong proofs.
+  type Notes = { claim: str, confirmed: bool, misses: Set[int] }
+  pure val NO_NOTES: Notes = { claim: "", confirmed: false, misses: Set() }
+  // A note on its way to the bucket: "claim" by `device`, "confirm", or the `n`th "miss".
+  type Late = { kind: str, device: Device, n: int }
+
+  var r2: Notes
+  var mem: Notes              // the running instance's (NO_NOTES while none runs)
+  var live: bool
+  var late: Set[Late]
+  var told: Device -> str     // what each device trying the invite was last answered
+  var wrongs: int             // wrong proofs the guesser was answered for ("wrong-proof", or "dead" for the last)
+  var joined: Set[Device]     // devices ever told they're the pile's (Active)
+
+  // The bucket after `l` lands: put-if-absent, except a blind claim.
+  def landed(n: Notes, l: Late): Notes =
+    if (l.kind == "claim") { ...n, claim: if (BLIND_CLAIM or n.claim == "") l.device else n.claim }
+    else if (l.kind == "confirm") { ...n, confirmed: true }
+    else { ...n, misses: n.misses.union(Set(l.n)) }
+
+  // A note `l` written by the running instance: the bucket takes it (or keeps what it has),
+  // and memory takes that one note as the bucket then holds it (Registry::write reads back a
+  // name that was taken; a blind writer keeps its own).
+  def write(l: Late): (Notes, Notes) =
+    if (l.kind == "miss" and MISSES_IN_MEMORY) (r2, landed(mem, l))
+    else
+      val there = landed(r2, l)
+      val mine =
+        if (l.kind == "claim") { ...mem, claim: if (BLIND_CLAIM) l.device else there.claim }
+        else if (l.kind == "confirm") { ...mem, confirmed: true }
+        else { ...mem, misses: mem.misses.union(Set(l.n)) }
+      (there, mine)
+
+  action init = all {
+    r2' = NO_NOTES, mem' = NO_NOTES, live' = true, late' = Set(),
+    told' = JOINERS.mapBy(_ => "nothing"), wrongs' = 0, joined' = Set(),
+  }
+
+  // `d` joins (`POST /v1/join`). `cut`: the instance goes while the note it writes is on its way.
+  action join(d: Device, cut: bool): bool = all {
+    live, wrongs <= MISSES,
+    val claimed = mem.claim != ""
+    val dead = mem.misses.size() >= MISSES
+    val note: Late =
+      if (d == GUESSER) { kind: "miss", device: d, n: mem.misses.size() + 1 }
+      else { kind: "claim", device: d, n: 0 }
+    if (claimed or dead) all {
+      // Answered from memory, nothing written: its own claim again, someone else's, or dead.
+      told' = told.set(d, if (mem.claim == d) (if (mem.confirmed) "active" else "pending")
+                          else if (claimed) "used" else "dead"),
+      joined' = if (mem.claim == d and mem.confirmed) joined.union(Set(d)) else joined,
+      r2' = r2, mem' = mem, live' = live, late' = late, wrongs' = wrongs,
+    } else if (cut) all {
+      late' = late.union(Set(note)), live' = false, mem' = NO_NOTES,
+      r2' = r2, told' = told, wrongs' = wrongs, joined' = joined,
+    } else all {
+      val written = write(note)
+      all {
+        r2' = written._1, mem' = written._2,
+        // A wrong proof that ends the invite is answered "dead" (registry.rs:473-478).
+        told' = told.set(d, if (d == GUESSER) (if (written._2.misses.size() >= MISSES) "dead" else "wrong")
+                            else if (written._2.claim == d) "pending" else "used"),
+        wrongs' = if (d == GUESSER) wrongs + 1 else wrongs,
+        live' = live, late' = late, joined' = joined,
+      }
+    },
+  }
+
+  // "A" confirms the claim it was shown, handing over the sealed key (`POST .../confirm`).
+  action confirm(cut: bool): bool = all {
+    live, mem.claim != "", not(mem.confirmed),
+    val note: Late = { kind: "confirm", device: "A", n: 0 }
+    if (cut) all {
+      late' = late.union(Set(note)), live' = false, mem' = NO_NOTES,
+      r2' = r2, told' = told, wrongs' = wrongs, joined' = joined,
+    } else all {
+      r2' = write(note)._1, mem' = write(note)._2,
+      live' = live, late' = late, told' = told, wrongs' = wrongs, joined' = joined,
+    },
+  }
+
+  // `d` asks how its join stands (`GET /v1/join/<id>`): Active with the sealed key once
+  // confirmed; refused if it didn't claim the invite.
+  action status(d: Device): bool = all {
+    live, HOLDERS.contains(d),
+    told' = told.set(d, if (mem.claim != d) "forbidden" else if (mem.confirmed) "active" else "pending"),
+    joined' = if (mem.claim == d and mem.confirmed) joined.union(Set(d)) else joined,
+    r2' = r2, mem' = mem, live' = live, late' = late, wrongs' = wrongs,
+  }
+
+  action reset = all {
+    live,
+    live' = false, mem' = NO_NOTES,
+    r2' = r2, late' = late, told' = told, wrongs' = wrongs, joined' = joined,
+  }
+
+  // A fresh instance: the registry the bucket's notes say.
+  action load = all {
+    not(live),
+    live' = true, mem' = r2,
+    r2' = r2, late' = late, told' = told, wrongs' = wrongs, joined' = joined,
+  }
+
+  action lateLands(l: Late): bool = all {
+    late.contains(l),
+    r2' = landed(r2, l), late' = late.exclude(Set(l)),
+    mem' = mem, live' = live, told' = told, wrongs' = wrongs, joined' = joined,
+  }
+
+  action step = any {
+    nondet d = JOINERS.oneOf()
+    nondet cut = Set(true, false).oneOf()
+    any { join(d, cut), status(d) },
+    nondet cut = Set(true, false).oneOf()
+    confirm(cut),
+    reset,
+    load,
+    nondet l = late.union(Set({ kind: "none", device: "", n: 0 })).oneOf()
+    lateLands(l),
+  }
+
+  // S2 (the claim): an invite makes at most one device of the pile's.
+  val OneDeviceJoins: bool = joined.size() <= 1
+
+  // S2a: a device without the code is answered for at most MISSES wrong proofs, whatever
+  // resets and late writes do; then the invite is dead.
+  val GuessesBounded: bool = wrongs <= MISSES
+
+  // Checked to FAIL (so the two above aren't vacuous): a holder of the code can join.
+  val NobodyJoins: bool = joined == Set()
+
+  // Checked to FAIL: a running instance can know of no claim while the bucket holds one (a
+  // claim landing after it loaded), so the claim's put-if-absent, not memory, is what keeps
+  // S2. The trace is replayed with the other holder joining then.
+  val NoStaleClaim: bool = not(live and mem.claim == "" and r2.claim != "")
+}
+
+// S3. What the server is shown, in the join and after (crates/pile-protocol/src/invite.rs,
+// handover.rs; pile-sync's crypto.rs). The server is the adversary here: it keeps everything it
+// is sent and may answer the inviting device with any claim it can make. Terms are symbolic: a
+// term is known if sent or derivable from known ones (a Dolev-Yao closure); hashes, MACs and
+// HPKE can't be inverted or forged without their keys.
+module confidentiality {
+  // The key is sealed with the invite's PSK as well as to the one-time key (HPKE's PSK mode),
+  // so opening it needs the invite's secret too.
+  const PSK: bool
+  // The inviting device seals only for a claim whose confirm proof checks
+  // (Invite::confirms: a MAC under a key from the invite's secret, over the claim's keys).
+  const CONFIRM_CHECK: bool
+  // The server is given the invite's verifier (a one-way HKDF of the secret), never the secret.
+  const VERIFIER: bool
+
+  type Term = { f: str, x: str }
+  pure def atom(a: str): Term = { f: "atom", x: a }
+  pure val KEY = atom("key")       // the pile's encryption key
+  pure val TEXT = atom("text")     // a page's text
+  pure val SECRET = atom("secret") // the invite's secret: in the code, shown device to device
+  pure val VERIFIER_T: Term = { f: "verifier", x: "" }
+  pure val OBJECT: Term = { f: "object", x: "" }  // the text sealed under the key (Keys::seal)
+  pure def hpkePriv(w: str): Term = { f: "hpkePriv", x: w }
+  pure def hpkePub(w: str): Term = { f: "hpkePub", x: w }
+  // Proofs over the transcript carrying `w`'s one-time key.
+  pure def joinProof(w: str): Term = { f: "join", x: w }
+  pure def confirmProof(w: str): Term = { f: "confirm", x: w }
+  // The key sealed to `w`'s one-time key.
+  pure def sealedFor(w: str): Term = { f: "sealed", x: w }
+
+  // Whose one-time key a claim can carry: the joining device's, or one the server made.
+  pure val WHO = Set("N", "server")
+
+  // One round of what can be worked out from `k`.
+  def derive1(k: Set[Term]): Set[Term] = k
+    .union(if (k.contains(SECRET)) Set(VERIFIER_T).union(WHO.map(w => confirmProof(w))).union(WHO.map(w => joinProof(w))) else Set())
+    .union(WHO.filter(w => k.contains(sealedFor(w)) and k.contains(hpkePriv(w)) and (not(PSK) or k.contains(SECRET))).map(_ => KEY))
+    .union(if (k.contains(OBJECT) and k.contains(KEY)) Set(TEXT) else Set())
+  // Three rounds reach every term (secret → proofs; sealed key → key; object → text).
+  def derive(k: Set[Term]): Set[Term] = derive1(derive1(derive1(k)))
+
+  var seen: Set[Term]                   // everything the server was sent, or holds of its own
+  var stage: str                        // "start" | "invited" | "joined" | "confirmed" | "refused"
+  var claim: { who: str, proof: Term }  // the claim the inviting device is shown
+  var sealedTo: str                     // whose one-time key the key was sealed to
+  var deviceHasKey: bool                // "N" opened it
+
+  action init = all {
+    seen' = Set(hpkePriv("server"), hpkePub("server")),
+    stage' = "start", claim' = { who: "", proof: atom("") }, sealedTo' = "", deviceHasKey' = false,
+  }
+
+  // "A" makes the invite (`POST /v1/invites`), showing "N" the code.
+  action invite = all {
+    stage == "start",
+    seen' = seen.union(Set(if (VERIFIER) VERIFIER_T else SECRET)),
+    stage' = "invited", claim' = claim, sealedTo' = sealedTo, deviceHasKey' = deviceHasKey,
+  }
+
+  // "N" joins (`POST /v1/join`): its one-time public key and both proofs.
+  action join = all {
+    stage == "invited",
+    seen' = seen.union(Set(hpkePub("N"), joinProof("N"), confirmProof("N"))),
+    stage' = "joined", claim' = { who: "N", proof: confirmProof("N") },
+    sealedTo' = sealedTo, deviceHasKey' = deviceHasKey,
+  }
+
+  // The server shows "A" a claim of its own making: any one-time key, any proof it can make.
+  action forge(who: str, proof: Term): bool = all {
+    stage == "joined", derive(seen).contains(proof), proof.f == "confirm",
+    claim' = { who: who, proof: proof },
+    seen' = seen, stage' = stage, sealedTo' = sealedTo, deviceHasKey' = deviceHasKey,
+  }
+
+  // "A" checks the claim and seals the key to its one-time key (`POST .../confirm`), or refuses.
+  action confirm = all {
+    stage == "joined",
+    val ok = not(CONFIRM_CHECK) or claim.proof == confirmProof(claim.who)
+    all {
+      stage' = if (ok) "confirmed" else "refused",
+      seen' = if (ok) seen.union(Set(sealedFor(claim.who))) else seen,
+      sealedTo' = if (ok) claim.who else sealedTo,
+    },
+    claim' = claim, deviceHasKey' = deviceHasKey,
+  }
+
+  // "N" opens the sealed key with its one-time private key and the invite's secret.
+  action open = all {
+    stage == "confirmed", sealedTo == "N", not(deviceHasKey),
+    deviceHasKey' = true,
+    seen' = seen, stage' = stage, claim' = claim, sealedTo' = sealedTo,
+  }
+
+  // A device with the key uploads a page, sealed (`PUT /v1/o/...`).
+  action push = all {
+    not(seen.contains(OBJECT)),
+    seen' = seen.union(Set(OBJECT)),
+    stage' = stage, claim' = claim, sealedTo' = sealedTo, deviceHasKey' = deviceHasKey,
+  }
+
+  action step = any {
+    invite, join, confirm, open, push,
+    nondet who = WHO.oneOf()
+    nondet proof = WHO.map(w => confirmProof(w)).oneOf()
+    forge(who, proof),
+  }
+
+  // S3 (the claim): the server never holds the pile's key...
+  val ServerNeverHoldsKey: bool = not(derive(seen).contains(KEY))
+  // ... nor reads any text ...
+  val ServerNeverReadsText: bool = not(derive(seen).contains(TEXT))
+  // ... nor the invite's secret (with it, it could make the proofs and the PSK).
+  val ServerNeverHoldsSecret: bool = not(derive(seen).contains(SECRET))
+  val Confidential: bool = ServerNeverHoldsKey and ServerNeverReadsText and ServerNeverHoldsSecret
+
+  // Checked to FAIL (so the claims aren't vacuous): the joining device does get the key.
+  val NoDeviceGetsKey: bool = not(deviceHasKey)
+}
+
+// S4 (G5 on the server). A device lists `m/` with the generation it last saw (`If-None-Match`);
+// the server answers 304 without touching the bucket when the generation hasn't moved and no
+// change is pending (gateway.rs:262-271). A change under `m/` is begun with the control plane
+// (`manifest_begin`, stored by the Durable Object before it answers), done in the bucket, and
+// finished (`manifests_changed`: the generation moves). On Cloudflare the gateway runs in the
+// Worker and the control plane in the Durable Object: a reset of the object doesn't stop a
+// Worker's request, so a write can land after the instance that began it is gone.
+module manifests {
+  // Before the review: no begin; the bucket's part, then the generation's bump, which can be
+  // lost (the Worker out of time, the object not answering, the client hanging up).
+  const NO_BEGIN: bool
+  // Before 2b9773f: a change pending past PENDING_GRACE is finished on time alone, whether or
+  // not its write is over (a slow upload). Built: only once the bucket shows it done
+  // (finish_stale, control.rs:219).
+  const GRACE_ON_TIME: bool
+  // Before 2b9773f: a new instance finishes the stored changes at once. Built: it keeps them
+  // pending (restore_pending, control.rs:192; doorbell.rs:105).
+  const LOAD_FINISHES: bool
+
+  type Device = str
+  // One reader ("A" writes): readers never change the server's state here (`ask`, `listing`
+  // and `listNow` keep it as it is), so what one reader sees doesn't depend on another, and
+  // a claim about every reader is a claim about each alone.
+  pure val READERS = Set("B")
+  pure val MAX_WRITES = 2
+  pure val MAX_REMOVALS = 1
+  pure val MAX_RESETS = 1
+
+  // A change under `m/`: the write or the removal of manifest `n`.
+  type Change = { n: int, rm: bool }
+  pure val NO_CHANGE: Change = { n: 0, rm: false }
+  type Tag = { epoch: int, gen: int }
+  pure val NO_TAG: Tag = { epoch: -1, gen: -1 }
+  // A reader's listing between its grant (Control::auth) and its read of the bucket.
+  type Grant = { stage: str, tag: Tag, pending: bool }
+  pure val IDLE: Grant = { stage: "idle", tag: NO_TAG, pending: false }
+  // The latest listing's answer, for traces.
+  type Listed = { device: Device, notModified: bool }
+  pure val NO_LISTING: Listed = { device: "", notModified: false }
+
+  var bucket: Set[int]        // the manifests in the bucket
+  var writes: int             // manifests written so far (each a new name)
+  var removals: int
+  var live: bool              // an instance of the control plane is running
+  var resets: int
+  var epoch: int              // every instance is a new epoch (doorbell.rs:95)
+  var gen: int                // the generation, in the instance's memory
+  var pending: Set[Change]    // begun, not finished: in the instance's memory ...
+  var stored: Set[Change]     // ... and as the Durable Object's storage holds them
+  var wstage: str             // the writer's request: "idle" | "begun" | "done" (bucket part over)
+  var wch: Change             // its change
+  var tag: Device -> Tag      // the generation each reader last listed at (its ETag)
+  var seen: Device -> Set[int] // the manifests each reader's last listing showed
+  var grant: Device -> Grant
+  var listed: Listed
+
+  // Whether the bucket shows `c` done: a write's name there, a removal's gone.
+  def isDone(c: Change): bool = if (c.rm) not(bucket.contains(c.n)) else bucket.contains(c.n)
+
+  action init = all {
+    bucket' = Set(), writes' = 0, removals' = 0, live' = true, resets' = 0, epoch' = 0, gen' = 0,
+    pending' = Set(), stored' = Set(), wstage' = "idle", wch' = NO_CHANGE,
+    tag' = READERS.mapBy(_ => NO_TAG), seen' = READERS.mapBy(_ => Set()), grant' = READERS.mapBy(_ => IDLE),
+    listed' = NO_LISTING,
+  }
+
+  action readersKeep = all { tag' = tag, seen' = seen, grant' = grant, listed' = NO_LISTING }
+
+  // The writer picks its next change: a new manifest, or removing one in the bucket.
+  action pick(c: Change): bool = all {
+    wstage == "idle", wch == NO_CHANGE,
+    if (c.rm) (removals < MAX_REMOVALS and bucket.contains(c.n)) else (writes < MAX_WRITES and c.n == writes + 1),
+    wch' = c,
+    bucket' = bucket, writes' = writes, removals' = removals, live' = live, resets' = resets, epoch' = epoch,
+    gen' = gen, pending' = pending, stored' = stored, wstage' = wstage,
+    readersKeep,
+  }
+
+  // Control::manifest_begin: into memory, then stored before the object answers. `kept`:
+  // storing worked; if not, the request fails before the bucket is touched (the entry stays
+  // in memory: a change never done, which costs listings their 304 until the instance goes).
+  action begin(kept: bool): bool = all {
+    not(NO_BEGIN), live, wstage == "idle", wch != NO_CHANGE,
+    // One pending change per name (a map by name, control.rs:107): a removal begun replaces
+    // a write of the same name left pending.
+    pending' = pending.filter(p => p.n != wch.n).union(Set(wch)),
+    stored' = if (kept) pending.filter(p => p.n != wch.n).union(Set(wch)) else stored,
+    wstage' = if (kept) "begun" else "idle",
+    wch' = wch,
+    bucket' = bucket, writes' = writes, removals' = removals, live' = live, resets' = resets, epoch' = epoch, gen' = gen,
+    readersKeep,
+  }
+
+  // The bucket's part (put-if-absent, or the removal), straight from the Worker: it carries on
+  // whether or not an instance is running. A refused write only moves the generation, so it
+  // can't leave a manifest unseen; left out.
+  action bucketPart = all {
+    wch != NO_CHANGE,
+    if (NO_BEGIN) wstage == "idle" else wstage == "begun",
+    bucket' = if (wch.rm) bucket.exclude(Set(wch.n)) else bucket.union(Set(wch.n)),
+    writes' = if (wch.rm) writes else writes + 1,
+    removals' = if (wch.rm) removals + 1 else removals,
+    wstage' = "done", wch' = wch,
+    live' = live, resets' = resets, epoch' = epoch, gen' = gen, pending' = pending, stored' = stored,
+    readersKeep,
+  }
+
+  // The request dies after its begin, before the bucket took anything.
+  action abandon = all {
+    wstage == "begun",
+    wstage' = "idle", wch' = NO_CHANGE,
+    bucket' = bucket, writes' = writes, removals' = removals, live' = live, resets' = resets, epoch' = epoch,
+    gen' = gen, pending' = pending, stored' = stored,
+    readersKeep,
+  }
+
+  // Control::manifests_changed after the bucket's part, whatever the bucket said. `arrives`:
+  // the call reached the control plane (it wakes an instance if none runs: `load` is fair);
+  // `kept`: the object stored its pending changes after.
+  action finish(arrives: bool, kept: bool): bool = all {
+    wstage == "done", live or not(arrives),
+    gen' = if (arrives) gen + 1 else gen,
+    pending' = if (arrives) pending.filter(p => p.n != wch.n) else pending,
+    stored' = if (arrives and kept) pending.filter(p => p.n != wch.n) else stored,
+    wstage' = "idle", wch' = NO_CHANGE,
+    bucket' = bucket, writes' = writes, removals' = removals, live' = live, resets' = resets, epoch' = epoch,
+    readersKeep,
+  }
+
+  // Any request, once a pending change is past the grace (finish_stale, control.rs:219):
+  // built, the changes the bucket shows done are finished; before 2b9773f, all of them. `kept`
+  // as above.
+  action finishStale(kept: bool): bool = all {
+    not(NO_BEGIN), live,
+    val finished = if (GRACE_ON_TIME) pending else pending.filter(c => isDone(c))
+    all {
+      finished != Set(),
+      gen' = gen + 1,
+      pending' = pending.exclude(finished),
+      stored' = if (kept) pending.exclude(finished) else stored,
+    },
+    bucket' = bucket, writes' = writes, removals' = removals, live' = live, resets' = resets, epoch' = epoch,
+    wstage' = wstage, wch' = wch,
+    readersKeep,
+  }
+
+  // The instance goes; a Worker's request in flight carries on.
+  action reset = all {
+    live, resets < MAX_RESETS,
+    live' = false, resets' = resets + 1, pending' = Set(),
+    bucket' = bucket, writes' = writes, removals' = removals, epoch' = epoch, gen' = gen, stored' = stored,
+    wstage' = wstage, wch' = wch,
+    readersKeep,
+  }
+
+  // A new instance, a new epoch. Built: the stored changes pending again; before 2b9773f: all
+  // finished at once (the generation moved).
+  action load = all {
+    not(live),
+    live' = true, epoch' = epoch + 1,
+    gen' = if (LOAD_FINISHES and stored != Set()) 1 else 0,
+    pending' = if (LOAD_FINISHES) Set() else stored,
+    stored' = if (LOAD_FINISHES) Set() else stored,
+    bucket' = bucket, writes' = writes, removals' = removals, resets' = resets, wstage' = wstage, wch' = wch,
+    readersKeep,
+  }
+
+  action serverKeep = all {
+    bucket' = bucket, writes' = writes, removals' = removals, live' = live, resets' = resets, epoch' = epoch,
+    gen' = gen, pending' = pending, stored' = stored, wstage' = wstage, wch' = wch,
+  }
+
+  // A reader's listing, part 1: the control plane's grant (the generation, anything pending).
+  action ask(d: Device): bool = all {
+    live, grant.get(d).stage == "idle",
+    grant' = grant.set(d, { stage: "granted", tag: { epoch: epoch, gen: gen }, pending: pending != Set() }),
+    tag' = tag, seen' = seen, listed' = NO_LISTING,
+    serverKeep,
+  }
+
+  // Part 2, in the Worker: 304 if the reader's ETag is the grant's generation and nothing is
+  // pending; else the bucket is listed as it is now, the ETag the grant's generation.
+  action listing(d: Device): bool = all {
+    grant.get(d).stage == "granted",
+    val g = grant.get(d)
+    val notModified = not(g.pending) and tag.get(d) == g.tag
+    all {
+      seen' = if (notModified) seen else seen.set(d, bucket),
+      tag' = if (notModified) tag else tag.set(d, g.tag),
+      grant' = grant.set(d, IDLE),
+      listed' = { device: d, notModified: notModified },
+    },
+    serverKeep,
+  }
+
+  // Both parts back to back (the native server's one process; and what a replay can send as
+  // one request).
+  action listNow(d: Device): bool = all {
+    live, grant.get(d).stage == "idle",
+    val g = { epoch: epoch, gen: gen }
+    val notModified = pending == Set() and tag.get(d) == g
+    all {
+      seen' = if (notModified) seen else seen.set(d, bucket),
+      tag' = if (notModified) tag else tag.set(d, g),
+      grant' = grant,
+      listed' = { device: d, notModified: notModified },
+    },
+    serverKeep,
+  }
+
+  pure val CHANGES = Set(1, 2).map(n => { n: n, rm: false }).union(Set(1, 2).map(n => { n: n, rm: true }))
+
+  action writer = any {
+    nondet c = CHANGES.oneOf()
+    pick(c),
+    nondet kept = Set(true, false).oneOf()
+    begin(kept),
+    bucketPart,
+    abandon,
+    nondet arrives = Set(true, false).oneOf()
+    nondet kept = Set(true, false).oneOf()
+    finish(arrives, kept),
+    nondet kept = Set(true, false).oneOf()
+    finishStale(kept),
+  }
+
+  action step = any {
+    writer,
+    reset,
+    load,
+    nondet d = READERS.oneOf()
+    any { ask(d), listing(d) },
+  }
+
+  // For replaying through the real gateway, where a listing is one request: listings whole.
+  action stepReplay = any {
+    writer,
+    reset,
+    load,
+    nondet d = READERS.oneOf()
+    listNow(d),
+  }
+
+  // Readers keep listing (a timer: every 30 s, or 5 min); a reset instance is started again
+  // by the next request; a request in flight ends (the bucket's part done or the request
+  // dead; its end arrived or lost). Nothing forces a change, a reset, the grace, or an end to
+  // arrive.
+  val vars = (bucket, writes, removals, live, resets, epoch, gen, pending, stored, wstage, wch, tag, seen, grant, listed)
+  temporal fairness = and {
+    weakFair(ask("B"), vars), weakFair(listing("B"), vars),
+    weakFair(load, vars),
+    weakFair(bucketPart or abandon, vars),
+    weakFair(finish(true, true) or finish(true, false) or finish(false, true) or finish(false, false), vars),
+  }
+
+  val allSeen: bool = READERS.forall(d => seen.get(d) == bucket)
+
+  // S4, G5 on the server (the claim): whatever happens, every reader that keeps listing
+  // eventually lists the bucket as it is: every manifest written, none removed.
+  temporal EveryChangeSeen = fairness implies always(eventually(allSeen))
+
+  // S4a, cost: a pending change the bucket shows done is eventually finished, so listings get
+  // their 304 back, once requests keep coming past the grace (finish_stale is fair).
+  temporal DoneChangesFinish = (fairness and weakFair(finishStale(true) or finishStale(false), vars))
+    implies CHANGES.forall(c => always(pending.contains(c) and isDone(c) implies eventually(not(pending.contains(c)))))
+
+  // Checked to FAIL (so the passes above aren't vacuous): fairness doesn't force a manifest to
+  // be written, so there is a fair run where none is.
+  temporal FairnessNotVacuous = fairness implies eventually(writes > 0)
+
+  // A safety shadow of S4, for the simulator (which prints its traces as ITF): a reader is
+  // stuck when its next listing would answer 304 though the bucket differs from what it last
+  // listed, and nothing still on its way will move the generation.
+  val NotStuck: bool = not(READERS.exists(d => and {
+    live, wstage == "idle", pending == Set(),
+    tag.get(d) == { epoch: epoch, gen: gen },
+    seen.get(d) != bucket,
+  }))
+}
+
+module registryBuilt {
+  import registry(LOAD_FROM_COPY = false, ACK_ON_COPY_FAILURE = false).*
+}
+module registryCopyLoad {
+  import registry(LOAD_FROM_COPY = true, ACK_ON_COPY_FAILURE = false).*
+}
+module registryAckOnCopyFailure {
+  import registry(LOAD_FROM_COPY = false, ACK_ON_COPY_FAILURE = true).*
+}
+module registryOld {
+  import registry(LOAD_FROM_COPY = true, ACK_ON_COPY_FAILURE = true).*
+}
+
+module invitesBuilt {
+  import invites(BLIND_CLAIM = false, MISSES_IN_MEMORY = false).*
+}
+module invitesBlindClaim {
+  import invites(BLIND_CLAIM = true, MISSES_IN_MEMORY = false).*
+}
+module invitesMissesInMemory {
+  import invites(BLIND_CLAIM = false, MISSES_IN_MEMORY = true).*
+}
+
+module confidentialityBuilt {
+  import confidentiality(PSK = true, CONFIRM_CHECK = true, VERIFIER = true).*
+}
+module confidentialityNoPsk {
+  import confidentiality(PSK = false, CONFIRM_CHECK = true, VERIFIER = true).*
+}
+module confidentialityNoConfirmCheck {
+  import confidentiality(PSK = true, CONFIRM_CHECK = false, VERIFIER = true).*
+}
+module confidentialityNeither {
+  import confidentiality(PSK = false, CONFIRM_CHECK = false, VERIFIER = true).*
+}
+module confidentialitySecretToServer {
+  import confidentiality(PSK = true, CONFIRM_CHECK = true, VERIFIER = false).*
+}
+
+module manifestsBuilt {
+  import manifests(NO_BEGIN = false, GRACE_ON_TIME = false, LOAD_FINISHES = false).*
+}
+module manifestsGraceOnTime {
+  import manifests(NO_BEGIN = false, GRACE_ON_TIME = true, LOAD_FINISHES = false).*
+}
+module manifestsLoadFinishes {
+  import manifests(NO_BEGIN = false, GRACE_ON_TIME = false, LOAD_FINISHES = true).*
+}
+module manifestsBeforeFix {
+  import manifests(NO_BEGIN = false, GRACE_ON_TIME = true, LOAD_FINISHES = true).*
+}
+module manifestsOld {
+  import manifests(NO_BEGIN = true, GRACE_ON_TIME = false, LOAD_FINISHES = false).*
+}

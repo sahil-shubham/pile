@@ -127,14 +127,16 @@ impl App<'_> {
     }
 
     /// Waits for what was asked for to land: the writer works it out on its own thread, and the
-    /// page looks for it on its clock.
+    /// page looks for it on its clock, which moves no faster than real time meanwhile (a clock
+    /// running ahead of the writer's thread ages the page's notices past their life).
     fn land(&mut self) {
+        let step = Duration::from_millis(10);
         for _ in 0..1000 {
             if !self.cx.update(|cx| self.pad.read(cx).taking_in()) {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(2));
-            self.cx.executor().advance_clock(Duration::from_millis(100));
+            std::thread::sleep(step);
+            self.cx.executor().advance_clock(step);
             self.cx.run_until_parked();
         }
         panic!("the other device's writing never landed");

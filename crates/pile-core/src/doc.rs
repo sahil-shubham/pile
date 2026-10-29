@@ -31,6 +31,7 @@ use jiff::civil::Date;
 use ulid::Ulid;
 
 use crate::ages::Ages;
+use crate::disk;
 use crate::edits;
 use crate::index;
 use crate::log::{self, By, DocLog, Record, Recovery, SnapWhy, Src, Target, state_hash};
@@ -51,6 +52,9 @@ pub enum Opened {
     /// Edits from other devices couldn't be taken in: this device's own history doesn't fit
     /// what they merge to (`Doc::take_in`). Its text is kept as it was; nothing was merged.
     Unmerged(String),
+    /// A save cut short left text beside the file that isn't pile's (another app's, which the
+    /// save swapped out and couldn't put back): kept at `at`, nothing taken from it.
+    Kept { at: PathBuf },
 }
 
 /// What saving did (`Doc::save_unless_changed`).
@@ -100,6 +104,9 @@ struct FromFile {
     text: String,
     stat: Saved,
     outside: Outside,
+    /// What the file itself holds, when the change is another app's write a failed save
+    /// displaced (`Doc::displaced`): pile's own text, not `text`.
+    holds: Option<String>,
 }
 
 impl Incoming {
@@ -134,7 +141,12 @@ struct OnDisk {
 /// The file compared with what pile last knew it held (`Doc::look`).
 enum Disk {
     Same,
-    Changed { text: String, stat: Saved },
+    /// Another app's text (`holds`: what the file holds, when that text was displaced from it).
+    Changed {
+        text: String,
+        stat: Saved,
+        holds: Option<String>,
+    },
     Gone,
 }
 
@@ -216,7 +228,7 @@ fn canonical(path: &Path) -> PathBuf {
     let mut rest = Vec::new();
     let mut at = path;
     loop {
-        if let Ok(real) = at.canonicalize() {
+        if let Ok(real) = disk::canonicalize(at) {
             return rest.iter().rev().fold(real, |real, name| real.join(name));
         }
         match (at.parent(), at.file_name()) {
@@ -254,6 +266,14 @@ pub struct Doc {
     /// What the file holds, as pile last wrote or read it there; `None` when pile knows of no
     /// file (a page before its first keystroke). A save writes only over that (`look`).
     disk: Option<OnDisk>,
+    /// The text a save that failed part way was writing (its hash, and it): it may be in the
+    /// file now (`save::replace` can fail after the swap), and is pile's own, not another app's
+    /// (`look`).
+    writing: Option<(String, String)>,
+    /// Where another app's write is kept that a failed save swapped out of the file and couldn't
+    /// put back (`save::Displaced`): taken in as a change from outside before anything is
+    /// written (`look`).
+    displaced: Option<PathBuf>,
     /// This file's one writer is this `Doc`.
     _claim: Claim,
 }
@@ -286,7 +306,7 @@ impl Doc {
         body: &str,
         now: &Zoned,
     ) -> io::Result<Option<String>> {
-        if std::fs::symlink_metadata(path).is_ok() {
+        if disk::symlink_metadata(path).is_ok() {
             return Ok(None);
         }
         let _claim = Claim::take(path)?;
@@ -329,12 +349,22 @@ impl Doc {
             new_page,
             day: None,
             disk: None,
+            writing: None,
+            displaced: None,
             _claim,
         };
-        // What a save cut short left beside it.
-        save::clear_temps(&doc.path);
         let Some((text, _)) = read_file(&doc.path)? else {
-            return Ok((doc, Opened::Normal));
+            // A page with no file yet: its temps are of a first save (a day page's id is its
+            // date's; any other file is known by its path).
+            let id = match pile.day_of(&doc.path).filter(|_| new_page) {
+                Some(date) => page::day_id(date).to_string(),
+                None => path_id(&doc.path, &doc.private),
+            };
+            let opened = match sort_temps(&doc.path, &doc.private, &doc.writer, &id) {
+                Some(at) => Opened::Kept { at },
+                None => Opened::Normal,
+            };
+            return Ok((doc, opened));
         };
         doc.disk = Some(OnDisk {
             hash: state_hash(&text),
@@ -344,6 +374,8 @@ impl Doc {
         doc.managed = is_pile_page(&parsed);
         let id = resolve_id(&parsed, &doc.path, &doc.private, &doc.writer);
         let by_path = own_id(&parsed) != Some(id.as_str());
+        // What a save cut short left beside it, sorted out before anything is written.
+        let kept = sort_temps(&doc.path, &doc.private, &doc.writer, &id);
         let moved_from = by_path
             .then(|| index::adopt(&doc.private, &doc.writer, &id, &doc.path, &text))
             .flatten();
@@ -379,6 +411,11 @@ impl Doc {
             // The file went just after it was read: the next save says so (`gone`).
             Err(error) if error.kind() == io::ErrorKind::NotFound => opened,
             Err(error) => return Err(error),
+        };
+        // Another app's text a save swapped out and couldn't put back: the most important.
+        let opened = match (kept, opened) {
+            (Some(at), Opened::Normal | Opened::Recovered) => Opened::Kept { at },
+            (_, opened) => opened,
         };
         Ok((doc, opened))
     }
@@ -607,17 +644,30 @@ impl Doc {
         if self.log.is_none() || !self.unsaved {
             return Ok(Saving::Nothing);
         }
+        // Another app's write a failed save displaced is taken in first, never written over.
+        if self.displaced.is_some() {
+            return Ok(Saving::ChangedOutside);
+        }
         self.log.as_ref().expect("checked above").sync()?;
         let text = self.page.text();
         let hash = state_hash(&text);
         let known = self.disk.as_ref().map(|disk| disk.hash.as_str());
         // What's there is read at the moment of writing (on Apple disks, the file just swapped
         // out): only what pile last wrote or read there, or this very text, is written over.
-        let replaced = save::replace(&self.path, text.as_bytes(), |there| {
+        let replaced = match save::replace(&self.path, text.as_bytes(), |there| {
             holds(known, &hash, there)
-        })?;
+        }) {
+            Ok(replaced) => replaced,
+            Err(error) => {
+                if let Some(kept) = save::displaced(&error) {
+                    self.displaced = Some(kept.to_owned());
+                }
+                self.writing = Some((hash, text));
+                return Err(error);
+            }
+        };
         let Some(replaced) = replaced else {
-            return match (&self.disk, std::fs::symlink_metadata(&self.path)) {
+            return match (&self.disk, disk::symlink_metadata(&self.path)) {
                 (Some(_), Err(e)) if e.kind() == io::ErrorKind::NotFound => Err(gone()),
                 _ => Ok(Saving::ChangedOutside),
             };
@@ -638,7 +688,9 @@ impl Doc {
     }
 
     /// The file compared with what pile last wrote or read there, by what it holds. pile's own
-    /// text (a save whose record failed after the file was in place) counts as the same.
+    /// text (a save whose record failed after the file was in place) counts as the same. Another
+    /// app's write a failed save displaced (`displaced`) comes first, while the file holds pile's
+    /// own text.
     fn look(&mut self) -> io::Result<Disk> {
         let Some((text, stat)) = read_file(&self.path)? else {
             return Ok(match self.disk {
@@ -647,7 +699,38 @@ impl Doc {
             });
         };
         let hash = state_hash(&text);
-        if self.disk.as_ref().is_some_and(|known| known.hash == hash) {
+        let known =
+            |disk: &Option<OnDisk>, hash: &str| disk.as_ref().is_some_and(|d| d.hash == hash);
+        if let Some(kept) = &self.displaced {
+            let own = known(&self.disk, &hash)
+                || self.writing.as_ref().is_some_and(|(h, _)| *h == hash)
+                || self
+                    .log
+                    .as_ref()
+                    .is_some_and(|log| state_hash(log.text()) == hash);
+            if own {
+                match read_file(kept)? {
+                    Some((theirs, stat)) if !known(&self.disk, &state_hash(&theirs)) => {
+                        return Ok(Disk::Changed {
+                            text: theirs,
+                            stat,
+                            holds: Some(text),
+                        });
+                    }
+                    // Gone, or what pile last knew the file held: nothing to take in.
+                    _ => self.displaced = None,
+                }
+            }
+        }
+        if known(&self.disk, &hash) {
+            return Ok(Disk::Same);
+        }
+        // What a failed save left in place: pile's own text, which the history holds.
+        if let Some((_, written)) = self.writing.take_if(|(h, _)| *h == hash) {
+            self.disk = Some(OnDisk {
+                hash,
+                text: Some(written),
+            });
             return Ok(Disk::Same);
         }
         if self
@@ -658,7 +741,11 @@ impl Doc {
             self.disk = Some(OnDisk { hash, text: None });
             return Ok(Disk::Same);
         }
-        Ok(Disk::Changed { text, stat })
+        Ok(Disk::Changed {
+            text,
+            stat,
+            holds: None,
+        })
     }
 
     /// What the file held when pile last wrote or read it: where a change made outside since
@@ -704,10 +791,10 @@ impl Doc {
     /// writing here that isn't saved yet. `None` when the file holds what pile last knew it
     /// held. Fails with `ErrorKind::NotFound` when it was moved or deleted (`gone`).
     fn outside_change(&mut self, now: &Zoned) -> io::Result<Option<Incoming>> {
-        let (text, stat) = match self.look()? {
+        let (text, stat, holds) = match self.look()? {
             Disk::Same => return Ok(None),
             Disk::Gone => return Err(gone()),
-            Disk::Changed { text, stat } => (text, stat),
+            Disk::Changed { text, stat, holds } => (text, stat, holds),
         };
         // What the editor holds; a page with no history yet starts one (opening it may read
         // the file into it already).
@@ -741,6 +828,7 @@ impl Doc {
                 text,
                 stat,
                 outside,
+                holds,
             }),
         }))
     }
@@ -859,14 +947,49 @@ impl Doc {
                 self.page = next_page;
             }
             Some(file) => {
-                if log.record(&incoming.next, Src::Ext, now, now)? {
+                // From here the page holds the change and the file is known as it is, whatever
+                // fails: the editor has applied the change already, and a record that fails is
+                // caught up before anything is saved (`pending`). Else the next save would take
+                // the same change in again, from a base without it, and write it twice.
+                let mut left_in_temp = None;
+                let (hash, known) = match file.holds {
+                    // Another app's displaced write: the file holds pile's own text, which the
+                    // merge is written over.
+                    Some(holds) => {
+                        let hash = state_hash(&holds);
+                        // Left in a save's temp file, it goes once the history holds it: else
+                        // the next open would keep it again (`sort_temps`).
+                        left_in_temp = self
+                            .displaced
+                            .take()
+                            .filter(|at| at.to_string_lossy().ends_with(".pile-tmp"));
+                        self.writing.take_if(|(h, _)| *h == hash);
+                        (hash, Some(holds))
+                    }
+                    None => (state_hash(&file.text), None),
+                };
+                let holds_page = known.is_none() && file.text == incoming.next;
+                self.disk = Some(OnDisk {
+                    hash,
+                    text: Some(known.unwrap_or(file.text)),
+                });
+                self.page = next_page;
+                self.unsaved = true;
+                self.pending = Some((Src::Ext, now.clone()));
+                let recorded = log.record(&incoming.next, Src::Ext, now, now)?;
+                self.pending = None;
+                if recorded {
                     log.snap(SnapWhy::Ext, now)?;
                 }
-                self.page = next_page;
-                let hash = state_hash(&file.text);
-                if file.text == incoming.next {
+                if let Some(tmp) = left_in_temp {
+                    log.sync()?;
+                    save::remove_temp(&tmp, &self.path);
+                }
+                if holds_page {
                     // The file holds the page already: nothing to write.
-                    self.disk = Some(OnDisk { hash, text: None });
+                    if let Some(disk) = &mut self.disk {
+                        disk.text = None;
+                    }
                     log.saved(&self.path, file.stat, By::Ext, now)?;
                     log.sync()?;
                     if let (Some(id), Some(disk)) = (&self.path_id, &self.disk) {
@@ -875,10 +998,6 @@ impl Doc {
                     self.unsaved = false;
                     return Ok(Saving::Nothing);
                 }
-                self.disk = Some(OnDisk {
-                    hash,
-                    text: Some(file.text),
-                });
             }
         }
         self.unsaved = true;
@@ -913,7 +1032,7 @@ pub fn create_from_elsewhere(
     doc_id: &str,
     now: &Zoned,
 ) -> io::Result<bool> {
-    if std::fs::symlink_metadata(path).is_ok() {
+    if disk::symlink_metadata(path).is_ok() {
         return Ok(false);
     }
     let _claim = Claim::take(path)?;
@@ -948,10 +1067,10 @@ pub fn create_from_elsewhere(
 pub fn move_page(from: &Path, to: &Path, pile: &PileDir, now: &Zoned) -> io::Result<bool> {
     let _from = Claim::take(from)?;
     let _to = Claim::take(to)?;
-    if std::fs::symlink_metadata(to).is_ok() {
+    if disk::symlink_metadata(to).is_ok() {
         return Ok(false);
     }
-    let text = match std::fs::read_to_string(from) {
+    let text = match disk::read_to_string(from) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
@@ -959,7 +1078,7 @@ pub fn move_page(from: &Path, to: &Path, pile: &PileDir, now: &Zoned) -> io::Res
     let private = pile.private();
     let id = doc_id(&Page::parse(&text), from, pile);
     if let Some(dir) = to.parent() {
-        std::fs::create_dir_all(dir)?;
+        disk::create_dir_all(dir)?;
     }
     if !save::rename_new(from, to)? {
         return Ok(false);
@@ -984,10 +1103,55 @@ fn gone() -> io::Error {
     )
 }
 
+/// Sorts out the temp files saves of `path` left beside it (`save::temps`) before the page is
+/// opened: one holding pile's own text goes, anything else is kept (`save::keep_temp`). pile's
+/// own: empty, a state the history of `doc_id` holds (by hash: an edit's, a merge's, a save's),
+/// or the start of its latest (a write cut short). Anything else is what another app wrote to
+/// the file, which a save swapped out, couldn't put back, and couldn't keep under its own name
+/// (`save::swap_in`); a crash before the page took it in leaves it only here. Returns where the
+/// first kept one is. One that can't be read or kept stays as it is, for the next open.
+fn sort_temps(path: &Path, private: &Path, writer: &str, doc_id: &str) -> Option<PathBuf> {
+    let temps = save::temps(path);
+    if temps.is_empty() {
+        return None;
+    }
+    let records = log::history(private, writer, doc_id).unwrap_or_default();
+    let latest = records
+        .len()
+        .checked_sub(1)
+        .and_then(|at| log::state_at(private, writer, doc_id, Target::Record(at)).ok())
+        .flatten()
+        .map(|(_, text)| text);
+    let held = |hash: &str| {
+        records.iter().any(|record| {
+            matches!(record,
+                Record::Edit { h, .. } | Record::Merge { h, .. } | Record::Save { h, .. }
+                    if h == hash)
+        })
+    };
+    let mut kept = None;
+    for tmp in temps {
+        let Ok(bytes) = disk::read(&tmp) else {
+            continue;
+        };
+        let own = std::str::from_utf8(&bytes).is_ok_and(|text| {
+            text.is_empty()
+                || held(&state_hash(text))
+                || latest.as_deref().is_some_and(|latest| latest.starts_with(text))
+        });
+        if own {
+            save::remove_temp(&tmp, path);
+        } else if let Ok(at) = save::keep_temp(&tmp, path) {
+            kept.get_or_insert(at);
+        }
+    }
+    kept
+}
+
 /// The text of the file at `path`, and its size and time taken just before reading it (for the
 /// history's record of it). `None` when there's no file.
 fn read_file(path: &Path) -> io::Result<Option<(String, Saved)>> {
-    let read = save::stat(path).and_then(|stat| Ok((std::fs::read(path)?, stat)));
+    let read = save::stat(path).and_then(|stat| Ok((disk::read(path)?, stat)));
     let (bytes, stat) = match read {
         Ok(read) => read,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -1005,7 +1169,7 @@ fn holds(known: Option<&str>, own: &str, there: Option<&Path>) -> io::Result<boo
     let Some(there) = there else {
         return Ok(known.is_none());
     };
-    let bytes = std::fs::read(there)?;
+    let bytes = disk::read(there)?;
     Ok(std::str::from_utf8(&bytes).is_ok_and(|text| {
         let hash = state_hash(text);
         known == Some(hash.as_str()) || hash == own
@@ -1089,20 +1253,19 @@ fn resolve_id(page: &Page, path: &Path, private: &Path, writer: &str) -> String 
 /// Whether the page carrying `id` at `path` is a copy of one this writer last saw elsewhere
 /// (`resolve_id`). Anything unreadable counts as not a copy: the page keeps its id, as before.
 fn is_copy(id: &str, path: &Path, private: &Path, writer: &str) -> bool {
-    use std::os::unix::fs::MetadataExt;
     let Ok(Some(seen)) = log::last_seen(private, writer, id) else {
         return false;
     };
     if seen.path == path {
         return false;
     }
-    let (Ok(here), Ok(there)) = (std::fs::metadata(path), std::fs::metadata(&seen.path)) else {
+    let (Ok(here), Ok(there)) = (disk::metadata(path), disk::metadata(&seen.path)) else {
         return false;
     };
-    if (here.dev(), here.ino()) == (there.dev(), there.ino()) {
+    if (here.dev, here.ino) == (there.dev, there.ino) {
         return false;
     }
-    std::fs::read_to_string(&seen.path)
+    disk::read_to_string(&seen.path)
         .is_ok_and(|text| own_id(&Page::parse(&text)) == Some(id))
 }
 
@@ -1414,8 +1577,20 @@ mod tests {
     }
 
     fn write(path: &Path, text: &str) {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
+        use std::io::Write as _;
+        disk::create_dir_all(path.parent().unwrap()).unwrap();
+        disk::open(path, &disk::Open::write().create().truncate())
+            .and_then(|mut file| file.write_all(text.as_bytes()))
+            .unwrap();
+    }
+
+    /// A pile on a simulated disk (`disk::sim`), its folders on the disk.
+    fn on_sim() -> (disk::sim::Sim, PileDir) {
+        let sim = disk::sim::Sim::new();
+        let pile = PileDir::new(sim.root().join("pile"), W);
+        pile.ensure().unwrap();
+        sim.settle();
+        (sim, pile)
     }
 
     /// A plain file: written, opened, edited once at `t`, closed.
@@ -2074,7 +2249,7 @@ mod tests {
     }
 
     fn read(path: &Path) -> String {
-        std::fs::read_to_string(path).unwrap()
+        disk::read_to_string(path).unwrap()
     }
 
     /// The latest text in a plain file's history.
@@ -2262,32 +2437,23 @@ mod tests {
 
     #[test]
     fn a_power_cut_right_after_the_file_is_replaced_leaves_a_file_the_history_reproduces() {
-        use std::os::unix::fs::PermissionsExt;
-        let (dir, pile, _) = setup();
+        let (sim, pile) = on_sim();
         let t1 = at("2026-10-08T09:00[Asia/Kolkata]");
-        // The next day: recording the save needs a new segment, in a folder that can't take one,
-        // so the save stops right after the file is in place, where the power is then cut.
-        let t2 = at("2026-10-09T09:00[Asia/Kolkata]");
-        let path = dir.path().join("note.md");
+        let path = pile.root().join("note.md");
         write(&path, "a\n");
         let (mut doc, _) = Doc::open(path.clone(), &pile, &t1).unwrap();
         doc.update("a\nb\n", Src::Key, &t1, &t1).unwrap();
-        let segments = pile
-            .private()
-            .join("log")
-            .join(plain_id(&pile, &path))
-            .join(W);
-        let mode = |m| std::fs::set_permissions(&segments, std::fs::Permissions::from_mode(m));
-        mode(0o500).unwrap();
-        let failed = doc.save(&t2);
-        mode(0o755).unwrap();
-        assert!(failed.is_err(), "the file is written, its record isn't");
-        assert_eq!(read(&path), "a\nb\n");
+        // The power goes as the save's record is written: the file is in place, the record isn't.
+        sim.cut_when(|step| {
+            step.op == disk::sim::Op::Write && step.path.extension().is_some_and(|e| e == "log")
+        });
+        assert!(doc.save(&t1).is_err());
+        assert_eq!(sim.file(&path).unwrap(), b"a\nb\n", "the file is in place");
         drop(doc);
-        log::power_cut::cut(&pile.private().join("log"));
+        sim.crash();
 
-        let t3 = at("2026-10-09T09:05[Asia/Kolkata]");
-        let (doc, opened) = Doc::open(path.clone(), &pile, &t3).unwrap();
+        let t2 = at("2026-10-08T09:05[Asia/Kolkata]");
+        let (doc, opened) = Doc::open(path.clone(), &pile, &t2).unwrap();
         assert_eq!(opened, Opened::Normal);
         assert_eq!(doc.text(), "a\nb\n", "no text lost");
         assert_eq!(
@@ -2304,21 +2470,21 @@ mod tests {
 
     #[test]
     fn a_power_cut_that_loses_the_rename_brings_back_the_newer_text_from_the_history() {
-        let (dir, pile, _) = setup();
+        let (sim, pile) = on_sim();
         let t1 = at("2026-10-08T09:00[Asia/Kolkata]");
-        let path = dir.path().join("note.md");
+        let path = pile.root().join("note.md");
         write(&path, "a\n");
+        sim.settle();
         let (mut doc, _) = Doc::open(path.clone(), &pile, &t1).unwrap();
-        // The file as it was before the save, same inode and all: what the folder points at
-        // again if the power goes before the rename reaches the disk.
-        let before = dir.path().join(".before");
-        std::fs::hard_link(&path, &before).unwrap();
         doc.update("a\nb\n", Src::Key, &t1, &t1).unwrap();
-        assert!(doc.save(&t1).unwrap());
-        assert_eq!(read(&path), "a\nb\n");
+        // The power goes before the folder is flushed after the swap: the rename is lost.
+        let folder = pile.root().to_owned();
+        sim.cut_when(move |step| step.op == disk::sim::Op::FullSync && step.path == folder);
+        assert!(doc.save(&t1).is_err());
+        assert_eq!(sim.file(&path).unwrap(), b"a\nb\n", "swapped in");
         drop(doc);
-        log::power_cut::cut(&pile.private().join("log"));
-        std::fs::rename(&before, &path).unwrap();
+        sim.crash();
+        assert_eq!(read(&path), "a\n", "the old file is back");
 
         let t2 = at("2026-10-08T09:05[Asia/Kolkata]");
         let (doc, opened) = Doc::open(path.clone(), &pile, &t2).unwrap();

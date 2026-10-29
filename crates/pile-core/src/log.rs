@@ -10,7 +10,6 @@
 //!
 //! Each line is `<crc32c as 8 hex> <json>\n`.
 
-use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +18,7 @@ use jiff::civil::Date;
 use jiff::{Timestamp, Zoned};
 use serde::{Deserialize, Serialize};
 
+use crate::disk::{self, EntryOps, File, FileOps, Open};
 use crate::save::{self, Saved};
 use crate::{dirty, format};
 use crate::time::stamp;
@@ -491,14 +491,14 @@ pub fn records_in(bytes: &[u8]) -> Vec<Record> {
 pub(crate) fn put_object(objects: &Path, text: &str) -> io::Result<String> {
     let obj = format!("b3:{}", blake3::hash(text.as_bytes()).to_hex());
     let path = object_path(objects, &obj).expect("well-formed object id");
-    if !path.exists() {
+    if !disk::exists(&path) {
         save::write_atomic(&path, text.as_bytes())?;
     }
     Ok(obj)
 }
 
 pub(crate) fn get_object(objects: &Path, obj: &str, len: usize) -> Option<String> {
-    let bytes = fs::read(object_path(objects, obj)?).ok()?;
+    let bytes = disk::read(&object_path(objects, obj)?).ok()?;
     let text = String::from_utf8(bytes).ok()?;
     let ok = text.len() == len && format!("b3:{}", blake3::hash(text.as_bytes()).to_hex()) == obj;
     ok.then_some(text)
@@ -527,6 +527,10 @@ fn replay(
     records: &[Record],
     stop: impl Fn(&Record) -> bool,
 ) -> Option<(State, usize)> {
+    // No opening snap at all: a segment made just before a crash, its first record lost.
+    if records.is_empty() {
+        return None;
+    }
     replay_pass(objects, records, &stop, false).unwrap_or_else(|| {
         replay_pass(objects, records, &stop, true).expect("a checked pass always completes")
     })
@@ -637,9 +641,9 @@ fn segment_date(path: &Path) -> Option<Date> {
 
 /// Segment files directly in `dir`, oldest first.
 fn segments(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut out: Vec<PathBuf> = match fs::read_dir(dir) {
+    let mut out: Vec<PathBuf> = match disk::read_dir(dir) {
         Ok(entries) => entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter_map(|e| e.ok().map(|e| EntryOps::path(&e)))
             .filter(|p| segment_date(p).is_some())
             .collect(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
@@ -676,11 +680,11 @@ fn writer_segments(doc: &Path, writer: &Path) -> io::Result<Vec<PathBuf>> {
 /// Files a document's history kept directly in its folder before log v2: segments and
 /// set-aside segments.
 fn unmoved(doc: &Path) -> io::Result<Vec<PathBuf>> {
-    match fs::read_dir(doc) {
+    match disk::read_dir(doc) {
         Ok(entries) => Ok(entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter_map(|e| e.ok().map(|e| EntryOps::path(&e)))
             .filter(|p| {
-                p.is_file()
+                disk::is_file(p)
                     && p.file_name()
                         .and_then(|n| n.to_str())
                         .is_some_and(|n| n.contains(".log"))
@@ -697,14 +701,14 @@ fn move_unmoved(doc: &Path, writer: &Path, files: Vec<PathBuf>) -> io::Result<()
     save::create_dirs(writer)?;
     for file in files {
         let target = writer.join(file.file_name().expect("a file name"));
-        if target.try_exists()? {
+        if disk::try_exists(&target)? {
             set_aside(&file)?;
         } else {
-            fs::rename(&file, &target)?;
+            disk::rename(&file, &target)?;
         }
     }
-    save::full_sync(&File::open(writer)?)?;
-    save::full_sync(&File::open(doc)?)
+    disk::sync_dir(writer)?;
+    disk::sync_dir(doc)
 }
 
 fn set_aside(path: &Path) -> io::Result<()> {
@@ -716,8 +720,8 @@ fn set_aside(path: &Path) -> io::Result<()> {
             format!("{n}.damaged")
         };
         let target = path.with_extension(format!("log.{suffix}"));
-        if !target.exists() {
-            return fs::rename(path, target);
+        if !disk::exists(&target) {
+            return disk::rename(path, &target);
         }
         n += 1;
     }
@@ -758,11 +762,11 @@ trait Sink: Write {
 
 impl Sink for File {
     fn len(&self) -> io::Result<u64> {
-        Ok(self.metadata()?.len())
+        Ok(self.meta()?.len)
     }
 
     fn set_len(&self, len: u64) -> io::Result<()> {
-        File::set_len(self, len)
+        FileOps::set_len(self, len)
     }
 }
 
@@ -815,7 +819,7 @@ impl DocLog {
         path: &Path,
         now: &Zoned,
     ) -> io::Result<(DocLog, Recovery)> {
-        let file_text = match fs::read(path) {
+        let file_text = match disk::read(path) {
             Ok(bytes) => Some(
                 String::from_utf8(bytes)
                     .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file is not UTF-8"))?,
@@ -870,7 +874,12 @@ impl DocLog {
             }
             Some(f) => {
                 let f_hash = state_hash(&f);
-                if log.state.saved.as_ref().is_some_and(|(_, h)| *h == f_hash) {
+                // A state this history holds (its last save, or an earlier state of pile's own:
+                // a save cut short left it in place, or a power cut lost a later one) is pile's
+                // own text, not a change from outside: the page is saved forward from it.
+                let own = log.state.saved.as_ref().is_some_and(|(_, h)| *h == f_hash)
+                    || log.holds_state(&f_hash)?;
+                if own {
                     Recovery::Unsaved {
                         saved_seq: log.state.saved.as_ref().map(|s| s.0),
                     }
@@ -931,7 +940,7 @@ impl DocLog {
             }
         }
         for (i, path) in paths.iter().enumerate().rev() {
-            let bytes = fs::read(path)?;
+            let bytes = disk::read(path)?;
             let scan = scan(&bytes);
             let Some((mut state, applied)) = replay(objects, &scan.records, |_| false) else {
                 set_aside(path)?;
@@ -952,13 +961,13 @@ impl DocLog {
                         format!("{} appeared while it was set aside", path.display()),
                     ));
                 }
-                log.file = Some(Segment::new(OpenOptions::new().append(true).open(path)?));
+                log.file = Some(Segment::new(disk::open(path, &Open::write().append())?));
                 log.segment = segment_date(path);
                 log.snap(SnapWhy::Damaged, now)?;
             } else {
-                let file = OpenOptions::new().append(true).open(path)?;
+                let file = disk::open(path, &Open::write().append())?;
                 if scan.damage == Damage::TornTail {
-                    file.set_len(scan.good_len as u64)?;
+                    FileOps::set_len(&file, scan.good_len as u64)?;
                 }
                 log.file = Some(Segment::new(file));
                 log.segment = segment_date(path);
@@ -987,6 +996,16 @@ impl DocLog {
     /// This document's whole history, oldest first (as `history`).
     pub fn history(&self) -> io::Result<Vec<Record>> {
         read_history(&self.dir)
+    }
+
+    /// Whether `hash` is a state this history reached (an edit's, a merge's) or saved, by its
+    /// records. Reads the whole history.
+    fn holds_state(&self, hash: &str) -> io::Result<bool> {
+        Ok(self.history()?.iter().any(|record| {
+            matches!(record,
+                Record::Edit { h, .. } | Record::Merge { h, .. } | Record::Save { h, .. }
+                    if h == hash)
+        }))
     }
 
     /// The folder holding this writer's history of the document (`log/<doc-id>/<writer>`).
@@ -1033,7 +1052,10 @@ impl DocLog {
     }
 
     /// Opens today's segment if the current one is from an earlier day (or none is open), starting
-    /// it with a snap of the current state.
+    /// it with a snap of the current state. The segment it leaves is flushed first (`sync`): the
+    /// new one's snap is a later state than the old one's last records, and a power cut that
+    /// kept the snap but lost those records would leave a gap in the edits, which merging
+    /// refuses (`edits::history`). Once a day per document: one more `F_FULLFSYNC`.
     fn roll(&mut self, now: &Zoned, why: SnapWhy) -> io::Result<()> {
         self.roll_at(now, why, None)
     }
@@ -1051,16 +1073,15 @@ impl DocLog {
         }
         let today = now.date();
         save::create_dirs(&self.dir)?;
+        self.sync()?;
         let path = self.dir.join(format!("{today}.log"));
-        if path.exists() {
+        if disk::exists(&path) {
             set_aside(&path)?;
         }
-        self.file = Some(Segment::new(
-            OpenOptions::new()
-                .create_new(true)
-                .append(true)
-                .open(&path)?,
-        ));
+        self.file = Some(Segment::new(disk::open(
+            &path,
+            &Open::write().append().create_new(),
+        )?));
         self.unentered.store(true, Ordering::Relaxed);
         self.segment = Some(today);
         self.write_snap_at(now, why, v, true)
@@ -1287,20 +1308,12 @@ impl DocLog {
     /// name in its folder.
     pub fn sync(&self) -> io::Result<()> {
         if let Some(segment) = &self.file {
-            save::full_sync(&segment.file)?;
+            segment.file.full_sync()?;
             if self.unentered.swap(false, Ordering::Relaxed)
-                && let Err(e) = File::open(&self.dir).and_then(|dir| save::full_sync(&dir))
+                && let Err(e) = disk::sync_dir(&self.dir)
             {
                 self.unentered.store(true, Ordering::Relaxed);
                 return Err(e);
-            }
-            #[cfg(test)]
-            if let Some(day) = self.segment {
-                let path = self.dir.join(format!("{day}.log"));
-                if !self.unentered.load(Ordering::Relaxed) {
-                    power_cut::entered(path.clone());
-                }
-                power_cut::synced(path, segment.file.metadata()?.len());
             }
         }
         self.mark()
@@ -1359,7 +1372,7 @@ pub(crate) fn read_history(dir: &Path) -> io::Result<Vec<Record>> {
 fn read_segments(paths: Vec<PathBuf>) -> io::Result<(Vec<Record>, bool)> {
     let mut out = Vec::new();
     for path in paths {
-        let bytes = fs::read(path)?;
+        let bytes = disk::read(&path)?;
         // What follows can't be read, and history after a gap means nothing.
         if format::of_segment(&bytes) > format::reads() {
             return Ok((out, true));
@@ -1375,7 +1388,7 @@ fn read_segments(paths: Vec<PathBuf>) -> io::Result<(Vec<Record>, bool)> {
 /// the file would read as the file changed elsewhere. Stops at an opening snap that carries it.
 fn last_save_in(paths: &[PathBuf], seq: u64) -> io::Result<Option<(u64, String)>> {
     for path in paths.iter().rev() {
-        for record in scan(&fs::read(path)?).records.into_iter().rev() {
+        for record in scan(&disk::read(path)?).records.into_iter().rev() {
             match record {
                 // A later state's save (a segment named for an earlier day can hold one, from
                 // before the day only moved forward) says nothing about this state's file.
@@ -1395,11 +1408,7 @@ fn last_save_in(paths: &[PathBuf], seq: u64) -> io::Result<Option<(u64, String)>
 
 /// Whether a document has a history folder (even one holding only set-aside segments).
 pub fn has_history(private: &Path, doc_id: &str) -> bool {
-    private
-        .join("log")
-        .join(doc_id)
-        .try_exists()
-        .unwrap_or(true)
+    disk::try_exists(&private.join("log").join(doc_id)).unwrap_or(true)
 }
 
 /// Where pile last recorded a document's file and what it held.
@@ -1417,7 +1426,7 @@ pub fn last_seen(private: &Path, writer: &str, doc_id: &str) -> io::Result<Optio
     let mut moved_to = None;
     let (doc, dir) = doc_dirs(private, writer, doc_id);
     for segment in writer_segments(&doc, &dir)?.into_iter().rev() {
-        for record in scan(&fs::read(&segment)?).records.into_iter().rev() {
+        for record in scan(&disk::read(&segment)?).records.into_iter().rev() {
             match record {
                 Record::Move { to, .. } => {
                     moved_to.get_or_insert(to);
@@ -1438,14 +1447,14 @@ pub fn last_seen(private: &Path, writer: &str, doc_id: &str) -> io::Result<Optio
 pub fn rename_history(private: &Path, from: &str, to: &str) -> io::Result<()> {
     let from = private.join("log").join(from);
     let to = private.join("log").join(to);
-    if to.try_exists()? {
+    if disk::try_exists(&to)? {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("{} exists", to.display()),
         ));
     }
-    fs::rename(&from, &to)?;
-    save::full_sync(&File::open(private.join("log"))?)?;
+    disk::rename(&from, &to)?;
+    disk::sync_dir(&private.join("log"))?;
     // Both ids' histories changed for sync: one is gone, the other new.
     for id in [&from, &to] {
         if let Some(id) = id.file_name().and_then(|n| n.to_str()) {
@@ -1468,7 +1477,7 @@ pub fn state_at(
     if let Target::Record(index) = target {
         let mut start = 0;
         for path in writer_segments(&doc, &dir)? {
-            let records = scan(&fs::read(&path)?).records;
+            let records = scan(&disk::read(&path)?).records;
             if index < start + records.len() {
                 let upto = &records[..=index - start];
                 return Ok(replay(&objects, upto, |_| false).map(|(s, _)| (s.seq, s.text)));
@@ -1484,7 +1493,7 @@ pub fn state_at(
     };
     let mut best = None;
     for path in writer_segments(&doc, &dir)? {
-        let records = scan(&fs::read(&path)?).records;
+        let records = scan(&disk::read(&path)?).records;
         match records.first() {
             Some(first) if !after(first) => best = Some(records),
             _ => break,
@@ -1496,55 +1505,10 @@ pub fn state_at(
     Ok(replay(&objects, &records, |r| after(r)).map(|(state, _)| (state.seq, state.text)))
 }
 
-/// What a power cut leaves of the history, in tests: each segment as `DocLog::sync` last flushed
-/// it on this thread, and only if its folder was flushed since it was made (or found).
-#[cfg(test)]
-pub(crate) mod power_cut {
-    use std::cell::RefCell;
-    use std::collections::{HashMap, HashSet};
-    use std::fs;
-    use std::path::{Path, PathBuf};
-
-    thread_local! {
-        static SYNCED: RefCell<HashMap<PathBuf, u64>> = RefCell::new(HashMap::new());
-        static ENTERED: RefCell<HashSet<PathBuf>> = RefCell::new(HashSet::new());
-    }
-
-    pub(super) fn synced(segment: PathBuf, len: u64) {
-        SYNCED.with(|synced| synced.borrow_mut().insert(segment, len));
-    }
-
-    /// The segment's name is in its folder on the disk.
-    pub(super) fn entered(segment: PathBuf) {
-        ENTERED.with(|entered| entered.borrow_mut().insert(segment));
-    }
-
-    /// Loses every segment's bytes under `dir` written since they were last flushed; a segment
-    /// never flushed, or whose name never reached the disk, is lost whole. The history must be
-    /// closed.
-    pub(crate) fn cut(dir: &Path) {
-        for entry in fs::read_dir(dir).unwrap().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                cut(&path);
-            } else if path.extension().is_some_and(|ext| ext == "log") {
-                let entered = ENTERED.with(|entered| entered.borrow().contains(&path));
-                match SYNCED.with(|synced| synced.borrow().get(&path).copied()) {
-                    Some(len) if entered => fs::OpenOptions::new()
-                        .write(true)
-                        .open(&path)
-                        .and_then(|file| file.set_len(len))
-                        .unwrap(),
-                    _ => fs::remove_file(&path).unwrap(),
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     const W: &str = "01J9ZK3Q6V8M2T4N7R1B5C0D9E";
 
@@ -1884,18 +1848,27 @@ mod tests {
         assert_eq!(log.text(), "saved and typed");
     }
 
+    /// A history on a simulated disk (`disk::sim`), where a power cut keeps only what was
+    /// flushed: the private folder, the page, and the disk.
+    fn on_sim() -> (disk::sim::Sim, PathBuf, PathBuf) {
+        let sim = disk::sim::Sim::new();
+        let private = sim.root().join(".pile");
+        let page = sim.root().join("days/2026-10-08.md");
+        (sim, private, page)
+    }
+
     #[test]
     fn crash_between_rename_and_save_record_is_clean() {
-        let f = fixture();
-        let (mut log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 0)).unwrap();
+        let (sim, private, page) = on_sim();
+        let (mut log, _) = DocLog::open(&private, W, "doc", &page, &day1(9, 0)).unwrap();
         log.record("typed", Src::Key, &day1(9, 1), &day1(9, 1))
             .unwrap();
         log.sync().unwrap();
-        save(&mut log, &f.page, &day1(9, 1));
+        save(&mut log, &page, &day1(9, 1));
         drop(log);
-        power_cut::cut(&f.private.join("log")); // the save record is lost
+        sim.crash(); // the save record is lost
 
-        let (log, recovery) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 2)).unwrap();
+        let (log, recovery) = DocLog::open(&private, W, "doc", &page, &day1(9, 2)).unwrap();
         assert_eq!(recovery, Recovery::Clean);
         assert_eq!(log.text(), "typed");
         assert_eq!(
@@ -1907,23 +1880,47 @@ mod tests {
 
     #[test]
     fn a_new_days_segment_keeps_what_was_flushed_into_it_through_a_power_cut() {
-        let f = fixture();
-        let (mut log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 0)).unwrap();
+        let (sim, private, page) = on_sim();
+        let segment = private.join("log/doc").join(W).join("2026-10-09.log");
+        let (mut log, _) = DocLog::open(&private, W, "doc", &page, &day1(9, 0)).unwrap();
         log.record("day one", Src::Key, &day1(9, 1), &day1(9, 1))
             .unwrap();
         log.sync().unwrap();
         let day2 = at("2026-10-09T09:00[Asia/Kolkata]");
         log.record("day one, day two", Src::Key, &day2, &day2)
             .unwrap();
-        assert!(segment(&f, "2026-10-09").exists(), "a new segment");
+        assert!(disk::exists(&segment), "a new segment");
         log.sync().unwrap();
         drop(log);
         // Its name is lost too unless the flush also flushed its folder.
-        power_cut::cut(&f.private.join("log"));
+        sim.crash();
 
-        let (log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day2).unwrap();
-        assert!(segment(&f, "2026-10-09").exists());
+        let (log, _) = DocLog::open(&private, W, "doc", &page, &day2).unwrap();
+        assert!(disk::exists(&segment));
         assert_eq!(log.text(), "day one, day two");
+    }
+
+    #[test]
+    fn a_segment_whose_opening_snap_was_lost_is_set_aside_and_the_file_starts_the_history() {
+        // A power cut kept the new segment's name but none of its bytes (`disk::sim` finds it).
+        let f = fixture();
+        fs::create_dir_all(f.page.parent().unwrap()).unwrap();
+        fs::write(&f.page, "typed before\n").unwrap();
+        let empty = segment(&f, "2026-10-08");
+        fs::create_dir_all(empty.parent().unwrap()).unwrap();
+        fs::write(&empty, b"").unwrap();
+
+        let (log, recovery) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 0)).unwrap();
+        assert_eq!(recovery, Recovery::Fresh, "not an empty text changed from outside");
+        assert_eq!(log.text(), "typed before\n");
+        let edits_from_outside = log
+            .history()
+            .unwrap()
+            .into_iter()
+            .filter(|r| matches!(r, Record::Edit { src: Src::Ext, .. }))
+            .count();
+        assert_eq!(edits_from_outside, 0);
+        assert!(empty.with_extension("log.damaged").exists(), "set aside");
     }
 
     #[test]

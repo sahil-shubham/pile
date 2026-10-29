@@ -220,6 +220,47 @@ fn a_device_meeting_a_format_it_cant_read_stops_taking_that_writing_and_says_so(
     assert_eq!(phone.read("note.md").as_deref(), Some("one\n"));
 }
 
+/// A device come down to an older device's format sends what that device can read, a delta's
+/// base included: its last full manifest is in the newer format, so the next goes full. (Found by
+/// specs/sync.qnt's FormatRule: the phone was told to update and took nothing of the Mac's while
+/// the Mac's deltas built on that base.) Pages enough that a change goes as a delta.
+#[test]
+fn a_device_come_down_to_an_older_format_sends_no_delta_on_a_base_in_the_newer_one() {
+    let bucket = tempfile::tempdir().unwrap();
+    let store = FolderStore::new(bucket.path());
+    let keys = Keys::new(&[34; 32]);
+    let mac = Device::new(MAC, "Mac");
+    let phone = Device::new(PHONE, "iPhone");
+    for i in 0..12 {
+        mac.write(&format!("page-{i:02}.md"), |_| format!("Page {i}.\n"));
+    }
+    mac.write("note.md", |_| "one\n".into());
+    // Alone, the newer Mac's full manifest is in the newer format; the phone can't read it.
+    sync(&mac, NEWER, &store, &keys);
+    assert_eq!(newest(&store, &keys, MAC)["f"], NEWER.writes);
+    sync(&phone, Formats::BUILD, &store, &keys);
+    // The Mac sees the phone and comes down to its format, writing more on the way.
+    sync(&mac, NEWER, &store, &keys);
+    mac.write("note.md", |b| format!("{b}two\n"));
+    sync(&mac, NEWER, &store, &keys);
+    mac.write("note.md", |b| format!("{b}three\n"));
+    sync(&mac, NEWER, &store, &keys);
+    let manifest = newest(&store, &keys, MAC);
+    assert_eq!(manifest["f"], Formats::BUILD.writes);
+    assert!(
+        manifest["base"].is_u64(),
+        "a change this small goes as a delta: {manifest}"
+    );
+    // The phone reads all of it, the base the delta builds on included.
+    let report = sync(&phone, Formats::BUILD, &store, &keys);
+    assert!(
+        !report.problems.iter().any(|p| p.contains("newer format")),
+        "{:?}",
+        report.problems
+    );
+    assert_eq!(phone.read("note.md").as_deref(), Some("one\ntwo\nthree\n"));
+}
+
 /// The Mac's history played as a newer pile's, pile-core included: what it writes there
 /// (`pile_core::format::playing`) and what it says of it (`Sync::with_formats`).
 fn as_newer<R>(f: impl FnOnce() -> R) -> R {

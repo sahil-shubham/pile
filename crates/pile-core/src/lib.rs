@@ -4,6 +4,7 @@
 pub mod ages;
 pub mod backup;
 pub mod device;
+pub mod disk;
 pub mod dirty;
 pub mod doc;
 pub mod edits;
@@ -16,6 +17,9 @@ pub mod perf;
 pub mod pile;
 pub mod save;
 pub mod search;
+#[cfg(test)]
+mod simulated;
+mod sync;
 pub mod time;
 pub mod writer;
 

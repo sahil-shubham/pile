@@ -1,4 +1,4 @@
-# Verus as pile's one formal-methods framework
+ Verus as pile's one formal-methods framework
 
 Candidate: [Verus](https://github.com/verus-lang/verus): proofs written in Rust syntax, beside or inside the Rust they
 are about, checked by the Z3 SMT solver. Includes a state-machine layer (`state_machine!`, VerusSync tokens) for

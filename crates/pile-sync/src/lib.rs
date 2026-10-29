@@ -44,7 +44,7 @@ pub mod store;
 mod test_http;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -199,6 +199,10 @@ struct Base {
     /// `digest`: while the list says the same, it's still that.
     #[serde(default)]
     tag: Option<String>,
+    /// The format it's in (absent: 1, as every base before it was kept): a delta goes on it only
+    /// while that's no newer than the delta's, so a device that reads the delta reads its base.
+    #[serde(default = "first")]
+    f: u32,
 }
 
 /// What this device remembers between syncs through one connection (`Sync::state_path`).
@@ -234,6 +238,10 @@ struct State {
     /// aren't theirs, and a shorter one lost some.
     #[serde(default)]
     received: BTreeMap<String, BTreeMap<String, BTreeMap<String, u64>>>,
+    /// This device's newest manifest as written (its `size` unused): something else written in
+    /// its place, and the next push that has nothing else to send sends it again.
+    #[serde(default)]
+    latest: Option<Base>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -636,6 +644,38 @@ impl<'a> Sync<'a> {
             (view.f, view.reads) = (f, self.formats.reads);
             publish = true;
         }
+        // The newest manifest, as this device wrote it: written over (manifests aren't locked),
+        // what it said goes again, or the others never get it. Only when nothing else goes (a new
+        // one says everything since its base, the old one with it), only when it isn't the base
+        // (checked above), and read only when the list says other than when it was last seen:
+        // the push's listing costs no more requests otherwise. A store that can't say (no tag)
+        // leaves it unchecked.
+        let base_seq = state.base.as_ref().map(|b| b.seq);
+        if !publish
+            && let Some(latest) = state
+                .latest
+                .as_mut()
+                .filter(|l| l.seq == view.seq && Some(l.seq) != base_seq)
+        {
+            let name = format!("{prefix}{:012}", latest.seq);
+            match tags.get(&name) {
+                Some(Some(tag)) if latest.tag.as_ref() == Some(tag) => {}
+                Some(None) => {}
+                tag => {
+                    let holds = tag.is_some()
+                        && self
+                            .store
+                            .get(&name)?
+                            .is_some_and(|sealed| digest_hex(&sealed) == latest.digest);
+                    if holds {
+                        latest.tag = tag.cloned().flatten();
+                    } else {
+                        publish = true;
+                    }
+                    save = true;
+                }
+            }
+        }
         if publish || view.seq == 0 {
             view.seq = view.seq.max(in_bucket) + 1;
             let (json, mut base) = self.manifest_bytes(&view, &mut state, &own)?;
@@ -657,8 +697,15 @@ impl<'a> Sync<'a> {
                 digest_hex(&there)
             };
             if base.seq == view.seq {
-                base.digest = digest;
+                base.digest = digest.clone();
             }
+            state.latest = Some(Base {
+                seq: view.seq,
+                size: json.len(),
+                digest,
+                tag: None,
+                f,
+            });
             state.own.insert(view.seq, base.seq);
             state.base = Some(base);
             let prunable = prunable(&own, view.seq, &mut state.own);
@@ -695,10 +742,12 @@ impl<'a> Sync<'a> {
         state: &mut State,
         own: &[(u64, String)],
     ) -> io::Result<(Vec<u8>, Base)> {
+        // A base in a newer format than this manifest's (written before a device that reads
+        // only this one was seen) would leave that device unable to take the delta: a full one.
         let base = state
             .base
             .clone()
-            .filter(|base| own.iter().any(|(seq, _)| *seq == base.seq));
+            .filter(|base| own.iter().any(|(seq, _)| *seq == base.seq) && base.f <= view.f);
         if let Some(base) = base {
             let mut delta = view.header();
             delta.base = Some(base.seq);
@@ -727,6 +776,7 @@ impl<'a> Sync<'a> {
                 size,
                 digest: String::new(),
                 tag: None,
+                f: view.f,
             },
         ))
     }
@@ -1141,6 +1191,7 @@ impl<'a> Sync<'a> {
                     size,
                     digest,
                     tag: None,
+                    f: manifest.f,
                 };
                 return Ok(Some(Found {
                     view: manifest,
@@ -1156,6 +1207,7 @@ impl<'a> Sync<'a> {
                         .chain(&manifest.gone)
                         .cloned()
                         .collect();
+                    let f = base.f;
                     return Ok(Some(Found {
                         view: manifest.on(base),
                         base: Base {
@@ -1163,6 +1215,7 @@ impl<'a> Sync<'a> {
                             size,
                             digest,
                             tag: None,
+                            f,
                         },
                         since_base,
                     }));
@@ -2189,41 +2242,43 @@ fn list(dir: &Path, dirs: bool) -> io::Result<Vec<String>> {
 }
 
 /// Appends a whole chunk to another device's segment, durably: the bytes, the file's name in
-/// its folder, and every folder made for it in its parent.
+/// its folder, and every folder made for it in its parent, each fully flushed
+/// (`pile_core::save::create_dirs`, `disk::sync_dir`: a plain `fsync` of a folder doesn't reach
+/// the disk on APFS).
 fn append(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use pile_core::disk::{self, FileOps, Open};
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "a segment has no folder"))?;
-    make_dirs(dir)?;
-    let new = !path.exists();
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    pile_core::save::create_dirs(dir)?;
+    let new = !disk::exists(path);
+    let mut file = disk::open(path, &Open::write().create().append())?;
     file.write_all(bytes)?;
-    pile_core::save::full_sync(&file)?;
+    file.full_sync()?;
     if new {
-        File::open(dir)?.sync_all()?;
+        disk::sync_dir(dir)?;
     }
     Ok(())
 }
 
-/// Makes `dir` and its missing parents, each one's name synced into its parent.
-fn make_dirs(dir: &Path) -> io::Result<()> {
-    if dir.is_dir() {
-        return Ok(());
-    }
-    let parent = dir
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no folder to make it in"))?;
-    make_dirs(parent)?;
-    match std::fs::create_dir(dir) {
-        Ok(()) => File::open(parent)?.sync_all(),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
 /// Cuts another device's segment back to `len` bytes, durably.
 fn truncate(path: &Path, len: u64) -> io::Result<()> {
-    let file = OpenOptions::new().write(true).open(path)?;
+    use pile_core::disk::{self, FileOps, Open};
+    let file = disk::open(path, &Open::write())?;
     file.set_len(len)?;
-    pile_core::save::full_sync(&file)
+    file.full_sync()
+}
+
+#[cfg(test)]
+mod tests {
+    use pile_core::disk::{self, sim::Sim};
+
+    #[test]
+    fn a_segment_appended_in_new_folders_survives_a_power_cut_right_after() {
+        let sim = Sim::new();
+        let path = sim.root().join("pile/.pile/log/doc/writer/2026-10-30.log");
+        super::append(&path, b"chunk").unwrap();
+        sim.crash();
+        assert_eq!(disk::read(&path).unwrap(), b"chunk");
+    }
 }

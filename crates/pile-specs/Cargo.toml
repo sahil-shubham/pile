@@ -1,0 +1,28 @@
+[package]
+name = "pile-specs"
+description = "The Quint specs in specs/ tied to pile's real code: model traces (ITF) replayed through it, the state compared at every step (specs/README.md)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+# A developer's crate: nothing in pile depends on it. `cargo test -p pile-specs` replays the
+# traces checked in under fixtures/; scripts/check-specs.sh generates fresh ones into target/
+# and points PILE_SPECS_TRACES at them.
+[dependencies]
+futures = { version = "0.3", default-features = false, features = ["std", "executor"] }
+itf = "0.4"
+jiff = "0.2.38"
+pile-core = { workspace = true }
+pile-protocol = { path = "../pile-protocol" }
+pile-server = { path = "../pile-server" }
+pile-sync = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3.27.0"
+
+[dev-dependencies]
+# The simulated filesystem, for the save replays only: a dev-dependency, so `sim` never
+# reaches a build of pile-core outside tests.
+pile-core = { workspace = true, features = ["sim"] }

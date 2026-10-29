@@ -23,11 +23,31 @@ serde_json = "1.0.151"
 similar = "2.7"
 ulid = "3.0.0"
 
+[features]
+# The simulated filesystem (`disk::sim`) and routing to it, for tests outside this crate (the replay
+# tests in pile-specs, the Shuttle tests). Take it as a dev-dependency only: it adds a path check to
+# every filesystem call, so it must never reach pile's own build.
+sim = []
+
 [dev-dependencies]
 tempfile = "3.27.0"
 # The editor's changes as `Doc::apply` takes them (`ChangeSet::iter_sequential`), in tests only.
 pile-markdown = { path = "../pile-markdown" }
 
+# The writer channel's threads under Shuttle's schedulers (`src/sync.rs`, `tests/writer_shuttle.rs`):
+# built only with `--cfg shuttle` (`scripts/check-shuttle.sh`), never in pile.
+[target.'cfg(shuttle)'.dependencies]
+shuttle = "0.9.9"
+
 [[bench]]
 name = "log"
 harness = false
+
+# Empty unless built with `--cfg shuttle` (the file is `#![cfg(shuttle)]`).
+[[test]]
+name = "writer_shuttle"
+required-features = ["sim"]
+
+# Verification-only builds: the Shuttle tests (`tests/writer_shuttle.rs`).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(shuttle)"] }

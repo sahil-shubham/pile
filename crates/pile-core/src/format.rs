@@ -67,7 +67,7 @@ fn agreed_file(private: &Path) -> std::path::PathBuf {
 /// The format this pile writes now: what sync agreed, never past what this build writes. A
 /// pile that never synced writes the first.
 pub fn writing(private: &Path) -> u32 {
-    std::fs::read_to_string(agreed_file(private))
+    crate::disk::read_to_string(&agreed_file(private))
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .unwrap_or(FIRST)
@@ -77,7 +77,7 @@ pub fn writing(private: &Path) -> u32 {
 /// Records the format this pile writes from now on (clamped to what this build writes).
 pub fn agree(private: &Path, format: u32) -> io::Result<()> {
     let format = format.clamp(FIRST, writes());
-    if writing(private) == format && agreed_file(private).exists() {
+    if writing(private) == format && crate::disk::exists(&agreed_file(private)) {
         return Ok(());
     }
     crate::save::write_atomic(&agreed_file(private), format!("{format}\n").as_bytes()).map(|_| ())
@@ -113,7 +113,7 @@ pub fn of_segment(bytes: &[u8]) -> u32 {
 pub fn of_file(path: &Path) -> io::Result<u32> {
     use std::io::Read;
     // The first line is a snap: a few hundred bytes. Read until a newline, in pieces.
-    let mut file = std::fs::File::open(path)?;
+    let mut file = crate::disk::open(path, &crate::disk::Open::read())?;
     let mut bytes = Vec::new();
     let mut piece = [0u8; 1024];
     loop {

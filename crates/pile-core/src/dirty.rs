@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::disk::{self, EntryOps, Open};
+
 /// What grew since the last `take`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Dirty {
@@ -67,21 +69,11 @@ pub(crate) fn wrote(private: &Path, doc: &str, noted: &mut u64) {
 pub(crate) fn mark(private: &Path, doc: &str) -> io::Result<()> {
     let dir = markers(private);
     let path = dir.join(doc);
-    match std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-    {
+    match disk::open(&path, &Open::write().create()) {
         Ok(_) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(&dir)?;
-            std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(&path)
-                .map(|_| ())
+            disk::create_dir_all(&dir)?;
+            disk::open(&path, &Open::write().create()).map(|_| ())
         }
         Err(e) => Err(e),
     }
@@ -100,7 +92,7 @@ pub fn touched(private: &Path, doc: &str) -> io::Result<()> {
 /// with some (`put_back`) hands them back. On an error nothing is lost: what it had taken goes
 /// back for the next `take`.
 pub fn take(private: &Path) -> io::Result<Dirty> {
-    take_with(private, |path| std::fs::remove_file(path))
+    take_with(private, disk::remove_file)
 }
 
 /// `take`, removing each marker with `remove`.
@@ -127,9 +119,9 @@ fn take_with(private: &Path, remove: impl Fn(&Path) -> io::Result<()>) -> io::Re
     };
     // Every marker is listed before any is removed.
     let dir = markers(private);
-    let names: Vec<String> = match std::fs::read_dir(&dir) {
+    let names: Vec<String> = match disk::read_dir(&dir) {
         Ok(entries) => match entries
-            .map(|entry| entry.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .map(|entry| entry.map(|e| EntryOps::file_name(&e).to_string_lossy().into_owned()))
             .collect()
         {
             Ok(names) => names,

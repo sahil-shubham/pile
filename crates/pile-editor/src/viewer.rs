@@ -14,6 +14,9 @@
 //! - **Esc**, a click outside the image or Done closes it; ← and → step through the page's images, in order.
 //! - Under it, the file's name, its size in pixels, its place among the page's images and the zoom.
 //! - **Private mode** (D25): the image is its mosaic and the name goes through the display transform.
+//! - **As a page** ([`ImageViewer::page`]): an image file opened as the window's page shows in a viewer of its own,
+//!   fitted, zoomed and panned the same way, but with nothing to close: no Done, no bar (the host captions it), and
+//!   Esc, a click off the image, ← and → are the host's.
 //!
 //! [`Zoom`] holds the geometry, apart from GPUI, so it is tested as plain arithmetic.
 
@@ -257,6 +260,8 @@ pub struct ImageViewer {
     /// Whether the press before this one was the viewer's: a double-click toggles only when both its presses
     /// landed here (the first press of a double-click on the page's image opens the viewer).
     pressed: bool,
+    /// Shown as the host's page rather than over it (`page`).
+    as_page: bool,
 }
 
 impl EventEmitter<ViewerEvent> for ImageViewer {}
@@ -301,6 +306,7 @@ impl ImageViewer {
             scale_factor: 1.0,
             press: None,
             pressed: false,
+            as_page: false,
         };
         viewer.show(viewer.index, cx);
         viewer
@@ -319,6 +325,30 @@ impl ImageViewer {
         let focus = viewer.read(cx).focus.clone();
         window.focus(&focus, cx);
         Some(viewer)
+    }
+
+    /// A viewer for the image file `reference` reads, shown as the host's page: the same fit, zoom and pan, without
+    /// Done or a bar, and leaving Esc, clicks off the image and ← → to the host. Its background is the host's.
+    pub fn page(
+        source: Arc<dyn ImageSource>,
+        reference: SharedString,
+        name: SharedString,
+        style: &EditorStyle,
+        transform: Option<DisplayTransform>,
+        cx: &mut Context<Self>,
+    ) -> ImageViewer {
+        let image = PageImage { at: 0..0, reference, name };
+        ImageViewer { as_page: true, ..ImageViewer::new(source, vec![image], 0, style, transform, cx) }
+    }
+
+    /// Why the image can't be shown, as its line says, once that's known: it isn't an image the source reads, or
+    /// its pixels couldn't be decoded.
+    pub fn unreadable(&self) -> Option<SharedString> {
+        match (&self.info, &self.failed) {
+            (Some(ImageInfo::Size(_)), Some(why)) => Some(format!("Can't show this image: {why}").into()),
+            (Some(info), _) => info.placeholder(),
+            (None, _) => None,
+        }
     }
 
     /// The image shown, of the page's.
@@ -508,12 +538,17 @@ impl ImageViewer {
 
     /// Closes the viewer, freeing its pixels on the GPU.
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.release(window);
+        cx.emit(ViewerEvent::Closed);
+    }
+
+    /// Frees its pixels on the GPU and drops any answer still coming: for a host letting go of it.
+    pub fn release(&mut self, window: &mut Window) {
         self.generation += 1;
         self.retired.extend(self.pixels.take().map(|d| d.image));
         for image in self.retired.drain(..) {
             window.drop_image(image).ok();
         }
-        cx.emit(ViewerEvent::Closed);
     }
 
     /// `p` (window) in the view's coordinates.
@@ -580,9 +615,9 @@ impl ImageViewer {
 
     fn mouse_up(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(press) = self.press.take() else { return };
-        // A click off the image closes the viewer; one on it does nothing.
+        // A click off the image closes the viewer; one on it does nothing. A page has nothing to close.
         let on_image = self.zoom.is_some_and(|z| z.contains(self.local(e.position)));
-        if !press.moved && e.click_count <= 1 && !on_image {
+        if !press.moved && e.click_count <= 1 && !on_image && !self.as_page {
             self.close(window, cx);
         }
     }
@@ -619,12 +654,9 @@ enum Art {
 impl Render for ImageViewer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewer = cx.entity();
-        let note = match (&self.info, &self.failed) {
-            (Some(ImageInfo::Size(_)), Some(why)) => Some(SharedString::from(format!("Can't show this image: {why}"))),
-            (Some(info), _) => info.placeholder(),
-            (None, _) => None,
-        }
-        .map(|note| SharedString::from(self.transform.as_ref().map_or_else(|| note.to_string(), |t| t(&note))));
+        let note = self
+            .unreadable()
+            .map(|note| SharedString::from(self.transform.as_ref().map_or_else(|| note.to_string(), |t| t(&note))));
         let panning = self.press.as_ref().is_some_and(|p| p.moved);
         let zoomed = self.zoom.is_some_and(|z| !z.is_fit());
         let frame = self.frame;
@@ -636,12 +668,12 @@ impl Render for ImageViewer {
             .size_full()
             .flex()
             .flex_col()
-            .bg(self.background)
+            .when(!self.as_page, |d| d.bg(self.background))
             .font_family(self.font.clone())
             .text_size(self.text_size)
             .occlude()
             .when(zoomed, |d| d.cursor(if panning { CursorStyle::ClosedHand } else { CursorStyle::OpenHand }))
-            .on_action(cx.listener(|this, _: &Close, window, cx| this.close(window, cx)))
+            .when(!self.as_page, |d| d.on_action(cx.listener(|this, _: &Close, window, cx| this.close(window, cx))))
             .on_action(cx.listener(|this, _: &ZoomIn, window, cx| {
                 let at = this.key_point(window);
                 this.zoom_by(STEP, at, cx);
@@ -655,14 +687,16 @@ impl Render for ImageViewer {
                 this.zoom_to(|z| z.zoom_at(1.0 / z.scale, at), cx);
             }))
             .on_action(cx.listener(|this, _: &ZoomToFit, _, cx| this.zoom_to(Zoom::fit, cx)))
-            .on_action(cx.listener(|this, _: &Previous, _, cx| this.step(-1, cx)))
-            .on_action(cx.listener(|this, _: &Next, _, cx| this.step(1, cx)))
+            .when(!self.as_page, |d| {
+                d.on_action(cx.listener(|this, _: &Previous, _, cx| this.step(-1, cx)))
+                    .on_action(cx.listener(|this, _: &Next, _, cx| this.step(1, cx)))
+            })
             .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, window, cx| this.mouse_down(e, window, cx)))
             .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| this.mouse_move(e, cx)))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, e: &MouseUpEvent, window, cx| this.mouse_up(e, window, cx)))
             .on_scroll_wheel(cx.listener(|this, e: &ScrollWheelEvent, _, cx| this.scroll(e, cx)))
             .on_pinch(cx.listener(|this, e: &PinchEvent, _, cx| this.pinch(e, cx)))
-            .child(
+            .when(!self.as_page, |d| d.child(
                 div().flex().flex_row().justify_end().h(px(BAR)).px(px(16.)).items_center().child(
                     div()
                         .id("image-viewer-done")
@@ -680,7 +714,7 @@ impl Render for ImageViewer {
                             }),
                         ),
                 ),
-            )
+            ))
             .child(
                 div().flex_1().relative().child(
                     canvas(
@@ -714,7 +748,7 @@ impl Render for ImageViewer {
                 )
                 .children(note.map(|note| div().absolute().top_0().left_0().size_full().flex().items_center().justify_center().child(bar(note, self.muted)))),
             )
-            .child(div().flex().flex_row().justify_center().items_center().h(px(BAR)).child(bar(self.caption().into(), self.muted)))
+            .when(!self.as_page, |d| d.child(div().flex().flex_row().justify_center().items_center().h(px(BAR)).child(bar(self.caption().into(), self.muted))))
     }
 }
 

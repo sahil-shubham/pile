@@ -622,7 +622,7 @@ impl Pad {
 
     /// The caret into this page's editor, at the end for a thread note just opened.
     fn focus_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let fresh = self.embedded && self.batch.is_none() && self.sent == 0;
+        let fresh = self.embedded && self.batch.is_none() && self.outbox.sent() == 0;
         if fresh {
             let end = self.editor.read(cx).text().len();
             self.select(Selection::cursor(end), true, cx);

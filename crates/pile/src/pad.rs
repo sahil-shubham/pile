@@ -29,7 +29,7 @@ use pile_core::ages::{Ages, Change};
 use pile_core::doc::{AgesJob, Outside};
 use pile_core::pile::day_of;
 use pile_core::time::now;
-use pile_core::writer::{Event, TakeIn, Writer};
+use pile_core::writer::{Event, Heard, Outbox, TakeIn, Writer};
 use pile_core::{Doc, Opened, PileDir, Src};
 use pile_editor::{
     Autoscroll, CaretShape, EditorEvent, ImageViewer, MarkdownEditor, ViewConfig, ViewerEvent,
@@ -244,22 +244,13 @@ pub struct Pad {
     /// (no scroll before the page's first frame: being laid out isn't moving).
     at_rest: ((usize, usize), Option<f32>),
     batch: Option<Batch>,
-    /// The editor's version as of the last change taken in (`EditorEvent::Changed`): a change
-    /// not yet taken in means the text is ahead of what's recorded.
-    seen: u64,
-    /// The text's length as of the last change taken in: a change made to a text of any other
-    /// length is from a document since replaced (`load`).
-    taken_len: usize,
-    /// A batch failed to fit the page: the next one sends the whole text (`Writer::replace`).
-    resend: bool,
+    /// The editor's half of the channel to `writer`: which changes are this document's
+    /// (`EditorEvent::Changed`), what goes for a batch, and what the writer's events mean.
+    outbox: Outbox,
     /// Vim's Insert session is holding the editor's undo group open.
     held: bool,
-    /// Updates sent to the writer, and how many of them the last save request covered.
-    sent: u64,
-    save_requested: u64,
     last_change: Instant,
     last_sync: Instant,
-    unsynced: bool,
     ticking: bool,
     /// Results from the writer, taken in on the tick.
     disk_events: Option<mpsc::Receiver<Event>>,
@@ -299,6 +290,9 @@ pub struct Pad {
     image_source: Option<(PathBuf, Arc<images::Source>)>,
     /// The image viewer, while an image clicked on the page is open in it (`pile_editor::viewer`).
     image_viewer: Option<(Entity<ImageViewer>, Subscription)>,
+    /// The image a card shows when its file is an image pile can read (`ImageViewer::page`), and
+    /// what hands the focus back when it turns out it can't.
+    file_image: Option<(Entity<ImageViewer>, Subscription)>,
     /// The paper and ink last handed to the editor (`sync_caret`).
     page_colours: (gpui_kit::Hsla, gpui_kit::Hsla),
     /// The find bar under the title bar (`find`), while it is open.
@@ -516,10 +510,11 @@ impl Pad {
                 cx.notify();
             }),
             // View → Private Mode: what the page shapes instead of its text, and what an open image
-            // viewer shows (its mosaic and a made-up name, D25).
+            // viewer or an image file shown as the page shows (its mosaic and a made-up name, D25).
             cx.observe_global::<gpui_kit::base::input::DisplayTransform>(|this, cx| {
                 let transform = crate::private::transform(cx);
-                if let Some((viewer, _)) = &this.image_viewer {
+                let viewers = this.image_viewer.iter().chain(&this.file_image);
+                for (viewer, _) in viewers {
                     let transform = transform.clone();
                     viewer.update(cx, |viewer, cx| viewer.set_display_transform(transform, cx));
                 }
@@ -605,6 +600,7 @@ impl Pad {
             forward: Vec::new(),
             carets: HashMap::new(),
             card: None,
+            file_image: None,
             sidebar: None,
             sidebar_open: false,
             quick_open: None,
@@ -625,15 +621,10 @@ impl Pad {
             idle: false,
             at_rest: ((0, 0), None),
             batch: None,
-            seen: 0,
-            taken_len: 0,
-            resend: false,
+            outbox: Outbox::new(0),
             held: false,
-            sent: 0,
-            save_requested: 0,
             last_change: at,
             last_sync: at,
-            unsynced: false,
             ticking: false,
             disk_events: None,
             awaiting: false,
@@ -689,6 +680,21 @@ impl Pad {
     /// The card shown instead of the editor, for a file that isn't text.
     pub fn card(&self) -> Option<&Card> {
         self.card.as_ref()
+    }
+
+    /// The image file shown as the page, in a viewer of its own, when the card's file is an image.
+    pub fn file_image(&self) -> Option<&Entity<ImageViewer>> {
+        self.file_image.as_ref().map(|(viewer, _)| viewer)
+    }
+
+    /// What the card says of its file; `None` while it shows the file's image instead.
+    pub fn card_says(&self, cx: &App) -> Option<&'static str> {
+        self.card.as_ref()?;
+        match self.file_image() {
+            Some(viewer) if viewer.read(cx).unreadable().is_none() => None,
+            Some(_) => Some("couldn't read this image"),
+            None => Some("not text pile can edit"),
+        }
     }
 
     pub fn is_main(&self) -> bool {
@@ -1083,6 +1089,9 @@ impl Pad {
         self.release_card(cx);
         let at = now();
         self.card = None;
+        if let Some((viewer, _)) = self.file_image.take() {
+            viewer.update(cx, |viewer, _| viewer.release(window));
+        }
         self.kept = None;
         let mut readonly = false;
         let mut styled = true;
@@ -1160,15 +1169,17 @@ impl Pad {
             }
             _ => String::new(),
         };
+        // An image pile can show is the page, fitted at its own DPI; the card stays for the rest.
+        if let Some(card) = self.card.as_ref().filter(|c| images::is_image(&c.path)) {
+            self.file_image = Some(self.file_image_viewer(card.path.clone(), window, cx));
+        }
         let readonly = readonly || doc.is_none();
         self.save_state = match &doc {
             Some(doc) if doc.has_file() => SaveState::Saved,
             _ => SaveState::Empty,
         };
         self.load_ages(doc.as_ref().map(Doc::ages_job), cx);
-        self.sent = 0;
-        self.save_requested = 0;
-        self.unsynced = false;
+        self.outbox = Outbox::new(text.len());
         (self.writer, self.disk_events) = match doc {
             Some(doc) => {
                 let (events, inbox) = mpsc::channel();
@@ -1207,9 +1218,6 @@ impl Pad {
         let selection = Selection::range(clamp(caret.start), clamp(caret.end));
         let config = page_config(readonly, styled, cx);
         self.batch = None;
-        self.seen = 0;
-        self.taken_len = text.len();
-        self.resend = false;
         self.held = false;
         self.editor.update(cx, |editor, cx| {
             editor.set_config(config, cx);
@@ -1298,43 +1306,39 @@ impl Pad {
     }
 
     /// Takes in what the writer reported. Results are polled on the UI's own tick rather than
-    /// pushed, so the writer thread never wakes the UI (and tests stay deterministic).
+    /// pushed, so the writer thread never wakes the UI (and tests stay deterministic). The batch
+    /// goes first: a whole text sent for a failure must hold every change (`Outbox::heard`).
     fn take_disk_events(&mut self, cx: &mut Context<Self>) {
         let Some(inbox) = &self.disk_events else {
             return;
         };
         let events: Vec<Event> = inbox.try_iter().collect();
+        if events.is_empty() {
+            return;
+        }
+        self.flush(cx);
         for event in events {
-            match event {
-                Event::Saved { updates, .. } => {
+            let text = || self.editor.read(cx).text().to_string();
+            match self.outbox.heard(self.writer.as_ref(), event, text) {
+                Heard::Saved { all_held, requested } => {
                     // Only "saved" if nothing newer has been sent or typed since.
-                    if updates == self.sent && self.batch.is_none() {
+                    if all_held && self.batch.is_none() {
                         self.save_state = SaveState::Saved;
                     }
-                    // Everything sent is held: the page has the editor's text again.
-                    if updates == self.sent {
-                        self.resend = false;
-                    }
-                    if updates >= self.save_requested {
+                    if requested {
                         self.awaiting = false;
                     }
                 }
                 // Nothing was written over another app's change: it comes in, then the page is
                 // saved with it.
-                Event::ChangedOutside => {
+                Heard::ChangedOutside => {
                     self.awaiting = false;
                     self.ask_take_in(cx);
                 }
-                Event::Failed(reason) => {
+                // The editor's whole text went again (`Outbox::heard`).
+                Heard::Failed(reason) => {
                     self.save_state = SaveState::Failed(format!("Not saved: {reason}").into());
                     self.awaiting = false;
-                    // The page may lack what failed, and every batch after it was made on top of
-                    // it: the editor's whole text goes now, and again with every batch until the
-                    // writer holds all of it.
-                    if !self.resend {
-                        self.resend = true;
-                        self.send_text(Src::Key, now(), cx);
-                    }
                 }
             }
             cx.notify();
@@ -1641,11 +1645,9 @@ impl Pad {
     /// place move through it at once, and it joins the batch for the writer. Changes arrive in
     /// order; one from a document since replaced (`load`) is dropped.
     fn changed(&mut self, changes: &ChangeSet, origin: Origin, version: u64, cx: &mut Context<Self>) {
-        if changes.len() != self.taken_len {
+        if !self.outbox.take(changes.len(), changes.new_len(), version) {
             return;
         }
-        self.taken_len = changes.new_len();
-        self.seen = version;
         let src = src_of(origin);
         // Someone else's text has no age here yet (it's in their history, not this device's).
         let change = src.map(|src| Change {
@@ -1713,25 +1715,22 @@ impl Pad {
         self.flush(cx);
         self.take_disk_events(cx);
         let clock = cx.background_executor().now();
-        if self.sent > self.save_requested && clock.duration_since(self.last_change) >= SAVE_AFTER {
+        if self.outbox.unsaved() && clock.duration_since(self.last_change) >= SAVE_AFTER {
             self.request_save(cx);
-        } else if self.unsynced && clock.duration_since(self.last_sync) >= SYNC_EVERY {
-            if let Some(writer) = &self.writer {
-                writer.sync();
-            }
-            self.unsynced = false;
+        } else if self.outbox.unsynced() && clock.duration_since(self.last_sync) >= SYNC_EVERY {
+            self.outbox.sync(self.writer.as_ref());
             self.last_sync = clock;
         }
         let keep = self.batch.is_some()
-            || self.sent > self.save_requested
-            || self.unsynced
+            || self.outbox.unsaved()
+            || self.outbox.unsynced()
             || self.awaiting;
         self.ticking = keep;
         keep
     }
 
     /// Sends the batch to the writer, which appends it to the log: the editor's own changes, no
-    /// diff and no copy of the text, unless a batch failed to fit the page (`resend`).
+    /// diff and no copy of the text, unless a batch failed (`Outbox::send`).
     fn flush(&mut self, cx: &mut Context<Self>) {
         let Some(batch) = self.batch.take() else {
             return;
@@ -1739,36 +1738,18 @@ impl Pad {
         let Some(writer) = &self.writer else {
             return;
         };
-        if self.resend {
-            self.send_text(batch.src, batch.t0, cx);
-            self.update_sidebar(cx);
-            return;
-        } else {
-            let ops: Vec<pile_core::log::Op> = batch
+        let ops = || {
+            batch
                 .changes
                 .iter_sequential()
                 .into_iter()
                 .map(pile_core::log::Op::from)
-                .collect();
-            if ops.iter().all(pile_core::log::Op::is_empty) {
-                return;
-            }
-            writer.apply(ops, batch.src, batch.t0);
-        }
-        self.sent += 1;
-        self.unsynced = true;
-        self.update_sidebar(cx);
-    }
-
-    /// Sends the editor's whole text to the writer (`Writer::replace`), which records what the
-    /// page lacks of it: how the page is settled after a batch failed.
-    fn send_text(&mut self, src: Src, t0: Zoned, cx: &mut Context<Self>) {
-        let Some(writer) = &self.writer else {
-            return;
+                .collect()
         };
-        writer.replace(self.editor.read(cx).text().to_string(), src, t0);
-        self.sent += 1;
-        self.unsynced = true;
+        let text = || self.editor.read(cx).text().to_string();
+        if self.outbox.send(writer, batch.src, batch.t0, ops, text) {
+            self.update_sidebar(cx);
+        }
     }
 
     /// Reads the shown document's ages on a background thread; edits made meanwhile are kept
@@ -1896,6 +1877,34 @@ impl Pad {
     /// The image viewer, while one is open.
     pub fn image_viewer(&self) -> Option<&Entity<ImageViewer>> {
         self.image_viewer.as_ref().map(|(viewer, _)| viewer)
+    }
+
+    /// A viewer for the image file at `path`, as the page: read through pile's image source, as
+    /// the page's previews are, off the UI thread. Once it can't be read, the card says so and the
+    /// focus it held goes back to the window (`back_to_page`).
+    fn file_image_viewer(
+        &self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<ImageViewer>, Subscription) {
+        let dir = path.parent().unwrap_or(&self.root).to_path_buf();
+        let reference = images::link(&dir, &path, "");
+        let source: Arc<dyn pile_editor::ImageSource> =
+            Arc::new(images::Source::new(dir, self.root.clone()));
+        let style = self.editor.read(cx).style().clone();
+        let transform = crate::private::transform(cx);
+        let name = file_name(&path);
+        let viewer = cx.new(|cx| {
+            ImageViewer::page(source, reference.into(), name.into(), &style, transform, cx)
+        });
+        let unreadable = cx.observe_in(&viewer, window, |this, viewer, window, cx| {
+            let viewer = viewer.read(cx);
+            if viewer.unreadable().is_some() && viewer.focus_handle(cx).is_focused(window) {
+                this.back_to_page(window, cx);
+            }
+        });
+        (viewer, unreadable)
     }
 
     /// The open image viewer, over the whole window (a thread note's too, not just its card).
@@ -2043,17 +2052,15 @@ impl Pad {
         let Some(writer) = &self.writer else {
             return;
         };
-        writer.save();
-        self.save_requested = self.sent;
-        self.awaiting = true;
         // A save syncs the log too.
-        self.unsynced = false;
+        self.outbox.save(writer);
+        self.awaiting = true;
         self.last_sync = cx.background_executor().now();
     }
 
     fn flush_and_save(&mut self, cx: &mut Context<Self>) {
         self.flush(cx);
-        if self.sent > self.save_requested {
+        if self.outbox.unsaved() {
             self.request_save(cx);
         }
     }
@@ -2065,10 +2072,11 @@ impl Pad {
         self.taking_in = None;
         self.take_in_again = false;
         self.flush(cx);
-        // After a failure the page may lack some of the editor's text: it's settled before the
-        // writer closes (the close saves what the page holds).
-        if self.resend {
-            self.send_text(Src::Key, now(), cx);
+        // The whole text goes before the writer closes (the close saves what the page holds), so
+        // the page holds it even when a failure is still on its way back.
+        if let Some(writer) = &self.writer {
+            let text = || self.editor.read(cx).text().to_string();
+            self.outbox.close(writer, text);
         }
         self.save_page_threads(cx);
         if let Some(writer) = self.writer.take() {
@@ -2177,7 +2185,7 @@ impl Pad {
         };
         self.taking_in = Some(TakingIn {
             take_in: writer.take_in(),
-            sent: self.sent,
+            sent: self.outbox.sent(),
         });
         if !self.take_in_polling {
             self.take_in_polling = true;
@@ -2229,9 +2237,13 @@ impl Pad {
                     // so the file is known again and saves go on.
                     Ok(arrival) if arrival.ops.is_empty() && arrival.outside.is_none() => {}
                     Ok(arrival) => {
-                        let unchanged = self.sent == sent
+                        // The writer held every update sent (`Arrival::held`): else one failed,
+                        // the ops are against a text that lacks it, and the whole text is on its
+                        // way.
+                        let unchanged = self.outbox.sent() == sent
+                            && arrival.held == sent
                             && self.batch.is_none()
-                            && self.editor.read(cx).version() == self.seen;
+                            && self.editor.read(cx).version() == self.outbox.seen();
                         if unchanged && take_in.apply() {
                             if !arrival.ops.is_empty() {
                                 self.apply_elsewhere(&arrival.ops, cx);
@@ -2756,6 +2768,12 @@ impl Pad {
     fn back_to_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.shown.is_some() && self.card.is_none() {
             self.focus_page(window, cx);
+        } else if let Some(viewer) = self
+            .file_image()
+            .filter(|viewer| viewer.read(cx).unreadable().is_none())
+        {
+            // Its keys (⌘+, ⌘−, ⌘0, ⌘9) zoom the image.
+            viewer.read(cx).focus_handle(cx).focus(window, cx);
         } else if let Some(sidebar) = self.sidebar() {
             sidebar.read(cx).focus_handle(cx).focus(window, cx);
         } else {
@@ -2929,6 +2947,14 @@ fn opened_notice(opened: Opened) -> Option<SharedString> {
         }
         Opened::Conflict { .. } => Some(CONFLICT_NOTICE.into()),
         Opened::Unmerged(why) => Some(unmerged_notice(&why)),
+        Opened::Kept { at } => Some(
+            format!(
+                "Text another app wrote to this page couldn't be put back when pile last saved \
+                 it. It's kept beside the page, in the hidden file {}.",
+                at.file_name().unwrap_or_default().to_string_lossy()
+            )
+            .into(),
+        ),
     }
 }
 
@@ -2954,10 +2980,53 @@ pub(crate) fn human_size(bytes: u64) -> String {
     }
 }
 
-/// A file that isn't text: its name, size, and a way to open it elsewhere.
-fn render_card(card: &Card, style: &Style, cx: &mut Context<Pad>) -> impl IntoElement {
+/// A file that isn't text: its name, size, what it is (`says`), and a way to open it elsewhere.
+/// Without `says`, its `image` instead, fitted to the page at its own DPI and zoomable, with its
+/// name and size under it.
+fn render_card(
+    card: &Card,
+    says: Option<&'static str>,
+    image: Option<&Entity<ImageViewer>>,
+    style: &Style,
+    cx: &mut Context<Pad>,
+) -> gpui_kit::AnyElement {
     let p = style.palette;
     let path = card.path.clone();
+    let open_elsewhere = div()
+        .id("open-elsewhere")
+        .text_size(style.type_.small_size)
+        .cursor_pointer()
+        .child("Open in default app")
+        .on_click(cx.listener(move |_, _, _, cx| cx.open_with_system(&path)));
+    if let (None, Some(viewer)) = (says, image) {
+        let name = file_name(&card.path);
+        let name = crate::private::transform(cx).map_or_else(|| name.clone(), |t| t(&name));
+        return div()
+            .id("file-image")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .pt(style.space.top)
+            .child(div().flex_1().min_h_0().child(viewer.clone()))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_center()
+                    .items_center()
+                    .gap(px(6.))
+                    .pt_1()
+                    .pb_3()
+                    .text_size(style.type_.small_size)
+                    .text_color(p.muted)
+                    .child(format!("{name} · {} ·", human_size(card.size)))
+                    .child(open_elsewhere.underline().hover(move |s| s.text_color(p.ink))),
+            )
+            .into_any_element();
+    }
+    let what = says.unwrap_or_default();
     div()
         .flex_1()
         .flex()
@@ -2970,20 +3039,10 @@ fn render_card(card: &Card, style: &Style, cx: &mut Context<Pad>) -> impl IntoEl
             div()
                 .text_size(style.type_.small_size)
                 .text_color(p.muted)
-                .child(format!(
-                    "{} · not text pile can edit",
-                    human_size(card.size)
-                )),
+                .child(format!("{} · {what}", human_size(card.size))),
         )
-        .child(
-            div()
-                .id("open-elsewhere")
-                .text_size(style.type_.small_size)
-                .text_color(p.accent)
-                .cursor_pointer()
-                .child("Open in default app")
-                .on_click(cx.listener(move |_, _, _, cx| cx.open_with_system(&path))),
-        )
+        .child(open_elsewhere.text_color(p.accent))
+        .into_any_element()
 }
 
 /// Whether a caret or line at `at` is inside the editor's box as it sits on screen. (The
@@ -3335,7 +3394,10 @@ impl Render for Pad {
                     .flex()
                     .when(touch, |row| row.relative().top(pull))
                     .children(self.sidebar().cloned().filter(|_| layout.sidebar))
-                    .children(self.card.as_ref().map(|card| render_card(card, &style, cx)))
+                    .children(self.card.as_ref().map(|card| {
+                        let says = self.card_says(cx);
+                        render_card(card, says, self.file_image(), &style, cx)
+                    }))
                     .when(self.card.is_none() && self.shown.is_none(), |row| {
                         row.child(
                             div()

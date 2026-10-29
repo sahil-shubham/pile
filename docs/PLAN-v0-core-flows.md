@@ -409,6 +409,7 @@ without taking over; make it the default from Finder's Get Info.)*
 | ⌘O | System open dialog (GPUI can't start it in a given folder, so macOS shows the last one used) |
 | ⌘P / ⌘⇧F / sidebar | Within the window's root |
 | Binary or non-UTF-8 file | A quiet card with the file's name, size and "Open in default app". Never garbled text |
+| Image file pile can read (PNG, JPEG, GIF, WebP, BMP, TIFF) | The image as the page: fitted to the window at its own DPI, centred, never past 100 % until zoomed (pinch, ⌘+ ⌘− ⌘0 ⌘9, the image viewer's), with its name and size under it and a quiet "Open in default app". One that can't be read keeps the card, saying "couldn't read this image" |
 | Large file (> 10 MB) | Opens read-only with highlighting off, and says so |
 
 ## 8. Keys (all of v0)

@@ -24,7 +24,7 @@ struct Faulty<'a> {
     /// The next write of a name starting with this goes through, but is reported failed.
     lost_answer: Mutex<Option<&'static str>>,
     /// Reads of names starting with this fail.
-    failing_get: Mutex<Option<&'static str>>,
+    failing_get: Mutex<Option<String>>,
     failing_delete: AtomicBool,
     /// Run once, the first time this prefix is listed, after the listing is made and before
     /// it's returned: what it writes isn't in that listing.
@@ -63,6 +63,7 @@ impl Store for Faulty<'_> {
             .failing_get
             .lock()
             .unwrap()
+            .as_deref()
             .is_some_and(|prefix| name.starts_with(prefix))
         {
             return Err(cut());
@@ -287,6 +288,38 @@ fn a_damaged_newest_manifest_gives_way_to_the_one_before() {
         "{:?}",
         report.problems
     );
+}
+
+/// The newest manifest, a delta, written over (manifests aren't locked): the device sends what it
+/// said again on its next push, though nothing new was written, and the phone gets it. Once seen
+/// intact, an idle push reads none of this device's manifests. (Found by specs/sync.qnt's
+/// EveryEditArrives.) Pages enough that a change goes as a delta.
+#[test]
+fn a_newest_delta_written_over_goes_again_and_an_idle_push_reads_nothing_of_its_own() {
+    let bucket = tempfile::tempdir().unwrap();
+    let store = Faulty::new(bucket.path());
+    let keys = Keys::new(&[14; 32]);
+    let mac = Device::new(MAC, "Mac");
+    let phone = Device::new(PHONE, "iPhone");
+    for i in 0..12 {
+        mac.write(&format!("page-{i:02}.md"), |_| format!("Page {i}.\n"));
+    }
+    mac.write("note.md", |_| "one\n".into());
+    mac.sync(&store, &keys);
+    mac.write("note.md", |b| format!("{b}two\n"));
+    mac.sync(&store, &keys);
+    let newest = manifests(bucket.path(), &keys, MAC).pop().unwrap();
+    fs::write(&newest, b"written over").unwrap();
+
+    mac.sync(&store, &keys);
+    try_sync(&phone, &store, &keys).unwrap();
+    assert_eq!(phone.read("note.md").as_deref(), Some("one\ntwo\n"));
+    // Seen intact now: an idle push doesn't read it again.
+    mac.sync(&store, &keys);
+    *store.failing_get.lock().unwrap() = Some(prefix(&keys, MAC));
+    Sync::new(&mac.pile, &store, &keys, mac.name)
+        .push(&now(), &mut Report::default())
+        .unwrap();
 }
 
 #[test]
@@ -642,7 +675,7 @@ fn the_probe_leaves_nothing_readable_even_when_reading_it_back_fails() {
     let keys = Keys::new(&[19; 32]);
     let bucket = tempfile::tempdir().unwrap();
     let store = Faulty::new(bucket.path());
-    *store.failing_get.lock().unwrap() = Some("probe/");
+    *store.failing_get.lock().unwrap() = Some("probe/".to_owned());
     let err = check_store(&store, &keys).unwrap_err();
     assert!(!err.to_string().contains("removed"), "{err}");
     assert_eq!(

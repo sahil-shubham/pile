@@ -21,9 +21,7 @@
 //! same folder name apart in one backup folder.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
@@ -32,7 +30,8 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
-use crate::save::{create_dirs, full_sync, write_atomic};
+use crate::disk::{self, EntryOps, FileOps, Kind, Open};
+use crate::save::{create_dirs, write_atomic};
 
 const VERSION: u32 = 1;
 /// The pile's id, in `.pile/`.
@@ -120,7 +119,7 @@ struct Cached {
 /// writes atomically, so a file read while it's being saved is the old or the new one, whole; a
 /// file that disappears during the walk is left out.
 pub fn snapshot(root: &Path, folder: &Path, now: Timestamp) -> io::Result<Outcome> {
-    let root = root.canonicalize().map_err(|e| at(e, root))?;
+    let root = disk::canonicalize(root).map_err(|e| at(e, root))?;
     let folder = existing_folder(folder)?;
     let store = folder.join(store_name(&root, &pile_id(&root)?));
     let objects = store.join("objects");
@@ -135,7 +134,7 @@ pub fn snapshot(root: &Path, folder: &Path, now: Timestamp) -> io::Result<Outcom
         .flat_map(|m| m.files.iter().map(|f| f.hash.clone()))
         .collect();
     let cache_path = root.join(".pile").join(CACHE);
-    let cache: Cache = fs::read(&cache_path)
+    let cache: Cache = disk::read(&cache_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
@@ -145,17 +144,17 @@ pub fn snapshot(root: &Path, folder: &Path, now: Timestamp) -> io::Result<Outcom
     let mut new_dirs = BTreeSet::new();
 
     for (path, rel) in walk(&root, &[&folder, &store])? {
-        let meta = match fs::symlink_metadata(&path) {
+        let meta = match disk::symlink_metadata(&path) {
             Ok(meta) if meta.is_file() => meta,
             Ok(_) => continue,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(at(e, &path)),
         };
         let mtime = meta
-            .mtime()
+            .mtime
             .saturating_mul(1_000_000_000)
-            .saturating_add(meta.mtime_nsec());
-        let mut size = meta.len();
+            .saturating_add(meta.mtime_nsec);
+        let mut size = meta.len;
         let cached = cache
             .files
             .get(&rel)
@@ -172,7 +171,7 @@ pub fn snapshot(root: &Path, folder: &Path, now: Timestamp) -> io::Result<Outcom
             }
         };
         if !present.contains(&hash) {
-            if !object_path(&objects, &hash).exists() {
+            if !disk::exists(&object_path(&objects, &hash)) {
                 // A cached hash whose object isn't here (a new backup folder): read it now.
                 let read = match bytes.take() {
                     Some(read) => read,
@@ -188,14 +187,18 @@ pub fn snapshot(root: &Path, folder: &Path, now: Timestamp) -> io::Result<Outcom
                 };
                 let dest = object_path(&objects, &hash);
                 let dir = dest.parent().expect("objects have a folder");
-                if !dir.exists() {
-                    fs::create_dir(dir).or_else(|e| match e.kind() {
-                        io::ErrorKind::AlreadyExists => Ok(()),
-                        _ => Err(at(e, dir)),
-                    })?;
+                if !disk::exists(dir) {
+                    match disk::create_dir(dir) {
+                        Ok(()) => crate::save::made(dir),
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(e) => return Err(at(e, dir)),
+                    }
                     new_dirs.insert(objects.clone());
                 }
                 if write_once(&dest, &read, false)? {
+                    // On the disk with its folder's flush below; until then, a failed snapshot
+                    // leaves it for the next one's `create_dirs(&objects)` to flush.
+                    crate::save::made(&dest);
                     outcome.new_objects += 1;
                     outcome.new_bytes += size;
                     new_dirs.insert(dir.to_path_buf());
@@ -217,7 +220,7 @@ pub fn snapshot(root: &Path, folder: &Path, now: Timestamp) -> io::Result<Outcom
             path: rel,
             hash,
             size,
-            modified: Timestamp::new(meta.mtime(), meta.mtime_nsec() as i32)
+            modified: Timestamp::new(meta.mtime, meta.mtime_nsec as i32)
                 .unwrap_or(Timestamp::UNIX_EPOCH)
                 .to_string(),
         });
@@ -232,6 +235,7 @@ pub fn snapshot(root: &Path, folder: &Path, now: Timestamp) -> io::Result<Outcom
     if !unchanged {
         for dir in &new_dirs {
             sync_dir(dir)?;
+            crate::save::entered_in(dir);
         }
         let manifest = Manifest {
             version: VERSION,
@@ -317,7 +321,7 @@ pub fn restore(
             .ok_or_else(|| not_found(format!("no snapshots in {}", store.display())))?
     } else {
         let name = snapshot.strip_suffix(".json").unwrap_or(snapshot);
-        if parse_name(name).is_none() || !snapshots.join(format!("{name}.json")).exists() {
+        if parse_name(name).is_none() || !disk::exists(&snapshots.join(format!("{name}.json"))) {
             return Err(not_found(format!("no snapshot named {snapshot}")));
         }
         name.to_owned()
@@ -350,7 +354,7 @@ pub fn restore(
         )));
     }
 
-    match fs::read_dir(dest) {
+    match disk::read_dir(dest) {
         Ok(mut entries) => {
             if entries.next().is_some() {
                 return Err(io::Error::new(
@@ -363,7 +367,7 @@ pub fn restore(
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(dest).map_err(|e| at(e, dest))?
+            disk::create_dir_all(dest).map_err(|e| at(e, dest))?
         }
         Err(e) => return Err(at(e, dest)),
     }
@@ -383,7 +387,7 @@ pub fn restore(
             )));
         }
         let object = object_path(&objects, &file.hash);
-        let bytes = fs::read(&object).map_err(|e| {
+        let bytes = disk::read(&object).map_err(|e| {
             io::Error::new(
                 e.kind(),
                 format!("{}: backup object {}: {e}", file.path, object.display()),
@@ -398,13 +402,9 @@ pub fn restore(
         }
         let target = dest.join(rel);
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| at(e, parent))?;
+            disk::create_dir_all(parent).map_err(|e| at(e, parent))?;
         }
-        let mut out = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&target)
-            .map_err(|e| at(e, &target))?;
+        let mut out = disk::open(&target, &Open::write().create_new()).map_err(|e| at(e, &target))?;
         out.write_all(&bytes).map_err(|e| at(e, &target))?;
         if let Ok(modified) = file.modified.parse::<Timestamp>() {
             out.set_modified(SystemTime::from(modified))
@@ -422,7 +422,7 @@ fn walk(root: &Path, skip: &[&Path]) -> io::Result<Vec<(PathBuf, String)>> {
     let mut out = Vec::new();
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
-        let entries = match fs::read_dir(&dir) {
+        let entries = match disk::read_dir(&dir) {
             Ok(entries) => entries,
             // Removed since its parent was listed.
             Err(e) if e.kind() == io::ErrorKind::NotFound && dir != root => continue,
@@ -432,15 +432,15 @@ fn walk(root: &Path, skip: &[&Path]) -> io::Result<Vec<(PathBuf, String)>> {
             let entry = entry.map_err(|e| at(e, &dir))?;
             let path = entry.path();
             // Not followed: a symlink is skipped, whatever it points to.
-            let kind = entry.file_type().map_err(|e| at(e, &path))?;
+            let kind = entry.kind().map_err(|e| at(e, &path))?;
             let name = entry.file_name();
-            if kind.is_dir() {
+            if kind == Kind::Dir {
                 if name != ".git" && !skip.contains(&path.as_path()) {
                     dirs.push(path);
                 }
                 continue;
             }
-            if !kind.is_file() || name == ".DS_Store" || name.to_string_lossy().ends_with(SAVE_TEMP)
+            if kind != Kind::File || name == ".DS_Store" || name.to_string_lossy().ends_with(SAVE_TEMP)
             {
                 continue;
             }
@@ -469,14 +469,14 @@ fn pile_id(root: &Path) -> io::Result<String> {
     if let Some(id) = read_pile_id(&path)? {
         return Ok(id);
     }
-    fs::create_dir_all(root.join(".pile")).map_err(|e| at(e, root))?;
+    disk::create_dir_all(&root.join(".pile")).map_err(|e| at(e, root))?;
     // Another pile process may make one at the same moment; whichever lands first is the id.
     write_once(&path, format!("{}\n", Ulid::generate()).as_bytes(), true)?;
     read_pile_id(&path)?.ok_or_else(|| not_found(format!("{}: missing", path.display())))
 }
 
 fn read_pile_id(path: &Path) -> io::Result<Option<String>> {
-    match fs::read_to_string(path) {
+    match disk::read_to_string(path) {
         Ok(text) => {
             let id = text.trim();
             id.parse::<Ulid>()
@@ -503,10 +503,10 @@ fn find_store(root: &Path, folder: &Path) -> io::Result<Option<PathBuf>> {
     let folder = existing_folder(folder)?;
     if let Some(id) = read_pile_id(&root.join(".pile").join(PILE_ID))? {
         let store = folder.join(store_name(root, &id));
-        return Ok(store.join("snapshots").is_dir().then_some(store));
+        return Ok(disk::is_dir(&store.join("snapshots")).then_some(store));
     }
     let prefix = format!("{}-", pile_name(root));
-    let mut found: Vec<PathBuf> = fs::read_dir(&folder)
+    let mut found: Vec<PathBuf> = disk::read_dir(&folder)
         .map_err(|e| at(e, &folder))?
         .filter_map(Result::ok)
         .filter(|e| {
@@ -514,7 +514,7 @@ fn find_store(root: &Path, folder: &Path) -> io::Result<Option<PathBuf>> {
             name.len() == prefix.len() + 8 && name.starts_with(&prefix)
         })
         .map(|e| e.path())
-        .filter(|p| p.join("snapshots").is_dir())
+        .filter(|p| disk::is_dir(&p.join("snapshots")))
         .collect();
     match found.len() {
         0 | 1 => Ok(found.pop()),
@@ -535,8 +535,8 @@ fn find_store(root: &Path, folder: &Path) -> io::Result<Option<PathBuf>> {
 }
 
 fn existing_folder(folder: &Path) -> io::Result<PathBuf> {
-    match fs::metadata(folder) {
-        Ok(meta) if meta.is_dir() => folder.canonicalize().map_err(|e| at(e, folder)),
+    match disk::metadata(folder) {
+        Ok(meta) if meta.is_dir() => disk::canonicalize(folder).map_err(|e| at(e, folder)),
         Ok(_) => Err(invalid(format!(
             "backup folder {} isn't a folder",
             folder.display()
@@ -551,7 +551,7 @@ fn existing_folder(folder: &Path) -> io::Result<PathBuf> {
 
 /// Snapshot names in `snapshots`, oldest first.
 fn names(snapshots: &Path) -> io::Result<Vec<String>> {
-    let mut names: Vec<(String, u32)> = fs::read_dir(snapshots)
+    let mut names: Vec<(String, u32)> = disk::read_dir(snapshots)
         .map_err(|e| at(e, snapshots))?
         .filter_map(Result::ok)
         .filter_map(|e| {
@@ -589,7 +589,7 @@ fn latest_manifest(snapshots: &Path) -> io::Result<Option<Manifest>> {
 }
 
 fn read_manifest(path: &Path) -> io::Result<Manifest> {
-    let bytes = fs::read(path).map_err(|e| at(e, path))?;
+    let bytes = disk::read(path).map_err(|e| at(e, path))?;
     let manifest: Manifest =
         serde_json::from_slice(&bytes).map_err(|e| invalid(format!("{}: {e}", path.display())))?;
     if manifest.version != VERSION {
@@ -629,7 +629,7 @@ fn safe_relative(path: &str) -> io::Result<&Path> {
 /// The file's bytes, or `None` if it's gone. Read whole: the object must be exactly the bytes that
 /// were hashed, and journal files are small.
 fn read_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
-    match fs::read(path) {
+    match disk::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(at(e, path)),
@@ -641,7 +641,7 @@ static TEMP: AtomicU64 = AtomicU64::new(0);
 /// Writes `bytes` to `dest` unless something is already there, and says whether it wrote. The
 /// bytes go to a temp file in the same folder and are renamed into place without replacing
 /// anything, so `dest` is never half-written and never overwritten. `full` also flushes the
-/// drive's cache (`save::full_sync`).
+/// drive's cache (`FileOps::full_sync`).
 fn write_once(dest: &Path, bytes: &[u8], full: bool) -> io::Result<bool> {
     let dir = dest
         .parent()
@@ -653,28 +653,26 @@ fn write_once(dest: &Path, bytes: &[u8], full: bool) -> io::Result<bool> {
         TEMP.fetch_add(1, Ordering::Relaxed)
     ));
     let result = (|| {
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let mut file = disk::open(&tmp, &Open::write().create_new())?;
         file.write_all(bytes)?;
         if full {
-            full_sync(&file)?;
+            file.full_sync()?;
         } else {
-            file.sync_all()?;
+            file.sync()?;
         }
         drop(file);
         crate::save::rename_new(&tmp, dest)
     })();
     if !matches!(result, Ok(true)) {
-        let _ = fs::remove_file(&tmp);
+        let _ = disk::remove_file(&tmp);
     }
     result.map_err(|e| at(e, dest))
 }
 
-/// Flushes the names made in `dir` (`full_sync`): a plain `fsync` of an APFS folder doesn't
-/// reach the disk, and a manifest naming an object whose name was lost can't be restored.
+/// Flushes the names made in `dir` (`FileOps::full_sync`): a plain `fsync` of an APFS folder
+/// doesn't reach the disk, and a manifest naming an object whose name was lost can't be restored.
 fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)
-        .and_then(|d| full_sync(&d))
-        .map_err(|e| at(e, dir))
+    disk::sync_dir(dir).map_err(|e| at(e, dir))
 }
 
 fn hostname() -> String {
@@ -703,6 +701,7 @@ fn not_found(message: String) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::{self, File};
 
     /// A pile folder named `journal` and an empty backup folder, side by side.
     fn setup() -> (tempfile::TempDir, PathBuf, PathBuf) {

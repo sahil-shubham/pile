@@ -696,8 +696,19 @@ tripwire.
   those past the first. A device writes no newer format than every device it has seen reads (`.pile/format` for the
   log), and never says or writes less than the newest in its published history (no way down: a device that can't
   read it updates); one meeting a format it can't read takes nothing of that device's and says "update pile"; a page
-  with a newer segment anywhere in its own history opens read-only, nothing cut, and stays unsent.
+  with a newer segment anywhere in its own history opens read-only, nothing cut, and stays unsent. A delta goes only
+  on a base in no newer format than the delta says (the base keeps its `f` in the sync state): a device that came
+  down to an older device's format sends a full manifest first, since a delta on its newer base left the older
+  device told to update and taking nothing (2026-10-30, found by `specs/sync.qnt`'s FormatRule and replayed on the
+  real code; `tests/formats.rs` `a_device_come_down_to_an_older_format_sends_no_delta_on_a_base_in_the_newer_one`).
   `Sync::with_formats` and `pile_core::format::playing` play older and newer builds in tests.
+- **The newest manifest, as written** (2026-10-30): the sync state keeps its digest and what the list said of it,
+  like the base's. A push with nothing else to send compares the tag its listing already returns, and reads the
+  manifest back only when the tag differs; written over, it goes again (as the next delta or full one). Before,
+  a written-over delta left what it carried unsent until the device wrote again (found by `specs/sync.qnt`'s
+  EveryEditArrives; `tests/faults.rs`
+  `a_newest_delta_written_over_goes_again_and_an_idle_push_reads_nothing_of_its_own`). Stores without tags leave it
+  unchecked; the folder, S3/R2 and pile's server all give one.
 - **iPhone**: the sync going to the back runs in a `beginBackgroundTask` (`pile::sync::keep_running_with`, from
   `crates/pile-ios/ios/main.m`), let go once no sync is running or waiting; a short one bridges
   `sceneDidEnterBackground` to it. Cut off by iOS, the push is an interrupted one and finishes next time.

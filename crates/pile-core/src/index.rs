@@ -8,14 +8,13 @@
 //! history is adopted) and the next write replaces it, and a failed write is ignored.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::io;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use crate::disk;
 use crate::log::{self, state_hash};
 use crate::save;
 
@@ -35,7 +34,7 @@ fn index_path(private: &Path) -> PathBuf {
 }
 
 fn load(private: &Path) -> Index {
-    fs::read(index_path(private))
+    disk::read(&index_path(private))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default()
@@ -117,13 +116,12 @@ pub(crate) fn adopt(
 /// names this same file differently only in case (a case-only rename on a case-insensitive volume).
 /// Anything else at `old` (the original of a copy, a new file) means it wasn't a move.
 fn gone(old: &Path, new: &Path) -> bool {
-    match fs::metadata(old) {
+    match disk::metadata(old) {
         Err(e) => e.kind() == io::ErrorKind::NotFound,
         Ok(at_old) => {
             old.to_string_lossy().to_lowercase() == new.to_string_lossy().to_lowercase()
-                && fs::metadata(new).is_ok_and(|at_new| {
-                    (at_old.dev(), at_old.ino()) == (at_new.dev(), at_new.ino())
-                })
+                && disk::metadata(new)
+                    .is_ok_and(|at_new| (at_old.dev, at_old.ino) == (at_new.dev, at_new.ino))
         }
     }
 }
@@ -131,6 +129,7 @@ fn gone(old: &Path, new: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn a_damaged_index_reads_as_empty_and_is_replaced_on_write() {

@@ -69,11 +69,11 @@ impl PileDir {
 
     /// The dates that have a day page, oldest first.
     pub fn day_pages(&self) -> Vec<Date> {
-        let mut dates: Vec<Date> = std::fs::read_dir(self.days())
+        let mut dates: Vec<Date> = crate::disk::read_dir(&self.days())
             .into_iter()
             .flatten()
             .filter_map(Result::ok)
-            .filter_map(|e| day_of_path(&e.path()))
+            .filter_map(|e| day_of_path(&crate::disk::EntryOps::path(&e)))
             .collect();
         dates.sort();
         dates
@@ -90,10 +90,12 @@ impl PileDir {
         path.starts_with(&self.root)
     }
 
+    /// Makes the pile's folders, each flushed into its parent (`save::create_dirs`): a page or
+    /// history flushed into a folder whose own name a power cut lost is lost with it.
     pub fn ensure(&self) -> io::Result<()> {
-        std::fs::create_dir_all(self.days())?;
-        std::fs::create_dir_all(self.root.join("agent").join("skills"))?;
-        std::fs::create_dir_all(self.private())?;
+        crate::save::create_dirs(&self.days())?;
+        crate::save::create_dirs(&self.root.join("agent").join("skills"))?;
+        crate::save::create_dirs(&self.private())?;
         Ok(())
     }
 }
@@ -136,5 +138,20 @@ mod tests {
             Some(d("2026-10-09"))
         );
         assert_eq!(pile.day_of(&dir.path().join("2026-10-09.md")), None);
+    }
+
+    #[test]
+    fn the_folders_ensure_makes_survive_a_power_cut_right_after() {
+        let sim = crate::disk::sim::Sim::new();
+        let pile = PileDir::new(sim.root().join("pile"), "01J9ZK3Q6V8M2T4N7R1B5C0D9E");
+        pile.ensure().unwrap();
+        sim.crash();
+        for dir in [
+            pile.days(),
+            pile.root().join("agent").join("skills"),
+            pile.private(),
+        ] {
+            assert!(crate::disk::is_dir(&dir), "{} is on the disk", dir.display());
+        }
     }
 }

@@ -1,0 +1,8 @@
+{
+  "name": "pile-specs-toolchain",
+  "private": true,
+  "description": "Quint, pinned, for scripts/check-specs.sh (installed under ~/.cache/pile-formal/quint)",
+  "dependencies": {
+    "@informalsystems/quint": "0.33.1"
+  }
+}

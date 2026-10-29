@@ -75,12 +75,16 @@ Why not the others as the one framework:
 | Finding | Found by | State |
 |---|---|---|
 | A save wrote the page before the log was flushed: after a power cut your own typing came back recorded as another app's change (G2) | Verus, Lean, Quint, P, FizzBee | **Fixed** `f8410dd`, power-cut test |
-| The server's pending-change fix could still leave a device told "nothing new" until the next change (slow upload past 30 s, or a restart mid-write, plus a lost notice) | Lean, Quint, Stateright, FizzBee; replayed on real code by Quint and Stateright | Being fixed |
+| The server's pending-change fix could still leave a device told "nothing new" until the next change (slow upload past 30 s, or a restart mid-write, plus a lost notice) | Lean, Quint, Stateright, FizzBee; replayed on real code by Quint and Stateright | **Fixed** `2b9773f`; `specs/server.qnt` S4 holds under fairness, both old routes must fail, traces replayed on the real gateway |
+| A removal whose bucket write lands after a fresh Durable Object instance listed the bucket isn't in force in that instance until it's sent again (its remover was told it failed, so acknowledged removals stay out) | `specs/server.qnt` (`BucketIsTruth`), replayed on the real registry | Known; [INFERENCE] whether R2 can land a write after its instance is gone |
 | The folder flush after a rename is a plain `fsync`, not `F_FULLFSYNC` (`save.rs:169`) | Stateright, P | Being measured |
 | Another app writing in place after pile's swap loses its bytes; on non-Apple disks the check-then-rename window remains | Stateright, FizzBee, P | Known and documented in `save.rs`; no change |
 | PObserve checked every chain in Sahil's real edit log (750 chains, 72,650 records): no rule broken | P | — |
 
-## How it lands in the repo (once approved)
+## How it lands in the repo
+
+Landed for the server (2026-10-30): `specs/server.qnt`, `crates/pile-specs`, `scripts/check-specs.sh`; how to run
+them and what each check shows: [`specs/README.md`](../../../specs/README.md). The plan, as approved:
 
 1. `specs/` at the root: one Quint spec per area (`server.qnt`, `sync.qnt`, `save.qnt`, `writer.qnt`), each property a
    named claim matching `PLAN-guarantees.md` (G1–G8).
@@ -91,3 +95,9 @@ Why not the others as the one framework:
 4. Shuttle tests beside the writer channel (area B).
 5. Order: the server spec first (it's done in the pilot and the server is about to carry real data), then sync, then
    the filesystem seam and the save spec, then Shuttle.
+
+## Code level (proposed 2026-10-30, awaiting Sahil)
+
+Below the specs, the functions that decide whether data is kept or let in: **Verus**, proving pile's own functions
+for every input, over Kani, which checks the code as written but didn't finish on pile's targets at useful sizes.
+Pilot, results and the crate-by-crate order in [code-level.md](code-level.md); pilots in `pilots/code-level/`.
