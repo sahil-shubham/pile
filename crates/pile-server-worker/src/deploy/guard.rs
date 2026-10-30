@@ -382,8 +382,9 @@ pub enum Action<'a> {
     EnableWorkersDev(&'a str),
     /// The script and the Durable Object namespaces it implements.
     DeleteScript(&'a str),
-    /// The script's invocations between two times (RFC 3339): requests, errors, CPU time
-    /// (GraphQL Analytics, `workersInvocationsAdaptive`).
+    /// The script's invocations between two times (RFC 3339), one row a second and outcome:
+    /// requests, errors, CPU time (sum, quantiles, max, min), wall time, response body sizes,
+    /// the sampling interval (GraphQL Analytics, `workersInvocationsAdaptive`).
     Invocations { script: &'a str, since: &'a str, until: &'a str },
 }
 
@@ -637,8 +638,10 @@ impl Guarded {
             Invocations { script, since, until } => {
                 let query = "query Invocations($account: string, $script: string, $since: string, $until: string) { \
                      viewer { accounts(filter: {accountTag: $account}) { \
-                     workersInvocationsAdaptive(limit: 100, filter: {scriptName: $script, datetime_geq: $since, datetime_leq: $until}) { \
-                     sum { requests errors } quantiles { cpuTimeP50 cpuTimeP99 } dimensions { datetime status } } } } }";
+                     workersInvocationsAdaptive(limit: 2000, orderBy: [datetime_ASC], filter: {scriptName: $script, datetime_geq: $since, datetime_leq: $until}) { \
+                     sum { requests errors cpuTimeUs responseBodySize } quantiles { cpuTimeP50 cpuTimeP99 } \
+                     max { cpuTime wallTime responseBodySize } min { cpuTime responseBodySize } avg { sampleInterval } \
+                     dimensions { datetime status } } } } }";
                 let variables =
                     json!({ "account": self.credentials.account.expose(), "script": script, "since": since, "until": until });
                 ("POST", "/graphql".to_owned(), Payload::Json(json!({ "query": query, "variables": variables })))

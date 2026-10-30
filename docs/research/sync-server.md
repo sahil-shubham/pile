@@ -180,8 +180,9 @@ all read 2026-10-29): a normal day is 0.6 % of the Worker day, 0.7 % of the DO d
 against 6.8 % today); a heavy day 3.4 % / 4.1 % and 32,400 Class A a month (3.2 %, against 15 % today). The saving is the polling:
 a listing is Class A, today each device lists twice every 30 s, and through the server a look for news that finds
 none is answered 304 from the manifests' generation without touching R2. A first sync and a join are one request per
-object either way (867 objects for 20 MB: chunks and snapshots); the free day takes about 115 such piles. Not yet
-measured: CPU per request on the Worker (Phase 0), and the doorbell's real reconnect rate on a phone.
+object either way (867 objects for 20 MB: chunks and snapshots); the free day takes about 115 such piles. CPU per
+request is measured in `server-cpu.md`: 2.3–7.1 ms warm for every shipped request kind, whatever the body's size.
+Not yet measured: the doorbell's real reconnect rate on a phone.
 
 ### Phase 0: the Cloudflare checks
 
@@ -199,7 +200,7 @@ small (one 32 MiB write in all; the totals are printed). Run:
 - Two devices travel through the Worker: <!-- phase0:travel -->Run 2026-10-30: the Mac joined by the setup code and invited the iPhone in 4.8 s; the pile travelled both ways and merged in 47.7 s (`common::travels_between`); the bucket, read through the API, holds nothing readable.<!-- /phase0:travel -->
 - R2 binding put with If-None-Match refuses a second write atomically: <!-- phase0:race -->Run 2026-10-30: 5 rounds of two concurrent binding puts with `If-None-Match: *` (different bytes, one name): exactly one written each time (taken/written, written/taken, written/taken, taken/written, taken/written). Two devices racing a write through the gate: one 201, one 412. A write whose bytes aren't the signed SHA-256: HTTP 400 `{"code":"bad-request","error":"the bytes aren't the ones signed","time":1793344147}`.<!-- /phase0:race -->
 - The bucket lock applies through the binding: <!-- phase0:lock -->Run 2026-10-30: with an Age rule of 86400 s on `c/`, a chunk just written through the gate, then asked of the binding itself: overwrite HTTP 409 {"refused":"put: The object is locked by the bucket policy. (10069)"}, delete HTTP 409 {"refused":"delete: The object is locked by the bucket policy. (10069)"} (1 try, 4 s after the rule was set); a write outside `c/` through the same route: HTTP 201.<!-- /phase0:lock -->
-- CPU per 32 MiB proxied write: <!-- phase0:cpu -->Run 2026-10-30: a 32 MiB write through the Worker took 5.1 s and succeeded (no error 1102, the free plan's 10 ms CPU limit); the analytics for the 5 invocation(s) in the ±5 s around it: highest CPU p99 40.34 ms.<!-- /phase0:cpu -->
+- CPU per 32 MiB proxied write: <!-- phase0:cpu -->Run 2026-10-30: a 32 MiB write through the Worker took 5.1 s and succeeded (no error 1102, the free plan's 10 ms CPU limit); the analytics for the 5 invocation(s) in the ±5 s around it: highest CPU p99 40.34 ms.<!-- /phase0:cpu --> That figure is the highest of every invocation in the window. Measured alone, the write costs 1.2–2.7 ms at any size, and a new isolate's first request 12–32 ms (`server-cpu.md` §3–4).
 - The DO doorbell delivers to a hibernated socket: <!-- phase0:bell -->Run 2026-10-30: the iPhone's socket idled 30 s, then the Mac wrote a manifest: the iPhone heard `manifests` 2192 ms after the write was sent (from b44c3cdf3db96de3ce4391cde51930ef); another instance of the object rang (1a18ba6cb68-cff6001f before the idle, 1a18ba74bf6-44636bde after): it was evicted while it hibernated, and the socket stayed.<!-- /phase0:bell -->
 - A removed device is refused: <!-- phase0:remove -->Run 2026-10-30: the Mac removed the iPhone; its next request: `listing: this device was removed from pile's server (this device was removed at 1793344361 by b44c3cdf3db96de3ce4391cde51930ef) (removed)` (PermissionDenied); its doorbell was told and closed.<!-- /phase0:remove -->
 - Undo (Worker, DO namespace and bucket gone): <!-- phase0:undo -->Run 2026-10-30: removed the Worker pile-poc-93bkop3a, the lock rules of pile-poc-93bkop3a, 31 objects of pile-poc-93bkop3a, the bucket pile-poc-93bkop3a; nothing is left. Afterwards the Worker is gone, the bucket gone, its Durable Object namespace gone.<!-- /phase0:undo -->
@@ -431,7 +432,7 @@ Every request carries `Pile-Device: <device id>`, `Pile-Time: <unix seconds>` an
 |---|---|---|
 | Removal takes effect | On the next request (within the server's ~60 s cache of the device list) | When the token runs out |
 | Server state | None beyond the device list | A token secret, expiry |
-| Cost per request | One Ed25519 check `[INFERENCE: well under 1 ms in wasm, inside the free plan's 10 ms]` | One HMAC check |
+| Cost per request | One Ed25519 check: 0.17 ms in wasm (`server-cpu.md` §3.1) | One HMAC check |
 | A captured request | Replays only within ±5 minutes, and only what it already did (below) | Whole token usable for 15 minutes |
 
 The body itself isn't hashed into the signature: hashing 32 MiB would cost the free plan's CPU budget many times over
@@ -546,10 +547,12 @@ is the alternative (decision 4).
 | Requests | One Worker request per S3 call | Two | Fewer to the Worker |
 
 Through the server is simplest and the only one that needs no key at all. Bodies are streamed into the binding
-(`workers-rs` passes a `ReadableStream`, `r2/mod.rs` `Data::ReadableStream`), so memory (128 MB) and CPU stay small
-`[INFERENCE: measure in phase 0]`. The server refuses bodies over 64 MiB; images and other files, when they sync, go in
-parts of at most 32 MiB `[INFERENCE: the attachment format isn't designed yet]`. Temporary credentials are the right
-tool for the hosted service at scale (§8), where keeping bytes off the Worker matters.
+(`workers-rs` passes a `ReadableStream`, `r2/mod.rs` `Data::ReadableStream`), so memory (128 MB) and CPU stay small:
+measured at 1.2–2.7 ms for 1 KiB to 32 MiB (`server-cpu.md`). The server refuses bodies over 64 MiB. Images and other
+files, when they sync, go in parts. `server-cpu.md` §5 and §8 explain why the parts are 4 MiB: a slow upload outlives
+the replay window, which has nothing to do with CPU.
+Temporary credentials are the right tool for the hosted service at scale (§8), where keeping bytes off the Worker
+matters.
 
 ### 4.7 The doorbell
 

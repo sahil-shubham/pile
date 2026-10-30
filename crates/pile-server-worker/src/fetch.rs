@@ -37,6 +37,10 @@ async fn fetch(request: web_sys::Request, env: Env, _ctx: Context) -> Result<web
         Some(stream) => Body::Stream(stream),
         None => Body::Bytes(Vec::new()),
     };
+    #[cfg(feature = "cpu")]
+    if head.target.starts_with("/phase0/cpu/") {
+        return crate::cpu::answer(&env, &request, head, body, now).await;
+    }
     #[cfg(feature = "phase0")]
     if head.target.starts_with("/phase0/") {
         return crate::phase0::answer(&env, head, body, now).await;

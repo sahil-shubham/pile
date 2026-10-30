@@ -15,6 +15,10 @@ crate-type = ["cdylib", "rlib"]
 # The Phase 0 suite's extra routes (`/phase0/`): writes straight to the R2 binding, past the
 # gate, to show what the bucket itself refuses. Only the suite deploys it.
 phase0 = []
+# The CPU experiments' routes (`/phase0/cpu/`, `docs/research/server-cpu.md`): ways of handling
+# a body side by side, each request's CPU read from the analytics. Only pile-sync's
+# `tests/worker_cpu.rs` deploys it, as a phase 0 build.
+cpu = ["phase0"]
 
 [dependencies]
 pile-protocol = { path = "../pile-protocol" }
