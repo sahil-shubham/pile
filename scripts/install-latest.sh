@@ -14,6 +14,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 # Hooks run with git's variables pointing at this checkout; the build tree needs its own.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+# Only the main checkout installs. The hooks path is relative (.githooks), so every worktree runs
+# these hooks too: `git worktree add` (a post-checkout) and commits made in a worktree (a bench
+# baseline, the install tree itself) would otherwise start a second installer with its own lock,
+# a nested install-tree and another full release build, racing this one into /Applications.
+main=$(dirname "$(git rev-parse --path-format=absolute --git-common-dir)")
+[[ "$(git rev-parse --show-toplevel)" == "$main" ]] || exit 0
 root=$PWD
 mkdir -p target
 lock=target/.install-lock
