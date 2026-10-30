@@ -10,7 +10,7 @@
 //!
 //! Each line is `<crc32c as 8 hex> <json>\n`.
 
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -18,7 +18,7 @@ use jiff::civil::Date;
 use jiff::{Timestamp, Zoned};
 use serde::{Deserialize, Serialize};
 
-use crate::disk::{self, EntryOps, File, FileOps, Open};
+use crate::disk::{self, EntryOps, FileOps, Open};
 use crate::save::{self, Saved};
 use crate::{dirty, format};
 use crate::time::stamp;
@@ -388,83 +388,14 @@ fn undo_step(text: &mut String, step: &Op) {
     }
 }
 
-// ---- line encoding --------------------------------------------------------------------------
+// ---- line encoding: `lines`, proved with Verus ---------------------------------------------
 
-pub(crate) fn encode(record: &Record) -> Vec<u8> {
-    let json = serde_json::to_vec(record).expect("records always serialize");
-    let mut line = format!("{:08x} ", crc32c::crc32c(&json)).into_bytes();
-    line.extend_from_slice(&json);
-    line.push(b'\n');
-    line
-}
+mod lines;
+mod segment;
 
-fn decode(line: &[u8]) -> Option<Record> {
-    if line.len() < 10 || line[8] != b' ' {
-        return None;
-    }
-    let crc = u32::from_str_radix(std::str::from_utf8(&line[..8]).ok()?, 16).ok()?;
-    let json = &line[9..];
-    (crc32c::crc32c(json) == crc).then(|| serde_json::from_slice(json).ok())?
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Damage {
-    None,
-    /// The last line is incomplete or corrupt: an interrupted append.
-    TornTail,
-    /// A bad line with more data after it.
-    Mid,
-}
-
-pub(crate) struct Scan {
-    pub(crate) records: Vec<Record>,
-    /// Where each record's line ends (just past its newline), so a verified prefix can be kept
-    /// byte for byte.
-    ends: Vec<usize>,
-    /// Byte length of the valid prefix.
-    good_len: usize,
-    damage: Damage,
-}
-
-pub(crate) fn scan(bytes: &[u8]) -> Scan {
-    let mut records = Vec::new();
-    let mut ends = Vec::new();
-    let mut offset = 0;
-    while offset < bytes.len() {
-        let end = bytes[offset..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map(|i| offset + i);
-        let decoded = end.and_then(|end| decode(&bytes[offset..end]));
-        match (end, decoded) {
-            (Some(end), Some(record)) => {
-                records.push(record);
-                offset = end + 1;
-                ends.push(offset);
-            }
-            (end, _) => {
-                let is_last = end.is_none_or(|end| end + 1 >= bytes.len());
-                let damage = if is_last {
-                    Damage::TornTail
-                } else {
-                    Damage::Mid
-                };
-                return Scan {
-                    records,
-                    ends,
-                    good_len: offset,
-                    damage,
-                };
-            }
-        }
-    }
-    Scan {
-        records,
-        ends,
-        good_len: offset,
-        damage: Damage::None,
-    }
-}
+pub(crate) use lines::encode;
+pub(crate) use lines::{Cut, cut, scan};
+use segment::Segment;
 
 // ---- objects --------------------------------------------------------------------------------
 
@@ -745,54 +676,6 @@ pub enum Recovery {
     Both { unsaved_seq: u64 },
 }
 
-/// A segment open for appending, whose lines go in whole or not at all: a write that fails part way
-/// would otherwise leave a torn line that the next record joins, and reading stops at it.
-struct Segment<F = File> {
-    file: F,
-    /// Where the file must be cut back to before the next line: a failed write left part of a line
-    /// after it, and cutting that off failed too.
-    torn: Option<u64>,
-}
-
-/// What a segment appends to: its file, or in tests one that fails part way.
-trait Sink: Write {
-    fn len(&self) -> io::Result<u64>;
-    fn set_len(&self, len: u64) -> io::Result<()>;
-}
-
-impl Sink for File {
-    fn len(&self) -> io::Result<u64> {
-        Ok(self.meta()?.len)
-    }
-
-    fn set_len(&self, len: u64) -> io::Result<()> {
-        FileOps::set_len(self, len)
-    }
-}
-
-impl<F: Sink> Segment<F> {
-    fn new(file: F) -> Segment<F> {
-        Segment { file, torn: None }
-    }
-
-    /// Appends `line` whole, or fails leaving the file as it was before it (cut back at once, or
-    /// before the next line when cutting fails).
-    fn append(&mut self, line: &[u8]) -> io::Result<()> {
-        if let Some(len) = self.torn {
-            self.file.set_len(len)?;
-            self.torn = None;
-        }
-        let len = self.file.len()?;
-        if let Err(error) = self.file.write_all(line) {
-            if self.file.set_len(len).is_err() {
-                self.torn = Some(len);
-            }
-            return Err(error);
-        }
-        Ok(())
-    }
-}
-
 pub struct DocLog {
     dir: PathBuf,
     objects: PathBuf,
@@ -951,8 +834,10 @@ impl DocLog {
                 state.saved = last_save_in(&paths[..i], state.seq)?;
             }
             let mut log = DocLog::new(dir.to_owned(), objects.to_owned(), None, None, state);
-            if scan.damage == Damage::Mid || applied < scan.records.len() {
-                let verified = &bytes[..scan.ends[applied - 1]];
+            // Proved (`lines::cut`): what stays is exactly the lines of the records replay applied.
+            let keep = cut(&scan, applied);
+            if let Cut::Rewrite(len) = keep {
+                let verified = &bytes[..len];
                 set_aside(path)?;
                 // Written whole and synced before it's used, never over a file that appeared.
                 if save::write_new(path, verified)?.is_none() {
@@ -966,8 +851,8 @@ impl DocLog {
                 log.snap(SnapWhy::Damaged, now)?;
             } else {
                 let file = disk::open(path, &Open::write().append())?;
-                if scan.damage == Damage::TornTail {
-                    FileOps::set_len(&file, scan.good_len as u64)?;
+                if let Cut::Trim(len) = keep {
+                    FileOps::set_len(&file, len as u64)?;
                 }
                 log.file = Some(Segment::new(file));
                 log.segment = segment_date(path);
@@ -1508,7 +1393,9 @@ pub fn state_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use segment::Sink;
     use std::fs;
+    use std::io::Write;
 
     const W: &str = "01J9ZK3Q6V8M2T4N7R1B5C0D9E";
 
@@ -2428,12 +2315,16 @@ mod tests {
             Ok(self.bytes.borrow().len() as u64)
         }
 
-        fn set_len(&self, len: u64) -> io::Result<()> {
+        fn set_len(&mut self, len: u64) -> io::Result<()> {
             if !self.cuts {
                 return Err(io::Error::other("can't cut"));
             }
             self.bytes.borrow_mut().truncate(len as usize);
             Ok(())
+        }
+
+        fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+            Write::write_all(self, buf)
         }
     }
 
@@ -2466,5 +2357,50 @@ mod tests {
         segment.append(&line(4)).unwrap();
         let records = scan(&segment.file.bytes.borrow()).records;
         assert_eq!(records.iter().map(Record::seq).collect::<Vec<_>>(), [1, 4]);
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+        /// What `lines::cut` trusts of replay, as `DocLog::load` calls it: it applies the opening
+        /// snap and at most every record, or returns `None`. On a real segment with records
+        /// removed, added (any record), replaced and repeated.
+        #[test]
+        fn replay_applies_some_records(
+            seed in 1u64..,
+            changes in proptest::collection::vec(
+                (0usize..64, 0u8..4, lines::tests::record()),
+                0..6,
+            ),
+        ) {
+            let f = fixture();
+            let (mut log, _) = DocLog::open(&f.private, W, "doc", &f.page, &day1(9, 0)).unwrap();
+            let mut rng = Rng(seed);
+            let mut text = String::new();
+            for m in 1..12 {
+                text = mutate(&mut rng, &text);
+                log.record(&text, Src::Key, &day1(9, m), &day1(9, m)).unwrap();
+                if m % 4 == 0 {
+                    save(&mut log, &f.page, &day1(9, m));
+                }
+            }
+            drop(log);
+            let mut records = scan(&fs::read(segment(&f, "2026-10-08")).unwrap()).records;
+            for (at, kind, other) in changes {
+                let at = at % (records.len() + 1);
+                match kind {
+                    0 if at < records.len() => {
+                        records.remove(at);
+                    }
+                    1 => records.insert(at, other),
+                    2 if at < records.len() => records[at] = other,
+                    3 if at < records.len() => records.insert(at, records[at].clone()),
+                    _ => {}
+                }
+            }
+            if let Some((_, applied)) = replay(&f.private.join("objects"), &records, |_| false) {
+                proptest::prop_assert!(1 <= applied && applied <= records.len());
+            }
+        }
     }
 }

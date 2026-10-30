@@ -16,6 +16,10 @@
 //! refuses a write whose bytes don't match it, so a 32 MiB write costs the Worker no CPU for
 //! it; the native server hashes as it streams.
 
+use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
+
 use crate::device::{DeviceId, DeviceKey, DevicePublic};
 
 pub const KEY: &str = "Pile-Key";
@@ -69,14 +73,151 @@ pub fn canonical(
     .into_bytes()
 }
 
+verus! {
+
+/// R1 (specs/README.md, Verus): a method and target that can be signed: an uppercase token, and
+/// printable ASCII without spaces, starting with `/`. Neither holds a line break, so
+/// `canonical`'s lines can't run into each other.
+pub open spec fn signable_spec(method: Seq<u8>, target: Seq<u8>) -> bool {
+    &&& method.len() > 0 && forall|i: int| 0 <= i < method.len() ==> b'A' <= #[trigger] method[i] <= b'Z'
+    &&& target.len() > 0 && target[0] == b'/'
+    &&& forall|i: int| 0 <= i < target.len() ==> 0x21 <= #[trigger] target[i] <= 0x7e
+}
+
 /// A method and target that can be signed: an uppercase token, and printable ASCII without
 /// spaces.
-pub fn signable(method: &str, target: &str) -> bool {
-    !method.is_empty()
-        && method.bytes().all(|b| b.is_ascii_uppercase())
-        && target.starts_with('/')
-        && target.bytes().all(|b| b.is_ascii_graphic())
+pub fn signable(method: &str, target: &str) -> (ok: bool)
+    ensures
+        ok == signable_spec(method.spec_bytes(), target.spec_bytes()),
+        ok ==> forall|i: int| 0 <= i < target.spec_bytes().len() ==> #[trigger] target.spec_bytes()[i] != b'\n',
+{
+    let m = method.as_bytes();
+    let t = target.as_bytes();
+    // Injected bug (`--cfg verus_bug_request_space`): a space in the target is let through.
+    #[cfg(verus_bug_request_space)]
+    let graphic = all_within(t, 0x20, 0x7e);
+    #[cfg(not(verus_bug_request_space))]
+    let graphic = all_within(t, 0x21, 0x7e);
+    !m.is_empty() && all_within(m, b'A', b'Z') && !t.is_empty() && t[0] == b'/' && graphic
 }
+
+/// Whether every byte of `s` is in `low..=high`.
+fn all_within(s: &[u8], low: u8, high: u8) -> (ok: bool)
+    ensures
+        ok == forall|i: int| 0 <= i < s.len() ==> low <= #[trigger] s@[i] <= high,
+{
+    let mut i = 0;
+    while i < s.len()
+        invariant
+            i <= s.len(),
+            forall|k: int| 0 <= k < i ==> low <= #[trigger] s@[k] <= high,
+        decreases s.len() - i,
+    {
+        if !(low <= s[i] && s[i] <= high) {
+            assert(!(low <= s@[i as int] <= high));
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The value of decimal digits.
+pub open spec fn decimal(digits: Seq<u8>) -> int
+    decreases digits.len(),
+{
+    if digits.len() == 0 {
+        0
+    } else {
+        decimal(digits.drop_last()) * 10 + (digits.last() - b'0')
+    }
+}
+
+pub open spec fn pow10(n: nat) -> int
+    decreases n,
+{
+    if n == 0 {
+        1
+    } else {
+        10 * pow10((n - 1) as nat)
+    }
+}
+
+proof fn lemma_pow10_grows(i: nat, j: nat)
+    requires
+        i <= j,
+    ensures
+        1 <= pow10(i) <= pow10(j),
+    decreases j - i,
+{
+    if i < j {
+        lemma_pow10_grows(i, (j - 1) as nat);
+    } else {
+        lemma_pow10_positive(i);
+    }
+}
+
+proof fn lemma_pow10_positive(n: nat)
+    ensures
+        pow10(n) >= 1,
+    decreases n,
+{
+    if n > 0 {
+        lemma_pow10_positive((n - 1) as nat);
+    }
+}
+
+/// The longest `Pile-Time` taken: twelve digits, more than enough until the year 33658.
+pub const MAX_TIME_DIGITS: usize = 12;
+
+/// R2: `Pile-Time` is 1 to 12 ASCII digits, read as decimal: never negative, never past
+/// 999 999 999 999, and whatever the digits say.
+pub open spec fn time_post(text: Seq<u8>, time: Option<i64>) -> bool {
+    &&& time is Some <==> (1 <= text.len() <= MAX_TIME_DIGITS && forall|i: int| 0 <= i < text.len() ==> b'0' <= #[trigger] text[i] <= b'9')
+    &&& time matches Some(t) ==> t == decimal(text) && 0 <= t < pow10(MAX_TIME_DIGITS as nat)
+}
+
+/// A `Pile-Time` header's value: Unix seconds.
+#[allow(clippy::manual_range_contains)] // Verus reads comparisons, not `RangeInclusive`.
+pub fn parse_time(text: &str) -> (time: Option<i64>)
+    ensures
+        time_post(text.spec_bytes(), time),
+{
+    let s = text.as_bytes();
+    if s.is_empty() || s.len() > MAX_TIME_DIGITS {
+        return None;
+    }
+    let mut value: i64 = 0;
+    let mut i = 0;
+    while i < s.len()
+        invariant
+            i <= s.len() <= MAX_TIME_DIGITS,
+            s@ == text.spec_bytes(),
+            0 <= value < pow10(i as nat),
+            value == decimal(s@.subrange(0, i as int)),
+            forall|k: int| 0 <= k < i ==> b'0' <= #[trigger] s@[k] <= b'9',
+        decreases s.len() - i,
+    {
+        let b = s[i];
+        if !(b'0' <= b && b <= b'9') {
+            return None;
+        }
+        proof {
+            lemma_pow10_grows(i as nat, 11);
+            assert(pow10(11) == 100_000_000_000) by (compute_only);
+            assert(s@.subrange(0, i + 1).drop_last() =~= s@.subrange(0, i as int));
+        }
+        value = value * 10 + (b - b'0') as i64;
+        i += 1;
+    }
+    proof {
+        assert(s@.subrange(0, s.len() as int) =~= s@);
+        lemma_pow10_grows(i as nat, MAX_TIME_DIGITS as nat);
+    }
+    Some(value)
+}
+
+} // verus!
 
 /// The headers that sign a request, in the order they're listed above.
 pub fn sign(
@@ -113,8 +254,7 @@ pub fn verify<'a>(
         .and_then(DevicePublic::from_b64)
         .ok_or(Unsigned::Malformed(KEY))?;
     let time = header(TIME)
-        .filter(|t| !t.is_empty() && t.len() <= 12 && t.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|t| t.parse::<i64>().ok())
+        .and_then(parse_time)
         .ok_or(Unsigned::Malformed(TIME))?;
     let nonce = header(NONCE)
         .and_then(crate::unb64_exact::<16>)

@@ -27,6 +27,7 @@ use pile_protocol::request::Signed;
 use pile_protocol::{b64, hex, unb64, unb64_exact};
 use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
+use vstd::prelude::*;
 
 use crate::{Bell, Bucket, get_note, list_all, put_note};
 
@@ -50,6 +51,8 @@ impl Refused {
     }
 }
 
+verus! {
+
 /// What a device asks to do, as far as the registry is concerned.
 #[derive(Clone, Copy, Debug)]
 pub enum Op<'a> {
@@ -60,6 +63,55 @@ pub enum Op<'a> {
     /// Remove a manifest under `prefix`: only its own.
     RemoveManifest(&'a str),
 }
+
+/// What the registry makes of a device's bound prefix for an `Op`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prefix<'a> {
+    Allowed,
+    /// The manifests are another device's.
+    NotTheirs,
+    /// The device has no prefix yet: this one becomes its own, if no other device has it.
+    Bind(&'a str),
+}
+
+/// P1 (specs/README.md, Verus): a device writes or removes manifests only under its own bound
+/// prefix, and binds one only when it has none.
+pub open spec fn prefix_post(bound: Option<&str>, op: Op, p: Prefix) -> bool {
+    match op {
+        Op::Any => p is Allowed,
+        Op::RemoveManifest(prefix) => (p is Allowed <==> (bound matches Some(b) && b@ == prefix@)) && !(p is Bind),
+        Op::WriteManifest(prefix) => {
+            &&& p is Allowed <==> (bound matches Some(b) && b@ == prefix@)
+            &&& p is Bind <==> bound is None
+            &&& p matches Prefix::Bind(q) ==> q@ == prefix@
+        },
+    }
+}
+
+/// The registry's check of `op` against the prefix the device is bound to.
+pub fn prefix_check<'a>(bound: Option<&str>, op: Op<'a>) -> (p: Prefix<'a>)
+    ensures
+        prefix_post(bound, op, p),
+{
+    match op {
+        Op::Any => Prefix::Allowed,
+        Op::RemoveManifest(prefix) => match bound {
+            // Injected bug (`--cfg verus_bug_registry_any_bound`): any bound prefix will do.
+            #[cfg(verus_bug_registry_any_bound)]
+            Some(_) => Prefix::Allowed,
+            #[cfg(not(verus_bug_registry_any_bound))]
+            Some(b) if b == prefix => Prefix::Allowed,
+            _ => Prefix::NotTheirs,
+        },
+        Op::WriteManifest(prefix) => match bound {
+            Some(b) if b == prefix => Prefix::Allowed,
+            Some(_) => Prefix::NotTheirs,
+            None => Prefix::Bind(prefix),
+        },
+    }
+}
+
+} // verus!
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 struct InviteNote {
@@ -344,31 +396,23 @@ impl Registry {
         let device = self.active(id)?;
         let bound = device.prefix.clone();
         self.take(signed, now)?;
-        match op {
-            Op::Any => {}
-            Op::RemoveManifest(prefix) => {
-                if bound.as_deref() != Some(prefix) {
+        match prefix_check(bound.as_deref(), op) {
+            Prefix::Allowed => {}
+            Prefix::NotTheirs => return Err(Refused::new(Code::Forbidden, "these manifests aren't this device's")),
+            Prefix::Bind(prefix) => {
+                let held = self
+                    .devices
+                    .iter()
+                    .any(|(other, d)| *other != id && d.removed.is_none() && d.prefix.as_deref() == Some(prefix));
+                if held {
+                    return Err(Refused::new(Code::Forbidden, "another device publishes under this prefix"));
+                }
+                let note = note_json(&BindingNote { prefix: prefix.to_owned(), at: now });
+                self.write(bucket, format!("s/b/{id}.json"), note).await?;
+                if self.devices.get(&id).and_then(|d| d.prefix.as_deref()) != Some(prefix) {
                     return Err(Refused::new(Code::Forbidden, "these manifests aren't this device's"));
                 }
             }
-            Op::WriteManifest(prefix) => match bound {
-                Some(bound) if bound == prefix => {}
-                Some(_) => return Err(Refused::new(Code::Forbidden, "these manifests aren't this device's")),
-                None => {
-                    let held = self
-                        .devices
-                        .iter()
-                        .any(|(other, d)| *other != id && d.removed.is_none() && d.prefix.as_deref() == Some(prefix));
-                    if held {
-                        return Err(Refused::new(Code::Forbidden, "another device publishes under this prefix"));
-                    }
-                    let note = note_json(&BindingNote { prefix: prefix.to_owned(), at: now });
-                    self.write(bucket, format!("s/b/{id}.json"), note).await?;
-                    if self.devices.get(&id).and_then(|d| d.prefix.as_deref()) != Some(prefix) {
-                        return Err(Refused::new(Code::Forbidden, "these manifests aren't this device's"));
-                    }
-                }
-            },
         }
         Ok(id)
     }

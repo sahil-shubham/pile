@@ -301,3 +301,88 @@ or delta, the edits they name, read from the real chunks), each device's own his
 its pages, what it took, push and pull answers, and no edit, page name or writer id anywhere in the bucket's names
 or bytes. Traces: `sync-replay*` (faults and a copy), `sync-format*` and `sync-format-delta` (A padded with a page
 written over 40 days so its changes go as deltas, as the model's).
+
+## Verus: proofs over the code itself
+
+Where a small, pure function decides whether data is kept, found or let in, it's proved with
+[Verus](https://github.com/verus-lang/verus) for inputs of any length, and the function proved is
+the one that ships: it lives in a `verus!{}` block in its crate, and a normal `cargo build` erases
+the specifications and proofs (the `vstd` crate) and compiles it as plain Rust, for every target.
+Checked for the Worker: `pile-server-worker` builds for `wasm32-unknown-unknown` with them, its
+bundle test and the stand-in Cloudflare suite pass, and the wasm went from 1,296,444 to 1,297,432
+bytes (369,368 to 368,910 gzipped) when `pile-protocol` and `pile-server` took their proofs. Why Verus, and the pilot: [`docs/research/formal/code-level.md`](../docs/research/formal/code-level.md).
+
+```
+scripts/check-verus.sh                 # every crate's proofs, and every injected bug must fail one
+scripts/check-verus.sh 'pile-server'   # only the checks whose names match (a regex)
+```
+
+`scripts/check-specs.sh` runs it as its last section (`--no-verus` skips it). For each crate in its
+`CRATES` it runs `cargo verus verify -p <crate>` from a clean build of that crate, in `target/verus`
+(Verus's own Rust, so its own build folder), and must see every function verified; for each
+`crate:cfg` in its `BUGS` it builds the crate with `--cfg verus_bug_…` (given to that crate alone)
+and must see a proof fail, so a pass can't come from a prover that doesn't look. Logs:
+`target/verus/logs/`. A crate with proofs depends on `vstd` (pinned to the prover's release), sets
+`[package.metadata.verus] verify = true`, and declares `verus_keep_ghost` and its `verus_bug_*`
+cfgs in its `check-cfg`.
+
+| Piece | Version | Where | Size |
+|---|---|---|---|
+| Verus release, SHA-256 checked (macOS arm64/x64, Linux x64/arm64) | 0.2026.10.26.d17fbd0 | `~/.cache/pile-formal/verus/verus-<platform>` | 1.4 GB unpacked |
+| Rust for Verus (`rustup --profile minimal`, its own `RUSTUP_HOME`; `~/.rustup` untouched) | 1.99.1 | `~/.cache/pile-formal/verus/rustup` | 445 MB |
+| `vstd` (crates.io, in the crates' `Cargo.toml`) | =0.0.0-2026-10-25-0158 | the cargo registry | |
+
+The first run also verifies `vstd` itself into `target/verus` (about 6 minutes, once); after that a
+crate takes seconds.
+
+**What's proved.** Each claim is the `ensures` of the function named, for every input (a name or
+text of any length, any bytes, any clock). The injected bug is the `--cfg` in `BUGS` that must break
+it.
+
+| Claim | Function | Guarantee | Bug that must fail it |
+|---|---|---|---|
+| N1 no traversal: `valid`/`valid_prefix` take exactly the names `name_spec`/`prefix_spec` describe: no part `.`, `..` or empty, only `a-z 0-9 . - _ /`, at most 512 bytes | `pile-protocol` `names::valid`, `valid_prefix` | G6, G8 | `verus_bug_names_dot_part` (a part `.` let through) |
+| N2 `kind` tells each kind by exactly its shape (`kind_spec`); a manifest's prefix is its first 35 bytes; `None` exactly for an invalid name or one without `/` | `names::kind` | G6, G8 | |
+| H1 `unhex` reads only what `hex` writes, back to the bytes it was made from; H2 whatever `hex` writes of N bytes reads back | `pile-protocol` `hex`, `unhex` | G8 | `verus_bug_hex_low_first` (halves swapped) |
+| R1 a signable method and target are an uppercase token and graphic ASCII from `/`: no line break, so `canonical`'s lines can't run together | `request::signable` | G8 | `verus_bug_request_space` (a space let through) |
+| R2 `Pile-Time` is 1 to 12 ASCII digits, read as their decimal value: never negative, never overflowing | `request::parse_time` (replaced `str::parse` in `verify`) | G8 | |
+| I1 every invite whose address is at most `MAX_SERVER` bytes has a code of at most `MAX_TEXT` (152, a version 8-M QR code) | `invite::Invite::code` | G8 | `verus_bug_invite_max_server` (one byte more) |
+| I2 the code of an invite pile makes (`server_ok`, at most `MAX_SERVER`) parses back to that invite; I3 `parse` never panics, whatever the text | `Invite::parse` | G8 | |
+| W1 a request (device, nonce, time) is taken at most once, however the server's clock moves; W2 refused as stale exactly outside the window or before the floor, as a replay only if that nonce was taken | `replay::Replay::take` | G8 | `verus_bug_replay_floor_stays` (the floor not raised past forgotten nonces: the code before the proof) |
+| P1 a device writes or removes manifests only under its own bound prefix, and binds one only when it has none | `pile-server` `registry::prefix_check` (`Registry::auth`) | G6 | `verus_bug_registry_any_bound` (any bound prefix will do) |
+| G1–G3 the gateway's decisions: a read is of a name with a kind, never `s/`; a write asks the registry for nothing but `Any` on chunk, object, join and probe names or `WriteManifest(first 35 bytes)` on a manifest; a removal only `RemoveManifest(first 35 bytes)` on a manifest or `Any` on a probe | `gateway::read_op`, `write_op`, `delete_op` (`Gateway::answer`) | G6, G8 | `verus_bug_gateway_removes_chunks` (a chunk may be removed) |
+| N3 a removal both let through is of a manifest directly under the device's own bound prefix, or a probe, never `s/`; N4 a manifest write both let through is under the device's prefix or the one it binds | `gateway::removal_is_own_manifest_or_probe`, `manifest_write_is_own` (lemmas over G3/G2 and P1) | G6 | both of the above |
+| L1 `scan` keeps only whole lines that verify, back to back from the start, and stops only at the end or at a line cut off or not verifying; L2 for any records written whole then any torn tail, it reads back exactly those records and cuts at their end (`lemma_reads_back`), for bytes of any length | `pile-core` `log::lines::scan` | G1, G3 | `verus_bug_scan_next_at_newline` (the next line starts at the newline) |
+| L3 what `DocLog::load` keeps of a segment is exactly the lines of the records replay applied, ending at a newline; in place only when that's all of them | `log::lines::cut` (`DocLog::load`) | G1, G3 | `verus_bug_cut_at_good_len` (lines past a refused record kept) |
+| L4 an append adds exactly its line and nothing after; a failed one leaves the whole lines as they were, so the next line never joins a torn one | `log::segment::Segment::append` | G1, G3 | `verus_bug_append_keeps_torn` (a torn line that couldn't be cut forgotten) |
+| S1 before and after every file operation, any power cut leaves the page as it was or the whole new text (part of it only in `rename_new`'s copy where nothing was, on volumes without exclusive renames or hard links: `torn_copy`); S2 the new text only once the log has it; S3 once acknowledged, the new text | `save::order::write_atomic`, `replace` (`swap_in`, `move_in`), `write_new`, `rename_new` (`Doc::save_unless_changed`, `create_page`, `create_from_elsewhere`) | G1, G2 | `verus_bug_save_rename_first` (page swapped in before the log flush), `verus_bug_save_ack_early` (acknowledged before the folder flush) |
+| M1 `Span::split`'s two parts are exactly the span's bytes: same ids, origins and state | `pile-merge` `walk::Span::split` | G6 | `verus_bug_split_origin` (the rest's origin off by one) |
+
+The async shells around these (`Gateway::answer`, `Registry::auth`'s I/O) stay with the tests and
+the server replays above; the `s/` filter in `Gateway::page` and `canonical`'s bytes are not proved.
+
+**What's trusted**, each assumption with a property test (proptest) where it says something:
+
+| Assumed | Of | Checked by |
+|---|---|---|
+| B1 base64url's length is ⌈4n/3⌉ unpadded; B2 `unb64` reads `b64` back; B3 its characters are `A-Z a-z 0-9 - _` (`axiom_b64`) | the `base64` crate (`b64`, `unb64`) | `pile-protocol` `tests::base64_is_what_the_proofs_assume` |
+| splitting a `str` after ASCII bytes gives those bytes and the rest; `String::with_capacity` is empty | std (`split_after_ascii`) | `tests::split_after_ascii_is_what_the_proofs_assume` |
+| `trim` gives back a text that starts and ends with a graphic ASCII byte; `String::from_utf8` takes any text's UTF-8 back to it, and gives only what it was given | std (`invite::trim`, `utf8`) | `invite::tests::trim_and_utf8_are_what_the_proofs_assume` |
+| `Kept` (a `HashSet` and a `BTreeSet`) is a map from nonce to time: `insert_new`, `forget_before`, `oldest` | std's sets (`replay::Kept`) | `replay::tests::kept_is_the_map_the_proofs_assume` |
+| `server_ok` is a function of the address: nothing else (uninterpreted) | `invite::server_ok`, unproved string handling | its own unit tests |
+| `vstd`'s specifications of std (`Vec::push`, `String::push`, `str::as_bytes`, …) | Verus's trusted base | Verus |
+| a record's line has no newline and `decode` reads it back (`axiom_codec`) | crc32c, serde_json (`log::lines::encode`, `decode`) | `pile-core` `log::lines::tests::the_codec_reads_back_what_it_writes` |
+| replay applies the opening snap and at most every record, or returns `None` (`cut`'s `requires`) | `log::replay`, unproved | `log::tests::replay_applies_some_records` |
+| an append-mode file's `len`, `set_len`, `write_all` (a failed write keeps a prefix, a failed cut nothing) | std / `disk` (`log::segment::Sink for File`) | `log::segment::tests::a_file_sink_does_what_its_spec_says` (real file; simulated disk with failures) |
+| each `Seam` operation of `save::order::Disk` does what its `ensures` say under macOS's crash model; each save starts clean (`start`) | `disk` (`std::fs`, `F_FULLFSYNC`, `renamex_np`), the callers | `save::order::tests::every_save_leaves_old_or_new_and_acked_means_new` (every save, power cut before any step, any step failing, every disk image) |
+| callers split inside a span whose ids fit `u32` (`split`'s `requires`) | `walk`, unproved | `debug_assert` and debug overflow checks in every merge test |
+
+Found by the proofs (2026-10-30):
+- **A request replayed after the server's clock went back was taken again** (W1). Nonces older than
+  `now - SKEW` were forgotten without raising the floor, so if the clock then stepped back the same
+  signed request was inside the window and unknown. Fixed: the floor is raised past what's forgotten
+  (`take`), which changes nothing while the clock goes forward (checked against the old code on
+  5,000 random runs); regression test `a_request_seen_before_the_clock_went_back_is_still_refused`.
+- **`names::kind` said `None` only for invalid names, but gave `None` for any valid name without
+  `/`** (`notes.md`), so the gateway refuses those as not pile's. The behaviour is kept, now proved
+  and said (`kinded`); whether such names should be `Other` (readable) is a design question.

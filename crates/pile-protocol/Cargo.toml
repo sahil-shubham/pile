@@ -21,9 +21,34 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "zeroize"] }
+# Verus's specifications and proofs (`names`, `hex`/`unhex`, `invite`, `replay`, `request`): a
+# normal build erases them and compiles the functions as plain Rust (for wasm32 too);
+# `scripts/check-verus.sh` proves them. Pinned: Verus changes weekly, and its prover
+# (`~/.cache/pile-formal/verus`) must be the same release.
+vstd = "=0.0.0-2026-10-25-0158"
 
 [features]
 # Fresh device keys, nonces and invites (the app and the native server's setup code).
 random = ["dep:getrandom"]
 # An invite as a QR code drawn in a terminal.
 qr = ["dep:qrcodegen"]
+
+[dev-dependencies]
+proptest = "1"
+
+# `cargo verus verify -p pile-protocol` proves the `verus!` blocks (`scripts/check-verus.sh`).
+[package.metadata.verus]
+verify = true
+
+# Verus's ghost code (`verus_keep_ghost`) and the bugs `scripts/check-verus.sh` injects to show
+# the proofs catch them (`verus_bug_*`).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    "cfg(verus_keep_ghost)",
+    "cfg(verus_keep_ghost_body)",
+    "cfg(verus_bug_names_dot_part)",
+    "cfg(verus_bug_hex_low_first)",
+    "cfg(verus_bug_request_space)",
+    "cfg(verus_bug_invite_max_server)",
+    "cfg(verus_bug_replay_floor_stays)",
+] }

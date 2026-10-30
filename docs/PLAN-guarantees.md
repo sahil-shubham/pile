@@ -7,7 +7,12 @@ here is built yet. When work starts, it starts with the seams (§6) and `GUARANT
 on pile's own problems (`research/formal/README.md`). It replaces the mixed set of tools in §2–§5: Quint specs for
 saving, sync and the server, their traces replayed through the real Rust; Shuttle (a Rust test library, not a second
 spec language) for the UI ↔ writer threads; the merge engine keeps its exhaustive checks and oracles, with Lean noted
-as the only route to a proof for every history, not adopted. Kani, Verus, Aeneas and TLAPS are not planned.
+as the only route to a proof for every history, not adopted. Kani, Aeneas and TLAPS are not planned.
+
+**2026-10-30, approved by Sahil:** **Verus** for proofs over the code itself, wherever a small function carries a
+guarantee (`research/formal/code-level.md`): pile's own functions are the verified ones (no copies), the proofs erase
+at compile time, `scripts/check-verus.sh` runs them with planted bugs that must fail; what's trusted has a property
+test each. Hot-path migrations are kept only if the A/B benches are level.
 
 ## What Sahil asked for
 

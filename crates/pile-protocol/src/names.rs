@@ -13,6 +13,20 @@
 //! | `s/…` | the server's own notes: devices, invites | nothing: the server's alone, never listed |
 //!
 //! Anything else a device may read if it's there, and never write.
+//!
+//! Proved with Verus (`scripts/check-verus.sh`; specs/README.md, Verus, N1 and N2), for names
+//! of any length: `valid` and `valid_prefix` take exactly the names and prefixes `name_spec`
+//! and `prefix_spec` describe (no part `.`, `..` or empty, nothing outside the alphabet), and
+//! `kind` tells each kind by exactly its shape, a manifest's prefix being its first 35 bytes.
+
+// Verus reads comparisons, not `RangeInclusive::contains`.
+#![allow(clippy::manual_range_contains)]
+
+use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
+
+verus! {
 
 /// What a name is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,62 +44,261 @@ pub enum Kind<'a> {
 /// The longest name the server takes.
 pub const MAX_NAME: usize = 512;
 
+// ---- What the proofs say ----
+
+/// A byte a name may hold: `a`-`z`, `0`-`9`, `.`, `-`, `_`, `/`.
+pub open spec fn allowed(b: u8) -> bool {
+    (b'a' <= b <= b'z') || (b'0' <= b <= b'9') || b == b'.' || b == b'-' || b == b'_' || b == b'/'
+}
+
+pub open spec fn is_hex(b: u8) -> bool {
+    (b'0' <= b <= b'9') || (b'a' <= b <= b'f')
+}
+
+pub open spec fn is_digit(b: u8) -> bool {
+    b'0' <= b <= b'9'
+}
+
+/// A part starts at `i`: the name's start or just after a `/`.
+pub open spec fn starts_part(s: Seq<u8>, i: int) -> bool {
+    i == 0 || s[i - 1] == b'/'
+}
+
+/// A part ends at `j`: the name's end or a `/`.
+pub open spec fn ends_part(s: Seq<u8>, j: int) -> bool {
+    j == s.len() || s[j] == b'/'
+}
+
+/// N1, no traversal: no part is `.` or `..`, and none is empty but the last (a prefix may end
+/// in `/`).
+pub open spec fn no_traversal(s: Seq<u8>) -> bool {
+    &&& forall|i: int| 0 <= i < s.len() && starts_part(s, i) && s[i] == b'.' ==> !ends_part(s, i + 1)
+    &&& forall|i: int|
+        0 <= i < s.len() - 1 && starts_part(s, i) && s[i] == b'.' && s[i + 1] == b'.' ==> !ends_part(s, i + 2)
+    &&& forall|i: int| 0 <= i < s.len() && s[i] == b'/' ==> !starts_part(s, i)
+}
+
+pub open spec fn prefix_spec(s: Seq<u8>) -> bool {
+    &&& s.len() <= MAX_NAME
+    &&& forall|i: int| 0 <= i < s.len() ==> allowed(#[trigger] s[i])
+    &&& no_traversal(s)
+}
+
+pub open spec fn name_spec(s: Seq<u8>) -> bool {
+    prefix_spec(s) && s.len() > 0 && s[s.len() - 1] != b'/'
+}
+
+pub open spec fn hex32_at(s: Seq<u8>, from: int) -> bool {
+    from + 32 <= s.len() && forall|k: int| from <= k < from + 32 ==> is_hex(#[trigger] s[k])
+}
+
+/// `s/…`
+pub open spec fn server_spec(s: Seq<u8>) -> bool {
+    s.len() >= 2 && s[0] == b's' && s[1] == b'/'
+}
+
+/// `<head>/<32 hex>`
+pub open spec fn hashed_spec(s: Seq<u8>, head: u8) -> bool {
+    s.len() == 34 && s[0] == head && s[1] == b'/' && hex32_at(s, 2)
+}
+
+/// `probe/<32 hex>`
+pub open spec fn probe_spec(s: Seq<u8>) -> bool {
+    s.len() == 38 && s.subrange(0, 6) == seq![b'p', b'r', b'o', b'b', b'e', b'/'] && hex32_at(s, 6)
+}
+
+/// `m/<32 hex>/<1 to 20 digits>`: a manifest, whose prefix is the first 35 bytes.
+pub open spec fn manifest_spec(s: Seq<u8>) -> bool {
+    &&& 36 <= s.len() <= 55
+    &&& s[0] == b'm' && s[1] == b'/' && s[34] == b'/'
+    &&& hex32_at(s, 2)
+    &&& forall|k: int| 35 <= k < s.len() ==> is_digit(#[trigger] s[k])
+}
+
+/// One of pile's names with a kind: a valid name with a `/` in it (one without has none, as
+/// `kind` has always said).
+pub open spec fn kinded(s: Seq<u8>) -> bool {
+    name_spec(s) && exists|i: int| 0 <= i < s.len() && s[i] == b'/'
+}
+
+/// N2: what `kind` says of a name, exactly.
+pub open spec fn kind_spec(s: Seq<u8>, k: Option<Kind>) -> bool {
+    &&& k is None <==> !kinded(s)
+    &&& (k matches Some(Kind::Server)) <==> kinded(s) && server_spec(s)
+    &&& (k matches Some(Kind::Chunk)) <==> kinded(s) && hashed_spec(s, b'c')
+    &&& (k matches Some(Kind::Object)) <==> kinded(s) && hashed_spec(s, b'o')
+    &&& (k matches Some(Kind::Join)) <==> kinded(s) && hashed_spec(s, b'j')
+    &&& (k matches Some(Kind::Probe)) <==> kinded(s) && probe_spec(s)
+    &&& (k matches Some(Kind::Manifest { .. })) <==> kinded(s) && manifest_spec(s)
+    &&& k matches Some(Kind::Manifest { prefix }) ==> prefix.spec_bytes() == s.subrange(0, 35)
+}
+
+// ---- The rules ----
+
 /// A name pile can use: lowercase letters, digits, `.`, `-`, `_` and `/` between parts, none of
 /// them empty, `.` or `..`. Nothing that needs escaping in a URL, so a name is signed as it's
 /// sent.
-pub fn valid(name: &str) -> bool {
-    valid_prefix(name) && !name.is_empty() && !name.ends_with('/')
+pub fn valid(name: &str) -> (ok: bool)
+    ensures
+        ok == name_spec(name.spec_bytes()),
+{
+    let s = name.as_bytes();
+    valid_prefix(name) && !s.is_empty() && s[s.len() - 1] != b'/'
 }
 
 /// A prefix to list by: a name, a name's start (`m/`), or nothing (everything).
-pub fn valid_prefix(prefix: &str) -> bool {
-    prefix.len() <= MAX_NAME
-        && prefix
-            .bytes()
-            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'-' | b'_' | b'/'))
-        && !prefix.starts_with('/')
-        && prefix
-            .split('/')
-            .enumerate()
-            .all(|(i, part)| {
-                let last = i == prefix.split('/').count() - 1;
-                (last || !part.is_empty()) && part != "." && part != ".."
-            })
+pub fn valid_prefix(prefix: &str) -> (ok: bool)
+    ensures
+        ok == prefix_spec(prefix.spec_bytes()),
+{
+    prefix_ok(prefix.as_bytes())
 }
 
-fn hex32(s: &str) -> bool {
-    s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+fn prefix_ok(s: &[u8]) -> (ok: bool)
+    ensures
+        ok == prefix_spec(s@),
+{
+    if s.len() > MAX_NAME {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < s.len()
+        invariant
+            i <= s.len() <= MAX_NAME,
+            forall|k: int| 0 <= k < i ==> allowed(#[trigger] s@[k]),
+            forall|k: int| 0 <= k < i && starts_part(s@, k) && s@[k] == b'.' ==> !ends_part(s@, k + 1),
+            forall|k: int|
+                0 <= k < i && k < s@.len() - 1 && starts_part(s@, k) && s@[k] == b'.' && s@[k + 1] == b'.'
+                    ==> !ends_part(s@, k + 2),
+            forall|k: int| 0 <= k < i && s@[k] == b'/' ==> !starts_part(s@, k),
+        decreases s.len() - i,
+    {
+        let b = s[i];
+        if !((b'a' <= b && b <= b'z') || (b'0' <= b && b <= b'9') || b == b'.' || b == b'-' || b == b'_' || b == b'/') {
+            assert(!allowed(s@[i as int]));
+            return false;
+        }
+        let start = i == 0 || s[i - 1] == b'/';
+        if b == b'/' && start {
+            assert(s@[i as int] == b'/' && starts_part(s@, i as int));
+            return false;
+        }
+        if start && b == b'.' {
+            // Injected bug (`--cfg verus_bug_names_dot_part`): a part `.` is let through.
+            #[cfg(not(verus_bug_names_dot_part))]
+            if i + 1 == s.len() || s[i + 1] == b'/' {
+                assert(starts_part(s@, i as int) && s@[i as int] == b'.' && ends_part(s@, i + 1));
+                return false;
+            }
+            if i + 1 < s.len() && s[i + 1] == b'.' && (i + 2 == s.len() || s[i + 2] == b'/') {
+                assert(starts_part(s@, i as int) && s@[i as int] == b'.' && s@[i + 1] == b'.' && ends_part(s@, i + 2));
+                return false;
+            }
+        }
+        i += 1;
+    }
+    true
 }
 
-/// What `name` is; `None` if it isn't `valid`.
-pub fn kind(name: &str) -> Option<Kind<'_>> {
-    if !valid(name) {
+fn hex32(s: &[u8], from: usize) -> (ok: bool)
+    requires
+        from + 32 <= s.len(),
+    ensures
+        ok == hex32_at(s@, from as int),
+{
+    let mut i = from;
+    while i < from + 32
+        invariant
+            from <= i <= from + 32 <= s.len(),
+            forall|k: int| from <= k < i ==> is_hex(#[trigger] s@[k]),
+        decreases from + 32 - i,
+    {
+        let b = s[i];
+        if !((b'0' <= b && b <= b'9') || (b'a' <= b && b <= b'f')) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn digits_from(s: &[u8], from: usize) -> (ok: bool)
+    requires
+        from <= s.len(),
+    ensures
+        ok == forall|k: int| from <= k < s.len() ==> is_digit(#[trigger] s@[k]),
+{
+    let mut i = from;
+    while i < s.len()
+        invariant
+            from <= i <= s.len(),
+            forall|k: int| from <= k < i ==> is_digit(#[trigger] s@[k]),
+        decreases s.len() - i,
+    {
+        if !(b'0' <= s[i] && s[i] <= b'9') {
+            assert(!is_digit(s@[i as int]));
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn has_slash(s: &[u8]) -> (found: bool)
+    ensures
+        found == exists|i: int| 0 <= i < s.len() && s[i] == b'/',
+{
+    let mut i = 0;
+    while i < s.len()
+        invariant
+            i <= s.len(),
+            forall|k: int| 0 <= k < i ==> s@[k] != b'/',
+        decreases s.len() - i,
+    {
+        if s[i] == b'/' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// What `name` is; `None` if it isn't `valid`, or has no `/`.
+pub fn kind(name: &str) -> (k: Option<Kind<'_>>)
+    ensures
+        kind_spec(name.spec_bytes(), k),
+{
+    let s = name.as_bytes();
+    if !valid(name) || !has_slash(s) {
         return None;
     }
-    if name.starts_with("s/") {
+    if s.len() >= 2 && s[0] == b's' && s[1] == b'/' {
         return Some(Kind::Server);
     }
-    let (head, rest) = name.split_once('/')?;
-    Some(match head {
-        "c" if hex32(rest) => Kind::Chunk,
-        "o" if hex32(rest) => Kind::Object,
-        "j" if hex32(rest) => Kind::Join,
-        "probe" if hex32(rest) => Kind::Probe,
-        "m" => match rest.split_once('/') {
-            Some((writer, seq))
-                if hex32(writer)
-                    && (1..=20).contains(&seq.len())
-                    && seq.bytes().all(|b| b.is_ascii_digit()) =>
-            {
-                Kind::Manifest {
-                    prefix: &name[..2 + 32 + 1],
-                }
-            }
-            _ => Kind::Other,
-        },
-        _ => Kind::Other,
-    })
+    if s.len() == 34 && s[1] == b'/' && hex32(s, 2) {
+        if s[0] == b'c' {
+            return Some(Kind::Chunk);
+        } else if s[0] == b'o' {
+            return Some(Kind::Object);
+        } else if s[0] == b'j' {
+            return Some(Kind::Join);
+        }
+    }
+    if s.len() == 38 && s[0] == b'p' && s[1] == b'r' && s[2] == b'o' && s[3] == b'b' && s[4] == b'e' && s[5] == b'/'
+        && hex32(s, 6)
+    {
+        assert(s@.subrange(0, 6) =~= seq![b'p', b'r', b'o', b'b', b'e', b'/']);
+        return Some(Kind::Probe);
+    }
+    if 36 <= s.len() && s.len() <= 55 && s[0] == b'm' && s[1] == b'/' && s[34] == b'/' && hex32(s, 2)
+        && digits_from(s, 35)
+    {
+        return Some(Kind::Manifest { prefix: crate::split_after_ascii(name, 35).0 });
+    }
+    Some(Kind::Other)
 }
+
+} // verus!
 
 #[cfg(test)]
 mod tests {
@@ -104,6 +317,8 @@ mod tests {
             Some(Kind::Manifest { prefix: &format!("m/{H}/") })
         );
         assert_eq!(kind("s/d/x.json"), Some(Kind::Server));
+        // A valid name with no `/` has no kind.
+        assert_eq!(kind("notes.md"), None);
         // Near misses are someone else's: readable if there, never written.
         for other in [
             format!("c/{}", &H[1..]),

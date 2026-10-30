@@ -25,14 +25,33 @@ use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
+use vstd::prelude::*;
+use vstd::slice::slice_subrange;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
+#[cfg(verus_keep_ghost)]
+use vstd::utf8::{encode_utf8, is_ascii_chars, is_ascii_chars_encode_utf8};
+
+#[cfg(verus_keep_ghost)]
+use crate::{axiom_b64, b64_spec, unb64_spec};
+use crate::{b64, unb64};
 use crate::device::DevicePublic;
 
+verus! {
+
 /// How the code starts: pile, a join, format 1.
-pub const PREFIX: &str = "pile:j1.";
+#[allow(clippy::redundant_static_lifetimes)] // Verus wants the lifetime said.
+pub const PREFIX: &'static str = "pile:j1.";
 /// The most characters a code may have: a version 8-M QR code's byte capacity.
 pub const MAX_TEXT: usize = 152;
 /// The most bytes the server's address may have, so the code stays within `MAX_TEXT`.
-pub const MAX_SERVER: usize = (MAX_TEXT - PREFIX.len()) / 4 * 3 - 1 - 16 - 16;
+// Injected bug (`--cfg verus_bug_invite_max_server`): one byte more than fits.
+#[cfg(not(verus_bug_invite_max_server))]
+pub const MAX_SERVER: usize = (MAX_TEXT - PREFIX_LEN) / 4 * 3 - 1 - 16 - 16;
+#[cfg(verus_bug_invite_max_server)]
+pub const MAX_SERVER: usize = (MAX_TEXT - PREFIX_LEN) / 4 * 3 - 1 - 16 - 16 + 1;
+/// `PREFIX`'s length.
+pub const PREFIX_LEN: usize = 8;
 /// How long an invite lasts.
 pub const LIFETIME: i64 = 10 * 60;
 /// Wrong proofs an invite takes before it's dead.
@@ -46,22 +65,13 @@ pub const HAS_KEY: u8 = 1;
 pub const SETUP: u8 = 2;
 
 #[derive(Clone, PartialEq, Eq)]
+#[verifier::allow(autoderive_clone_without_spec)]
 pub struct Invite {
     pub flags: u8,
     pub id: [u8; 16],
     pub secret: [u8; 16],
     /// `https://…`, or `http://` to this machine or a Tailscale `*.ts.net` name (`server_ok`).
     pub server: String,
-}
-
-impl std::fmt::Debug for Invite {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Invite")
-            .field("flags", &self.flags)
-            .field("id", &crate::hex(&self.id))
-            .field("server", &self.server)
-            .finish_non_exhaustive()
-    }
 }
 
 /// Why a code wasn't read.
@@ -74,23 +84,47 @@ pub enum Unreadable {
     BadServer,
 }
 
-impl std::fmt::Display for Unreadable {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Unreadable::NotAnInvite => "that isn't a pile invite",
-            Unreadable::Newer => "that invite is from a newer pile: update pile on this device",
-            Unreadable::TooLong => "that invite is too long to be one pile made",
-            Unreadable::BadServer => "that invite names a server pile won't talk to",
-        })
-    }
+// ---- What the proofs say (specs/README.md, Verus: I1 to I3) ----
+
+/// `PREFIX`, as bytes.
+pub open spec fn prefix_bytes() -> Seq<u8> {
+    seq![b'p', b'i', b'l', b'e', b':', b'j', b'1', b'.']
 }
+
+/// What the code holds, before base64url: the flags, the id, the secret, the address.
+pub open spec fn body(invite: Invite) -> Seq<u8> {
+    seq![invite.flags] + invite.id@ + invite.secret@ + encode_utf8(invite.server@)
+}
+
+/// The code of `invite`, as bytes.
+pub open spec fn code_spec(invite: Invite) -> Seq<u8> {
+    prefix_bytes() + b64_spec(body(invite))
+}
+
+/// An invite pile makes (`generate`): an address `server_ok` takes, of at most `MAX_SERVER`
+/// bytes.
+pub open spec fn made(invite: Invite) -> bool {
+    encode_utf8(invite.server@).len() <= MAX_SERVER && server_ok_spec(invite.server@)
+}
+
+pub open spec fn same(a: Invite, b: Invite) -> bool {
+    a.flags == b.flags && a.id@ == b.id@ && a.secret@ == b.secret@ && a.server@ == b.server@
+}
+
+/// `server_ok`, which the proofs take as it is: they need only that it's the same check when
+/// an invite is made and when it's read.
+pub uninterp spec fn server_ok_spec(server: Seq<char>) -> bool;
 
 /// An address pile sends signed requests to: `https://<host>[:port][/path]` anywhere, plain
 /// `http://` only to this machine (`localhost`, `127.x`, `[::1]`) or a Tailscale MagicDNS name
 /// (`<machine>.<tailnet>.ts.net`), whose traffic WireGuard carries encrypted. A bare
 /// `100.64.0.0/10` address isn't taken in the clear: that range is also carrier-grade NAT,
 /// where it's someone else's network. No query, no fragment, no trailing slash, no user info.
-pub fn server_ok(server: &str) -> bool {
+#[verifier::external_body]
+pub fn server_ok(server: &str) -> (ok: bool)
+    ensures
+        ok == server_ok_spec(server@),
+{
     let (rest, plain) = match server.strip_prefix("https://") {
         Some(rest) => (rest, false),
         None => match server.strip_prefix("http://") {
@@ -128,43 +162,224 @@ pub fn server_ok(server: &str) -> bool {
 
 impl Invite {
     /// The code: `pile:j1.<base64url>`.
-    pub fn code(&self) -> String {
-        let mut bytes = Vec::with_capacity(33 + self.server.len());
+    pub fn code(&self) -> (text: String)
+        ensures
+            encode_utf8(text@) == code_spec(*self),
+            // I1: an address of at most `MAX_SERVER` bytes makes a code that fits the QR code.
+            encode_utf8(self.server@).len() <= MAX_SERVER ==> encode_utf8(text@).len() <= MAX_TEXT,
+    {
+        #[allow(clippy::redundant_as_str)] // Verus knows `str::as_bytes`, not `String`'s.
+        let server = self.server.as_str().as_bytes();
+        let mut bytes = Vec::with_capacity(server.len().saturating_add(33));
         bytes.push(self.flags);
-        bytes.extend_from_slice(&self.id);
-        bytes.extend_from_slice(&self.secret);
-        bytes.extend_from_slice(self.server.as_bytes());
-        format!("{PREFIX}{}", crate::b64(&bytes))
+        push_all(&mut bytes, &self.id);
+        push_all(&mut bytes, &self.secret);
+        push_all(&mut bytes, server);
+        assert(bytes@ =~= body(*self));
+        let mut text = PREFIX.to_owned();
+        text.push_str(&b64(&bytes));
+        proof {
+            lemma_prefix_bytes();
+            broadcast use vstd::utf8::encode_utf8_concat;
+            axiom_b64(body(*self));
+        }
+        text
     }
 
     /// A code read back; surrounding space (a pasted line) is ignored.
-    pub fn parse(text: &str) -> Result<Invite, Unreadable> {
-        let text = text.trim();
-        let Some(body) = text.strip_prefix(PREFIX) else {
-            return Err(match text.strip_prefix("pile:j") {
-                Some(rest) if rest.starts_with(|c: char| c.is_ascii_digit()) => Unreadable::Newer,
-                _ => Unreadable::NotAnInvite,
-            });
-        };
-        if text.len() > MAX_TEXT {
+    pub fn parse(text: &str) -> (r: Result<Invite, Unreadable>)
+        ensures
+            // I2: the code of an invite pile makes reads back to that invite.
+            forall|invite: Invite| made(invite) && #[trigger] code_spec(invite) == text.spec_bytes()
+                ==> (r matches Ok(read) && same(read, invite)),
+    {
+        proof {
+            assert forall|invite: Invite| made(invite) && #[trigger] code_spec(invite) == text.spec_bytes()
+                implies text.spec_bytes().len() <= MAX_TEXT && text.spec_bytes().len() > PREFIX_LEN
+                    && graphic(text.spec_bytes()[0]) && graphic(text.spec_bytes().last())
+            by {
+                axiom_b64(body(invite));
+                assert(text.spec_bytes()[0] == b'p');
+                assert(text.spec_bytes().last() == b64_spec(body(invite)).last());
+            }
+        }
+        let trimmed = trim(text);
+        let t = trimmed.as_bytes();
+        if !(t.len() >= PREFIX_LEN && t[0] == b'p' && t[1] == b'i' && t[2] == b'l' && t[3] == b'e' && t[4] == b':'
+            && t[5] == b'j' && t[6] == b'1' && t[7] == b'.')
+        {
+            return Err(
+                if t.len() >= 7 && t[0] == b'p' && t[1] == b'i' && t[2] == b'l' && t[3] == b'e' && t[4] == b':'
+                    && t[5] == b'j' && b'0' <= t[6] && t[6] <= b'9'
+                {
+                    Unreadable::Newer
+                } else {
+                    Unreadable::NotAnInvite
+                },
+            );
+        }
+        if t.len() > MAX_TEXT {
             return Err(Unreadable::TooLong);
         }
-        let bytes = crate::unb64(body).ok_or(Unreadable::NotAnInvite)?;
+        let (_, encoded) = crate::split_after_ascii(trimmed, PREFIX_LEN);
+        proof {
+            // What an invite's code holds, after its prefix.
+            assert forall|invite: Invite| made(invite) && #[trigger] code_spec(invite) == text.spec_bytes()
+                implies unb64_spec(encoded.spec_bytes()) == Some(body(invite)) && body(invite).len() >= 33
+            by {
+                axiom_b64(body(invite));
+                assert(encoded.spec_bytes() =~= b64_spec(body(invite)));
+            }
+        }
+        let bytes = match unb64(encoded) {
+            Some(bytes) => bytes,
+            None => return Err(Unreadable::NotAnInvite),
+        };
         if bytes.len() < 33 {
             return Err(Unreadable::NotAnInvite);
         }
-        let server = String::from_utf8(bytes[33..].to_vec()).map_err(|_| Unreadable::BadServer)?;
-        if !server_ok(&server) {
+        let tail = slice_subrange(bytes.as_slice(), 33, bytes.len());
+        proof {
+            assert forall|invite: Invite| made(invite) && #[trigger] code_spec(invite) == text.spec_bytes()
+                implies encode_utf8(invite.server@) == tail@
+            by {
+                assert(bytes@ == body(invite));
+                assert(tail@ =~= encode_utf8(invite.server@));
+            }
+        }
+        let server = match utf8(tail) {
+            Some(server) => server,
+            None => return Err(Unreadable::BadServer),
+        };
+        proof {
+            assert forall|invite: Invite| made(invite) && #[trigger] code_spec(invite) == text.spec_bytes()
+                implies server@ == invite.server@
+            by {
+                vstd::utf8::encode_utf8_decode_utf8(invite.server@);
+                vstd::utf8::encode_utf8_decode_utf8(server@);
+            }
+        }
+        if !server_ok(server.as_str()) {
             return Err(Unreadable::BadServer);
         }
-        Ok(Invite {
-            flags: bytes[0],
-            id: bytes[1..17].try_into().expect("16 bytes"),
-            secret: bytes[17..33].try_into().expect("16 bytes"),
-            server,
+        let read = Invite { flags: bytes[0], id: copy16(bytes.as_slice(), 1), secret: copy16(bytes.as_slice(), 17), server };
+        proof {
+            assert forall|invite: Invite| made(invite) && #[trigger] code_spec(invite) == text.spec_bytes()
+                implies same(read, invite)
+            by {
+                assert(bytes@ == body(invite));
+                assert(bytes@.subrange(1, 17) =~= invite.id@);
+                assert(bytes@.subrange(17, 33) =~= invite.secret@);
+            }
+        }
+        Ok(read)
+    }
+}
+
+/// An ASCII letter, digit or punctuation: not a space, not a line break.
+pub open spec fn graphic(b: u8) -> bool {
+    0x21 <= b <= 0x7e
+}
+
+proof fn lemma_prefix_bytes()
+    ensures
+        encode_utf8(PREFIX@) == prefix_bytes(),
+{
+    reveal_strlit("pile:j1.");
+    assert(is_ascii_chars(PREFIX@));
+    is_ascii_chars_encode_utf8(PREFIX@);
+    assert(encode_utf8(PREFIX@) =~= prefix_bytes());
+}
+
+fn push_all(out: &mut Vec<u8>, bytes: &[u8])
+    ensures
+        final(out)@ == old(out)@ + bytes@,
+{
+    let mut i = 0;
+    while i < bytes.len()
+        invariant
+            i <= bytes.len(),
+            out@ == old(out)@ + bytes@.subrange(0, i as int),
+        decreases bytes.len() - i,
+    {
+        out.push(bytes[i]);
+        assert(bytes@.subrange(0, i + 1) =~= bytes@.subrange(0, i as int).push(bytes@[i as int]));
+        i += 1;
+    }
+    assert(bytes@.subrange(0, bytes.len() as int) =~= bytes@);
+}
+
+fn copy16(bytes: &[u8], from: usize) -> (out: [u8; 16])
+    requires
+        from + 16 <= bytes.len(),
+    ensures
+        out@ == bytes@.subrange(from as int, from + 16),
+{
+    let mut out = [0u8; 16];
+    let mut i = 0;
+    while i < 16
+        invariant
+            i <= 16,
+            from + 16 <= bytes.len(),
+            out@.len() == 16,
+            forall|k: int| 0 <= k < i ==> out@[k] == bytes@[from + k],
+        decreases 16 - i,
+    {
+        out[i] = bytes[from + i];
+        i += 1;
+    }
+    assert(out@ =~= bytes@.subrange(from as int, from + 16));
+    out
+}
+
+/// Trusted: std's `str::trim` gives back a text that starts and ends with ASCII letters, digits
+/// or punctuation (`tests::trim_and_utf8_are_what_the_proofs_assume`).
+#[verifier::external_body]
+fn trim(text: &str) -> (trimmed: &str)
+    ensures
+        text.spec_bytes().len() > 0 && graphic(text.spec_bytes()[0]) && graphic(text.spec_bytes().last())
+            ==> trimmed.spec_bytes() == text.spec_bytes(),
+{
+    text.trim()
+}
+
+/// Trusted: std's `String::from_utf8` takes the UTF-8 of any text back to that text
+/// (`tests::trim_and_utf8_are_what_the_proofs_assume`).
+#[verifier::external_body]
+fn utf8(bytes: &[u8]) -> (text: Option<String>)
+    ensures
+        text matches Some(t) ==> encode_utf8(t@) == bytes@,
+        forall|chars: Seq<char>| #[trigger] encode_utf8(chars) == bytes@ ==> text is Some,
+{
+    String::from_utf8(bytes.to_vec()).ok()
+}
+
+} // verus!
+
+const _: () = assert!(PREFIX.len() == PREFIX_LEN);
+
+impl std::fmt::Debug for Invite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Invite")
+            .field("flags", &self.flags)
+            .field("id", &crate::hex(&self.id))
+            .field("server", &self.server)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Unreadable::NotAnInvite => "that isn't a pile invite",
+            Unreadable::Newer => "that invite is from a newer pile: update pile on this device",
+            Unreadable::TooLong => "that invite is too long to be one pile made",
+            Unreadable::BadServer => "that invite names a server pile won't talk to",
         })
     }
+}
 
+impl Invite {
     /// A fresh invite to `server`.
     #[cfg(feature = "random")]
     pub fn generate(server: &str, flags: u8) -> std::io::Result<Invite> {
@@ -310,6 +525,39 @@ mod tests {
             invite("https://pile.example").code(),
             "pile:j1.AQEBAQEBAQEBAQEBAQEBAQECAgICAgICAgICAgICAgICaHR0cHM6Ly9waWxlLmV4YW1wbGU"
         );
+    }
+
+    proptest::proptest! {
+        /// `trim` and `utf8` (std's `str::trim`, `String::from_utf8`) as the proofs take them.
+        #[test]
+        fn trim_and_utf8_are_what_the_proofs_assume(
+            first in "[!-~]",
+            middle in proptest::prelude::any::<String>(),
+            last in "[!-~]",
+            bytes in proptest::collection::vec(proptest::num::u8::ANY, 0..64),
+        ) {
+            for text in [first.clone(), format!("{first}{middle}{last}")] {
+                proptest::prop_assert_eq!(trim(&text), text.as_str());
+            }
+            proptest::prop_assert_eq!(utf8(middle.as_bytes()), Some(middle.clone()));
+            if let Some(text) = utf8(&bytes) {
+                proptest::prop_assert_eq!(text.as_bytes(), &bytes[..]);
+            }
+        }
+
+        /// I1 and I2 over the compiled code, as a cross-check of the proof.
+        #[test]
+        fn every_invite_pile_makes_fits_and_reads_back(
+            flags in proptest::num::u8::ANY,
+            id in proptest::array::uniform16(proptest::num::u8::ANY),
+            secret in proptest::array::uniform16(proptest::num::u8::ANY),
+            host in "[a-z0-9.-]{1,67}",
+        ) {
+            let invite = Invite { flags, id, secret, server: format!("https://{host}") };
+            let code = invite.code();
+            proptest::prop_assert!(code.len() <= MAX_TEXT);
+            proptest::prop_assert_eq!(Invite::parse(&code), Ok(invite));
+        }
     }
 
     #[test]

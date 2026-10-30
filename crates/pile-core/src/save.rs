@@ -7,14 +7,19 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use jiff::Timestamp;
 
-use crate::disk::{self, EntryOps, FileOps, Meta, Open};
+use crate::disk::{self, EntryOps, Meta};
+
+mod crash;
+mod order;
+
+pub(crate) use order::Failed;
 
 /// A file as pile wrote or found it: enough to tell, without reading it, that it's still the same
 /// file holding the same bytes.
@@ -139,32 +144,23 @@ fn temp_path(dir: &Path, name: &OsStr, suffix: &str) -> PathBuf {
 }
 
 /// Writes `bytes` to `path` atomically. Keeps the existing file's permissions. Creates the parent
-/// folder if needed.
+/// folder if needed. The order is proved (`order::write_atomic`).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<Saved> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
-    create_dirs(dir)?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
-    let tmp = temp_path(dir, name, TEMP);
-    let mode = mode_of(path);
-
-    let result = (|| {
-        let mut file = disk::open(&tmp, &Open::write().create().truncate().mode(mode))?;
-        file.write_all(bytes)?;
-        file.set_mode(mode)?;
-        file.full_sync()?;
-        drop(file);
-        disk::rename(&tmp, path)?;
-        disk::sync_dir(dir)
-    })();
-    if result.is_err() {
-        let _ = disk::remove_file(&tmp);
-    }
-    result?;
+    order::write_atomic(
+        &mut order::Disk::new(path, order::Kind::Atomic, no_log, anything),
+        bytes,
+    )?;
     stat(path)
+}
+
+/// For saves whose text needs no log flushed first.
+fn no_log() -> io::Result<()> {
+    Ok(())
+}
+
+/// For saves that replace whatever is there.
+fn anything(_: Option<&Path>) -> io::Result<bool> {
+    Ok(true)
 }
 
 /// What `replace` did once the new file was in place.
@@ -211,12 +207,13 @@ pub fn displaced(error: &io::Error) -> Option<&Path> {
         .map(|displaced| displaced.kept.as_path())
 }
 
-/// Replaces the file at `path` with `bytes`, atomically, only while what's there is what
-/// `expected` says it should be: it's called with the file being replaced, or `None` when
-/// there's none, at the moment of replacing. Returns `None`, leaving what's there as it was, when
-/// `expected` says no. Keeps the existing file's permissions; creates the parent folder if needed.
-/// Once the new file is in place it's `Some`; an error means nothing was replaced, but for one
-/// that says where the file that was there is kept (it couldn't be put back).
+/// Replaces the file at `path` with `bytes`, atomically, once `flush_log` has flushed the log
+/// holding them (write-ahead), and only while what's there is what `expected` says it should be:
+/// it's called with the file being replaced, or `None` when there's none, at the moment of
+/// replacing. Returns `None`, leaving what's there as it was, when `expected` says no. Keeps the
+/// existing file's permissions; creates the parent folder if needed. Once the new file is in place
+/// it's `Some`; an error means nothing was replaced, but for one that says where the file that was
+/// there is kept (it couldn't be put back). The order is proved (`order::replace`).
 ///
 /// On Apple file systems that can swap (APFS, which every Mac startup disk and every iPhone
 /// has; HFS+ too) the new file is swapped in (`RENAME_SWAP`) and the old one checked once it's
@@ -224,58 +221,14 @@ pub fn displaced(error: &io::Error) -> Option<&Path> {
 /// Elsewhere (FAT, exFAT, some network volumes) an existing file is checked just before the
 /// rename, so a write landing between the check and the rename, a moment, is still lost; a
 /// missing one is only ever created where nothing is (`rename_new`).
-pub fn replace(
+pub(crate) fn replace(
     path: &Path,
     bytes: &[u8],
+    flush_log: impl FnMut() -> io::Result<()>,
     expected: impl Fn(Option<&Path>) -> io::Result<bool>,
-) -> io::Result<Option<Replaced>> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
-    create_dirs(dir)?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
-    // Temp files an earlier save couldn't remove go first: those only, never another temp
-    // beside the file (one may hold another app's text a failed save displaced).
-    let mut left = Vec::new();
-    LEFT_BEHIND
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|(of, tmp)| {
-            let mine = of == path;
-            if mine {
-                left.push(tmp.clone());
-            }
-            !mine
-        });
-    for tmp in left {
-        discard(&tmp, path);
-    }
-    let tmp = temp_path(dir, name, TEMP);
-    let mode = mode_of(path);
-    let written = (|| -> io::Result<Saved> {
-        let mut file = disk::open(&tmp, &Open::write().create().truncate().mode(mode))?;
-        file.write_all(bytes)?;
-        file.set_mode(mode)?;
-        file.full_sync()?;
-        // Renaming keeps the inode and the modification time.
-        file.meta().map(|meta| saved(&meta))
-    })();
-    let written = match written {
-        Ok(written) => written,
-        Err(error) => {
-            discard(&tmp, path);
-            return Err(error);
-        }
-    };
-    if !swap_in(&tmp, path, &expected)? {
-        return Ok(None);
-    }
-    Ok(Some(Replaced {
-        saved: written,
-        synced: disk::sync_dir(dir),
-    }))
+) -> Result<Option<Replaced>, Failed> {
+    let mut disk = order::Disk::new(path, order::Kind::Replace, flush_log, expected);
+    Ok(order::replace(&mut disk, bytes)?.map(|(saved, synced)| Replaced { saved, synced }))
 }
 
 /// What `temp_path` names `replace`'s and `write_atomic`'s temp files with.
@@ -358,133 +311,36 @@ pub fn temps(path: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Moves `tmp` to `path` if what's at `path` is `expected` (`replace`), and removes whatever is
-/// left at `tmp`. Says whether it did.
-fn swap_in(
-    tmp: &Path,
-    path: &Path,
-    expected: &impl Fn(Option<&Path>) -> io::Result<bool>,
-) -> io::Result<bool> {
-    match disk::rename_swap(tmp, path) {
-        Ok(()) => {
-            // `tmp` now holds what `path` held until this moment.
-            let held = expected(Some(tmp));
-            if !matches!(held, Ok(true))
-                && let Err(error) = disk::rename_swap(tmp, path)
-            {
-                // Couldn't put it back: it's kept beside, under a name no cleaning removes, and
-                // the error says where, so the caller takes it in (`Displaced`).
-                let kept = kept_path(path).unwrap_or_else(|| tmp.to_owned());
-                let kept = if disk::rename(tmp, &kept).is_ok() {
-                    kept
-                } else {
-                    tmp.to_owned()
-                };
-                return Err(io::Error::new(error.kind(), Displaced { kept, error }));
-            }
-            discard(tmp, path);
-            if !matches!(held, Ok(true)) {
-                // Swapped back: the folder is flushed so the undo reaches the disk with the swap.
-                // Else a power cut may keep the swap and lose the undo, putting pile's text over
-                // what another app wrote, with nothing else flushing the folder after.
-                disk::sync_dir(parent_of(path))?;
-            }
-            return held;
-        }
-        Err(error) => match error.raw_os_error() {
-            // Nothing at `path`: below.
-            Some(libc::ENOENT) => {}
-            // Volumes without swapping (FAT, exFAT, some network ones), and systems without
-            // `renamex_np`: check, then rename, below.
-            Some(libc::ENOTSUP | libc::EINVAL) => {}
-            _ => {
-                discard(tmp, path);
-                return Err(error);
-            }
-        },
-    }
-    let moved = (|| {
-        let there = disk::symlink_metadata(path).is_ok();
-        if !expected(there.then_some(path))? {
-            return Ok(false);
-        }
-        if there {
-            // A write landing between the check above and this rename is lost: the one window
-            // left, on volumes that can't swap.
-            disk::rename(tmp, path).map(|()| true)
-        } else {
-            // Never over a file that appeared since.
-            rename_new(tmp, path)
-        }
-    })();
-    if !matches!(moved, Ok(true)) {
-        discard(tmp, path);
-    }
-    moved
-}
-
 /// Writes `bytes` to a new file at `path`, atomically, unless something is already there. Returns
 /// `None` when the path was taken: an existing file is never replaced, even one that appears
-/// between a check and the write.
+/// between a check and the write. The order is proved (`order::write_new`).
 pub fn write_new(path: &Path, bytes: &[u8]) -> io::Result<Option<Saved>> {
-    let dir = path
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
-    create_dirs(dir)?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
-    let tmp = temp_path(dir, name, ".pile-new");
-    let result = (|| -> io::Result<bool> {
-        let mut file = disk::open(&tmp, &Open::write().create().truncate().mode(0o644))?;
-        file.write_all(bytes)?;
-        file.full_sync()?;
-        drop(file);
-        let created = rename_new(&tmp, path)?;
-        if created {
-            disk::sync_dir(dir)?;
-        }
-        Ok(created)
-    })();
-    if !matches!(result, Ok(true)) {
-        let _ = disk::remove_file(&tmp);
-    }
-    if result? {
-        stat(path).map(Some)
+    write_new_logged(path, bytes, no_log).map_err(Failed::into_error)
+}
+
+/// `write_new`, once `flush_log` has flushed the log holding `bytes` (write-ahead).
+pub(crate) fn write_new_logged(
+    path: &Path,
+    bytes: &[u8],
+    flush_log: impl FnMut() -> io::Result<()>,
+) -> Result<Option<Saved>, Failed> {
+    let mut disk = order::Disk::new(path, order::Kind::New, flush_log, anything);
+    if order::write_new(&mut disk, bytes)? {
+        stat(path).map(Some).map_err(Failed::Save)
     } else {
         Ok(None)
     }
 }
 
+/// What `temp_path` names `write_new`'s temp files with.
+const NEW: &str = ".pile-new";
+
 /// Renames `from` to `to` unless `to` exists; says whether it did. Never over a file at `to`,
 /// even one that appears meanwhile: an exclusive rename (`RENAME_EXCL`), else a hard link (made
 /// only where nothing is), else a file created only where nothing is (`O_EXCL`) and filled from
-/// `from`, which a crash part way leaves part written.
+/// `from`, which a crash part way leaves part written. Proved (`order::rename_new`).
 pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<bool> {
-    match disk::rename_excl(from, to) {
-        Ok(()) => return Ok(true),
-        Err(error) => match error.raw_os_error() {
-            Some(libc::EEXIST) => return Ok(false),
-            // Volumes without an exclusive rename (some network and FAT ones), and systems
-            // without `renamex_np`: below.
-            Some(libc::ENOTSUP | libc::EINVAL) => {}
-            _ => return Err(error),
-        },
-    }
-    match disk::hard_link(from, to) {
-        Ok(()) => return disk::remove_file(from).map(|()| true),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
-        // Volumes without hard links: below.
-        Err(_) => {}
-    }
-    let mut file = match disk::open(to, &Open::write().create_new()) {
-        Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    io::copy(&mut disk::open(from, &Open::read())?, &mut file)?;
-    file.full_sync()?;
-    disk::remove_file(from).map(|()| true)
+    order::rename_new(&mut order::Disk::rename(from, to, no_log, anything))
 }
 
 #[cfg(test)]
@@ -534,7 +390,7 @@ mod tests {
                 Ok(there.is_some_and(|there| fs::read(there).is_ok_and(|b| b == want)))
             }
         };
-        let replaced = replace(&path, b"typed on", holding(b"pile wrote this"))
+        let replaced = replace(&path, b"typed on", no_log, holding(b"pile wrote this"))
             .unwrap()
             .unwrap();
         replaced.synced.unwrap();
@@ -543,18 +399,18 @@ mod tests {
 
         // Another app wrote it, right up to the moment of replacing: it stays.
         fs::write(&path, b"another app wrote this").unwrap();
-        let next = replace(&path, b"typed on, more", holding(b"typed on")).unwrap();
+        let next = replace(&path, b"typed on, more", no_log, holding(b"typed on")).unwrap();
         assert!(next.is_none());
         assert_eq!(fs::read(&path).unwrap(), b"another app wrote this");
         // Gone: it isn't made again.
         fs::remove_file(&path).unwrap();
-        let next = replace(&path, b"typed on, more", holding(b"typed on")).unwrap();
+        let next = replace(&path, b"typed on, more", no_log, holding(b"typed on")).unwrap();
         assert!(next.is_none());
         assert!(!path.exists());
         // Where no file was expected one is made, but never over one that appeared.
         let none = |there: Option<&Path>| -> io::Result<bool> { Ok(there.is_none()) };
-        assert!(replace(&path, b"new", none).unwrap().is_some());
-        assert!(replace(&path, b"newer", none).unwrap().is_none());
+        assert!(replace(&path, b"new", no_log, none).unwrap().is_some());
+        assert!(replace(&path, b"newer", no_log, none).unwrap().is_none());
         assert_eq!(fs::read(&path).unwrap(), b"new");
         let left: Vec<_> = fs::read_dir(dir.path())
             .unwrap()

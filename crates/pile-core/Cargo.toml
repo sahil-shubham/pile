@@ -22,6 +22,14 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 similar = "2.7"
 ulid = "3.0.0"
+# Verus's specifications and proofs (`log/scan.rs`, `log/segment.rs`, `save/order.rs`): a normal build
+# erases them and compiles the functions as plain Rust; `scripts/check-verus.sh` proves them. Pinned:
+# Verus changes weekly, and its prover (`~/.cache/pile-formal/verus`) must be the same release.
+vstd = "=0.0.0-2026-10-25-0158"
+
+# `cargo verus verify -p pile-core` proves the `verus!` blocks (`scripts/check-verus.sh`).
+[package.metadata.verus]
+verify = true
 
 [features]
 # The simulated filesystem (`disk::sim`) and routing to it, for tests outside this crate (the replay
@@ -31,6 +39,8 @@ sim = []
 
 [dev-dependencies]
 tempfile = "3.27.0"
+# The property tests of what the Verus proofs trust (`log/lines.rs`, `log/segment.rs`, `save/order.rs`).
+proptest = "1"
 # The editor's changes as `Doc::apply` takes them (`ChangeSet::iter_sequential`), in tests only.
 pile-markdown = { path = "../pile-markdown" }
 
@@ -48,6 +58,17 @@ harness = false
 name = "writer_shuttle"
 required-features = ["sim"]
 
-# Verification-only builds: the Shuttle tests (`tests/writer_shuttle.rs`).
+# Verification-only builds: the Shuttle tests (`tests/writer_shuttle.rs`); Verus's ghost code
+# (`verus_keep_ghost`) and the bugs `scripts/check-verus.sh` injects to show the proofs catch them
+# (`verus_bug_*`).
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(shuttle)"] }
+unexpected_cfgs = { level = "warn", check-cfg = [
+    "cfg(shuttle)",
+    "cfg(verus_keep_ghost)",
+    "cfg(verus_keep_ghost_body)",
+    "cfg(verus_bug_scan_next_at_newline)",
+    "cfg(verus_bug_cut_at_good_len)",
+    "cfg(verus_bug_append_keeps_torn)",
+    "cfg(verus_bug_save_ack_early)",
+    "cfg(verus_bug_save_rename_first)",
+] }

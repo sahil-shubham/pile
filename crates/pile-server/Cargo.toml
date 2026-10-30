@@ -13,7 +13,24 @@ futures = { version = "0.3", default-features = false, features = ["std"] }
 pile-protocol = { path = "../pile-protocol" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Verus's specifications and proofs (`gateway`'s decisions, `registry::prefix_check`): a normal
+# build erases them; `scripts/check-verus.sh` proves them. The same pin as pile-protocol's.
+vstd = "=0.0.0-2026-10-25-0158"
 
 [dev-dependencies]
 futures = { version = "0.3", default-features = false, features = ["std", "executor"] }
 pile-protocol = { path = "../pile-protocol", features = ["random"] }
+
+# `cargo verus verify -p pile-server` proves the `verus!` blocks (`scripts/check-verus.sh`).
+[package.metadata.verus]
+verify = true
+
+# Verus's ghost code (`verus_keep_ghost`) and the bugs `scripts/check-verus.sh` injects to show
+# the proofs catch them (`verus_bug_*`).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    "cfg(verus_keep_ghost)",
+    "cfg(verus_keep_ghost_body)",
+    "cfg(verus_bug_gateway_removes_chunks)",
+    "cfg(verus_bug_registry_any_bound)",
+] }

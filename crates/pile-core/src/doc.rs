@@ -315,14 +315,15 @@ impl Doc {
         let page = Page::new(ulid, now);
         let text = page.text() + body;
         // The log first, as for a day page's first keystroke: its history starts empty and the
-        // frontmatter is pile's first edit. Flushed before the file is written (write-ahead); the
-        // `save` after it is left to the next flush (`DocLog::open` records it if it's lost).
+        // frontmatter is pile's first edit. Flushed before the file is written (write-ahead,
+        // proved: `save::order::write_new`); the `save` after it is left to the next flush
+        // (`DocLog::open` records it if it's lost).
         let (mut log, _) = DocLog::open(&pile.private(), pile.writer(), &id, path, now)?;
         log.record(&text, Src::Meta, now, now)?;
-        log.sync()?;
         // Written without replacing anything, even a file that appeared since the check (its
         // history, under a fresh id, is then simply never used).
-        let Some(saved) = save::write_new(path, text.as_bytes())? else {
+        let written = save::write_new_logged(path, text.as_bytes(), || log.sync());
+        let Some(saved) = written.map_err(save::Failed::into_error)? else {
             return Ok(None);
         };
         log.saved(path, saved, By::Pile, now)?;
@@ -648,17 +649,22 @@ impl Doc {
         if self.displaced.is_some() {
             return Ok(Saving::ChangedOutside);
         }
-        self.log.as_ref().expect("checked above").sync()?;
         let text = self.page.text();
         let hash = state_hash(&text);
         let known = self.disk.as_ref().map(|disk| disk.hash.as_str());
+        let log = self.log.as_ref().expect("checked above");
         // What's there is read at the moment of writing (on Apple disks, the file just swapped
-        // out): only what pile last wrote or read there, or this very text, is written over.
-        let replaced = match save::replace(&self.path, text.as_bytes(), |there| {
-            holds(known, &hash, there)
-        }) {
+        // out): only what pile last wrote or read there, or this very text, is written over. The
+        // log is flushed first (proved: `save::order::replace`).
+        let replaced = match save::replace(
+            &self.path,
+            text.as_bytes(),
+            || log.sync(),
+            |there| holds(known, &hash, there),
+        ) {
             Ok(replaced) => replaced,
-            Err(error) => {
+            Err(save::Failed::Log(error)) => return Err(error),
+            Err(save::Failed::Save(error)) => {
                 if let Some(kept) = save::displaced(&error) {
                     self.displaced = Some(kept.to_owned());
                 }
@@ -1049,9 +1055,9 @@ pub fn create_from_elsewhere(
     v.sort();
     let text = merged.text().to_owned();
     let mut log = DocLog::start(&private, pile.writer(), doc_id, path, &text, Some(v), now)?;
-    // Write-ahead, as `save_unless_changed`.
-    log.sync()?;
-    let Some(saved) = save::write_new(path, text.as_bytes())? else {
+    // Write-ahead, as `save_unless_changed` (proved: `save::order::write_new`).
+    let written = save::write_new_logged(path, text.as_bytes(), || log.sync());
+    let Some(saved) = written.map_err(save::Failed::into_error)? else {
         return Ok(false);
     };
     log.saved(path, saved, By::Pile, now)?;

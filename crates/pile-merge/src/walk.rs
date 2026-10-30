@@ -17,6 +17,8 @@
 
 use std::collections::BTreeMap;
 
+use vstd::prelude::*;
+
 use crate::oplog::{Lv, Oplog, PLACEHOLDER};
 use crate::{Op, Rejected};
 
@@ -24,6 +26,8 @@ use crate::{Op, Rejected};
 const NOT_YET: i32 = -1;
 /// In the prepare version; above it, deleted that many times.
 const INSERTED: i32 = 0;
+
+verus! {
 
 /// Consecutive bytes from one insert (or the placeholder) that share their state.
 #[derive(Clone, Copy, Debug)]
@@ -38,6 +42,64 @@ struct Span {
     deleted: bool,
 }
 
+/// The left origin of a span's byte `i`.
+spec fn left_of(s: Span, i: int) -> Option<u32> {
+    if i == 0 {
+        s.origin_left
+    } else {
+        Some((s.id + i - 1) as u32)
+    }
+}
+
+/// Two spans, `a` then `b`, are exactly the bytes of `s`: the same ids, each byte with the same
+/// origins and states.
+spec fn same_bytes(s: Span, a: Span, b: Span) -> bool {
+    &&& a.len + b.len == s.len
+    &&& a.id == s.id
+    &&& b.id == s.id + a.len
+    &&& forall|i: int| 0 <= i < s.len ==> #[trigger] left_of(s, i) == if i < a.len {
+        left_of(a, i)
+    } else {
+        left_of(b, i - a.len)
+    }
+    &&& a.origin_right == s.origin_right && b.origin_right == s.origin_right
+    &&& a.state == s.state && b.state == s.state
+    &&& a.deleted == s.deleted && b.deleted == s.deleted
+}
+
+impl Span {
+    /// The part from `offset` on, leaving `self` the part before it. Proved
+    /// (`scripts/check-verus.sh`): together they're exactly the bytes it was, none's id, origins
+    /// or state changed. Trusted: callers split inside a span whose ids fit (`debug_assert` and
+    /// debug builds' overflow checks, which every test of the merge runs with).
+    fn split(&mut self, offset: u32) -> (rest: Span)
+        requires
+            0 < offset < old(self).len,
+            old(self).id + old(self).len <= u32::MAX,
+        ensures
+            same_bytes(*old(self), *final(self), rest),
+            final(self).len == offset,
+    {
+        #[cfg(not(verus_keep_ghost))]
+        debug_assert!(offset > 0 && offset < self.len);
+        // Injected bug: the rest's first byte takes its own id as its origin.
+        #[cfg(verus_bug_split_origin)]
+        let origin = self.id + offset;
+        #[cfg(not(verus_bug_split_origin))]
+        let origin = self.id + offset - 1;
+        let rest = Span {
+            id: self.id + offset,
+            len: self.len - offset,
+            origin_left: Some(origin),
+            ..*self
+        };
+        self.len = offset;
+        rest
+    }
+}
+
+} // verus!
+
 impl Span {
     fn end(&self) -> u32 {
         self.id + self.len
@@ -45,19 +107,6 @@ impl Span {
 
     fn visible(&self) -> bool {
         self.state == INSERTED
-    }
-
-    /// The part from `offset` on, leaving `self` the part before it.
-    fn split(&mut self, offset: u32) -> Span {
-        debug_assert!(offset > 0 && offset < self.len);
-        let rest = Span {
-            id: self.id + offset,
-            len: self.len - offset,
-            origin_left: Some(self.id + offset - 1),
-            ..*self
-        };
-        self.len = offset;
-        rest
     }
 }
 

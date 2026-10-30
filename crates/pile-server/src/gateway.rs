@@ -19,12 +19,19 @@
 
 use pile_protocol::api::{self, Code, Gen};
 use pile_protocol::names::{self, Kind};
+#[cfg(verus_keep_ghost)]
+use pile_protocol::names::{hashed_spec, kinded, manifest_spec, name_spec, probe_spec, server_spec};
 use pile_protocol::request::{self, EMPTY_SHA256, Signed, Unsigned};
+use vstd::prelude::*;
+#[cfg(verus_keep_ghost)]
+use vstd::string::StringSliceAdditionalSpecFns;
 
 use crate::Head;
 use pile_protocol::{MAX_BODY, PROTOCOLS};
 
 use crate::control::{Call, Change, Control, Grant};
+#[cfg(verus_keep_ghost)]
+use crate::registry::{Prefix, prefix_post};
 use crate::registry::{Op, Refused};
 use crate::{Body, Bucket, Put, PutError, Request, Response};
 
@@ -38,6 +45,135 @@ pub struct Gateway<B, C> {
     pub control: C,
     /// The server's build, for `hello`.
     pub build: &'static str,
+}
+
+// ---- The gateway's decisions (specs/README.md, Verus: G1 to G3, N3) ----
+
+verus! {
+
+/// Why the gateway refuses a name before it asks the registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Denied {
+    /// Not one of pile's names (`names::valid`).
+    BadName,
+    /// The server's own notes (`s/`).
+    ServerOnly,
+    /// Not a kind of name pile writes.
+    NotWritten,
+    /// A kind of name pile never removes.
+    Kept,
+}
+
+/// G1: a device reads any of pile's names (with a kind) but the server's own notes.
+pub open spec fn read_post(s: Seq<u8>, r: Result<(), Denied>) -> bool {
+    &&& r is Ok <==> kinded(s) && !server_spec(s)
+    &&& r == Err::<(), Denied>(Denied::BadName) <==> !kinded(s)
+}
+
+/// G2: a write asks for nothing on a name that isn't pile's, or is the server's; a manifest's
+/// is checked against the device's prefix (its first 35 bytes); the rest are the kinds pile
+/// writes once.
+pub open spec fn write_post(s: Seq<u8>, r: Result<Op, Denied>) -> bool {
+    &&& r == Err::<Op, Denied>(Denied::BadName) <==> !kinded(s)
+    &&& r matches Ok(op) ==> kinded(s) && !server_spec(s)
+    &&& (r matches Ok(Op::Any)) <==> kinded(s) && (hashed_spec(s, b'c') || hashed_spec(s, b'o') || hashed_spec(s, b'j') || probe_spec(s))
+    &&& r matches Ok(Op::WriteManifest(p)) ==> manifest_spec(s) && p.spec_bytes() == s.subrange(0, 35)
+    &&& !(r matches Ok(Op::RemoveManifest(_)))
+    &&& kinded(s) && manifest_spec(s) ==> (r matches Ok(Op::WriteManifest(_)))
+}
+
+/// G3: a removal asks only for a manifest, by its prefix (its first 35 bytes), or a probe.
+pub open spec fn delete_post(s: Seq<u8>, r: Result<Op, Denied>) -> bool {
+    &&& r == Err::<Op, Denied>(Denied::BadName) <==> !kinded(s)
+    &&& r matches Ok(op) ==> kinded(s) && !server_spec(s)
+    &&& (r matches Ok(Op::Any)) <==> kinded(s) && probe_spec(s)
+    &&& r matches Ok(Op::RemoveManifest(p)) ==> manifest_spec(s) && p.spec_bytes() == s.subrange(0, 35)
+    &&& !(r matches Ok(Op::WriteManifest(_)))
+    &&& kinded(s) && manifest_spec(s) ==> (r matches Ok(Op::RemoveManifest(_)))
+}
+
+/// Whether a device may read `name`.
+pub fn read_op(name: &str) -> (r: Result<(), Denied>)
+    ensures
+        read_post(name.spec_bytes(), r),
+{
+    match names::kind(name) {
+        None => Err(Denied::BadName),
+        Some(Kind::Server) => Err(Denied::ServerOnly),
+        Some(_) => Ok(()),
+    }
+}
+
+/// What a write of `name` asks the registry for.
+pub fn write_op(name: &str) -> (r: Result<Op<'_>, Denied>)
+    ensures
+        write_post(name.spec_bytes(), r),
+{
+    let k = names::kind(name);
+    match k {
+        None => Err(Denied::BadName),
+        Some(Kind::Chunk) | Some(Kind::Object) | Some(Kind::Join) | Some(Kind::Probe) => Ok(Op::Any),
+        Some(Kind::Manifest { prefix }) => Ok(Op::WriteManifest(prefix)),
+        Some(Kind::Server) => Err(Denied::ServerOnly),
+        Some(Kind::Other) => Err(Denied::NotWritten),
+    }
+}
+
+/// What a removal of `name` asks the registry for.
+pub fn delete_op(name: &str) -> (r: Result<Op<'_>, Denied>)
+    ensures
+        delete_post(name.spec_bytes(), r),
+{
+    match names::kind(name) {
+        None => Err(Denied::BadName),
+        Some(Kind::Manifest { prefix }) => Ok(Op::RemoveManifest(prefix)),
+        Some(Kind::Probe) => Ok(Op::Any),
+        // Injected bug (`--cfg verus_bug_gateway_removes_chunks`): a chunk may be removed.
+        #[cfg(verus_bug_gateway_removes_chunks)]
+        Some(Kind::Chunk) => Ok(Op::Any),
+        Some(Kind::Server) => Err(Denied::ServerOnly),
+        Some(_) => Err(Denied::Kept),
+    }
+}
+
+/// N3: a removal the gateway and the registry both let through is of a manifest directly under
+/// the device's own bound prefix, or of a probe; never of the server's notes, never of a name
+/// that isn't pile's.
+pub proof fn removal_is_own_manifest_or_probe(name: Seq<u8>, bound: Option<&str>, op: Op, p: Prefix)
+    requires
+        delete_post(name, Ok(op)),
+        prefix_post(bound, op, p),
+        p is Allowed,
+    ensures
+        name_spec(name) && !server_spec(name),
+        probe_spec(name) || (manifest_spec(name) && (bound matches Some(b) && b.spec_bytes() == name.subrange(0, 35))),
+{
+}
+
+/// N4: a manifest write the gateway and the registry both let through is under the device's own
+/// bound prefix, or under the one it's binding.
+pub proof fn manifest_write_is_own(name: Seq<u8>, bound: Option<&str>, prefix: &str, p: Prefix)
+    requires
+        write_post(name, Ok(Op::WriteManifest(prefix))),
+        prefix_post(bound, Op::WriteManifest(prefix), p),
+        !(p is NotTheirs),
+    ensures
+        manifest_spec(name),
+        (bound matches Some(b) && b.spec_bytes() == name.subrange(0, 35))
+            || (bound is None && (p matches Prefix::Bind(q) && q.spec_bytes() == name.subrange(0, 35))),
+{
+}
+
+} // verus!
+
+/// A `Denied` as the refusal it answers with.
+fn denied(d: Denied, name: &str) -> Refused {
+    match d {
+        Denied::BadName => bad_name(),
+        Denied::ServerOnly => server_only(),
+        Denied::NotWritten => Refused::new(Code::Forbidden, format!("pile doesn't write {name}")),
+        Denied::Kept => Refused::new(Code::Forbidden, format!("{name} is kept: pile never removes it")),
+    }
 }
 
 /// What a request asks for.
@@ -163,10 +299,7 @@ impl<B: Bucket, C: Control> Gateway<B, C> {
             Route::Events => Err(Refused::new(Code::BadRequest, "the doorbell is a WebSocket")),
             Route::Get(name) => {
                 no_body(&signed)?;
-                let kind = names::kind(&name).ok_or_else(bad_name)?;
-                if kind == Kind::Server {
-                    return Err(server_only());
-                }
+                read_op(&name).map_err(|d| denied(d, &name))?;
                 self.control.auth(&signed, Op::Any, now).await?;
                 match self.bucket.get(&name).await.map_err(unavailable)? {
                     Some(object) => Ok(Response {
@@ -183,7 +316,10 @@ impl<B: Bucket, C: Control> Gateway<B, C> {
                 }
             }
             Route::Put(name) => {
-                let kind = names::kind(&name).ok_or_else(bad_name)?;
+                let op = write_op(&name);
+                if matches!(op, Err(Denied::BadName)) {
+                    return Err(bad_name());
+                }
                 if head.header("If-None-Match") != Some("*") {
                     return Err(Refused::new(Code::BadRequest, "a write must be If-None-Match: *: nothing is overwritten"));
                 }
@@ -194,14 +330,9 @@ impl<B: Bucket, C: Control> Gateway<B, C> {
                 if len > MAX_BODY {
                     return Err(Refused::new(Code::TooLarge, format!("at most {MAX_BODY} bytes")));
                 }
-                let op = match kind {
-                    Kind::Chunk | Kind::Object | Kind::Join | Kind::Probe => Op::Any,
-                    Kind::Manifest { prefix } => Op::WriteManifest(prefix),
-                    Kind::Server => return Err(server_only()),
-                    Kind::Other => return Err(Refused::new(Code::Forbidden, format!("pile doesn't write {name}"))),
-                };
+                let op = op.map_err(|d| denied(d, &name))?;
                 let grant = self.control.auth(&signed, op, now).await?;
-                let manifest = matches!(kind, Kind::Manifest { .. });
+                let manifest = matches!(op, Op::WriteManifest(_));
                 if manifest {
                     self.control.manifest_begin(grant.device, &name, Change::Write, now).await?;
                 }
@@ -229,15 +360,9 @@ impl<B: Bucket, C: Control> Gateway<B, C> {
             }
             Route::Delete(name) => {
                 no_body(&signed)?;
-                let kind = names::kind(&name).ok_or_else(bad_name)?;
-                let op = match kind {
-                    Kind::Manifest { prefix } => Op::RemoveManifest(prefix),
-                    Kind::Probe => Op::Any,
-                    Kind::Server => return Err(server_only()),
-                    _ => return Err(Refused::new(Code::Forbidden, format!("{name} is kept: pile never removes it"))),
-                };
+                let op = delete_op(&name).map_err(|d| denied(d, &name))?;
                 let grant = self.control.auth(&signed, op, now).await?;
-                let manifest = matches!(kind, Kind::Manifest { .. });
+                let manifest = matches!(op, Op::RemoveManifest(_));
                 if manifest {
                     self.control.manifest_begin(grant.device, &name, Change::Removal, now).await?;
                 }

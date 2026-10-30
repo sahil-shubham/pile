@@ -5,12 +5,14 @@
 # invariants with TLC and Apalache, bounded and inductive; temporal properties with TLC under
 # fairness; the older designs that must fail), the model traces generated from fixed seeds into
 # target/specs/traces, and the replay tests (crates/pile-specs) over those traces and over the
-# checked-in fixtures. A summary at the end; exit 1 if anything didn't go as it must.
+# checked-in fixtures, then the Verus proofs over the code (scripts/check-verus.sh). A summary at
+# the end; exit 1 if anything didn't go as it must.
 #
 #   scripts/check-specs.sh               everything
 #   scripts/check-specs.sh <regex>       only the checks and traces whose names match (and the
 #                                        replays, unless --no-replay)
 #   --no-replay                          skip cargo test
+#   --no-verus                           skip scripts/check-verus.sh
 #   --fixtures                           copy the generated seed traces over the fixtures
 #                                        (crates/pile-specs/fixtures) after the replays pass
 #
@@ -34,12 +36,14 @@ FIXTURES=$ROOT/crates/pile-specs/fixtures
 
 FILTER=""
 REPLAY=1
+VERUS=1
 UPDATE_FIXTURES=0
 for arg in "$@"; do
   case $arg in
     --no-replay) REPLAY=0 ;;
+    --no-verus) VERUS=0 ;;
     --fixtures) UPDATE_FIXTURES=1 ;;
-    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
     -*) echo "unknown option $arg" >&2; exit 2 ;;
     *) FILTER=$arg ;;
   esac
@@ -279,6 +283,21 @@ if (( REPLAY )); then
     say "fixtures updated: ${MADE[*]-none}"
   fi
   replay "replay over fixtures" env -u PILE_SPECS_TRACES cargo test -p pile-specs --no-fail-fast
+fi
+
+# --- Verus ----------------------------------------------------------------------------------
+
+if (( VERUS )); then
+  say "== verus (scripts/check-verus.sh)"
+  verus_out=$("$ROOT/scripts/check-verus.sh" ${FILTER:+"$FILTER"})
+  verus_code=$?
+  while IFS= read -r line; do
+    [[ -n $line ]] && SUMMARY+=("$line")
+  done <<<"$verus_out"
+  if (( verus_code )); then
+    FAILED=1
+    grep -q '^FAIL' <<<"$verus_out" || record "verus" ok error 0 "scripts/check-verus.sh exited $verus_code"
+  fi
 fi
 
 TOTAL=$(perl -e "printf '%.0f', $(now) - $START")

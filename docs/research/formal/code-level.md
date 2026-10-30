@@ -21,8 +21,9 @@ no answer within 25 to 40 minutes, 1 was stopped after 10, and 1 ran out of memo
 
 What this costs, said plainly:
 - **Rewriting.** Each verified function is rewritten into Verus's subset, then replaces pile's version (after a
-  benchmark: compiled code mustn't get slower). The pilot's proofs are about rewritten copies, not yet about pile's
-  functions.
+  benchmark: compiled code mustn't get slower). The pilot's proofs were about rewritten copies; since 2026-10-30
+  `pile-protocol`'s and `pile-server`'s targets (orders 1, 2 and 5 below) are pile's own functions, proved by
+  `scripts/check-verus.sh` (specs/README.md, Verus).
 - **Proofs are 3 to 4 times the code** and change when the code does. 165 to 200 lines per target here, against
   40 to 70 lines of pile's code; 20 to 30 minutes each to write.
 - **The trusted specs are assumptions.** A proof over `decode` is only as good as the spec saying a record's line has
@@ -136,12 +137,12 @@ so its decision is); and a wrong answer is silent. Everything else stays with te
 
 | Order | Crate | Functions | Claim (guarantee) | Trusted | Note |
 |---|---|---|---|---|---|
-| 1 | `pile-protocol` | `names::valid`, `valid_prefix`, `kind`; `hex`, `unhex` | No traversal; a manifest's prefix is its first 35 bytes; hex round trips (G6, G8) | Nothing | Pilot done (`names.rs`). The server is about to carry real data |
-| 2 | `pile-server` | The gateway's decisions, split out of `Gateway::answer` as plain functions: which `Op` a write or removal asks for, by name kind; the `s/` filter and cursor in `page`; `Registry::auth`'s prefix check | Write-once; removal only under the device's own prefix; `s/` never listed (G6, G8) | `Bucket`, `Control` (the async shells stay tested, and replayed by Quint traces) | Pilot done for removal (`deletes`) |
+| 1 | `pile-protocol` | `names::valid`, `valid_prefix`, `kind`; `hex`, `unhex` | No traversal; a manifest's prefix is its first 35 bytes; hex round trips (G6, G8) | Nothing | Done 2026-10-30: N1, N2, H1, H2 (specs/README.md, Verus) |
+| 2 | `pile-server` | The gateway's decisions, split out of `Gateway::answer` as plain functions: which `Op` a write or removal asks for, by name kind; the `s/` filter and cursor in `page`; `Registry::auth`'s prefix check | Write-once; removal only under the device's own prefix; `s/` never listed (G6, G8) | `Bucket`, `Control` (the async shells stay tested, and replayed by Quint traces) | Done 2026-10-30 for the decisions and the prefix check: G1–G3, P1, N3, N4; the `s/` filter in `page` not yet |
 | 3 | `pile-core` `log.rs` | `scan`; the cut in `DocLog::load` (keeps `bytes[..good_len]`, or `ends[applied - 1]`); `Segment::append` over the `Sink` trait | Every flushed record read back; a torn tail cut at a record boundary; a failed append never joins the next (G1, G3) | `encode`/`decode` (crc32c, serde_json); `Sink`'s `write`, `len`, `set_len` | Pilot done for `scan`; property test for the codec axiom (any text, newlines included) |
-| 4 | `pile-core` `save.rs`, `doc.rs` | The save order (`save::replace`, `Doc::save_unless_changed`, `create_page`), over FsSeam's `disk` seam | The page never holds text the log can't reproduce; acknowledged means durable (G1, G2) | The seam's operations, specified as the macOS crash model (the same one Quint's `save.qnt` uses) | The earlier pilot (`pilots/verus/bench2_save.rs`) did this on a copy; now on the real code |
-| 5 | `pile-protocol` | `Invite::code`/`parse`; `replay` (the nonce window); `request::signable` and the `Pile-Time` parse | Invite round trip and ≤ 152; a nonce is taken once within the window (G8) | base64, `server_ok`'s string handling until rewritten, Ed25519 | Pilot done for the invite (`invite.rs`) |
-| 6 | `pile-merge` | `OpLog::mark`, `push`, `rollback`; `OpLog::check`'s structural rules; `Span::split` | A rejected edit changes nothing; a malformed edit is refused (G6) | — | The walk and convergence stay with the exhaustive checks and two oracles (`README.md`); a convergence proof remains Lean's |
+| 4 | `pile-core` `save.rs`, `doc.rs` | The save order (`save::replace`, `Doc::save_unless_changed`, `create_page`), over FsSeam's `disk` seam | The page never holds text the log can't reproduce; acknowledged means durable (G1, G2) | The seam's operations, specified as the macOS crash model (the same one Quint's `save.qnt` uses) | Done 2026-10-30 (`save/order.rs`, `save/crash.rs`): S1–S3 for `write_atomic`, `replace`, `write_new`, `rename_new`, after every step. The one weaker case is explicit: `rename_new`'s copy fallback (no `RENAME_EXCL`, no hard links) can leave part of the text at a page that didn't exist. Rows 3 (log `scan`, the cut in `DocLog::load`, `Segment::append`) done the same day: L1–L4 |
+| 5 | `pile-protocol` | `Invite::code`/`parse`; `replay` (the nonce window); `request::signable` and the `Pile-Time` parse | Invite round trip and ≤ 152; a nonce is taken once within the window (G8) | base64, `server_ok`'s string handling until rewritten, Ed25519 | Done 2026-10-30: I1–I3, W1, W2, R1, R2; W1 found a replay taken again after the clock went back (fixed) |
+| 6 | `pile-merge` | `OpLog::mark`, `push`, `rollback`; `OpLog::check`'s structural rules; `Span::split` | A rejected edit changes nothing; a malformed edit is refused (G6) | — | `Span::split` done 2026-10-30 (M1). `mark`/`push`/`rollback` and `check` left unverified, for now: `by_writer` is a `BTreeMap<Writer, Vec<Lv>>` keyed by an external type, so vstd's map specification needs a trusted `obeys_cmp::<Writer>` axiom; this vstd's `Map::new` takes a finite `Set`, so the "each writer's edits are what the entries say" invariant has to be stated point by point; and `check` calls `contains` (a `BinaryHeap` walk vstd doesn't specify), `windows`, `sort_unstable` and builds `Rejected` values of external types, each needing a wrapper. A first attempt at `mark`/`push`/`rollback` (invariant plus a ghost snapshot in `Mark`) was written but didn't verify within the time given and was reverted. The walk and convergence stay with the exhaustive checks and two oracles (`README.md`); a convergence proof remains Lean's |
 
 Judged and left out:
 - **`pile-markdown`, `pile-editor`, layout**: none of G1–G8; huge input spaces and moving specs. Fuzzing and
@@ -178,5 +179,5 @@ To remove the Kani toolchain: `rm -rf ~/.cache/pile-formal/kani` (850 MB).
   that Verus code builds with stable cargo through `vstd`; repository activity (GitHub API, 2026-10-29).
 - **Sourced:** maturity and users (links above).
 - **[INFERENCE]:** Kani's speed on an idle Linux machine; why `str` code is costly for it; that ESBMC hits the same
-  wall; CI cost at scale; that `vstd` builds for `wasm32` (not tried: the target isn't installed here, and
-  `pile-protocol` is built for the Worker).
+  wall; CI cost at scale. (That `vstd` builds for `wasm32` was an inference here; since checked: the Worker builds
+  with `pile-protocol`'s and `pile-server`'s proofs in it, and its bundle and stand-in Cloudflare tests pass.)

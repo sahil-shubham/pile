@@ -6,8 +6,15 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-# No dependencies: the engine builds for macOS, iOS and wasm32 alike (docs/PLAN-sync.md).
+# One dependency, which a normal build erases to nothing: Verus's specifications (`walk.rs`
+# `Span::split`), proved by `scripts/check-verus.sh`. The engine builds for macOS, iOS and wasm32
+# alike (docs/PLAN-sync.md). Pinned with pile-core's: one Verus release for the repo.
 [dependencies]
+vstd = "=0.0.0-2026-10-25-0158"
+
+# `cargo verus verify -p pile-merge` proves the `verus!` blocks (`scripts/check-verus.sh`).
+[package.metadata.verus]
+verify = true
 
 [dev-dependencies]
 # The oracle: Eg-walker's predecessor, by its author, ordering concurrent inserts the same way
@@ -18,3 +25,12 @@ proptest = "1"
 [[bench]]
 name = "merge"
 harness = false
+
+# Verus's ghost code (`verus_keep_ghost`) and the bugs `scripts/check-verus.sh` injects to show
+# the proofs catch them (`verus_bug_*`).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    "cfg(verus_keep_ghost)",
+    "cfg(verus_keep_ghost_body)",
+    "cfg(verus_bug_split_origin)",
+] }
