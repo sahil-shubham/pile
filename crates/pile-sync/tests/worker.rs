@@ -63,7 +63,7 @@ impl Run {
     fn phase0(&self, key: &DeviceKey, method: &str, path: &str, body: &[u8]) -> (u16, Value) {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         let headers = request::sign(key, method, path, now, &random::<16>().unwrap(), &sha256(body));
-        let http: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+        let http = test_agent();
         let url = format!("{}{path}", self.deployed.url);
         let mut request = match method {
             "PUT" => http.put(&url).header("Content-Type", "application/octet-stream"),
@@ -238,7 +238,7 @@ fn checks(run: &Run, stores: &mut Vec<ServerStore>) {
     let wrong = {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
         let headers = request::sign(&mac_key, "PUT", &path, now, &random::<16>().unwrap(), &sha256(b"the signed bytes"));
-        let http: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+        let http = test_agent();
         let mut put = http.put(&format!("{}{path}", run.deployed.url)).header("If-None-Match", "*");
         for (name, value) in &headers {
             put = put.header(*name, value);
@@ -417,4 +417,14 @@ fn invocations_cpu(run: &Run, since: &str, until: &str) -> String {
         }
         std::thread::sleep(Duration::from_secs(20));
     }
+}
+
+/// The suite's own requests, over the system's TLS as pile's (`store::configured`): ureq's
+/// default is rustls, which pile-sync doesn't build.
+fn test_agent() -> ureq::Agent {
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    ureq::Agent::config_builder().http_status_as_error(false).tls_config(tls).build().into()
 }

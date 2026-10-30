@@ -195,15 +195,15 @@ in undo, and `cleanup` removes only `pile-poc-*` leftovers; credentials come fro
 small (one 32 MiB write in all; the totals are printed). Run:
 `cargo test -p pile-sync --test worker -- --ignored --nocapture`. Each check writes its finding below.
 
-- Deploy: <!-- phase0:deploy -->Not run yet.<!-- /phase0:deploy -->
-- Two devices travel through the Worker: <!-- phase0:travel -->Not run yet.<!-- /phase0:travel -->
-- R2 binding put with If-None-Match refuses a second write atomically: <!-- phase0:race -->Not run yet.<!-- /phase0:race -->
-- The bucket lock applies through the binding: <!-- phase0:lock -->Not run yet.<!-- /phase0:lock -->
-- CPU per 32 MiB proxied write: <!-- phase0:cpu -->Not run yet.<!-- /phase0:cpu -->
-- The DO doorbell delivers to a hibernated socket: <!-- phase0:bell -->Not run yet.<!-- /phase0:bell -->
-- A removed device is refused: <!-- phase0:remove -->Not run yet.<!-- /phase0:remove -->
-- Undo (Worker, DO namespace and bucket gone): <!-- phase0:undo -->Not run yet.<!-- /phase0:undo -->
-- Requests the suite made: <!-- phase0:totals -->Not run yet.<!-- /phase0:totals -->
+- Deploy: <!-- phase0:deploy -->Run 2026-10-30: `pile-poc-93bkop3a` up and answering in 32.4 s (bundle built, bucket and Worker made, workers.dev on); wasm 1324486 bytes, 376304 gzipped.<!-- /phase0:deploy -->
+- Two devices travel through the Worker: <!-- phase0:travel -->Run 2026-10-30: the Mac joined by the setup code and invited the iPhone in 4.8 s; the pile travelled both ways and merged in 47.7 s (`common::travels_between`); the bucket, read through the API, holds nothing readable.<!-- /phase0:travel -->
+- R2 binding put with If-None-Match refuses a second write atomically: <!-- phase0:race -->Run 2026-10-30: 5 rounds of two concurrent binding puts with `If-None-Match: *` (different bytes, one name): exactly one written each time (taken/written, written/taken, written/taken, taken/written, taken/written). Two devices racing a write through the gate: one 201, one 412. A write whose bytes aren't the signed SHA-256: HTTP 400 `{"code":"bad-request","error":"the bytes aren't the ones signed","time":1793344147}`.<!-- /phase0:race -->
+- The bucket lock applies through the binding: <!-- phase0:lock -->Run 2026-10-30: with an Age rule of 86400 s on `c/`, a chunk just written through the gate, then asked of the binding itself: overwrite HTTP 409 {"refused":"put: The object is locked by the bucket policy. (10069)"}, delete HTTP 409 {"refused":"delete: The object is locked by the bucket policy. (10069)"} (1 try, 4 s after the rule was set); a write outside `c/` through the same route: HTTP 201.<!-- /phase0:lock -->
+- CPU per 32 MiB proxied write: <!-- phase0:cpu -->Run 2026-10-30: a 32 MiB write through the Worker took 5.1 s and succeeded (no error 1102, the free plan's 10 ms CPU limit); the analytics for the 5 invocation(s) in the ±5 s around it: highest CPU p99 40.34 ms.<!-- /phase0:cpu -->
+- The DO doorbell delivers to a hibernated socket: <!-- phase0:bell -->Run 2026-10-30: the iPhone's socket idled 30 s, then the Mac wrote a manifest: the iPhone heard `manifests` 2192 ms after the write was sent (from b44c3cdf3db96de3ce4391cde51930ef); another instance of the object rang (1a18ba6cb68-cff6001f before the idle, 1a18ba74bf6-44636bde after): it was evicted while it hibernated, and the socket stayed.<!-- /phase0:bell -->
+- A removed device is refused: <!-- phase0:remove -->Run 2026-10-30: the Mac removed the iPhone; its next request: `listing: this device was removed from pile's server (this device was removed at 1793344361 by b44c3cdf3db96de3ce4391cde51930ef) (removed)` (PermissionDenied); its doorbell was told and closed.<!-- /phase0:remove -->
+- Undo (Worker, DO namespace and bucket gone): <!-- phase0:undo -->Run 2026-10-30: removed the Worker pile-poc-93bkop3a, the lock rules of pile-poc-93bkop3a, 31 objects of pile-poc-93bkop3a, the bucket pile-poc-93bkop3a; nothing is left. Afterwards the Worker is gone, the bucket gone, its Durable Object namespace gone.<!-- /phase0:undo -->
+- Requests the suite made: <!-- phase0:totals -->Run 2026-10-30: 81 Cloudflare API calls (deploy, the suite's bucket reads and lock, undo); 82 requests to the Worker (devices' 70, the phase 0 routes' 11, the deploy's hello 1); one 32 MiB write.<!-- /phase0:totals -->
 
 What Sahil provides for the run: an API token on the account with **Account → Workers Scripts: Edit** and **Account →
 Workers R2 Storage: Edit** (and, only for the CPU figure, **Account Analytics: Read**); the account id; both in
