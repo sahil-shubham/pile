@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 
-use jiff::Zoned;
+use jiff::{Timestamp, Zoned};
 
 thread_local! {
     /// The time `now` says on this thread instead of the wall clock's (`set_now`).
@@ -14,6 +14,14 @@ pub fn now() -> Zoned {
     FIXED
         .with(|fixed| fixed.borrow().clone())
         .unwrap_or_else(Zoned::now)
+}
+
+/// The instant `now` says, without its time zone: the clock alone, for a check made at every
+/// key that needs the date only now and then (no time-zone lookup).
+pub fn timestamp() -> Timestamp {
+    FIXED
+        .with(|fixed| fixed.borrow().as_ref().map(Zoned::timestamp))
+        .unwrap_or_else(Timestamp::now)
 }
 
 /// Sets what `now` says on this thread, or (`None`) gives it back to the wall clock. For tests

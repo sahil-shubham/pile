@@ -351,9 +351,13 @@ impl MarkdownEditor {
         cx.notify();
     }
 
-    /// Vim's search stops showing its matches: `:noh`, or Esc while its pattern is typed (`back`: the view goes
-    /// back to the caret, and the query typed over goes back to what it was). The bar's own session stays.
+    /// Vim's search stops showing its matches: `:noh`, Esc in Normal mode, or Esc while its pattern is typed (`back`:
+    /// the view goes back to the caret, and the query typed over goes back to what it was). The bar's own session
+    /// stays, and so does the pattern, for `n` and `N`.
     pub fn clear_vim_search(&mut self, back: bool, cx: &mut Context<Self>) {
+        if !back && self.find.vim.is_none() {
+            return;
+        }
         if let Some(view) = self.find.vim.take() {
             self.find.open = false;
             self.find.task = None;

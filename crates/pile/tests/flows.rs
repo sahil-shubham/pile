@@ -559,6 +559,8 @@ fn a_still_caret_says_when_its_line_changed_and_what_changed_it(
 
     // Back in pile, the caret is at the end of today: the line from the other editor.
     let mut app = launch(cx2, &disk.pile);
+    // In front, as the window typed in is: only that one shows the caret.
+    app.come_forward();
     assert_eq!(app.line_age(), None, "nothing until the page is still");
     app.wait(1_100);
     let body = app.body();
@@ -585,6 +587,18 @@ fn a_still_caret_says_when_its_line_changed_and_what_changed_it(
         app.line_age(),
         Some(("Written in pile. More.".len(), "You, just now".to_owned()))
     );
+    // It goes with the caret: not while the window is behind another (Sahil: "shows even when the caret isn't
+    // there anymore"), back when it's in front again; not while focus is out of the page either.
+    app.go_back();
+    assert_eq!(app.line_age(), None, "the window behind: no caret, no age");
+    app.come_forward();
+    assert_eq!(
+        app.line_age(),
+        Some(("Written in pile. More.".len(), "You, just now".to_owned()))
+    );
+    app.keys("cmd-f");
+    assert_eq!(app.line_age(), None, "focus in the find bar: no caret, no age");
+    app.keys("escape");
     app.keys("shift-left");
     app.wait(1_100);
     assert_eq!(app.line_age(), None);

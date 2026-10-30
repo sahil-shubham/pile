@@ -267,6 +267,34 @@ fn vim_search_highlights_as_cmd_f_does(cx: &mut TestAppContext) {
     assert_eq!(app.selection(), at);
 }
 
+/// Esc in Normal mode clears the search's highlights as `:noh` does (Sahil: "multiple escapes doesn't clear the
+/// highlight ever"); the pattern stays, so `n` brings them back. An Esc dropping a pending operator only drops it,
+/// and ⌘F's bar, opened over Vim's search, still closes on Esc.
+#[gpui_kit::test]
+fn vim_escape_in_normal_mode_clears_the_highlights(cx: &mut TestAppContext) {
+    use pile_editor::Painted;
+    let mut app = launch(cx);
+    app.page(SUN);
+    app.vim();
+    app.keys("/ s u n enter");
+    assert_eq!(app.painted(), Painted::All);
+    app.keys("d escape");
+    assert_eq!(app.painted(), Painted::All, "an Esc dropping the operator leaves them");
+    app.keys("escape");
+    assert_eq!(app.painted(), Painted::None, "Esc clears them");
+    app.keys("escape escape");
+    assert_eq!(app.painted(), Painted::None);
+    app.keys("n");
+    assert_eq!(app.painted(), Painted::All, "`n` shows them again");
+    assert_eq!(app.vim_line().as_deref(), Some("/sun  2 of 4"));
+    app.keys("cmd-f");
+    assert!(app.open());
+    app.keys("escape");
+    assert!(!app.open(), "Esc closes the bar");
+    app.keys("escape");
+    assert_eq!(app.painted(), Painted::None);
+}
+
 /// One session: ⌘F after a Vim search shows its pattern, with its smartcase (a capital makes case matter), and the
 /// same count; back on the page, Vim's `/` takes the page's highlights again.
 #[gpui_kit::test]

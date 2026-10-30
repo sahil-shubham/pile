@@ -57,6 +57,7 @@ use crate::{
 };
 
 mod context;
+mod day;
 mod gestures;
 mod highlights;
 mod link_menu;
@@ -80,12 +81,6 @@ const SYNC_EVERY: Duration = Duration::from_secs(2);
 const IDLE: Duration = Duration::from_secs(1);
 /// Files larger than this open read-only, without styling.
 const LARGE: u64 = 10 * 1024 * 1024;
-/// How often the main window checks the wall clock for a new day. A check rather than a timer set
-/// for midnight: timers count only the time the Mac is awake (`crate::backup`).
-const DAY_CHECK_EVERY: Duration = Duration::from_secs(60);
-/// How long typing has paused before a new day moves the page on, so a sentence written across
-/// midnight stays on one page.
-const NEW_DAY_AFTER: Duration = Duration::from_secs(60);
 /// Why a thread note can't open as a page while its card's answer streams in (its card holds it).
 const STILL_ANSWERING: &str =
     "Its answer is still coming in, in its card: open it once the answer is in";
@@ -206,6 +201,10 @@ pub struct Pad {
     shown: Option<Shown>,
     /// Showing today's page, so a new day moves to the new page.
     follows_today: bool,
+    /// When he was last at this window, so coming back into a new day brings it (`day`).
+    here: day::Here,
+    /// "Today →" in the title bar: a note he chose stayed on screen into a new day (`day`).
+    today_cue: bool,
     back: Vec<Shown>,
     forward: Vec<Shown>,
     /// The selection in each document this window has shown.
@@ -368,7 +367,13 @@ impl Pad {
                         // notice away.
                         if !origin.remote {
                             this.hush(cx);
+                            let typing_link = this.typing_link();
                             this.update_link_menu(true, window, cx);
+                            // The list just opened, or closed: the preview goes, or may come
+                            // back (the caret moving says the rest, `update_peek` below).
+                            if this.typing_link() != typing_link {
+                                this.update_peek(window, cx);
+                            }
                         }
                     }
                     EditorEvent::Blurred => this.flush_and_save(cx),
@@ -433,7 +438,11 @@ impl Pad {
                 if window.is_window_active() {
                     // Images may have appeared while the window was away (there's no file watcher).
                     this.editor.update(cx, |editor, cx| editor.images_changed(cx));
-                    if this.follows_today && this.shown != Some(Shown::Day(day_of(&now()))) {
+                    if this.arrive(window, cx) {
+                        // Back into a new day: on today's page (`day`).
+                    } else if this.follows_today
+                        && this.shown != Some(Shown::Day(day_of(&now())))
+                    {
                         this.go_today(window, cx);
                     } else {
                         // Notes made elsewhere (Finder, another app) show in the week's dots.
@@ -441,9 +450,12 @@ impl Pad {
                         this.take_in_elsewhere(window, cx);
                     }
                 } else {
+                    this.leave();
                     this.close_context_menu(cx);
                     this.flush_and_save(cx);
                 }
+                // The line's age shows only with the caret, which shows only in front.
+                cx.notify();
             }),
             cx.observe_window_bounds(window, |this, window, cx| {
                 // Focus can't stay in a sidebar that folded away. (In touch mode it's a panel over
@@ -567,6 +579,8 @@ impl Pad {
                 // A Vim search waiting for the page's search text runs before anything else
                 // this key does, wherever it goes.
                 pad.settle_vim(window, cx);
+                // Back into a new day, the key goes to today's page (`day`).
+                pad.key_arrives(window, cx);
                 pad.context_menu_key(event, window, cx)
                     || pad.link_key(event, window, cx)
                     || pad.fold_key(event, window, cx)
@@ -596,6 +610,8 @@ impl Pad {
             root,
             shown: None,
             follows_today: false,
+            here: day::Here::now(),
+            today_cue: false,
             back: Vec::new(),
             forward: Vec::new(),
             carets: HashMap::new(),
@@ -1191,6 +1207,9 @@ impl Pad {
             None => (None, None),
         };
         self.follows_today = shown == Some(Shown::Day(day_of(&now())));
+        // Shown by him, or for him (today's page at a new day): he's here, and it's what he sees.
+        self.here = day::Here::now();
+        self.today_cue = false;
         let path = match &shown {
             Some(Shown::File(path)) => Some(path.clone()),
             _ => None,
@@ -1360,45 +1379,6 @@ impl Pad {
         }
         self.carets.remove(&today);
         self.show(today, window, cx);
-    }
-
-    /// The main window follows the day: once a minute it checks the wall clock and, if it was
-    /// showing today's page and the day has changed, moves to the new day's page (`new_day`).
-    /// Becoming active does the same at once.
-    fn watch_the_day(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor().timer(DAY_CHECK_EVERY).await;
-                if this
-                    .update_in(cx, |pad, window, cx| pad.new_day(window, cx))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
-    }
-
-    /// Moves a page that follows today to the new day's page once typing has paused for
-    /// `NEW_DAY_AFTER`, with nothing waiting to be recorded and no take-in on its way: writing
-    /// that runs past midnight stays on the day it was begun.
-    fn new_day(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let today = Shown::Day(day_of(&now()));
-        if !self.follows_today || self.shown.as_ref() == Some(&today) {
-            return;
-        }
-        let still = cx
-            .background_executor()
-            .now()
-            .duration_since(self.last_change);
-        if self.batch.is_some() || self.taking_in() || still < NEW_DAY_AFTER {
-            return;
-        }
-        self.go_today(window, cx);
-        if self.shown.as_ref() == Some(&today) {
-            self.say("A new day", Lasts::Briefly, cx);
-        }
     }
 
     /// File → Move to Trash: the file shown goes to the Trash, where it can be put back (its
@@ -1807,9 +1787,9 @@ impl Pad {
 
     /// When the caret's line last changed, and what changed it ("You, 3 days ago"), with the
     /// offset of the line's end to draw it after. Only while the page is idle, the caret is in
-    /// it and nothing is selected.
+    /// it and showing (the window in front, as the caret is drawn) and nothing is selected.
     pub fn line_age(&self, window: &Window, cx: &App) -> Option<(usize, SharedString)> {
-        if !self.idle || self.card.is_some() || !self.editor_focused(window, cx) {
+        if !self.idle || self.card.is_some() || !window.is_window_active() || !self.editor_focused(window, cx) {
             return None;
         }
         if !self.editor.read(cx).selection().main().is_empty() {
@@ -2739,8 +2719,8 @@ impl Pad {
 
     /// pile's own title bar (`windows::titlebar`): back and forward after the window buttons
     /// (`nav`), the title, or on a day page or one of its stems that day's week when it fits
-    /// (`week`), and a failed save if there is one. The title keeps clear of the buttons on both
-    /// sides, so it stays centred.
+    /// (`week`), and at the right a failed save if there is one and "Today →" into a new day
+    /// (`day`). The title keeps clear of the buttons on both sides, so it stays centred.
     fn titlebar(
         &self,
         style: &Style,
@@ -2758,7 +2738,22 @@ impl Pad {
             None => self.shown_title(cx).into_any_element(),
         };
         let nav = self.render_nav(style, window, cx);
-        crate::windows::titlebar(style, title, self.indicator(style, cx))
+        let indicator = self.indicator(style, cx).map(IntoElement::into_any_element);
+        // A row for the two only while "Today →" shows: the title bar is laid out and painted
+        // every frame, so an empty one would cost every keystroke.
+        let trailing = match self.render_today_cue(style, cx) {
+            Some(cue) => Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .children(indicator)
+                    .child(cue)
+                    .into_any_element(),
+            ),
+            None => indicator,
+        };
+        crate::windows::titlebar(style, title, trailing)
             .px(beside)
             .children(nav)
     }

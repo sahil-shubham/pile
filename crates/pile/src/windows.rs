@@ -278,9 +278,14 @@ pub fn open(path: &Path, line: Option<usize>, cx: &mut App) {
     let home = match home {
         Some(w) => Some(w),
         // In the pile with no main window yet (pile started to open this note): the main window
-        // opens on the note itself, without loading today's page first.
+        // opens on the note itself, without loading today's page first; a day's page as the day,
+        // as `Pad::open_here` shows it.
         None if path.starts_with(&pile_root) => {
-            let w = open_window(pile_root, Some(Shown::File(path)), cx);
+            let shown = match pile(cx).day_of(&path) {
+                Some(date) => Shown::Day(date),
+                None => Shown::File(path),
+            };
+            let w = open_window(pile_root, Some(shown), cx);
             if let Some(line) = line {
                 w.update(cx, |pad, window, cx| pad.go_to_line(line, window, cx));
             }

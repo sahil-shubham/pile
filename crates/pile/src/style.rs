@@ -65,6 +65,12 @@ pub struct Palette {
     /// selection's blue so the two never read as each other (highlights of your own get colours
     /// you choose).
     pub thread: Hsla,
+    /// Behind every find match: a highlighter's yellow, apart from the thread's amber. Ink over
+    /// it keeps at least 4.5:1 (light 14.4:1, dark 6.5:1).
+    pub find_match: Hsla,
+    /// Behind the current match: orange, apart from the other matches, the thread and the
+    /// selection, ink over it at least 4.5:1 too (light 9.1:1, dark 6.3:1).
+    pub find_current: Hsla,
 }
 
 #[derive(Clone, Debug)]
@@ -174,6 +180,8 @@ impl Style {
                 danger: hex(0xB3261E),
                 image: hex(0x7A5BB0),
                 thread: hex(0xE0A030).opacity(0.26),
+                find_match: hex(0xFFE640).opacity(0.55),
+                find_current: hex(0xFF8A3D).opacity(0.7),
             },
             Appearance::Dark => Palette {
                 paper: hex(0x1B1A18),
@@ -185,6 +193,8 @@ impl Style {
                 danger: hex(0xF2867C),
                 image: hex(0xB7A3E0),
                 thread: hex(0xD9A441).opacity(0.22),
+                find_match: hex(0xE6D000).opacity(0.3),
+                find_current: hex(0xFF7A1A).opacity(0.42),
             },
         };
         Style {
@@ -373,10 +383,10 @@ impl Style {
             // The paper at 70 %: ink over it comes out near `faint` in both appearances
             // (`e7/modes-find.md` §1.3).
             focus_veil: p.paper.opacity(0.7),
-            // Typora's amber for every match, a stronger orange for the current one
-            // (`e7/modes-find.md` §3.5); both read on paper and on the dark page.
-            find_match: pile_editor::EditorStyle::default().find_match,
-            find_current: pile_editor::EditorStyle::default().find_current,
+            // A yellow for every match, orange for the current one, both legible under ink on
+            // either page (`Palette::find_match`).
+            find_match: p.find_match,
+            find_current: p.find_current,
             caret: CaretStyle {
                 color: p.accent,
                 width: self.caret.thin,
@@ -614,6 +624,35 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Text under a find highlight stays legible (Sahil: "visibility of text under the find
+    /// highlight background is abysmal"): ink over every match and over the current one keeps at
+    /// least WCAG's 4.5:1 in both appearances, and the current match is apart from the others,
+    /// the thread's amber and the selection.
+    #[test]
+    fn find_highlights_keep_the_text_legible_and_apart() {
+        use pile_editor::{composite, contrast_ratio};
+        // The largest difference in any channel between two opaque colours.
+        let apart = |a: Hsla, b: Hsla| {
+            let (a, b) = (a.to_rgb(), b.to_rgb());
+            [(a.r - b.r), (a.g - b.g), (a.b - b.b)].map(f32::abs).into_iter().fold(0., f32::max)
+        };
+        for appearance in [Appearance::Light, Appearance::Dark] {
+            let s = style(appearance, ACTUAL_TEXT_SIZE);
+            let p = &s.palette;
+            let e = s.markdown_editor(ViewMode::Page);
+            let [found, current, thread, selection] =
+                [e.find_match, e.find_current, p.thread, p.selection].map(|c| composite(c, p.paper));
+            for (what, behind) in [("a match", found), ("the current match", current)] {
+                let ratio = contrast_ratio(p.ink, behind);
+                assert!(ratio >= 4.5, "{appearance:?}: ink over {what} at {ratio:.2} : 1");
+            }
+            for (what, other) in [("the other matches", found), ("the thread", thread), ("the selection", selection)] {
+                assert!(apart(current, other) > 0.1, "{appearance:?}: the current match looks like {what}");
+            }
+            assert!(apart(found, thread) > 0.05, "{appearance:?}: a match looks like the thread");
         }
     }
 

@@ -149,12 +149,16 @@ impl Pad {
         }
     }
 
-    /// The link the caret is on, when the page may show a preview for it.
+    /// The link the caret is on, when the page may show a preview for it: not while a link is
+    /// still being typed (its `[[` list open, or closed by Esc with the caret still in it), so
+    /// the preview never covers the list. The caret right after a link's end is on it, where
+    /// choosing from the list leaves it.
     fn peek_link(&self, window: &Window, cx: &App) -> Option<Link> {
         if self.embedded
             || self.card.is_some()
             || self.shown.is_none()
             || self.thread_card().is_some()
+            || self.typing_link()
             || !self.editor_focused(window, cx)
         {
             return None;
@@ -167,7 +171,13 @@ impl Pad {
         if !s.contains('[') {
             return None;
         }
-        let (target, part) = links::written_link_at(&s, head - line.from)?;
+        let at = head - line.from;
+        let (target, part) = links::written_link_at(&s, at).or_else(|| {
+            let after_link = s[..at].ends_with(']') || s[..at].ends_with(')');
+            after_link
+                .then(|| links::written_link_at(&s, at - 1))
+                .flatten()
+        })?;
         if matches!(target, Target::Url(_)) {
             return None;
         }

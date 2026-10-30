@@ -1220,12 +1220,16 @@ impl Vim {
     }
 
     fn escape(&mut self, cx: &Ctx) -> Vec<Effect> {
+        // Only the Esc itself typed: nothing pending for it to cancel.
+        let idle = self.keys.len() <= 1 && self.count.is_none() && self.op.is_none();
         self.reset();
         if self.visual() {
             self.mode = Mode::Normal;
             return vec![Effect::Cursor(clamp_normal(cx.text, self.head))];
         }
-        Vec::new()
+        // A bare Esc in Normal mode clears the search's highlights as `:nohlsearch` does; the
+        // pattern stays, so `n` and `N` bring them back.
+        if idle && !self.replaying { vec![Effect::SearchCleared { back: false }] } else { Vec::new() }
     }
 
     // ---- motions ------------------------------------------------------------------------
@@ -3435,6 +3439,24 @@ mod tests {
         assert!(matches!(press_all(&mut vim, text, &mut at, "n", &find)[..], [Effect::Cursor(12), Effect::Searched { all: true, .. }]));
         // `:no` is still `:noremap`, refused.
         assert!(matches!(&press_all(&mut vim, text, &mut at, ":no<enter>", &find)[..], [Effect::Notice(n)] if n.contains("mappings")));
+    }
+
+    /// A bare Esc in Normal mode clears the highlights as `:noh` does, again and again; `n` brings
+    /// them back. An Esc that cancels something pending (an operator, a count, Visual mode) only
+    /// cancels it.
+    #[test]
+    fn escape_in_normal_mode_clears_the_highlights() {
+        let text = "one sun two sun";
+        let find = bytes_matcher(text);
+        let mut vim = Vim::new();
+        let mut at = 0;
+        press_all(&mut vim, text, &mut at, "/sun<enter>", &find);
+        assert_eq!(press_all(&mut vim, text, &mut at, "<esc>", &find), [Effect::SearchCleared { back: false }]);
+        assert_eq!(press_all(&mut vim, text, &mut at, "<esc>", &find), [Effect::SearchCleared { back: false }]);
+        assert!(matches!(press_all(&mut vim, text, &mut at, "n", &find)[..], [Effect::Cursor(12), Effect::Searched { all: true, .. }]));
+        assert_eq!(press_all(&mut vim, text, &mut at, "d<esc>", &find), [], "Esc drops the operator only");
+        assert_eq!(press_all(&mut vim, text, &mut at, "3<esc>", &find), [], "and the count");
+        assert!(!press_all(&mut vim, text, &mut at, "v<esc>", &find).contains(&Effect::SearchCleared { back: false }), "and Visual mode");
     }
 
     /// An operator over a search: `d/word<Enter>` deletes up to the match, `c?` and `y/` work on

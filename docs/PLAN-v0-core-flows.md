@@ -347,12 +347,28 @@ Images live in the folder, not wherever they came from, and a note refers to the
   and shows nothing.
 - Day pages: the file and its frontmatter (`id`, `created`) are created on the first keystroke of the day, so an
   empty day leaves no file.
-- **The day starts at midnight** in your Mac's current time zone. The page you're writing in never switches under
-  you mid-thought: past midnight you keep typing into the page you're on, and the main window moves on to the new
-  day's page at the first minute without typing (a once-a-minute wall-clock check, as backups use, so a sleeping
-  Mac catches up within a minute of waking), with the notice "A new day" *(Built, 2026-10-20)*. ⌘T, or bringing
-  pile forward, moves at once. A page's date is the local date of its first keystroke, so travelling across time
-  zones never renames a page.
+- **The day starts at midnight** in your Mac's current time zone. A page's date is the local date of its first
+  keystroke, so travelling across time zones never renames a page. The main window gets you writing on today's
+  page without taking you away from something you chose *(Built, 2026-10-20; coming back after a night,
+  2026-10-30, `crates/pile/src/pad/day.rs`)*:
+  - **Writing across midnight is never interrupted.** Past midnight you keep typing into the page you're on. If
+    it was today's page, the window moves on to the new day's page at the first minute without typing (a
+    once-a-minute wall-clock check, as backups use), with the notice "A new day"; ⌘T, or bringing pile forward,
+    moves at once. Any other page stays.
+  - **Back after a night away, a day page gives way to today's.** Away means three hours or more since you were
+    last at the window (a key, a page shown, pile coming forward or going behind) with the date changed since: the
+    Mac asleep, pile behind another app, or just left. Whichever day's page the window was on, today's or one you'd
+    stepped back to, it comes to today's page, with "A new day"; the page it left is a step back (⌘[). That happens
+    when pile comes forward, or at the first key, before the key lands (the first word of the morning is on
+    today's page, and Vim's Insert mode carries over, so it isn't read as commands), or at the minute check while
+    you're still away. The Mac's timers count only time it's awake, so a sleeping Mac's first key can come before
+    its minute check: the wall clock is what tells a night from a minute. A break across midnight shorter than three
+    hours, or a long one within the day, keeps the page you chose.
+  - **A note you chose stays.** On a stem or any other note, back after a night away, the note stays and writing
+    goes on there; the title bar's right side says "Today →", quiet as the week strip at rest (whose today label
+    is in the accent anyway), a click from today's page as ⌘T is. It goes once another page is shown.
+  - **A launch** opens the main window on today's page, whatever it showed when pile quit. Started by opening a
+    note (Finder, `pile path`), it opens on that note; today's page opened that way follows the day as above.
 
 ## 6. The picker: files and text
 

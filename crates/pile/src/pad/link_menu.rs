@@ -155,6 +155,11 @@ impl Pad {
         }
     }
 
+    /// A link still being typed: its list open, or closed by Esc with the caret still in it.
+    pub(super) fn typing_link(&self) -> bool {
+        self.links.menu.is_some() || self.links.dismissed.is_some()
+    }
+
     fn refresh_link_items(&mut self) {
         let Some(mut menu) = self.links.menu.take() else {
             return;
@@ -329,16 +334,21 @@ impl Pad {
         }
     }
 
-    /// `gd`, ⌥↩: opens what the link under the caret leads to; `gD`, ⌥⇧↩: in a new window
-    /// (`new_window`). Whether there was a link there.
+    /// `gd`, ⌥↩: opens what the link under the caret (or just before it, as the preview takes
+    /// it) leads to; `gD`, ⌥⇧↩: in a new window (`new_window`). Whether there was a link there.
     pub(super) fn follow_link(
         &mut self,
         new_window: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let head = self.editor.read(cx).selection().main().head();
-        self.follow_link_at(head, new_window, window, cx)
+        let editor = self.editor.read(cx);
+        let head = editor.selection().main().head();
+        let text = editor.text().to_string();
+        let after_link = links::link_at(&text, head).is_none()
+            && (text[..head].ends_with(']') || text[..head].ends_with(')'));
+        let at = if after_link { head - 1 } else { head };
+        self.follow_link_at(at, new_window, window, cx)
     }
 
     /// ⌘-click, ⌘⇧-click (`pile_editor::EditorEvent::LinkClicked`), `gd`: opens what the link at
