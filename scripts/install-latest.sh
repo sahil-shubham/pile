@@ -2,7 +2,9 @@
 # Keeps /Applications/pile.app on the latest commit: the git hooks in .githooks/ run this after a
 # commit, merge, rebase or branch switch (`git config core.hooksPath .githooks` turns them on). It
 # builds the commit HEAD is on, never uncommitted edits: that commit is checked out into
-# target/install-tree and built there, sharing target/ so builds stay incremental. It returns at
+# target/install-tree and built there, into its own target-install/ (about 2 GB). Only installs
+# build there, so nothing else (a bench with other features, a build from another checkout, the
+# sweep of target/) throws its cache away: a commit rebuilds only what it changed. It returns at
 # once and builds in the background, one build at a time; a commit made during a build is built
 # once more after it. A running pile is left alone and starts on the new build the next time it
 # opens. Output goes to target/install.log.
@@ -68,7 +70,7 @@ yield_cpu() {
     if { [[ -e $tree/.git ]] || git -c core.hooksPath=/dev/null worktree add --detach --force "$tree" "$oid"; } &&
       git -C "$tree" -c core.hooksPath=/dev/null checkout -q --detach --force "$oid" &&
       git -C "$tree" clean -qfdx; then
-      CARGO_TARGET_DIR=$root/target "$tree/scripts/bundle.sh" $mode || echo "install failed"
+      CARGO_TARGET_DIR=$root/target-install "$tree/scripts/bundle.sh" $mode || echo "install failed"
     else
       echo "couldn't check out $oid; nothing built"
     fi
