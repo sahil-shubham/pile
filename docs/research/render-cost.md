@@ -295,6 +295,16 @@ with Files open; stock keystroke p50 0.49 → 0.45 ms, scroll p50 0.215 → 0.20
   The direct section on this tree (not an A/B; the machine shared with other builds): 2.24 M instructions a key
   closed, 5.18 M with the Outline, 4.40 M with Files (against 3.15 / 6.07 / 5.27 M in the table above, from an
   older tree).
+  Share on day pages (2026-10-31) measured against the tree before it, per piece of the change (main-thread
+  instructions, 12 processes × 4 rounds of the direct section): the button costs each window once, +0.65 M on its first
+  frame (its glyph rasterized into that window's atlas), and ~4.5 k a key after (+3.4 M over the 750 keys, 0.1–0.2 %):
+  the bar is still drawn once a session, but GPUI replays every element of a cached view each frame (its hitbox,
+  listeners, element state and sprite), so a new button costs that much while typing whatever caches it. The sidebar's
+  slide (+0.6 M over 750 keys) and the bar's drag and double-click handling (−0.8 M) are within the noise; the share
+  popover's keys, the popover itself and the first-sync changes, nothing. In the stock section, which draws the whole
+  window three times a key, the button was ~38 k a draw (+105 M). With the buttons' glyphs centred by padding rather
+  than a flex box, and back and forward placed rather than flowed (`pad/nav.rs`), every whole title bar draw costs
+  about half of that less, so stock is +0.54 % rather than +1.03 %; typing never draws the whole bar.
 
 What's left with the sidebar open (6.07 M Outline, 5.27 M Files, against 3.15 M closed) `[INFERENCE, not split]`:
 reading the headings with pulldown-cmark on each flush (Outline), `thread_items`, and the wider window's title bar and

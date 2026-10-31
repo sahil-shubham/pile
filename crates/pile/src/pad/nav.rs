@@ -5,8 +5,8 @@
 //!   nothing to go back or forward to, one is fainter and doesn't answer the pointer or a click
 //!   (a press there moves the window, as the rest of the bar does; a double click there doesn't
 //!   zoom it: no button does).
-//! - **Share** at the right, only on a note pile would share (never a day page or its stems),
-//!   doing what File → Share… and ⌘⇧S do, with a small accent dot once the note is shared.
+//! - **Share** at the right, on any page pile would share (a day page, a note or a stem), doing
+//!   what File → Share… and ⌘⇧S do, with a small accent dot once the page is shared.
 //!
 //! Muted like the dim week strip, they come up to full strength under the pointer the same way
 //! (`fade`), with a tooltip naming them and their key, and an accessibility label. A mouse's back
@@ -174,16 +174,15 @@ impl Pad {
             window,
             cx,
         );
+        // Placed, not flowed: a flex row centring three buttons is laid out again with every
+        // whole-window draw, and the bar's height and the buttons' sizes are known.
         div()
             .absolute()
-            .top_0()
+            .top((style.space.titlebar - BUTTON) / 2.)
             .left(left(style))
-            .h_full()
-            .flex()
-            .items_center()
             .child(sidebar)
-            .child(back.ml(SIDEBAR_GAP))
-            .child(forward)
+            .child(back.absolute().top_0().left(BUTTON + SIDEBAR_GAP))
+            .child(forward.absolute().top_0().left(BUTTON * 2. + SIDEBAR_GAP))
     }
 
     /// Share, for the title bar's right, on a page pile would share (`shareable`); none on anything else.
@@ -265,9 +264,9 @@ impl Pad {
             .id(id)
             .debug_selector(move || id.to_owned())
             .size(BUTTON)
-            .flex()
-            .items_center()
-            .justify_center()
+            // The glyph centred by the padding rather than a flex box: the same place, laid out
+            // for less with every whole-window draw.
+            .p((BUTTON - GLYPH) / 2.)
             .rounded(px(5.))
             .role(Role::Button)
             .aria_label(label)
