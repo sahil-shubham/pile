@@ -84,6 +84,8 @@ pub struct Cloudflare {
     /// The S3 endpoint of an account's buckets, when not R2's: a test's stand-in (a plain-http
     /// fake S3, or a `file://` folder).
     pub s3_endpoint: Option<String>,
+    /// Where every Worker answers, when not on workers.dev: a test's stand-in.
+    pub workers_dev: Option<String>,
 }
 
 impl Cloudflare {
@@ -96,6 +98,7 @@ impl Cloudflare {
             api: "https://api.cloudflare.com/client/v4".into(),
             port: PORT,
             s3_endpoint: None,
+            workers_dev: None,
         }
     }
 
@@ -157,6 +160,14 @@ pub enum Failure {
     /// The device's name leaves its key's name longer than Cloudflare takes: at most this
     /// many characters fit.
     NameTooLong(usize),
+    /// Setting up pile's server: the account has no workers.dev subdomain, which pile never
+    /// makes or changes.
+    NoSubdomain,
+    /// pile's server, put up or updated, didn't answer as the one uploaded in time: where,
+    /// and what it last said.
+    NotAnswering(String),
+    /// Updating pile's server: none of the accounts signed in to has its Worker.
+    NoWorker(String),
 }
 
 impl Failure {
@@ -196,6 +207,7 @@ impl std::fmt::Display for Failure {
                         "workers-r2.write" => "make R2 buckets",
                         "account-api-tokens.write" =>
                             "make the bucket's key (an account API token)",
+                        "workers-scripts.edit" => "put up pile's server (a Worker)",
                         other => other,
                     })
                     .collect::<Vec<_>>()
@@ -245,6 +257,22 @@ impl std::fmt::Display for Failure {
                 f,
                 "{why} pile couldn't make sure the key \"{name}\" is gone: if the dashboard \
                  lists it (Manage Account → Account API Tokens), delete it there."
+            ),
+            Failure::NoSubdomain => write!(
+                f,
+                "This account has no workers.dev address yet, where pile's server would answer. \
+                 Pick one in the dashboard (Workers & Pages → your subdomain), then try again. \
+                 Nothing was made."
+            ),
+            Failure::NotAnswering(why) => write!(
+                f,
+                "pile's server didn't answer in time ({why}). Nothing of it was kept; try again \
+                 in a minute."
+            ),
+            Failure::NoWorker(name) => write!(
+                f,
+                "None of the accounts you signed in to has pile's server ({name}). Sign in to \
+                 the account you set it up on."
             ),
         }
     }
@@ -1452,3 +1480,6 @@ fn reply(stream: &mut TcpStream, status: u16, text: &str) {
 
 #[cfg(test)]
 mod tests;
+mod worker;
+
+pub use worker::{Installed, READY_WITHIN, SERVER_SCOPES, ServerUndo, UPDATE_SCOPES, worker_of};

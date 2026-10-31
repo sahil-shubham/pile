@@ -67,10 +67,10 @@ without the toolchain; `--fixtures` refreshes them. `pile_specs::itf` reads a tr
 
 ## server.qnt: the sync server (crates/pile-server)
 
-The server as built at commit `2b9773f`, natively or as a Cloudflare Worker with a Durable
-Object, as four models. Each design switch is a constant; the instances at the end of the file
-are what's checked. Every model has the Durable Object reset between any two steps, and a bucket
-write it sent landing after it's gone.
+The server as built, natively or as a Cloudflare Worker with a Durable Object, as six models. Each
+design switch is a constant; the instances at the end of the file are what's checked. Every model
+has the Durable Object reset between any two steps, and a bucket write it sent landing after it's
+gone.
 
 | Claim | Ties to | Says |
 |---|---|---|
@@ -82,6 +82,11 @@ write it sent landing after it's gone.
 | **S3** `Confidential` = `ServerNeverHoldsKey` ∧ `ServerNeverReadsText` ∧ `ServerNeverHoldsSecret` | G8's assumption "the key isn't compromised"; lib.rs: "it never holds the encryption key and never opens anything" | the server, as an adversary keeping everything it is sent and forging the claim it shows the inviting device, can never work out the pile's key, any text, or an invite's secret |
 | **S4** `EveryChangeSeen` | G5 on the server | under fairness, every device that keeps listing `m/` eventually lists the bucket as it is: every manifest written, none removed |
 | S4a `DoneChangesFinish` | gateway.rs: 304s cost no bucket operation | a pending change the bucket shows done is eventually finished, so listings get their 304 back |
+| **S5** `SlowUploadLands` (temporal) | `server-cpu.md` §5: the server checks a request once its body has arrived | under fairness, a slow upload (older than `SKEW` when it arrives) by an active device eventually lands |
+| S5a `FreshNeverRefused` | the wake floor's fix | the device's own request, never taken before, arriving inside its window (one signed just before the Durable Object woke included) is never refused as stale |
+| S5b `DeletableTakenOnce`, S5c `DeletedStaysDeleted` | G8: a request sent again changes nothing | a request to a name that can be removed (a manifest's write or removal) is taken at most once, across wakes; a removed manifest stays removed |
+| S5d `ReplayedWriteOnceHarmless`, S5e `RemovedRefused` | the write-once window | a write-once write sent again is answered 412 and writes nothing; nothing from a removed device is taken, however young its window |
+| **S6** `SharesOnlyPublic`, `GoneNeverServed` | shares are public by the user's choice, nothing else is | anyone asking for any name through the public route gets a share's page or image or nothing; a share taken down is never served again, whatever lands after |
 
 How each is modelled, in a line (the spec says more, with code references):
 - **registry**: three devices; the removal's note to the bucket then into memory; the copy stored
@@ -97,11 +102,24 @@ How each is modelled, in a line (the spec says more, with code references):
 - **manifests**: the writer's change begun (stored by the Durable Object), the bucket's part
   (from the Worker, outliving a reset), its end arrived or lost; the grace (any request past
   `PENDING_GRACE`); one reader listing with its ETag. Readers never change the server's state in
-  the model, so one reader stands for each. Bounded: 2 writes, 1 removal, 1 reset.
+  the model, so one reader stands for each. Bounded: 2 writes, 1 removal, 1 reset. The change's
+  begin is the writing request's own `auth` (`/manifest-begin` was folded into `/auth`; the checks
+  and replays are unchanged, the replay driving the folded call).
+- **uploads**: time in ticks of 60 s (`SKEW` 2, the chunk's allowance 2 more, a slow upload's transit
+  3); device "A" sends a slow chunk (written once, never removed), a manifest and its removal, each
+  retried once with a fresh signature if refused; an adversary holding every request A signed sends
+  any again at any time; the object evicted between any two steps and woken by the next request;
+  another device removes A. Designs: every write strict (`STRICT_WRITE_ONCE`), and a woken object
+  that knows no nonces with a floor (`WAKE = "floor"`, before) or without one (`"grace"`, the fix not
+  taken), or that takes back the stored ones (`"stored"`, built); a seeded bug relaxing deletable
+  names.
+- **shares**: one share's page, image, manifest and flag, written (each possibly landing after
+  later steps), removed and taken down; anyone reads any name of the pile or the share.
 
 Checks, from the full run of 2026-10-30 (Sahil's M4, other agents' checks beside it; a few seconds
 of each is JVM start). States: TLC's distinct states, all of them for a pass, those explored
-until the violation for a fail. All the server's checks and traces together: about 6 minutes.
+until the violation for a fail. All the server's checks and traces together: about 6 minutes before S5 and
+S6; S5's liveness check alone takes about 15 minutes (S5 and S6 measured 2026-10-30, under other agents' builds).
 
 | Check | Must | Time | States |
 |---|---|---|---|
@@ -135,6 +153,22 @@ until the violation for a fail. All the server's checks and traces together: abo
 | `server S4 manifestsLoadFinishes EveryChangeSeen` (a new instance finishes stored changes at once) | **fail** | 8 s | 111,869 |
 | `server S4 manifestsOld EveryChangeSeen` (before the review: no begin) | **fail** | 5 s | 4,106 |
 | `traces server/…` (4 random sets: 40, 40, 16, 40 traces; 6 counterexamples) | | 2–3 s each | |
+| `server S5 uploadsBuilt Safety (TLC, every state)` | pass | 56 s | 1,527,991 |
+| `server S5 uploadsBuilt Safety (Apalache, 8 steps)` | pass | 302 s | |
+| `server S5 uploadsBuilt SlowUploadLands (TLC, fairness)` | pass | 883 s | 1,527,992 |
+| `server S5 uploadsBuilt NoChunkReplayed`, `NeverDeleted` (not vacuous) | **fail** | 12 s, 18 s | 54, 757 |
+| `server S5 uploadsOld SlowUploadLands` (before: every write strict, the wake floor) | **fail** | 15 s | 1,164 |
+| `server S5 uploadsOld DeletableTakenOnce DeletedStaysDeleted` (the old design was safe, only not live) | pass | 15 s | 1,164 |
+| `server S5 uploadsStrictWriteOnce SlowUploadLands` (the nonces stored, writes still strict) | **fail** | 26 s | 1,481 |
+| `server S5 uploadsWakeFloor FreshNeverRefused` (the write-once window, the floor kept) | **fail** | 54 s | 802 |
+| `server S5 uploadsLargeGrace DeletedStaysDeleted` (no floor, nonces in memory only: the fix not taken) | **fail** | 31 s | 2,344 |
+| `server S5 uploadsRelaxDeletable DeletedStaysDeleted` (seeded: manifests in the write-once window) | **fail** | 32 s | 883 |
+| `server S6 sharesBuilt Shares (TLC, every state)` | pass | 21 s | 593 |
+| `server S6 sharesBuilt Shares (Apalache, 8 steps)` | pass | 22 s | |
+| `server S6 sharesBuilt NothingServed (not vacuous)` | **fail** | 18 s | 72 |
+| `server S6 sharesNoTombstone GoneNeverServed` (a takedown that only removes the files) | **fail** | 13 s | 191 |
+| `server S6 sharesServeAny SharesOnlyPublic` (seeded: the public route serves any name) | **fail** | 14 s | 22 |
+| `traces server/uploads-built`, `shares-built` (40 each); counterexamples `uploads-wake-floor`, `uploads-large-grace`, `shares-no-tombstone` | | 3–22 s each | |
 
 Each `NotVacuous`-style check shows the model can do the thing the claim is about (a device
 joins, gets the key, a manifest is written), so a pass isn't a pass over nothing. The Apalache
@@ -163,8 +197,13 @@ is [INFERENCE]: plausible, not observed.
 | `…a_holder_joining_while_memory_lags_the_bucket_is_told_the_invite_is_used` | | at the stale-memory state, the other holder is refused by the claim's put-if-absent |
 | `server_confidentiality::the_built_design_follows_its_model` | pile-sync's real `ServerStore` (invite, join on its own thread, confirm, put) over HTTP to the real `Gateway` (`pile_specs::front`) | 16 traces: after every step nothing the server was sent or holds contains the key, the invite's secret, the page's text or name (bytes, base64, hex), and no sealed key opens with the server's one-time key even given the secret |
 | `…the_server_that_forges_a_claim_gets_nothing_from_the_real_client` | the front forging the claim | `ServerStore::confirm` refuses the forged claim; a key sealed to the server's key doesn't open without the secret |
-| `server_manifests::the_built_design_follows_its_model` | `manifest_begin`/`manifests_changed`, the bucket, `finish_stale` past the grace, a fresh instance with `restore_pending`, listings with ETags through `Gateway` | 40 traces (40 steps of `stepReplay`): the bucket, pending and stored changes, what the reader listed, 304 or 200 agree at every step |
+| `server_manifests::the_built_design_follows_its_model` | the change begun by the writing request's own `Control::auth` (its `begin`)/`manifests_changed`, the bucket, `finish_stale` past the grace, a fresh instance with `restore_pending`, listings with ETags through `Gateway` | 40 traces (40 steps of `stepReplay`): the bucket, pending and stored changes, what the reader listed, 304 or 200 agree at every step |
 | `…the_design_before_the_fix_strands_a_reader_and_the_real_code_does_not` | | the old design's stuck trace: the real code parts from it where the model finished a change the bucket didn't show, and the reader lists the bucket as it is |
+| `server_uploads::the_built_design_follows_its_model` | `Gateway`/`LocalControl` over an in-memory bucket; A's requests signed when the model sends them and delivered (its own copy or again) when it says; the object evicted with its nonces stored as `doorbell.rs` stores them and woken with `resume_replay`; B's removal of A | 40 traces (30 steps): the chunk and the manifest in the bucket, and every answer (201, 412, 204, stale, replayed, removed) agree at every step |
+| `…the_wake_floors_refusal_is_not_the_real_codes` | | the floor's counterexample: where the model refuses a request for being signed before the wake, the real code doesn't |
+| `…a_replay_across_a_wake_is_refused_by_the_real_code` | | the larger grace's counterexample: the replay that brings a removed manifest back is refused as `replayed` by the woken real object |
+| `server_shares::the_built_design_follows_its_model` | the share's files written (signed when sent, delivered when they land), removed, taken down through `Gateway`; public reads of every name | 40 traces: the bucket and every public answer agree at every step |
+| `…a_write_landing_after_the_takedown_is_not_served` | | the model without a tombstone serves a write landing after the takedown; the real code parts at the takedown and serves nothing of the share from then on |
 
 The replays were checked against the bugs they're there for: with `finish_stale` finishing on
 time alone, with `load_reconciled` trusting its copy, with the join's "won" check removed, and
@@ -342,16 +381,19 @@ it.
 | Claim | Function | Guarantee | Bug that must fail it |
 |---|---|---|---|
 | N1 no traversal: `valid`/`valid_prefix` take exactly the names `name_spec`/`prefix_spec` describe: no part `.`, `..` or empty, only `a-z 0-9 . - _ /`, at most 512 bytes | `pile-protocol` `names::valid`, `valid_prefix` | G6, G8 | `verus_bug_names_dot_part` (a part `.` let through) |
-| N2 `kind` tells each kind by exactly its shape (`kind_spec`); a manifest's prefix is its first 35 bytes; `None` exactly for an invalid name or one without `/` | `names::kind` | G6, G8 | |
+| N2 `kind` tells each kind by exactly its shape (`kind_spec`); a manifest's prefix is its first 35 bytes, a share's (`p/<26 base32>/`) its first 29, and a share's file exactly one of `index.html`, `<32 hex>.(jpg\|png\|gif\|webp)`, `manifest.json`, `indexable`, `gone`; `None` exactly for an invalid name or one without `/` | `names::kind` | G6, G8 | |
 | H1 `unhex` reads only what `hex` writes, back to the bytes it was made from; H2 whatever `hex` writes of N bytes reads back | `pile-protocol` `hex`, `unhex` | G8 | `verus_bug_hex_low_first` (halves swapped) |
 | R1 a signable method and target are an uppercase token and graphic ASCII from `/`: no line break, so `canonical`'s lines can't run together | `request::signable` | G8 | `verus_bug_request_space` (a space let through) |
 | R2 `Pile-Time` is 1 to 12 ASCII digits, read as their decimal value: never negative, never overflowing | `request::parse_time` (replaced `str::parse` in `verify`) | G8 | |
 | I1 every invite whose address is at most `MAX_SERVER` bytes has a code of at most `MAX_TEXT` (152, a version 8-M QR code) | `invite::Invite::code` | G8 | `verus_bug_invite_max_server` (one byte more) |
 | I2 the code of an invite pile makes (`server_ok`, at most `MAX_SERVER`) parses back to that invite; I3 `parse` never panics, whatever the text | `Invite::parse` | G8 | |
 | W1 a request (device, nonce, time) is taken at most once, however the server's clock moves; W2 refused as stale exactly outside the window or before the floor, as a replay only if that nonce was taken | `replay::Replay::take` | G8 | `verus_bug_replay_floor_stays` (the floor not raised past forgotten nonces: the code before the proof) |
+| W3 a server woken with what the ones before it stored (their floor and every nonce taken at or after it, `stored_spec`) carries on W1 over everything they took: it refuses each of their requests, whatever the clock; a nonce stored at two times keeps the later and refuses the earlier | `Replay::resume` (the Durable Object's start) | G8 | `verus_bug_resume_keeps_earlier` (the earlier time not refused) |
+| W4 a write-once write is refused as stale exactly when signed more than `SKEW` ahead or more than `SKEW + length ÷ RATE` behind, without overflow | `replay::write_once_fresh` | G8 | |
 | P1 a device writes or removes manifests only under its own bound prefix, and binds one only when it has none | `pile-server` `registry::prefix_check` (`Registry::auth`) | G6 | `verus_bug_registry_any_bound` (any bound prefix will do) |
-| G1–G3 the gateway's decisions: a read is of a name with a kind, never `s/`; a write asks the registry for nothing but `Any` on chunk, object, join and probe names or `WriteManifest(first 35 bytes)` on a manifest; a removal only `RemoveManifest(first 35 bytes)` on a manifest or `Any` on a probe | `gateway::read_op`, `write_op`, `delete_op` (`Gateway::answer`) | G6, G8 | `verus_bug_gateway_removes_chunks` (a chunk may be removed) |
-| N3 a removal both let through is of a manifest directly under the device's own bound prefix, or a probe, never `s/`; N4 a manifest write both let through is under the device's prefix or the one it binds | `gateway::removal_is_own_manifest_or_probe`, `manifest_write_is_own` (lemmas over G3/G2 and P1) | G6 | both of the above |
+| G1–G3 the gateway's decisions: a read is of a name with a kind, never `s/`; a write asks the registry for nothing but `Any` on chunk, object, join, probe and share names (never a share's tombstone) or `WriteManifest(first 35 bytes)` on a manifest; a removal only `RemoveManifest(first 35 bytes)` on a manifest or `Any` on a probe or a share's file other than its tombstone | `gateway::read_op`, `write_op`, `delete_op` (`Gateway::answer`) | G6, G8 | `verus_bug_gateway_removes_chunks` (a chunk may be removed) |
+| G4 the write-once window (no nonce, no floor) is exactly chunk, object and join names; G5 an unsigned read is exactly of a share's page or image; G6 a share's file is served exactly when it's there and its share has no tombstone; only a share's page, manifest and flag are written in place | `gateway::write_once_window`, `public_op`, `serve`, `replaceable` | G8 | `verus_bug_window_takes_manifests` (a manifest in the window), `verus_bug_public_reads_manifest` (a share's manifest public) |
+| N3 a removal both let through is of a manifest directly under the device's own bound prefix, a probe or a share's file (never its tombstone), never `s/`, never a write-once name; N4 a manifest write both let through is under the device's prefix or the one it binds; N5 a name in the write-once window is never removed nor written over, so a write sent again can only find it taken (412); N6 what anyone reads unsigned is under `p/`: never `s/`, a chunk, object, join note, manifest, probe, a share's manifest or flags | `gateway::removal_is_own_manifest_probe_or_share`, `manifest_write_is_own`, `write_once_is_never_removed_nor_replaced`, `public_is_only_shared_pages` (lemmas over G2–G5 and P1) | G6, G8 | `verus_bug_gateway_removes_chunks`, `verus_bug_registry_any_bound`, `verus_bug_window_takes_manifests` |
 | L1 `scan` keeps only whole lines that verify, back to back from the start, and stops only at the end or at a line cut off or not verifying; L2 for any records written whole then any torn tail, it reads back exactly those records and cuts at their end (`lemma_reads_back`), for bytes of any length | `pile-core` `log::lines::scan` | G1, G3 | `verus_bug_scan_next_at_newline` (the next line starts at the newline) |
 | L3 what `DocLog::load` keeps of a segment is exactly the lines of the records replay applied, ending at a newline; in place only when that's all of them | `log::lines::cut` (`DocLog::load`) | G1, G3 | `verus_bug_cut_at_good_len` (lines past a refused record kept) |
 | L4 an append adds exactly its line and nothing after; a failed one leaves the whole lines as they were, so the next line never joins a torn one | `log::segment::Segment::append` | G1, G3 | `verus_bug_append_keeps_torn` (a torn line that couldn't be cut forgotten) |
@@ -368,7 +410,8 @@ the server replays above; the `s/` filter in `Gateway::page` and `canonical`'s b
 | B1 base64url's length is ⌈4n/3⌉ unpadded; B2 `unb64` reads `b64` back; B3 its characters are `A-Z a-z 0-9 - _` (`axiom_b64`) | the `base64` crate (`b64`, `unb64`) | `pile-protocol` `tests::base64_is_what_the_proofs_assume` |
 | splitting a `str` after ASCII bytes gives those bytes and the rest; `String::with_capacity` is empty | std (`split_after_ascii`) | `tests::split_after_ascii_is_what_the_proofs_assume` |
 | `trim` gives back a text that starts and ends with a graphic ASCII byte; `String::from_utf8` takes any text's UTF-8 back to it, and gives only what it was given | std (`invite::trim`, `utf8`) | `invite::tests::trim_and_utf8_are_what_the_proofs_assume` |
-| `Kept` (a `HashSet` and a `BTreeSet`) is a map from nonce to time: `insert_new`, `forget_before`, `oldest` | std's sets (`replay::Kept`) | `replay::tests::kept_is_the_map_the_proofs_assume` |
+| `Kept` (a `HashMap` and a `BTreeSet`) is a map from nonce to time: `insert_new`, `set`, `time_of`, `forget_before`, `oldest` | std's collections (`replay::Kept`) | `replay::tests::kept_is_the_map_the_proofs_assume` |
+| the Durable Object's storage meets `stored_spec` at a wake: every nonce kept is stored before its request is answered, and a 10 s span is let go only after the floor is stored past it | `doorbell.rs` `keep_nonces`, `nonces` (wasm, unproved) | `pile-server` `rules.rs` `a_request_signed_just_before_a_wake_is_taken_and_one_taken_before_it_is_not`; the `server_uploads` replays (the same storing, natively) |
 | `server_ok` is a function of the address: nothing else (uninterpreted) | `invite::server_ok`, unproved string handling | its own unit tests |
 | `vstd`'s specifications of std (`Vec::push`, `String::push`, `str::as_bytes`, …) | Verus's trusted base | Verus |
 | a record's line has no newline and `decode` reads it back (`axiom_codec`) | crc32c, serde_json (`log::lines::encode`, `decode`) | `pile-core` `log::lines::tests::the_codec_reads_back_what_it_writes` |

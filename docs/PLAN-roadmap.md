@@ -171,6 +171,9 @@ a paid Apple developer account.
 - Sharing: a note rendered on the Mac to one static HTML page (CSS inline, no JavaScript, dark mode, images beside
   it, metadata stripped), in its own public bucket on a `pile.quest` subdomain under an unguessable path; published
   and updated only when you say, unshared by deleting it; links to notes you haven't shared become plain text.
+  *Built 2026-10-30 (`research/sharing.md`): served by the pile's own server at `<server>/p/<id>/` (the bucket
+  stays private; a custom domain later), a folder in `.pile/shares/` before there is one; File → Share…, linked
+  notes offered unticked, `noindex` unless chosen, Settings → Shared.*
 
 **iOS** (decided 2026-10-16): GPUI on `longbridge/gpui-mobile` (`gpui-pre-mobile`, iOS through wgpu/Metal, which
 pins `gpui-pre =0.3.9`). gpui-kit is on 0.7.3, the release on that snapshot (moved from 0.7.1 on 2026-10-16, every

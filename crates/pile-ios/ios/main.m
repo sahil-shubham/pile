@@ -128,6 +128,17 @@ static uint64_t PileBeginBackgroundTask(void) {
 
 @end
 
+// A pile code opened from outside (the Camera scanning another device's QR code, `pile:j1.…`):
+// to pile, which opens Settings and joins with it.
+static void PileOpenURLs(NSSet<UIOpenURLContext *> *contexts) {
+    for (UIOpenURLContext *context in contexts) {
+        const char *text = context.URL.absoluteString.UTF8String;
+        if (text) {
+            pile_ios_open_url(text);
+        }
+    }
+}
+
 @interface PileSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (nonatomic, strong) UIWindow *window;
 @property (nonatomic, strong) PileViewController *page;
@@ -142,6 +153,12 @@ static uint64_t PileBeginBackgroundTask(void) {
     self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
     self.window.rootViewController = self.page;
     [self.window makeKeyAndVisible];
+    // Launched by opening a code: pile keeps it until its page is up.
+    PileOpenURLs(options.URLContexts);
+}
+
+- (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts {
+    PileOpenURLs(URLContexts);
 }
 
 - (void)sceneWillEnterForeground:(UIScene *)scene {

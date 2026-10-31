@@ -261,6 +261,9 @@ pub(crate) unsafe fn platform_input_from_native(
                         TouchPhase::Started
                     }
                     NSEventPhase::NSEventPhaseEnded => TouchPhase::Ended,
+                    // pile: a gesture the system took (or fingers that rested and lifted without
+                    // scrolling) ends; it doesn't read as one more step of it.
+                    NSEventPhase::NSEventPhaseCancelled => TouchPhase::Cancelled,
                     _ => TouchPhase::Moved,
                 };
 

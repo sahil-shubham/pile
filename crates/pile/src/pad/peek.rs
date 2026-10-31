@@ -296,6 +296,15 @@ impl Pad {
         }
     }
 
+    /// The preview's editor while it shows a note.
+    pub(super) fn peek_editor(&self) -> Option<&Entity<MarkdownEditor>> {
+        self.peek.on.as_ref()?;
+        match self.peek.shows {
+            Some(Shows::Note { .. }) => self.peek.editor.as_ref().map(|(editor, _)| editor),
+            _ => None,
+        }
+    }
+
     /// The preview as it shows now, for tests.
     pub fn note_peek(&self, cx: &App) -> Option<PeekShown> {
         self.peek.on.as_ref()?;

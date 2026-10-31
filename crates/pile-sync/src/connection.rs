@@ -8,6 +8,10 @@
 //! (`Minted`): another device's link carries a token minted for it (`cloudflare::Session::invite`)
 //! and works once (`Connection::claim`), so removing one device removes only its token. A bucket
 //! entered by hand (the S3 section) has the one key its owner made, which every link shares.
+//!
+//! A pile on pile's own server (`Server`, `docs/research/sync-server.md`) keeps the server's
+//! address and this device's own key instead of a bucket and token: the server holds the
+//! bucket, and devices join it by invite (`server::ServerStore::join`), never by link.
 
 use std::io;
 
@@ -60,6 +64,63 @@ pub struct Connection {
     /// was a kit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kit: Option<Kit>,
+    /// pile's own server, when the pile syncs through one: then the bucket fields are empty
+    /// (the server holds the bucket) and `key` is the pile's key, as for any connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<Server>,
+}
+
+/// pile's own server, as a device that syncs through it keeps it.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+pub struct Server {
+    /// Its address (`https://pile-….<subdomain>.workers.dev`, or a native `pile-server`).
+    pub url: String,
+    /// This device's own key's seed, hex: what it signs every request with.
+    pub device_key: String,
+    /// The Worker's name on Cloudflare, when this device put it up (Settings → Sign in with
+    /// Cloudflare), for updating it; others read it from a workers.dev address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
+}
+
+impl std::fmt::Debug for Server {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Server").field("url", &self.url).finish_non_exhaustive()
+    }
+}
+
+impl Server {
+    pub fn new(url: &str, device: &pile_protocol::device::DeviceKey) -> Server {
+        Server { url: url.to_owned(), device_key: to_hex(&device.seed()), worker: None }
+    }
+
+    pub fn device_key(&self) -> io::Result<pile_protocol::device::DeviceKey> {
+        pile_protocol::unhex::<32>(&self.device_key)
+            .map(|seed| pile_protocol::device::DeviceKey::from_seed(&seed))
+            .ok_or_else(|| io::Error::other("the kept device key isn't well formed"))
+    }
+
+    /// The server, through this device's key. One per server and device in this process, so
+    /// the manifests' listing it keeps between syncs (which makes a sync that finds nothing
+    /// new cost the bucket nothing) outlives each sync.
+    pub fn store(&self) -> io::Result<crate::server::ServerStore> {
+        use std::sync::{Mutex, PoisonError};
+        static OPEN: Mutex<Vec<(Server, crate::server::ServerStore)>> = Mutex::new(Vec::new());
+        let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, store)) = open.iter().find(|(s, _)| s == self) {
+            return Ok(store.clone());
+        }
+        let store = crate::server::ServerStore::new(&self.url, self.device_key()?)?;
+        open.push((self.clone(), store.clone()));
+        Ok(store)
+    }
+}
+
+impl Connection {
+    /// A pile on pile's own server at `url`, as the device `device`, with the pile's key.
+    pub fn on_server(url: &str, device: &pile_protocol::device::DeviceKey, master: &[u8; 32]) -> Connection {
+        Connection { key: to_hex(master), server: Some(Server::new(url, device)), ..Connection::default() }
+    }
 }
 
 /// A bucket token pile minted for one device on a Cloudflare account: its id is the
@@ -119,6 +180,7 @@ impl std::fmt::Debug for Connection {
             .field("invites", &self.invites)
             .field("unfinished", &self.unfinished)
             .field("kit", &self.kit)
+            .field("server", &self.server)
             .finish_non_exhaustive()
     }
 }
@@ -221,6 +283,7 @@ impl Connection {
             invites: Vec::new(),
             unfinished: Vec::new(),
             kit: None,
+            server: None,
         })
     }
 
@@ -233,8 +296,11 @@ impl Connection {
         }
     }
 
-    /// The bucket, if its endpoint is one pile reaches (`endpoint_ok`).
+    /// The bucket, if its endpoint is one pile reaches (`endpoint_ok`), or pile's server.
     pub fn store(&self) -> io::Result<Box<dyn Store>> {
+        if let Some(server) = &self.server {
+            return Ok(Box::new(server.store()?));
+        }
         if !endpoint_ok(&self.endpoint) {
             return Err(not_https());
         }
@@ -261,8 +327,11 @@ impl Connection {
         check_store(self.store()?.as_ref(), &self.keys()?)
     }
 
-    /// Where it syncs, for people: the bucket, or the folder.
+    /// Where it syncs, for people: the bucket, the folder, or the server's address.
     pub fn place(&self) -> String {
+        if let Some(server) = &self.server {
+            return server.url.trim_start_matches("https://").trim_start_matches("http://").to_owned();
+        }
         match self.endpoint.strip_prefix("file://") {
             Some(path) => path.to_owned(),
             None => self.bucket.clone(),
@@ -431,8 +500,8 @@ impl Connection {
     /// Whether `other` is this same connection: the same bucket, through the same key, with
     /// the same encryption key (what it remembers beside, like the devices it added, aside).
     pub fn same_place(&self, other: &Connection) -> bool {
-        (&self.endpoint, &self.bucket, &self.key_id, &self.key)
-            == (&other.endpoint, &other.bucket, &other.key_id, &other.key)
+        (&self.endpoint, &self.bucket, &self.key_id, &self.key, self.server.as_ref().map(|s| &s.url))
+            == (&other.endpoint, &other.bucket, &other.key_id, &other.key, other.server.as_ref().map(|s| &s.url))
     }
 
     pub fn forget(account: &str) -> io::Result<()> {

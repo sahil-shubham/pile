@@ -22,7 +22,7 @@ use std::io;
 use pile_protocol::api::{self, Claim, Code, Event, Gen, InviteState, JoinState};
 use pile_protocol::device::{DeviceId, DevicePublic};
 use pile_protocol::invite::{self, HAS_KEY, SETUP};
-use pile_protocol::replay::{Refused as ReplayRefused, Replay};
+use pile_protocol::replay::{self, Entry, Refused as ReplayRefused, Replay};
 use pile_protocol::request::Signed;
 use pile_protocol::{b64, hex, unb64, unb64_exact};
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,18 @@ use serde::de::DeserializeOwned;
 use vstd::prelude::*;
 
 use crate::{Bell, Bucket, get_note, list_all, put_note};
+
+/// How fresh a device's request must be (`docs/research/server-cpu.md` §5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fresh {
+    /// Within `replay::SKEW` of now, its nonce never taken: the nonce is kept (and, on
+    /// Cloudflare, stored before the answer).
+    Strict,
+    /// A write of `len` bytes to a name written once and never removed
+    /// (`gateway::write_once_window`): as old as its upload may take
+    /// (`replay::write_once_fresh`), no nonce kept, no floor. Sent again, the name is taken.
+    WriteOnce { len: u64 },
+}
 
 /// Why a request was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -203,6 +215,10 @@ pub struct Registry {
     invites: BTreeMap<[u8; 16], InviteRecord>,
     devices: BTreeMap<DeviceId, DeviceRecord>,
     replay: Replay,
+    /// Nonces kept since the last `unstored`: what a Durable Object must store before it
+    /// answers. Kept only where they're stored (once `resume_replay` was called): natively,
+    /// nothing is.
+    unstored: Option<Vec<Entry>>,
     generation: Gen,
 }
 
@@ -228,6 +244,7 @@ impl Registry {
             invites: BTreeMap::new(),
             devices: BTreeMap::new(),
             replay: Replay::starting(now),
+            unstored: None,
             generation: Gen { epoch, count: 0 },
         };
         let problems = registry.rebuild();
@@ -368,15 +385,34 @@ impl Registry {
     }
 
     fn take(&mut self, signed: &Signed, now: i64) -> Result<(), Refused> {
-        self.replay
-            .take(signed.device(), signed.time, signed.nonce, now)
-            .map_err(|e| match e {
-                ReplayRefused::Stale => Refused::new(
-                    Code::Stale,
-                    format!("signed at {}, the server's time is {now}", signed.time),
-                ),
-                ReplayRefused::Replayed => Refused::new(Code::Replayed, "this request was sent before"),
-            })
+        self.replay.take(signed.device(), signed.time, signed.nonce, now).map_err(|e| match e {
+            ReplayRefused::Stale => Refused::new(Code::Stale, format!("signed at {}, the server's time is {now}", signed.time)),
+            ReplayRefused::Replayed => Refused::new(Code::Replayed, "this request was sent before"),
+        })?;
+        if let Some(unstored) = &mut self.unstored {
+            unstored.push((signed.device(), signed.nonce, signed.time));
+        }
+        Ok(())
+    }
+
+    /// The nonces taken since this was last asked: each must be stored (with `replay_floor`)
+    /// before its request is answered, for a later instance to `resume_replay` with.
+    pub fn unstored(&mut self) -> Vec<Entry> {
+        self.unstored.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// Nothing signed before this is taken; stored beside the nonces.
+    pub fn replay_floor(&self) -> i64 {
+        self.replay.floor_now()
+    }
+
+    /// What instances before this one stored: their floor and every nonce they took at or after
+    /// it (`replay::stored_spec`; a first instance: the floor of its start and none). This one
+    /// then refuses all of them, needs no floor of its own start, and from now on keeps the
+    /// nonces it takes for `unstored`.
+    pub fn resume_replay(&mut self, floor: i64, entries: &[Entry]) {
+        self.replay = Replay::resume(floor, entries, Ghost::assume_new());
+        self.unstored.get_or_insert_with(Vec::new);
     }
 
     fn active(&self, id: DeviceId) -> Result<&DeviceRecord, Refused> {
@@ -390,12 +426,23 @@ impl Registry {
         }
     }
 
-    /// A signed request from a device of the pile's, for `op`: the device, or why not.
-    pub async fn auth<B: Bucket>(&mut self, bucket: &B, signed: &Signed, op: Op<'_>, now: i64) -> Result<DeviceId, Refused> {
+    /// A signed request from a device of the pile's, for `op`: the device, or why not. The device
+    /// must be active whatever the freshness, so a removal is in force at once.
+    pub async fn auth<B: Bucket>(&mut self, bucket: &B, signed: &Signed, op: Op<'_>, fresh: Fresh, now: i64) -> Result<DeviceId, Refused> {
         let id = signed.device();
         let device = self.active(id)?;
         let bound = device.prefix.clone();
-        self.take(signed, now)?;
+        match fresh {
+            Fresh::Strict => self.take(signed, now)?,
+            Fresh::WriteOnce { len } => {
+                if !replay::write_once_fresh(signed.time, len, now) {
+                    return Err(Refused::new(
+                        Code::Stale,
+                        format!("signed at {}, the server's time is {now} (a write of {len} bytes)", signed.time),
+                    ));
+                }
+            }
+        }
         match prefix_check(bound.as_deref(), op) {
             Prefix::Allowed => {}
             Prefix::NotTheirs => return Err(Refused::new(Code::Forbidden, "these manifests aren't this device's")),

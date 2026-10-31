@@ -180,6 +180,19 @@ impl Zoom {
         self.clamp();
     }
 
+    /// Whether a pan by `dx` (positive moves the image right) would move it: it's wider than the view and not at
+    /// that edge already. A host asks at a horizontal gesture's start, to tell a pan from a swipe between pages.
+    pub fn pans_sideways(&self, dx: f32) -> bool {
+        let slack = ((self.shown().width - self.view.width) / 2.0).max(0.0);
+        if dx > 0.0 {
+            self.offset.x < slack - 0.01
+        } else if dx < 0.0 {
+            self.offset.x > -slack + 0.01
+        } else {
+            false
+        }
+    }
+
     /// Double-click: from fit to 100 % around `at`; from anywhere else, back to fit.
     pub fn toggle(&mut self, at: Point<f32>) {
         if self.is_fit() {

@@ -5,6 +5,14 @@
 
 use qrcodegen::{QrCode, QrCodeEcc, QrSegment, Version};
 
+/// The code's QR modules, row by row (`true` dark), without the quiet zone, for drawing it on
+/// screen; `None` if it won't fit version 8-M.
+pub fn modules(code: &str) -> Option<Vec<Vec<bool>>> {
+    let qr = QrCode::encode_segments_advanced(&QrSegment::make_segments(code), QrCodeEcc::Medium, Version::MIN, Version::new(8), None, false).ok()?;
+    let size = qr.size();
+    Some((0..size).map(|y| (0..size).map(|x| qr.get_module(x, y)).collect()).collect())
+}
+
 /// The code's QR version and its lines for a terminal; `None` if it won't fit version 8-M
 /// (`invite::MAX_TEXT`).
 pub fn terminal(code: &str) -> Option<(u8, String)> {

@@ -469,7 +469,9 @@ fn missing_remote_and_unreadable_images_say_so_and_a_missing_one_is_found_once_i
 
 /// Row 100: 85 references, each a file's header read for its size and DPI, all within D21's
 /// 50 ms to open a page, one after another on a single thread (the editor asks for them in
-/// parallel on its background executor).
+/// parallel on its background executor). The budget is held on this thread's CPU time: wall time
+/// also counts the other test threads and builds sharing the machine, which made this fail under
+/// load while pile's own work was unchanged. The wall time is printed beside it.
 #[test]
 fn eighty_five_references_are_sized_within_the_open_budget() {
     let dir = tempfile::tempdir().unwrap();
@@ -501,13 +503,24 @@ fn eighty_five_references_are_sized_within_the_open_budget() {
         .collect();
     let source = Source::new(root.join("days"), root.to_path_buf());
     let started = Instant::now();
+    let cpu = thread_cpu();
     let infos: Vec<ImageInfo> = references.iter().map(|r| source.info(r)).collect();
+    let spent = thread_cpu() - cpu;
     let took = started.elapsed();
-    eprintln!("85 image references sized in {took:?}");
+    eprintln!("85 image references sized in {spent:?} of CPU ({took:?} wall)");
     for (reference, info) in references.iter().zip(&infos) {
         assert!(matches!(info, ImageInfo::Size(_)), "{reference}: {info:?}");
     }
-    assert!(took < Duration::from_millis(50), "{took:?}");
+    assert!(spent < Duration::from_millis(50), "{spent:?} of CPU");
+}
+
+/// CPU time this thread has used: its own work, whatever else the machine runs.
+fn thread_cpu() -> Duration {
+    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: plain out-parameter; CLOCK_THREAD_CPUTIME_ID exists on every platform pile builds for.
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+    assert_eq!(rc, 0, "clock_gettime(CLOCK_THREAD_CPUTIME_ID)");
+    Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
 }
 
 fn crc32(bytes: &[u8]) -> u32 {

@@ -69,14 +69,55 @@ must_fail "server S4 manifestsLoadFinishes EveryChangeSeen" 1800 -- \
 must_fail "server S4 manifestsOld EveryChangeSeen" 1800 -- \
   verify server.qnt --main manifestsOld --backend tlc --temporal EveryChangeSeen
 
+# S5: a slow upload by an active device eventually lands; a request sent again changes nothing.
+must_pass "server S5 uploadsBuilt Safety (TLC, every state)" 900 -- \
+  verify server.qnt --main uploadsBuilt --backend tlc --invariant Safety
+must_pass "server S5 uploadsBuilt Safety (Apalache, 8 steps)" 1200 -- \
+  verify server.qnt --main uploadsBuilt --max-steps 8 --invariant Safety
+must_pass "server S5 uploadsBuilt SlowUploadLands (TLC, fairness)" 1800 -- \
+  verify server.qnt --main uploadsBuilt --backend tlc --temporal SlowUploadLands
+must_fail "server S5 uploadsBuilt NoChunkReplayed (not vacuous)" 600 -- \
+  verify server.qnt --main uploadsBuilt --backend tlc --invariant NoChunkReplayed
+must_fail "server S5 uploadsBuilt NeverDeleted (not vacuous)" 600 -- \
+  verify server.qnt --main uploadsBuilt --backend tlc --invariant NeverDeleted
+must_fail "server S5 uploadsOld SlowUploadLands" 1800 -- \
+  verify server.qnt --main uploadsOld --backend tlc --temporal SlowUploadLands
+must_pass "server S5 uploadsOld DeletableTakenOnce DeletedStaysDeleted (the old design was safe)" 900 -- \
+  verify server.qnt --main uploadsOld --backend tlc --invariants DeletableTakenOnce DeletedStaysDeleted RemovedRefused
+must_fail "server S5 uploadsStrictWriteOnce SlowUploadLands" 1800 -- \
+  verify server.qnt --main uploadsStrictWriteOnce --backend tlc --temporal SlowUploadLands
+must_fail "server S5 uploadsWakeFloor FreshNeverRefused" 900 -- \
+  verify server.qnt --main uploadsWakeFloor --backend tlc --invariant FreshNeverRefused
+must_fail "server S5 uploadsLargeGrace DeletedStaysDeleted" 900 -- \
+  verify server.qnt --main uploadsLargeGrace --backend tlc --invariant DeletedStaysDeleted
+must_fail "server S5 uploadsRelaxDeletable DeletedStaysDeleted" 900 -- \
+  verify server.qnt --main uploadsRelaxDeletable --backend tlc --invariant DeletedStaysDeleted
+
+# S6: a share exposes nothing outside its public files; a share taken down is never served again.
+must_pass "server S6 sharesBuilt Shares (TLC, every state)" 600 -- \
+  verify server.qnt --main sharesBuilt --backend tlc --invariant Shares
+must_pass "server S6 sharesBuilt Shares (Apalache, 8 steps)" 1200 -- \
+  verify server.qnt --main sharesBuilt --max-steps 8 --invariant Shares
+must_fail "server S6 sharesBuilt NothingServed (not vacuous)" 600 -- \
+  verify server.qnt --main sharesBuilt --backend tlc --invariant NothingServed
+must_fail "server S6 sharesNoTombstone GoneNeverServed" 600 -- \
+  verify server.qnt --main sharesNoTombstone --backend tlc --invariant GoneNeverServed
+must_fail "server S6 sharesServeAny SharesOnlyPublic" 600 -- \
+  verify server.qnt --main sharesServeAny --backend tlc --invariant SharesOnlyPublic
+
 # Traces for crates/pile-specs (tests/server_*.rs), from fixed seeds.
 traces server registry-built 11 40 -- server.qnt --main registryBuilt --max-steps 30 --max-samples 40
 traces server invites-built 12 40 -- server.qnt --main invitesBuilt --max-steps 30 --max-samples 40
 traces server confidentiality-built 13 16 -- server.qnt --main confidentialityBuilt --max-steps 8 --max-samples 16
 traces server manifests-built 14 40 -- server.qnt --main manifestsBuilt --step stepReplay --max-steps 40 --max-samples 40
+traces server uploads-built 15 40 -- server.qnt --main uploadsBuilt --step stepReplay --max-steps 30 --max-samples 40
+traces server shares-built 16 40 -- server.qnt --main sharesBuilt --step stepReplay --max-steps 30 --max-samples 40
 counterexample server registry-old 21 -- server.qnt --main registryOld --max-steps 12 --max-samples 100000 --invariant NoRemovedLetIn
 counterexample server registry-built-late 22 -- server.qnt --main registryBuilt --max-steps 12 --max-samples 100000 --invariant BucketIsTruth
 counterexample server invites-blind-claim 23 -- server.qnt --main invitesBlindClaim --max-steps 16 --max-samples 1000000 --invariant OneDeviceJoins
 counterexample server invites-stale-claim 26 -- server.qnt --main invitesBuilt --max-steps 16 --max-samples 1000000 --invariant NoStaleClaim
 counterexample server confidentiality-neither 24 -- server.qnt --main confidentialityNeither --max-steps 8 --max-samples 100000 --invariant ServerNeverHoldsKey
 counterexample server manifests-before-fix 25 -- server.qnt --main manifestsBeforeFix --step stepReplay --max-steps 20 --max-samples 100000 --invariant NotStuck
+counterexample server uploads-wake-floor 27 -- server.qnt --main uploadsWakeFloor --max-steps 20 --max-samples 1000000 --invariant FreshNeverRefused
+counterexample server uploads-large-grace 28 -- server.qnt --main uploadsLargeGrace --max-steps 16 --max-samples 1000000 --invariant DeletedStaysDeleted
+counterexample server shares-no-tombstone 29 -- server.qnt --main sharesNoTombstone --max-steps 12 --max-samples 100000 --invariant GoneNeverServed

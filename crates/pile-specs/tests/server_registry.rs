@@ -135,7 +135,7 @@ impl Real {
                             Registry::from_notes(known, pile.now, pile.epoch)
                         };
                         let control = LocalControl::new(pile.bucket.clone(), Silent, registry);
-                        pile.server = Some(Gateway { bucket: pile.bucket.clone(), control, build: "replay" });
+                        pile.server = Some(Gateway { bucket: pile.bucket.clone(), control, build: "replay", bundle: None });
                     }
                 }
                 self.copy = block_on(self.pile.control().notes()).into_iter().collect();

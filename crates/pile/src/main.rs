@@ -10,6 +10,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("history") => std::process::exit(pile::history::run(&args[1..])),
+        Some("check") => std::process::exit(pile::check::run(&args[1..])),
         Some("sync") => std::process::exit(pile::sync::cli(&args[1..])),
         Some(command @ ("snapshots" | "backup" | "restore")) => {
             std::process::exit(pile::snapshots_cli::run(command, &args[1..]))

@@ -97,6 +97,15 @@ current folder opening in their own window (`research/notes-corpus.md` §B 3.8).
   - ⌘P, the sidebar or a Finder open of a file under `~/Pile` shows that file in place.
   - ⌘[ / ⌘] go back and forward through what you've viewed, like a browser; each document keeps its caret (the
     view scrolls to it). Also Go → Back / Forward, and the ‹ › buttons in the title bar.
+  - **The mouse and the trackpad too** *(Built, 2026-10-30, `pad/swipe.rs`)*: a mouse's back and forward buttons,
+    and the system's three-finger swipe (and the mice that send it), do what ‹ › do. Two fingers across the
+    trackpad when System Settings' "Swipe between pages" says two fingers (read at each swipe), decided as Safari
+    decides: a gesture that starts more across than down, toward a page there is to go to, over nothing that
+    would scroll that way (a wide table not at that edge, an image page zoomed past the window's sides), is a
+    swipe; anything else scrolls to the end of the gesture, so a table scrolled to its edge needs a new gesture.
+    The page moves a little with the fingers while a ‹ or › comes in from that side, dark once letting go goes
+    there (100 pt across); let go short of it, or brought back, nothing. Momentum never swipes. Not over the image
+    viewer, the picker or a menu. The iPhone keeps its own edge swipe.
   - ⌘T returns to today (from any window). ⌥⌘[ / ⌥⌘] step to the previous/next day that has a page.
 - **Files outside `~/Pile`** (Finder, `pile path`, drag onto the Dock icon) open in the window whose folder holds
   them (the closest one), or in **a new window rooted at the file's folder**; ⌘P and the sidebar search that
@@ -117,7 +126,8 @@ current folder opening in their own window (`research/notes-corpus.md` §B 3.8).
 - Every window remembers its frame, sidebar state and last document, per folder (`.pile/windows.json`). Closing
   the main window doesn't quit; ⌘Q does, and the Dock icon brings it back on today.
 - **No system title bar.** pile draws its own *(Built)*:
-  - 40 px tall and the page's colour, with the window buttons inset at (16, 14).
+  - 40 px tall and the page's colour, with the window buttons inset at (16, 13): centred in the bar, on one line
+    with back and forward and the title (the week strip's labels too; their dots hang below) *(2026-10-30)*.
   - **Back and forward** ‹ › right after the window buttons, on every page *(Built, 2026-10-29)*: what ⌘[ / ⌘] do,
     with the key in a tooltip ("Back  ⌘["). Muted like the dim week strip, they fade up to full strength under the
     pointer the same way, with a faint tint behind. With nothing to go back or forward to, one is fainter, doesn't

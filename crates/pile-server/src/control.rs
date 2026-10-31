@@ -3,16 +3,22 @@
 //! Object, which the Worker reaches through `wire`. Its registry sits behind one lock, so the
 //! notes it writes go one at a time, as a Durable Object's requests do.
 //!
-//! A change under `m/` is two calls around the bucket's part: `manifest_begin` before it (the
-//! change is pending), `manifests_changed` after (the generation moves on, the others are
-//! rung). If the second never comes (the request was dropped between them: a client that
-//! hung up, a Worker that ran out of time), the pending entry keeps listings of `m/` from
-//! answering 304. Past `PENDING_GRACE` it's finished as if the second had come, but only once
+//! A change under `m/` is begun by the request's own `auth` (its `begin`: the change is pending
+//! from the moment the device is let in, stored by a Durable Object before it answers, so before
+//! the bucket is touched) and finished after the bucket's part (`manifests_changed`: the
+//! generation moves on, the others are rung). One call to the control plane, not two: a refused
+//! `auth` begins nothing. If the end never comes (the request was dropped between them: a client
+//! that hung up, a Worker that ran out of time), the pending entry keeps listings of `m/` from
+//! answering 304. Past `PENDING_GRACE` it's finished as if the end had come, but only once
 //! the bucket shows the change done (a write's name there, a removal's gone): a write still
 //! on its way (a slow upload, or one that outlived a Durable Object instance) can land later,
 //! and a generation moved before it would leave a device that listed between told "nothing
 //! new" from then on. A change the bucket never shows (its request died before the bucket
 //! took it) stays pending until it's sent again, costing listings their 304, never a manifest.
+//!
+//! The nonces of the strict requests it lets in are kept by its `Registry`; a Durable Object
+//! stores them (`unstored`, `replay_floor`) before it answers, and a new instance takes them back
+//! (`resume_replay`), so a woken object refuses exactly what the ones before it took.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -20,10 +26,11 @@ use std::io;
 use futures::lock::Mutex;
 use pile_protocol::api::{self, Code, Event, Gen};
 use pile_protocol::device::{DeviceId, DevicePublic};
+use pile_protocol::replay::Entry;
 use pile_protocol::request::Signed;
 use serde::{Deserialize, Serialize};
 
-use crate::registry::{Op, Refused, Registry, Setup};
+use crate::registry::{Fresh, Op, Refused, Registry, Setup};
 use crate::{Bell, Bucket, get_note, list_all};
 
 /// How long a begun change under `m/` may wait for its `manifests_changed` before the bucket
@@ -85,15 +92,21 @@ pub enum Call {
 
 /// The control plane, wherever it runs.
 pub trait Control {
-    /// A device's signed request, for `op`.
-    fn auth(&self, signed: &Signed, op: Op<'_>, now: i64) -> impl Future<Output = Result<Grant, Refused>>;
-    /// Before a write or removal (`change`) of `name` under `m/` by `by`: recorded (durably,
-    /// where that means anything) before it answers; an error fails the request before the
-    /// bucket is touched.
-    fn manifest_begin(&self, by: DeviceId, name: &str, change: Change, now: i64) -> impl Future<Output = Result<(), Refused>>;
-    /// After it, whatever the bucket said: the pending entry is cleared, the generation moves
-    /// on, and the others are rung if `ring`. The generation after it; `None` if it isn't
-    /// known (a control plane that didn't answer).
+    /// A device's signed request, for `op`, as fresh as `fresh` says. With `begin`, a write or
+    /// removal (`Change`) of that name under `m/` by the device let in: recorded as pending
+    /// (durably, where that means anything) before it answers; a refusal begins nothing, and an
+    /// error fails the request before the bucket is touched.
+    fn auth(
+        &self,
+        signed: &Signed,
+        op: Op<'_>,
+        fresh: Fresh,
+        begin: Option<(&str, Change)>,
+        now: i64,
+    ) -> impl Future<Output = Result<Grant, Refused>>;
+    /// After the bucket's part of a change begun by `auth`, whatever the bucket said: the
+    /// pending entry is cleared, the generation moves on, and the others are rung if `ring`.
+    /// The generation after it; `None` if it isn't known (a control plane that didn't answer).
     fn manifests_changed(&self, by: DeviceId, name: &str, ring: bool, now: i64) -> impl Future<Output = Option<Gen>>;
     /// A control request with its body: an answer's status and JSON.
     fn call(&self, call: &Call, signed: &Signed, body: &[u8], now: i64) -> impl Future<Output = Result<(u16, Vec<u8>), Refused>>;
@@ -174,6 +187,18 @@ impl<B: Bucket, L: Bell> LocalControl<B, L> {
         self.registry.lock().await.notes().map(|(n, b)| (n.clone(), b.clone())).collect()
     }
 
+    /// The nonces taken since this was last asked, with the floor below which nothing is taken:
+    /// what a Durable Object stores before it answers (`Registry::unstored`).
+    pub async fn unstored(&self) -> (i64, Vec<Entry>) {
+        let mut registry = self.registry.lock().await;
+        (registry.replay_floor(), registry.unstored())
+    }
+
+    /// What the instances before this one stored (`Registry::resume_replay`).
+    pub async fn resume_replay(&self, floor: i64, entries: &[Entry]) {
+        self.registry.lock().await.resume_replay(floor, entries);
+    }
+
     fn begun(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Begun>> {
         self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -246,16 +271,14 @@ async fn holds<B: Bucket>(bucket: &B, name: &str) -> io::Result<bool> {
 }
 
 impl<B: Bucket, L: Bell> Control for LocalControl<B, L> {
-    async fn auth(&self, signed: &Signed, op: Op<'_>, now: i64) -> Result<Grant, Refused> {
+    async fn auth(&self, signed: &Signed, op: Op<'_>, fresh: Fresh, begin: Option<(&str, Change)>, now: i64) -> Result<Grant, Refused> {
         let mut registry = self.registry.lock().await;
-        let device = registry.auth(&self.bucket, signed, op, now).await?;
+        let device = registry.auth(&self.bucket, signed, op, fresh, now).await?;
         let pending = self.finish_stale(&mut registry, now).await;
+        if let Some((name, change)) = begin {
+            self.begun().insert(name.to_owned(), Begun { by: device, change, since: now });
+        }
         Ok(Grant { device, generation: registry.generation(), pending })
-    }
-
-    async fn manifest_begin(&self, by: DeviceId, name: &str, change: Change, now: i64) -> Result<(), Refused> {
-        self.begun().insert(name.to_owned(), Begun { by, change, since: now });
-        Ok(())
     }
 
     async fn manifests_changed(&self, by: DeviceId, name: &str, ring: bool, _now: i64) -> Option<Gen> {
@@ -276,7 +299,7 @@ impl<B: Bucket, L: Bell> Control for LocalControl<B, L> {
             }
             Call::JoinStatus(id) => json(200, &r.join_status(signed, id, now)?),
             _ => {
-                let by = r.auth(&self.bucket, signed, Op::Any, now).await?;
+                let by = r.auth(&self.bucket, signed, Op::Any, Fresh::Strict, now).await?;
                 match call {
                     Call::CreateInvite => {
                         let new: api::NewInvite = body(bytes)?;
@@ -358,12 +381,26 @@ pub mod wire {
         }
     }
 
-    /// `POST /auth`.
+    /// `POST /auth`: `write_once`, the length of a write-once write (`Fresh::WriteOnce`; none:
+    /// strict); `begin`, the change under `m/` the request makes.
     #[derive(Serialize, Deserialize, Clone, Debug)]
     pub struct Auth {
         pub signed: SignedWire,
         pub op: OpWire,
+        #[serde(default)]
+        pub write_once: Option<u64>,
+        #[serde(default)]
+        pub begin: Option<Begin>,
         pub now: i64,
+    }
+
+    impl Auth {
+        pub fn fresh(&self) -> Fresh {
+            match self.write_once {
+                Some(len) => Fresh::WriteOnce { len },
+                None => Fresh::Strict,
+            }
+        }
     }
 
     /// `/auth`'s answer.
@@ -374,13 +411,11 @@ pub mod wire {
         pub pending: bool,
     }
 
-    /// `POST /manifest-begin`: answered with an `Answer`, `{}` or the refusal.
+    /// A change under `m/` begun by `/auth`.
     #[derive(Serialize, Deserialize, Clone, Debug)]
     pub struct Begin {
-        pub by: String,
         pub name: String,
         pub change: Change,
-        pub now: i64,
     }
 
     /// `POST /manifests`: answered with an `Answer` whose body is the generation after, as a
@@ -434,18 +469,14 @@ pub mod wire {
             "/auth" => {
                 let auth: Auth = serde_json::from_slice(bytes).map_err(parse_err)?;
                 let signed = auth.signed.signed().ok_or("a malformed signature")?;
-                match control.auth(&signed, auth.op.op(), auth.now).await {
+                let begin = auth.begin.as_ref().map(|b| (b.name.as_str(), b.change));
+                match control.auth(&signed, auth.op.op(), auth.fresh(), begin, auth.now).await {
                     Ok(g) => {
                         let granted = Granted { device: g.device.to_string(), generation: g.generation.to_string(), pending: g.pending };
                         Answer { status: 200, body: serde_json::to_string(&granted).expect("JSON"), refused: None }
                     }
                     Err(r) => refused(r),
                 }
-            }
-            "/manifest-begin" => {
-                let begin: Begin = serde_json::from_slice(bytes).map_err(parse_err)?;
-                let by = DeviceId::parse(&begin.by).ok_or("a malformed device")?;
-                Answer::of(control.manifest_begin(by, &begin.name, begin.change, begin.now).await.map(|()| (200, b"{}".to_vec())))
             }
             "/manifests" => {
                 let changed: Changed = serde_json::from_slice(bytes).map_err(parse_err)?;

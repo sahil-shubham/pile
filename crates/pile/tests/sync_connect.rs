@@ -203,6 +203,7 @@ impl StandIn {
             api: format!("{}/client/v4", self.url),
             port: 0,
             s3_endpoint: Some(format!("file://{}", bucket.display())),
+            workers_dev: None,
         }
     }
 

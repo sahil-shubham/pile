@@ -246,6 +246,34 @@ fn a_request_sent_again_is_refused() {
     assert!(again.into_body().read_to_string().unwrap().contains("replayed"));
 }
 
+#[test]
+fn a_shared_page_is_read_by_anyone_and_taken_down_for_good() {
+    let pile = Pile::new();
+    let id = "abcdefghijklmnopqrstuvwxyz";
+    let image = format!("p/{id}/0123456789abcdef0123456789abcdef.png");
+    assert!(pile.first.share_put(&image, b"png").unwrap());
+    assert!(!pile.first.share_put(&image, b"png").unwrap(), "an image is written once");
+    assert!(pile.first.share_put(&format!("p/{id}/index.html"), b"<p>one</p>").unwrap());
+    assert!(pile.first.share_put(&format!("p/{id}/index.html"), b"<p>two</p>").unwrap(), "the page is written over");
+    let url = pile.first.public_url(id);
+    assert_eq!(url, format!("{}/p/{id}/", pile.server.url()));
+    let get = |url: &str| {
+        let r = ureq::get(url).config().http_status_as_error(false).build().call().unwrap();
+        let status = r.status().as_u16();
+        let robots = r.headers().get("x-robots-tag").map(|v| v.to_str().unwrap().to_owned());
+        (status, robots, r.into_body().read_to_string().unwrap())
+    };
+    assert_eq!(get(&url), (200, Some("noindex".into()), "<p>two</p>".into()));
+    assert!(pile.first.share_put(&format!("p/{id}/indexable"), b"").unwrap());
+    assert_eq!(get(&url).1, None);
+    assert_eq!(get(&format!("{url}manifest.json")).0, 404);
+    pile.first.unshare(id).unwrap();
+    assert_eq!(get(&url).0, 404);
+    assert_eq!(get(&format!("{}/p/{id}/0123456789abcdef0123456789abcdef.png", pile.server.url())).0, 404);
+    // Sent again, it's done already.
+    pile.first.unshare(id).unwrap();
+}
+
 fn wait_open(bell: &Doorbell) {
     let until = Instant::now() + WAIT;
     while !bell.is_open() {
@@ -461,6 +489,103 @@ fn a_server_that_goes_away_and_comes_back_loses_nothing_and_the_doorbell_finds_i
     assert!(until(&bell, |e| matches!(e, Event::Manifests { .. })).is_some());
     iphone.sync(&phone, &keys);
     assert_eq!(iphone.read("a.md").as_deref(), Some("before\nwhile it was down\n"));
+}
+
+/// Moving a pile that syncs through a bucket onto pile's server over that same bucket
+/// (`docs/research/migration.md`): nothing in the bucket is rewritten or removed, the first sync
+/// through the server sends nothing (the sync state is the key's, not the bucket's), the device
+/// goes on publishing under the manifests it had, a new device joins by invite and gets every
+/// page and the history byte for byte, and the old connection still works until it's dropped.
+#[test]
+fn a_pile_in_a_bucket_moves_onto_a_server_over_that_bucket_in_place() {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    let objects = |dir: &Path| -> BTreeMap<PathBuf, Vec<u8>> {
+        files(dir)
+            .into_iter()
+            .map(|p| p.strip_prefix(dir).unwrap().to_owned())
+            .filter(|p| !p.to_string_lossy().starts_with('.'))
+            .map(|p| (p.clone(), std::fs::read(dir.join(&p)).unwrap()))
+            .collect()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let master = [0x42; 32];
+    let keys = Keys::new(&master);
+    let (mac, iphone) = (Device::new(MAC, "Mac"), Device::new(PHONE, "iPhone"));
+
+    // Today: the Mac syncs straight to the bucket, several times.
+    let bucket = FolderStore::new(dir.path());
+    for i in 0..12 {
+        mac.write(&format!("notes/{i}.md"), |_| format!("note {i}\n"));
+    }
+    for round in 0..3 {
+        mac.write("days/2026-10-18.md", |b| format!("{b}round {round}\n"));
+        mac.sync(&bucket, &keys);
+    }
+    let before = objects(dir.path());
+
+    // The server over the same folder; the Mac its first device, with the pile's key.
+    let server = Running::folder(dir.path(), Options::default()).unwrap();
+    let first = ServerStore::setup(server.started.setup.as_ref().unwrap(), DeviceKey::generate().unwrap()).unwrap();
+    assert!(pile_sync::connection::opens_pile(&first, &keys).unwrap(), "the server serves the pile that's there");
+    assert_eq!(mac.sync(&first, &keys).sent, 0, "nothing is sent again");
+    mac.write("days/2026-10-18.md", |b| format!("{b}through the server\n"));
+    assert!(mac.sync(&first, &keys).sent > 0, "and it goes on publishing under its own manifests");
+
+    // The iPhone joins by invite and converges.
+    let phone = common::invited(&first, "iPhone", DeviceKey::generate().unwrap(), &master);
+    iphone.sync(&phone, &keys);
+    mac.sync(&first, &keys);
+    iphone.sync(&phone, &keys);
+    let pages: Vec<PathBuf> = files(mac.pile.root())
+        .into_iter()
+        .map(|p| p.strip_prefix(mac.pile.root()).unwrap().to_owned())
+        .filter(|p| !p.starts_with(".pile"))
+        .collect();
+    assert_eq!(pages.len(), 13);
+    for page in &pages {
+        let rel = page.to_str().unwrap();
+        assert_eq!(iphone.read(rel), mac.read(rel), "{rel}");
+    }
+    let log = |device: &Device| device.pile.private().join("log");
+    let mut segments = 0;
+    for path in files(&log(&mac)) {
+        let rel = path.strip_prefix(log(&mac)).unwrap();
+        if rel.components().nth(1).is_some_and(|w| w.as_os_str() == MAC) {
+            assert_eq!(std::fs::read(log(&iphone).join(rel)).ok(), Some(std::fs::read(&path).unwrap()), "{rel:?}");
+            segments += 1;
+        }
+    }
+    assert!(segments >= 13, "every page's history, as the Mac wrote it");
+
+    // Nothing that was in the bucket went or changed; what's new is the server's notes and
+    // what the devices published since.
+    let after = objects(dir.path());
+    for (name, bytes) in &before {
+        assert_eq!(after.get(name), Some(bytes), "{name:?} went or changed");
+    }
+    let new: Vec<String> = after
+        .keys()
+        .filter(|n| !before.contains_key(*n))
+        .map(|n| n.to_string_lossy().into_owned())
+        .collect();
+    assert!(new.iter().any(|n| n.starts_with("s/b/")), "the Mac's manifests bound to it: {new:?}");
+    assert!(new.iter().all(|n| ["s/", "m/", "c/", "o/"].iter().any(|p| n.starts_with(p))), "{new:?}");
+
+    // Until the old connection is dropped, it still works: the Mac's writing through it lands
+    // in the bucket, and a device reading the bucket straight gets all of it.
+    mac.write("days/2026-10-18.md", |b| format!("{b}back on the bucket\n"));
+    assert!(mac.sync(&bucket, &keys).sent > 0);
+    let straight = Device::new("01JA00000000000000000000CC", "reader");
+    straight.sync(&bucket, &keys);
+    assert_eq!(straight.read("days/2026-10-18.md"), mac.read("days/2026-10-18.md"));
+    // The server's devices see it once something passes through the server: the server answers
+    // listings from what went through it, so devices on the bucket and on the server at once can
+    // miss each other's writing for a while (the plan never has them mixed).
+    mac.write("days/2026-10-18.md", |b| format!("{b}and through the server again\n"));
+    mac.sync(&first, &keys);
+    iphone.sync(&phone, &keys);
+    assert_eq!(iphone.read("days/2026-10-18.md"), mac.read("days/2026-10-18.md"));
 }
 
 fn until_for(bell: &Doorbell, wait: Duration, wanted: impl Fn(&Event) -> bool) -> Option<Event> {

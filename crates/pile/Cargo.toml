@@ -15,6 +15,8 @@ pile-vim.workspace = true
 # The page's editor-to-be (docs/PLAN-editor.md, E5): `Style::markdown_editor` maps pile's style into it.
 pile-editor = { path = "../pile-editor" }
 pile-markdown = { path = "../pile-markdown" }
+# A note as a public web page (File → Share…, `share`).
+pile-share = { path = "../pile-share" }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 gpui-kit.workspace = true
@@ -32,16 +34,29 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 jpeg-decoder = { version = "0.3", default-features = false }
 smallvec = "1"
 blake3 = "1"
+# `pile check`'s fingerprints: SHA-256, which `shasum -a 256` gives too.
+sha2 = "0.10"
 getrandom = "0.2"
 # Code blocks' colours (docs/PLAN-editor.md D17, e6/code-images.md §1.4): Sublime's default grammars with the
 # pure-Rust regex engine (what `default-fancy` measured), without themes, HTML or grammar loading from files.
 syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "regex-fancy"] }
+
+# "Swipe between pages" in System Settings, as `NSEvent` reports it (`pad/swipe.rs`). Already built for GPUI's Mac
+# platform.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
 
 [dev-dependencies]
 pile-agent = { workspace = true, features = ["test-support"] }
 gpui-kit = { workspace = true, features = ["test-support"] }
 tempfile = { version = "3.27.0", default-features = false }
 ulid = "3"
+# This thread's CPU time, for budgets that must hold while other tests share the machine.
+libc = "0.2.189"
+# pile's own server natively, standing in for the Worker Settings puts on Cloudflare
+# (tests/sync_server.rs), and its setup code's text.
+pile-server = { path = "../pile-server" }
+pile-server-native = { path = "../pile-server-native" }
 
 # The real text system off the main thread, for the tests that read the window's pixels (the Mac
 # platform must be made on the main thread, which test threads aren't).

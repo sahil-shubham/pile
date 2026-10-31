@@ -67,7 +67,8 @@ terminal. `pile .` opens the current folder (only that window, if pile wasn't ru
 forward; both hand off to the one running pile. Files in `~/Pile`
 open in place in the main window; anything else gets a window for its folder. ⌘P (Vim: `Space Space`) finds a file,
 ⌘⇧F (Vim: `Space /`) searches the text of every file in the folder, ⌘⇧L shows the folder and the outline, ⌘[ / ⌘]
-go back and forward, ⌥⌘[ / ⌥⌘] step through days. ⌘-click or ⌥↩ (Vim: `gd`) follows a link (a web address, bare
+go back and forward (so do a mouse's back and forward buttons, and a swipe across the trackpad as System Settings
+sets it, as in Safari), ⌥⌘[ / ⌥⌘] step through days. ⌘-click or ⌥↩ (Vim: `gd`) follows a link (a web address, bare
 `https://…` too, opens in the browser); ⌘⇧-click or ⌥⇧↩ (Vim: `gD`), or ⌘↩ instead of ↩ in ⌘P / ⌘⇧F, opens it in a
 new window. A file
 is shown in one window at a time: opening it again brings that window forward.
@@ -111,7 +112,10 @@ the folder is ever rewritten, so sync services have nothing to conflict on. `pil
 checking every file against its hash (`--from DIR` reads another backup folder, for a pile that's gone).
 
 `pile history <file> [--at 14:00 | --seq N]` rebuilds a page as it was; `pile perf` summarises launch and running
-cost from the local perf log.
+cost from the local perf log. `pile check [FOLDER] [--out FILE]` writes a fingerprint of the pile without writing
+anything in it (every page's SHA-256, every history segment, what each history replays to and whether the page holds
+it, the sync state), `pile check --bucket` lists the bucket, and `pile check --compare A B` says how two of either
+differ (`docs/research/migration.md`).
 
 ## Where things are
 

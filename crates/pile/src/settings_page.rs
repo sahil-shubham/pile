@@ -50,6 +50,9 @@ use crate::{
     IndentItem, NewLine, OutdentItem, agent, backup, recovery_kit, sync, touch, windows,
 };
 
+mod server;
+pub use server::{OpenedCode, ServerBundleSource, opened};
+
 /// The page's key context.
 pub const CONTEXT: &str = "Settings";
 
@@ -157,6 +160,8 @@ enum Part {
     S3,
     Connected,
     Devices,
+    /// pile's own server: its version, and updating it.
+    Server,
     /// The recovery kit: saving it, checking it, showing its words.
     Kit,
     /// Recover with your recovery words….
@@ -265,6 +270,8 @@ struct Choice {
     /// The account's buckets, once listed.
     buckets: Option<Vec<String>>,
     bucket: Bucket,
+    /// Setting up pile's server from this bundle (a new pile), not choosing a bucket.
+    server: Option<Arc<pile_sync::server_bundle::ServerBundle>>,
 }
 
 /// The recovery kit's step under its row.
@@ -410,6 +417,8 @@ pub struct SettingsPage {
     devices: Option<Result<Vec<Device>, String>>,
     /// Where the devices were listed for: listed again when this device connects elsewhere.
     listed_for: Option<String>,
+    /// pile's own server: what it runs, adding a device to it, joining one.
+    server: server::ServerPart,
     /// The recovery kit's step under its row.
     kit: KitStep,
     /// The three words typed back to check the kit.
@@ -464,6 +473,7 @@ impl SettingsPage {
                 if sync::status(cx).place != this.listed_for {
                     this.list_devices(cx);
                 }
+                this.refresh_server(cx);
                 cx.notify()
             }),
             cx.observe_global::<agent::AgentEndpoint>(|_, cx| cx.notify()),
@@ -543,6 +553,7 @@ impl SettingsPage {
             device: field("like iPhone", String::new(), false, window, cx),
             devices: None,
             listed_for: None,
+            server: server::ServerPart::default(),
             kit: KitStep::Closed,
             kit_check: std::array::from_fn(|_| field("", String::new(), false, window, cx)),
             words: field(WORDS_PLACEHOLDER, String::new(), false, window, cx),
@@ -564,6 +575,10 @@ impl SettingsPage {
             page._observe.push(watch);
         }
         page.list_devices(cx);
+        page.refresh_server(cx);
+        if let Some(code) = server::take_opened(cx) {
+            page.open_code(&code, window, cx);
+        }
         page.focus.focus(window, cx);
         page
     }
@@ -717,7 +732,11 @@ impl SettingsPage {
             );
             return;
         };
-        let (sign_in, url) = match SignIn::start(&client) {
+        // A new pile goes on pile's own server when this build carries it; recovering, or a
+        // build without it, signs in for a bucket.
+        let bundle = if self.recovering.is_none() { server::shipped_bundle(cx) } else { None };
+        let started = if bundle.is_some() { SignIn::server(&client) } else { SignIn::start(&client) };
+        let (sign_in, url) = match started {
             Ok(started) => started,
             Err(failure) => {
                 self.say(
@@ -754,15 +773,19 @@ impl SettingsPage {
             let mut result = Some(signed_in.await);
             let taken = this.update(cx, |this, cx| match result.take() {
                 Some(Ok((session, accounts))) => {
+                    let on_server = bundle.is_some();
                     this.signing = Signing::Choosing(Choice {
                         session: Arc::new(session),
                         accounts,
                         account: 0,
                         buckets: None,
                         bucket: Bucket::New,
+                        server: bundle,
                     });
                     this.sync_note = None;
-                    this.list_buckets(cx);
+                    if !on_server {
+                        this.list_buckets(cx);
+                    }
                 }
                 Some(Err(failure)) => this.signed_out(failure, cx),
                 None => {}
@@ -829,6 +852,9 @@ impl SettingsPage {
         let Signing::Choosing(choice) = &mut self.signing else {
             return;
         };
+        if choice.server.is_some() {
+            return;
+        }
         choice.buckets = None;
         let (session, account, at) = (
             choice.session.clone(),
@@ -898,6 +924,10 @@ impl SettingsPage {
     /// that token is this device's own or gone again; one that may be left stays noted, for
     /// Clean up once this device connects to that account.
     pub fn make_bucket(&mut self, cx: &mut Context<Self>) {
+        if matches!(&self.signing, Signing::Choosing(c) if c.server.is_some()) {
+            self.set_up_server(cx);
+            return;
+        }
         let recovering = self.recovering.as_ref().map(|r| r.0);
         let Signing::Choosing(picked) = &self.signing else {
             return;
@@ -938,6 +968,7 @@ impl SettingsPage {
             account: at,
             buckets,
             bucket,
+            server: _,
         } = choice;
         let account = accounts[at].id.clone();
         let phone = touch::enabled(cx);
@@ -980,6 +1011,7 @@ impl SettingsPage {
                             account: at,
                             buckets,
                             bucket,
+                            server: None,
                         });
                         this.say(Part::Cloudflare, Note::Problem(failure.to_string().into()), cx);
                     })
@@ -1245,6 +1277,11 @@ impl SettingsPage {
 
     fn join(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let link = self.link.read(cx).value().to_string();
+        // Another device's code for pile's server (`pile:j1.…`), not a bucket's link.
+        if pile_protocol::invite::Invite::parse(&link).is_ok() {
+            self.join_with_code(&link, window, cx);
+            return;
+        }
         match Connection::from_link(&link) {
             Ok(connection) => self.connect(connection, Part::Link, window, cx),
             Err(_) => self.say(
@@ -1929,7 +1966,11 @@ impl SettingsPage {
         if focused(&self.link) {
             self.join(window, cx);
         } else if focused(&self.device) {
-            self.add_device(cx);
+            if matches!(self.adding(cx), Adding::Server) {
+                self.server_add(cx);
+            } else {
+                self.add_device(cx);
+            }
         } else if self.s3_fields().into_iter().any(|f| focused(&f))
             || (self.way == Way::S3 && focused(&self.words))
         {
@@ -2050,6 +2091,7 @@ impl Render for SettingsPage {
         let mut sections: Vec<AnyElement> = vec![
             self.sync_section(&style, window, cx),
             self.agent_section(&style, window, cx),
+            crate::share::shared_section(&style, window, cx),
         ];
         if !phone {
             sections.push(self.editor_section(&style, cx));
@@ -2352,6 +2394,10 @@ fn tilde(path: &std::path::Path) -> String {
 /// Where this device syncs, as its row names it: the provider, then the bucket (or the folder).
 /// A bucket pile made with Cloudflare is R2's, wherever its endpoint points.
 fn place_label(connection: &Connection) -> String {
+    if let Some(server) = &connection.server {
+        let host = server.url.trim_start_matches("https://").trim_start_matches("http://");
+        return format!("pile's server · {}", host.split('/').next().unwrap_or(host));
+    }
     if connection.minted.is_some() && !connection.bucket.is_empty() {
         return format!("Cloudflare R2 · {}", connection.bucket);
     }
@@ -2398,7 +2444,7 @@ const CLOUDFLARE_TITLE: &str = "Sign in with Cloudflare";
 const JOIN_TITLE: &str = "Join from another device";
 const JOIN_ABOUT: &str =
     "On a device that syncs: Settings → Sync & backup → Add a device… (or Copy link). Paste its link here.";
-const JOIN_PHONE: &str = "On your Mac: Settings → Sign in with Cloudflare, then Add a device… for this iPhone. Paste its link here.";
+const JOIN_PHONE: &str = "On your Mac: Settings → Add a device… for this iPhone. Scan its code with the Camera, or paste it here.";
 const S3_TITLE: &str = "Another S3 bucket…";
 const DEVICES_TITLE: &str = "Devices";
 const ADD_TITLE: &str = "Add a device…";
@@ -2443,6 +2489,8 @@ enum Adding {
     OnMac,
     /// The bucket's one key goes in the link.
     Shared,
+    /// On pile's own server: a code to scan, and the six digits compared.
+    Server,
 }
 
 /// What the devices list says of an add that didn't finish, under the device's name.
@@ -2464,8 +2512,9 @@ fn device_name(device: &Device) -> String {
 
 /// What the devices list says of a device, under its name: its key, and for this one the writer
 /// its changes are signed as.
-fn device_detail(device: &Device, writer: &str) -> String {
+fn device_detail(device: &Device, all: &[Device], writer: &str) -> String {
     let key = match &device.key {
+        Key::Server { .. } => return server::device_detail(device, all, writer),
         Key::Own { name, .. } => format!("its own key, {name}"),
         Key::Invited { name, .. } => format!("added, not joined yet · {name}"),
         Key::Shared if device.this => "the bucket's one key".into(),
@@ -2534,9 +2583,21 @@ impl SettingsPage {
             Some(connection) => {
                 let status = sync::status(cx);
                 out.push(place_label(&connection));
-                out.push(sync_line(&status, &pile_core::time::now()).0);
-                out.push("Sync now".into());
+                let (mut line, _) = sync_line(&status, &pile_core::time::now());
+                let mut button = "Sync now";
+                if connection.server.is_some() {
+                    let (server, _, update) = self.server_line(cx);
+                    line = format!("{line} · {server}");
+                    if update && !phone {
+                        button = "Update…";
+                    }
+                }
+                out.push(line);
+                out.push(button.into());
                 note(Part::Connected, &mut out);
+                if connection.server.is_some() {
+                    self.server_text(&mut out);
+                }
                 self.kit_text(&connection, cx, &mut out);
                 out.push(DEVICES_TITLE.into());
                 match &self.devices {
@@ -2552,7 +2613,7 @@ impl SettingsPage {
                             out.push(format!(
                                 "{} — {}{remove}",
                                 device_name(device),
-                                device_detail(device, self.pile.writer())
+                                device_detail(device, devices, self.pile.writer())
                             ));
                         }
                     }
@@ -2575,6 +2636,7 @@ impl SettingsPage {
                     }
                     Adding::Here => out.push(ADD_TITLE.into()),
                     Adding::OnMac => out.push(ADD_ON_MAC.into()),
+                    Adding::Server => self.server_add_text(&mut out),
                     Adding::Shared => out.extend([
                         SHARED_TITLE.into(),
                         SHARED_ABOUT.into(),
@@ -2595,7 +2657,7 @@ impl SettingsPage {
                 Signing::Waiting(cancel) => {
                     note(Part::Cloudflare, &mut out);
                     if !cancel.load(Ordering::Relaxed) {
-                        push_asks(&mut out, &SIGN_IN_ASKS);
+                        push_asks(&mut out, self.sign_in_asks(cx));
                     }
                     out.push("Cancel".into());
                 }
@@ -2614,6 +2676,7 @@ impl SettingsPage {
                         ));
                     }
                     match &choice.buckets {
+                        _ if choice.server.is_some() => {}
                         Some(buckets) => {
                             if self.recovering.is_some() {
                                 out.push(format!("Bucket: {}", buckets.join(", ")))
@@ -2623,7 +2686,9 @@ impl SettingsPage {
                         }
                         None => out.push("Listing the account's buckets…".into()),
                     }
-                    if self.recovering.is_some() {
+                    if choice.server.is_some() {
+                        out.extend([server::SERVER_HINT.into(), "Set up".into(), "Cancel".into()]);
+                    } else if self.recovering.is_some() {
                         out.extend([RECOVER_PICK.into(), "Recover".into(), "Cancel".into()]);
                     } else {
                         out.push(bucket_hint(&choice.bucket).into());
@@ -2636,7 +2701,7 @@ impl SettingsPage {
                         out.push(CLOUDFLARE_TITLE.into());
                         out.push(ASKS_LINK.into());
                         if self.show_asks {
-                            push_asks(&mut out, &SIGN_IN_ASKS);
+                            push_asks(&mut out, self.sign_in_asks(cx));
                         }
                         out.push(format!("or {JOIN_TITLE} · {S3_TITLE}"));
                         out.push(format!("{RECOVER_LEAD} {RECOVER_LINK}"));
@@ -2829,6 +2894,7 @@ impl SettingsPage {
     fn adding(&self, cx: &App) -> Adding {
         match sync::connection(cx) {
             Some(c) if c.minted.is_some() && touch::enabled(cx) => Adding::OnMac,
+            Some(c) if c.server.is_some() => Adding::Server,
             Some(c) if c.minted.is_some() => Adding::Here,
             _ => Adding::Shared,
         }
@@ -2837,7 +2903,14 @@ impl SettingsPage {
     /// Whether `device` has a Remove button: removable from here, on the Mac (the phone
     /// can't ask Cloudflare), while nothing else is being asked.
     fn offers_remove(&self, device: &Device, cx: &App) -> bool {
-        device.removable && !touch::enabled(cx) && matches!(self.asking, Asking::Idle)
+        let server = matches!(device.key, Key::Server { .. });
+        device.removable && (server || !touch::enabled(cx)) && matches!(self.asking, Asking::Idle)
+    }
+
+    /// What Cloudflare will ask for, signing in for a new pile: the server's, when this build
+    /// carries it.
+    fn sign_in_asks(&self, cx: &App) -> &'static [&'static str] {
+        if self.recovering.is_none() && server::shipped_bundle(cx).is_some() { &server::SERVER_ASKS } else { &SIGN_IN_ASKS }
     }
 
     /// Adds this device noted and didn't finish (`Connection::unfinished`).
@@ -2876,7 +2949,7 @@ impl SettingsPage {
             Signing::Waiting(cancel) => part
                 .children(note(self.note_at(Part::Cloudflare), style))
                 .when(!cancel.load(Ordering::Relaxed), |part| {
-                    part.child(asks(style, &SIGN_IN_ASKS))
+                    part.child(asks(style, self.sign_in_asks(cx)))
                 })
                 .child(
                 buttons().child(
@@ -2902,7 +2975,7 @@ impl SettingsPage {
                             ),
                         ),
                     )
-                    .when(self.show_asks, |part| part.child(asks(style, &SIGN_IN_ASKS)))
+                    .when(self.show_asks, |part| part.child(asks(style, self.sign_in_asks(cx))))
                     .child(
                         quiet(style)
                             .child("or")
@@ -2950,19 +3023,22 @@ impl SettingsPage {
         let recover = text_button("way-recover", RECOVER_LINK, p.accent, style).on_click(
             cx.listener(|this, _: &ClickEvent, window, cx| this.show_recover(window, cx)),
         );
+        let waiting = self.server.joining.is_some();
         part.child(subtitle(style, JOIN_TITLE))
-            .child(fact(style, if phone { JOIN_PHONE } else { JOIN_ABOUT }, p.muted))
-            .child(group(
-                style,
-                vec![field_row(style, "Link", &self.link, window, cx, Vec::new())],
-            ))
-            .child(
-                buttons()
-                    .child(primary("sync-join", "Join", style).on_click(
-                        cx.listener(|this, _: &ClickEvent, window, cx| this.join(window, cx)),
+            .when(!waiting, |part| {
+                part.child(fact(style, if phone { JOIN_PHONE } else { JOIN_ABOUT }, p.muted))
+                    .child(group(
+                        style,
+                        vec![field_row(style, "Link", &self.link, window, cx, Vec::new())],
                     ))
-                    .when(!phone_choose, |b| b.child(back)),
-            )
+                    .child(
+                        buttons()
+                            .child(primary("sync-join", "Join", style).on_click(
+                                cx.listener(|this, _: &ClickEvent, window, cx| this.join(window, cx)),
+                            ))
+                            .when(!phone_choose, |b| b.child(back)),
+                    )
+            })
             .children(note(self.note_at(Part::Link), style))
             .when(phone_choose, |part| {
                 part.child(quiet(style).child("or").child(other))
@@ -3048,6 +3124,13 @@ impl SettingsPage {
                         }))
                 }),
             ));
+        }
+        if choice.server.is_some() {
+            return part.child(fact(style, server::SERVER_HINT, p.muted)).child(
+                buttons()
+                    .child(primary("cf-connect", "Set up", style).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.make_bucket(cx))))
+                    .child(text_button("cf-cancel", "Cancel", p.muted, style).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_sign_in(cx)))),
+            );
         }
         let recovering = self.recovering.is_some();
         part = part.child(fact(style, "Bucket", p.muted));
@@ -3164,16 +3247,24 @@ impl SettingsPage {
     ) -> gpui_kit::Div {
         let p = style.palette;
         let status = sync::status(cx);
-        let (line, problem) = sync_line(&status, &pile_core::time::now());
+        let (mut line, mut problem) = sync_line(&status, &pile_core::time::now());
+        let mut control = None;
+        if connection.server.is_some() {
+            let (server, trouble, _) = self.server_line(cx);
+            line = format!("{line} · {server}");
+            problem |= trouble;
+            control = self.server_control(style, cx);
+        }
+        let control = control.unwrap_or_else(|| {
+            primary("sync-now", "Sync now", style)
+                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| sync::sync_now(cx)))
+                .into_any_element()
+        });
         let place = row_item(
             style,
             div().child(place_label(connection)),
             Some((line.into(), if problem { p.danger } else { p.muted })),
-            Some(
-                primary("sync-now", "Sync now", style)
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| sync::sync_now(cx)))
-                    .into_any_element(),
-            ),
+            Some(control),
         );
         let disconnect = if self.confirm_disconnect {
             div()
@@ -3204,6 +3295,7 @@ impl SettingsPage {
         section
             .child(group(style, vec![place.into_any_element()]))
             .children(note(self.note_at(Part::Connected), style))
+            .when(connection.server.is_some(), |s| s.child(self.server_rows(style, cx)))
             .child(self.kit_part(connection, style, window, cx))
             .child(self.devices_part(style, window, cx))
             .child(disconnect)
@@ -3335,18 +3427,22 @@ impl SettingsPage {
             ),
             Some(Ok(devices)) => {
                 for (i, device) in devices.iter().enumerate() {
-                    let remove = device
-                        .key
-                        .token()
-                        .filter(|_| self.offers_remove(device, cx))
-                        .map(|(token, _)| {
-                            let token = token.to_owned();
+                    let remove = self.offers_remove(device, cx).then(|| match &device.key {
+                        Key::Server { id, .. } => {
+                            let (id, name) = (id.clone(), device.name.clone());
+                            text_button(("device-remove", i), "Remove", p.danger, style)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_from_server(&id, &name, cx)))
+                                .into_any_element()
+                        }
+                        key => {
+                            let token = key.token().map(|(t, _)| t.to_owned()).unwrap_or_default();
                             text_button(("device-remove", i), "Remove", p.danger, style)
                                 .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                     this.remove_device(&token, window, cx)
                                 }))
                                 .into_any_element()
-                        });
+                        }
+                    });
                     let name = div()
                         .flex()
                         .gap(px(6.))
@@ -3354,7 +3450,7 @@ impl SettingsPage {
                         .when(device.this, |d| {
                             d.child(div().text_color(p.muted).child("(this one)"))
                         });
-                    let detail = device_detail(device, self.pile.writer());
+                    let detail = device_detail(device, devices, self.pile.writer());
                     rows.push(
                         row_item(style, name, Some((detail.into(), p.muted)), remove)
                             .into_any_element(),
@@ -3423,6 +3519,7 @@ impl SettingsPage {
             Adding::OnMac => rows.push(
                 row_item(style, fact(style, ADD_ON_MAC, p.muted), None, None).into_any_element(),
             ),
+            Adding::Server => self.server_add_rows(style, window, cx, &mut rows),
             Adding::Shared => rows.push(
                 row_item(
                     style,
@@ -3565,12 +3662,12 @@ impl SettingsPage {
 // ---- Pieces -----------------------------------------------------------------------------------
 
 /// The size of secondary facts: a device's key, when it synced, a field's hint.
-fn fine(style: &Style) -> Pixels {
+pub(crate) fn fine(style: &Style) -> Pixels {
     style.type_.ui_size * 0.8125
 }
 
 /// A section: its title, and one short line under it.
-fn section(style: &Style, title: &'static str, line: impl Into<SharedString>) -> gpui_kit::Div {
+pub(crate) fn section(style: &Style, title: &'static str, line: impl Into<SharedString>) -> gpui_kit::Div {
     let p = style.palette;
     div()
         .flex()
@@ -3600,7 +3697,7 @@ fn subtitle(style: &Style, text: &'static str) -> gpui_kit::Div {
 }
 
 /// A small capital label over a group (DEVICES).
-fn overline(style: &Style, text: &'static str) -> gpui_kit::Div {
+pub(crate) fn overline(style: &Style, text: &'static str) -> gpui_kit::Div {
     div()
         .pt(px(4.))
         .text_size(fine(style))
@@ -3610,7 +3707,7 @@ fn overline(style: &Style, text: &'static str) -> gpui_kit::Div {
 }
 
 /// A secondary fact, on its own line.
-fn fact(style: &Style, text: impl Into<SharedString>, color: Hsla) -> gpui_kit::Div {
+pub(crate) fn fact(style: &Style, text: impl Into<SharedString>, color: Hsla) -> gpui_kit::Div {
     let text: SharedString = text.into();
     div().text_size(fine(style)).text_color(color).child(text)
 }
@@ -3643,7 +3740,7 @@ fn push_asks(out: &mut Vec<String>, items: &[&str]) {
 }
 
 /// Rows in a rounded box, a hairline between each.
-fn group(style: &Style, rows: Vec<AnyElement>) -> gpui_kit::Div {
+pub(crate) fn group(style: &Style, rows: Vec<AnyElement>) -> gpui_kit::Div {
     let p = style.palette;
     div()
         .flex()
@@ -3660,7 +3757,7 @@ fn group(style: &Style, rows: Vec<AnyElement>) -> gpui_kit::Div {
 }
 
 /// A row: what it is on the left, a secondary fact under that, its control on the right.
-fn row_item(
+pub(crate) fn row_item(
     style: &Style,
     label: impl IntoElement,
     under: Option<(SharedString, Hsla)>,
@@ -3783,7 +3880,7 @@ fn word_grid(style: &Style, words: &[&str; phrase::COUNT], columns: usize) -> gp
 }
 
 /// Buttons side by side.
-fn buttons() -> gpui_kit::Div {
+pub(crate) fn buttons() -> gpui_kit::Div {
     div().flex().flex_wrap().items_center().gap(px(16.))
 }
 
@@ -3798,7 +3895,7 @@ fn quiet(style: &Style) -> gpui_kit::Div {
 }
 
 /// The one button a state leads with.
-fn primary(
+pub(crate) fn primary(
     id: impl Into<ElementId>,
     text: &'static str,
     style: &Style,
@@ -3822,7 +3919,7 @@ fn primary(
 }
 
 /// A button beside the primary one, or a row's own.
-fn secondary(
+pub(crate) fn secondary(
     id: impl Into<ElementId>,
     text: &'static str,
     style: &Style,
@@ -3831,7 +3928,7 @@ fn secondary(
 }
 
 /// What can't be undone, once asked.
-fn danger_button(
+pub(crate) fn danger_button(
     id: impl Into<ElementId>,
     text: &'static str,
     style: &Style,
@@ -3865,7 +3962,7 @@ fn outlined(
 }
 
 /// A link-like button: words in a colour, underlined under the pointer.
-fn text_button(
+pub(crate) fn text_button(
     id: impl Into<ElementId>,
     text: &'static str,
     color: Hsla,
@@ -3918,7 +4015,7 @@ fn choose(
         .child(text.into())
 }
 
-fn toggle(on: bool, style: &Style) -> gpui_kit::Div {
+pub(crate) fn toggle(on: bool, style: &Style) -> gpui_kit::Div {
     let p = style.palette;
     div()
         .flex_none()

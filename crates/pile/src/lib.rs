@@ -3,6 +3,7 @@
 pub mod agent;
 pub mod backup;
 pub mod code_highlight;
+pub mod check;
 pub mod history;
 pub mod context_menu;
 pub mod highlight;
@@ -17,6 +18,8 @@ pub mod recovery_kit;
 pub mod routes;
 pub mod settings;
 pub mod settings_page;
+pub mod share;
+pub mod share_sheet;
 pub mod shortcuts;
 pub mod sidebar;
 pub mod snapshots_cli;
@@ -86,6 +89,9 @@ actions!(
         RenameNote,
         /// File → Move to Trash: the page shown, into the Trash.
         MoveToTrash,
+        /// File → Share…: the note shown as a public web page, in the share sheet (`share`). Not on a
+        /// day page.
+        ShareNote,
         /// ⌘⇧H (Vim: Space h): the page shown as it was at any moment; restore any of them.
         ShowHistory,
         /// ⌘= / ⌘- / ⌘0: the page's type bigger, smaller, back to its size.
@@ -180,6 +186,7 @@ pub fn init(cx: &mut App) {
         // The agent's setup, the same way: Esc from either field, back to the question.
         KeyBinding::new("escape", agent::CloseSetup, Some(agent::CONTEXT)),
         KeyBinding::new("escape", agent::CloseSetup, Some("AgentSetup > Input")),
+        KeyBinding::new("escape", share_sheet::CloseShareSheet, Some(share_sheet::CONTEXT)),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-shift-l", ToggleSidebar, None),
         KeyBinding::new("ctrl-cmd-1", ShowFiles, None),
@@ -254,6 +261,25 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &ImagesUnderCaretLine, cx| {
         set_image_previews(ImagePreviews::UnderCaretLine, cx)
     });
+    cx.on_action(|_: &ShareNote, cx| share_note(cx));
+}
+
+/// File → Share…: the share sheet for the note in the window in front (`Pad::share_note`).
+/// App-wide rather than on each pad's root, which would register it again every frame.
+fn share_note(cx: &mut App) {
+    // The window in front, as `toggle_writing_mode` finds it.
+    let active = cx.active_window();
+    let pads = windows::pads(cx);
+    let front = pads
+        .iter()
+        .find(|w| Some(w.window) == active)
+        .or_else(|| pads.first());
+    // Deferred: the action may be dispatched inside that window's own update, which holds it.
+    if let Some(front) = front.cloned() {
+        cx.defer(move |cx| {
+            front.update(cx, |pad, window, cx| pad.share_note(window, cx));
+        });
+    }
 }
 
 /// Whether pages show as styled source (View → Source Mode), in every window.
@@ -472,6 +498,7 @@ pub fn menus(
             MenuItem::action("New Note", NewNote),
             MenuItem::action("Open…", OpenFile),
             MenuItem::action("Rename…", RenameNote),
+            MenuItem::action("Share…", ShareNote),
             MenuItem::separator(),
             MenuItem::action("Move to Trash", MoveToTrash),
             MenuItem::separator(),

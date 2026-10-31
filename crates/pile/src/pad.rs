@@ -66,6 +66,7 @@ mod peek;
 mod thread;
 mod fade;
 mod nav;
+pub mod swipe;
 mod week;
 pub mod find;
 
@@ -215,6 +216,8 @@ pub struct Pad {
     quick_open: Option<Entity<QuickOpen>>,
     /// Settings, as a sheet over the page (touch mode; the Mac opens it in its own window).
     settings: Option<Entity<crate::settings_page::SettingsPage>>,
+    /// File → Share…: the share sheet over the page, while it's open (`share_sheet`).
+    share_sheet: Option<Entity<crate::share_sheet::ShareSheet>>,
     /// A finger on the page in touch mode, the panel sliding, the page settling after a pull.
     gestures: gestures::Gestures,
     bounds: Option<[f32; 4]>,
@@ -300,6 +303,8 @@ pub struct Pad {
     week: week::Strip,
     /// Back's and forward's brightness under the pointer (`nav`).
     nav: nav::Nav,
+    /// A two-finger swipe to back or forward under way (`swipe`).
+    swipe: swipe::Swipe,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -621,6 +626,7 @@ impl Pad {
             sidebar_open: false,
             quick_open: None,
             settings: None,
+            share_sheet: None,
             gestures: Default::default(),
             bounds: None,
             focus: cx.focus_handle(),
@@ -651,6 +657,7 @@ impl Pad {
             find: None,
             week: week::Strip::default(),
             nav: nav::Nav::default(),
+            swipe: swipe::Swipe::default(),
             page_colours: (style.palette.paper, style.palette.ink),
             embedded,
             thread: None,
@@ -2116,6 +2123,42 @@ impl Pad {
         self.settings.clone()
     }
 
+    /// The share sheet, while it's open.
+    pub fn share_sheet(&self) -> Option<&Entity<crate::share_sheet::ShareSheet>> {
+        self.share_sheet.as_ref()
+    }
+
+    /// File → Share…: the share sheet for the note shown, with its text as on screen. Not for a day page
+    /// (the journal is never offered), a page with nothing written yet, or a file outside the pile.
+    pub fn share_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.path() else { return };
+        if crate::share::is_journal(&self.pile, &path) {
+            self.say(crate::share::DAY_LINE, Lasts::UntilTyping, cx);
+            return;
+        }
+        if !self.pile.contains(&path) || !is_markdown(&path) {
+            self.say("Only notes in your pile can be shared", Lasts::UntilTyping, cx);
+            return;
+        }
+        let text = {
+            let text = self.editor.read(cx).text();
+            text.slice_to_string(0..text.len())
+        };
+        if text.trim().is_empty() {
+            self.say("Nothing written here yet", Lasts::Briefly, cx);
+            return;
+        }
+        let sheet = cx.new(|cx| crate::share_sheet::ShareSheet::new(path, text, window, cx));
+        cx.subscribe_in(&sheet, window, |this, _, _: &crate::share_sheet::ShareSheetEvent, window, cx| {
+            this.share_sheet = None;
+            this.back_to_page(window, cx);
+            cx.notify();
+        })
+        .detach();
+        self.share_sheet = Some(sheet);
+        cx.notify();
+    }
+
     /// Settings over the page, on a phone (`settings_page::open`): the panel goes, and Done or
     /// Esc brings the page back.
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3294,7 +3337,8 @@ impl Render for Pad {
             cx,
         );
         let pad = self.thread_actions(pad, cx);
-        self.find_actions(pad, cx)
+        let root = self
+            .find_actions(pad, cx)
             .on_action(cx.listener(|this, _: &Today, window, cx| this.go_today(window, cx)))
             .on_action(cx.listener(|this, _: &AskAbout, window, cx| this.start_thread(window, cx)))
             .on_action(cx.listener(|this, _: &QuickOpenFile, window, cx| {
@@ -3388,6 +3432,7 @@ impl Render for Pad {
                     .min_h_0()
                     .flex()
                     .when(touch, |row| row.relative().top(pull))
+                    .when_some(self.swipe_shift(), |row, shift| row.relative().left(shift))
                     .children(self.sidebar().cloned().filter(|_| layout.sidebar))
                     .children(self.card.as_ref().map(|card| {
                         let says = self.card_says(cx);
@@ -3514,6 +3559,16 @@ impl Render for Pad {
                     .occlude()
                     .child(page)
             }))
+            .when_some(self.share_sheet.clone(), |pad, sheet| {
+                pad.child(
+                    div()
+                        .id("share-sheet-overlay")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .child(sheet),
+                )
+            })
             .children(self.paint_probe.borrow().is_armed().then(|| {
                 // Painted after the page, so its paint time is when the frame with the change
                 // was drawn and handed to the GPU.
@@ -3523,8 +3578,21 @@ impl Render for Pad {
                     .size_0()
             }))
             .children(touch.then(|| self.watch_pans(cx)))
+            // Built only while a swipe is under way.
+            .when(self.swipe_shift().is_some(), |pad| {
+                pad.children(self.render_swipe_hint(&style, window))
+            })
             .children(self.render_image_viewer(window))
+            .into_any_element();
+        if touch {
+            root
+        } else {
+            swipe::Watch {
+                pad: cx.weak_entity(),
+                root,
+            }
             .into_any_element()
+        }
     }
 }
 

@@ -8,7 +8,9 @@
 //!   from here, only by the Phase 0 suite (crates/pile-sync/tests/worker.rs);
 //! - `undo [<name>]`: takes one back (the last deploy's, from `target/pile-poc/last.json`);
 //! - `cleanup`: takes back every `pile-poc-*` Worker and bucket the account has;
-//! - `status`: what's there.
+//! - `status`: what's there;
+//! - `bundle <file>`: builds the Worker (release, default features) and writes it as the one
+//!   file pile.app carries (`Bundle::pack`, `scripts/bundle.sh`); no Cloudflare, no credentials.
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> std::process::ExitCode {
@@ -25,11 +27,14 @@ mod native {
     use pile_server_worker::deploy::guard::{Credentials, Guarded};
     use pile_server_worker::deploy::{self, Account, Record, bundle};
 
-    const USAGE: &str = "usage: deploy -- deploy | undo [<name>] | cleanup | status";
+    const USAGE: &str = "usage: deploy -- deploy | undo [<name>] | cleanup | status | bundle <file>";
 
     pub fn main() -> ExitCode {
         let args: Vec<String> = std::env::args().skip(1).collect();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        if let ["bundle", file] = args.as_slice() {
+            return run_bundle(file);
+        }
         if !matches!(args.as_slice(), ["deploy"] | ["undo"] | ["undo", _] | ["cleanup"] | ["status"]) {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -54,6 +59,23 @@ mod native {
             account.worker_requests()
         );
         if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+    }
+
+    fn run_bundle(file: &str) -> ExitCode {
+        match bundle::build(true, &[]).and_then(|built| {
+            std::fs::write(file, built.pack()).map_err(|e| format!("{file}: {e}"))?;
+            Ok(built)
+        }) {
+            Ok(built) => {
+                let js: usize = built.modules.iter().filter(|m| m.name.ends_with(".js")).map(|m| m.bytes.len()).sum();
+                println!("{file}: wasm {} bytes ({} gzipped), JS {js} bytes", built.wasm_size, built.wasm_gzip_size);
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        }
     }
 
     /// The plain build only: the phase 0 build (its routes past the gate) is the suite's alone.

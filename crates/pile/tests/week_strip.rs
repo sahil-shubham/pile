@@ -1,6 +1,7 @@
-//! The week strip on a day page or stem (look.md §20): the title bar shows the day's week, a dot
-//! under each day per note it has, the open note's day in a chip and its dot lit; clicking a day
-//! opens it, stepping days moves the chip, and the strip fades up under the pointer and back.
+//! The week strip on a day page or stem (look.md §20): the title bar shows the day's week, its
+//! labels on the window buttons' line and a dot under each day per note it has, the open note's
+//! day in a chip and its dot lit; clicking a day opens it, stepping days moves the chip, and the
+//! strip fades up under the pointer and back.
 //! Through the real window, its key bindings and a pile in a temporary folder, on Thursday 29
 //! October 2026.
 
@@ -8,7 +9,7 @@ use std::time::Duration;
 
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, Hsla, Modifiers, TestAppContext,
-    VisualTestContext, point,
+    VisualTestContext, point, px, size,
 };
 use jiff::civil::{Date, date};
 use pile::pad::{Pad, Shown};
@@ -100,6 +101,31 @@ impl App<'_> {
     fn day(&mut self, day: Date) -> Option<Bounds<gpui_kit::Pixels>> {
         let selector: &'static str = format!("week-day-{day}").leak();
         self.visual().debug_bounds(selector)
+    }
+
+    /// Where `day`'s label's line is drawn, without its dots: the top of its day's box, past the
+    /// 1.5 pt over the label, for the label's 15 pt line (`pad/week.rs`: `ABOVE`, `LABEL_LINE`).
+    /// The label has no box of its own to find: one would cost every frame.
+    fn label(&mut self, day: Date) -> Bounds<gpui_kit::Pixels> {
+        let at = self
+            .day(day)
+            .unwrap_or_else(|| panic!("{day} is in the strip"));
+        Bounds {
+            origin: point(at.origin.x, at.origin.y + px(1.5)),
+            size: size(at.size.width, px(15.)),
+        }
+    }
+
+    /// How far each day's label's line is off the window buttons' line, Monday first.
+    fn labels_off_line(&mut self) -> Vec<f32> {
+        // AppKit's window buttons are 14 pt circles, from `Space::window_buttons`.
+        let line = self
+            .cx
+            .update(|cx| f32::from(Style::get(cx).space.window_buttons.y) + 7.);
+        self.week()
+            .into_iter()
+            .map(|d| f32::from(self.label(d).center().y) - line)
+            .collect()
     }
 
     /// The days of the week drawn, Monday first.
@@ -494,6 +520,53 @@ fn a_page_other_than_a_day_keeps_its_title(cx: &mut TestAppContext) {
     assert_eq!(app.shown(), Some(Shown::File(note)));
     assert!(app.visual().debug_bounds("week").is_none(), "no strip");
     assert_eq!(app.cx.update(|cx| app.pad.read(cx).title()), "Reading.md");
+    set_now(None);
+}
+
+/// The labels are on the window buttons' line, as back and forward are, whether or not dots hang
+/// under them; the strip is centred on the window.
+#[gpui_kit::test]
+fn the_labels_sit_on_the_window_buttons_line(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(cx, dir.path());
+    let on_line = |off: &[f32]| off.len() == 7 && off.iter().all(|o| o.abs() < 0.5);
+    let line = app
+        .cx
+        .update(|cx| f32::from(Style::get(cx).space.window_buttons.y) + 7.);
+    for button in ["go-back", "go-forward"] {
+        let at = app.visual().debug_bounds(button).unwrap();
+        assert!(
+            (f32::from(at.center().y) - line).abs() < 0.5,
+            "{button} at {at:?}, the line at {line}"
+        );
+    }
+
+    // Days with dots and without.
+    assert_eq!(app.dot_counts(), [0, 1, 2, 0, 4, 1, 0]);
+    let off = app.labels_off_line();
+    assert!(on_line(&off), "{off:?}");
+    let strip = app.visual().debug_bounds("week").unwrap();
+    let width = app
+        .cx
+        .update_window(app.window, |_, window, _| window.viewport_size().width)
+        .unwrap();
+    assert!(
+        (f32::from(strip.center().x) - f32::from(width) / 2.).abs() < 0.5,
+        "{strip:?} in a window {width:?} wide"
+    );
+
+    // A week with no notes: no dots at all, the labels where they were.
+    let empty = date(2026, 11, 11);
+    app.cx
+        .update_window(app.window, |_, window, cx| {
+            app.pad
+                .update(cx, |pad, cx| pad.show(Shown::Day(empty), window, cx))
+        })
+        .unwrap();
+    app.settle();
+    assert_eq!(app.dot_counts(), [0; 7]);
+    let off = app.labels_off_line();
+    assert!(on_line(&off), "{off:?}");
     set_now(None);
 }
 

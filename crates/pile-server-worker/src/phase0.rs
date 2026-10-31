@@ -19,7 +19,7 @@ use pile_protocol::api::Code;
 use pile_protocol::{names, request};
 use pile_server::control::Control;
 use pile_server::gateway::refusal;
-use pile_server::registry::{Op, Refused};
+use pile_server::registry::{Fresh, Op, Refused};
 use pile_server::{Head, Response as PileResponse};
 use wasm_bindgen::JsValue;
 use worker::{Env, Result};
@@ -45,7 +45,7 @@ pub async fn answer(env: &Env, head: Head, body: Body, now: i64) -> Result<web_s
         Err(_) => return Ok(refused(Code::Unsigned, "phase 0's routes are for the pile's devices", now)),
     };
     let control = DoControl::of(env)?;
-    if let Err(no) = control.auth(&signed, Op::Any, now).await {
+    if let Err(no) = control.auth(&signed, Op::Any, Fresh::Strict, None, now).await {
         return Ok(into_response(refusal(&no, now)));
     }
     let rest = head.target.strip_prefix("/phase0/").unwrap_or_default();

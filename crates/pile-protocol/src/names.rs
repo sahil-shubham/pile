@@ -10,6 +10,7 @@
 //! | `j/<32 hex>` | a note of a join or removal, from before the server | write once, read |
 //! | `m/<32 hex>/<digits>` | a device's manifests, under its own prefix | write once and remove under its own prefix; read all |
 //! | `probe/<32 hex>` | the connection check | write once, read, remove |
+//! | `p/<26 base32>/<file>` | a shared page, public by the user's choice (`ShareFile`) | write, replace the page's own files, remove; read; anyone reads the page and its images |
 //! | `s/…` | the server's own notes: devices, invites | nothing: the server's alone, never listed |
 //!
 //! Anything else a device may read if it's there, and never write.
@@ -17,7 +18,8 @@
 //! Proved with Verus (`scripts/check-verus.sh`; specs/README.md, Verus, N1 and N2), for names
 //! of any length: `valid` and `valid_prefix` take exactly the names and prefixes `name_spec`
 //! and `prefix_spec` describe (no part `.`, `..` or empty, nothing outside the alphabet), and
-//! `kind` tells each kind by exactly its shape, a manifest's prefix being its first 35 bytes.
+//! `kind` tells each kind by exactly its shape, a manifest's prefix being its first 35 bytes and
+//! a share's its first 29.
 
 // Verus reads comparisons, not `RangeInclusive::contains`.
 #![allow(clippy::manual_range_contains)]
@@ -37,9 +39,30 @@ pub enum Kind<'a> {
     /// `prefix` is `m/<32 hex>/`.
     Manifest { prefix: &'a str },
     Probe,
+    /// A file of a shared page; `share` is `p/<26 base32>/`.
+    Share { share: &'a str, file: ShareFile },
     Server,
     Other,
 }
+
+/// The files a shared page has (`p/<26 base32>/<file>`), and nothing else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShareFile {
+    /// `index.html`: the page, public.
+    Page,
+    /// `<32 hex>.jpg`, `.png`, `.gif` or `.webp`: an image on the page, public.
+    Image,
+    /// `manifest.json`: what the sharing device keeps about the share; read by devices only.
+    Manifest,
+    /// `indexable`: present, the page may be indexed by search engines (the default is not).
+    Indexable,
+    /// `gone`: the share was taken down; written by the server alone and never removed, so
+    /// nothing of the share is served again.
+    Gone,
+}
+
+/// How long a share's prefix is: `p/`, 26 base32 characters, `/`.
+pub const SHARE_PREFIX: usize = 29;
 
 /// The longest name the server takes.
 pub const MAX_NAME: usize = 512;
@@ -115,6 +138,67 @@ pub open spec fn manifest_spec(s: Seq<u8>) -> bool {
     &&& forall|k: int| 35 <= k < s.len() ==> is_digit(#[trigger] s[k])
 }
 
+/// RFC 4648 base32, lowercase: `a`-`z`, `2`-`7`.
+pub open spec fn is_b32(b: u8) -> bool {
+    (b'a' <= b <= b'z') || (b'2' <= b <= b'7')
+}
+
+/// `p/<26 base32>/`, then at least one byte: a share's prefix (its first 29 bytes).
+pub open spec fn share_head_spec(s: Seq<u8>) -> bool {
+    &&& s.len() > 29 && s[0] == b'p' && s[1] == b'/' && s[28] == b'/'
+    &&& forall|k: int| 2 <= k < 28 ==> is_b32(#[trigger] s[k])
+}
+
+/// `…/index.html`
+pub open spec fn share_page_spec(s: Seq<u8>) -> bool {
+    &&& s.len() == 39 && s[29] == b'i' && s[30] == b'n' && s[31] == b'd' && s[32] == b'e' && s[33] == b'x'
+    &&& s[34] == b'.' && s[35] == b'h' && s[36] == b't' && s[37] == b'm' && s[38] == b'l'
+}
+
+/// `…/manifest.json`
+pub open spec fn share_manifest_spec(s: Seq<u8>) -> bool {
+    &&& s.len() == 42 && s[29] == b'm' && s[30] == b'a' && s[31] == b'n' && s[32] == b'i' && s[33] == b'f'
+    &&& s[34] == b'e' && s[35] == b's' && s[36] == b't' && s[37] == b'.' && s[38] == b'j' && s[39] == b's'
+    &&& s[40] == b'o' && s[41] == b'n'
+}
+
+/// `…/indexable`
+pub open spec fn share_indexable_spec(s: Seq<u8>) -> bool {
+    &&& s.len() == 38 && s[29] == b'i' && s[30] == b'n' && s[31] == b'd' && s[32] == b'e' && s[33] == b'x'
+    &&& s[34] == b'a' && s[35] == b'b' && s[36] == b'l' && s[37] == b'e'
+}
+
+/// `…/gone`
+pub open spec fn share_gone_spec(s: Seq<u8>) -> bool {
+    s.len() == 33 && s[29] == b'g' && s[30] == b'o' && s[31] == b'n' && s[32] == b'e'
+}
+
+/// `…/<32 hex>.jpg`, `.png`, `.gif` or `.webp`
+pub open spec fn share_image_spec(s: Seq<u8>) -> bool {
+    &&& s.len() > 61 && hex32_at(s, 29) && s[61] == b'.'
+    &&& (s.len() == 65 && s[62] == b'j' && s[63] == b'p' && s[64] == b'g')
+        || (s.len() == 65 && s[62] == b'p' && s[63] == b'n' && s[64] == b'g')
+        || (s.len() == 65 && s[62] == b'g' && s[63] == b'i' && s[64] == b'f')
+        || (s.len() == 66 && s[62] == b'w' && s[63] == b'e' && s[64] == b'b' && s[65] == b'p')
+}
+
+/// A share's file `f`, exactly by its shape.
+pub open spec fn share_spec(s: Seq<u8>, f: ShareFile) -> bool {
+    share_head_spec(s) && match f {
+        ShareFile::Page => share_page_spec(s),
+        ShareFile::Image => share_image_spec(s),
+        ShareFile::Manifest => share_manifest_spec(s),
+        ShareFile::Indexable => share_indexable_spec(s),
+        ShareFile::Gone => share_gone_spec(s),
+    }
+}
+
+/// Any share's file.
+pub open spec fn any_share_spec(s: Seq<u8>) -> bool {
+    share_head_spec(s) && (share_page_spec(s) || share_image_spec(s) || share_manifest_spec(s)
+        || share_indexable_spec(s) || share_gone_spec(s))
+}
+
 /// One of pile's names with a kind: a valid name with a `/` in it (one without has none, as
 /// `kind` has always said).
 pub open spec fn kinded(s: Seq<u8>) -> bool {
@@ -131,6 +215,8 @@ pub open spec fn kind_spec(s: Seq<u8>, k: Option<Kind>) -> bool {
     &&& (k matches Some(Kind::Probe)) <==> kinded(s) && probe_spec(s)
     &&& (k matches Some(Kind::Manifest { .. })) <==> kinded(s) && manifest_spec(s)
     &&& k matches Some(Kind::Manifest { prefix }) ==> prefix.spec_bytes() == s.subrange(0, 35)
+    &&& (k matches Some(Kind::Share { .. })) <==> kinded(s) && any_share_spec(s)
+    &&& k matches Some(Kind::Share { share, file }) ==> share.spec_bytes() == s.subrange(0, 29) && share_spec(s, file)
 }
 
 // ---- The rules ----
@@ -263,7 +349,71 @@ fn has_slash(s: &[u8]) -> (found: bool)
     false
 }
 
+fn b32_26(s: &[u8]) -> (ok: bool)
+    requires
+        28 <= s.len(),
+    ensures
+        ok == forall|k: int| 2 <= k < 28 ==> is_b32(#[trigger] s@[k]),
+{
+    let mut i: usize = 2;
+    while i < 28
+        invariant
+            2 <= i <= 28 <= s.len(),
+            forall|k: int| 2 <= k < i ==> is_b32(#[trigger] s@[k]),
+        decreases 28 - i,
+    {
+        let b = s[i];
+        if !((b'a' <= b && b <= b'z') || (b'2' <= b && b <= b'7')) {
+            assert(!is_b32(s@[i as int]));
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Which of a share's files `s` names, past its prefix (`share_head_spec`).
+fn share_file(s: &[u8]) -> (f: Option<ShareFile>)
+    requires
+        share_head_spec(s@),
+    ensures
+        f matches Some(file) ==> share_spec(s@, file),
+        f is None ==> !any_share_spec(s@),
+{
+    let n = s.len();
+    if n == 39 && s[29] == b'i' && s[30] == b'n' && s[31] == b'd' && s[32] == b'e' && s[33] == b'x' && s[34] == b'.'
+        && s[35] == b'h' && s[36] == b't' && s[37] == b'm' && s[38] == b'l'
+    {
+        return Some(ShareFile::Page);
+    }
+    if n == 42 && s[29] == b'm' && s[30] == b'a' && s[31] == b'n' && s[32] == b'i' && s[33] == b'f' && s[34] == b'e'
+        && s[35] == b's' && s[36] == b't' && s[37] == b'.' && s[38] == b'j' && s[39] == b's' && s[40] == b'o'
+        && s[41] == b'n'
+    {
+        return Some(ShareFile::Manifest);
+    }
+    if n == 38 && s[29] == b'i' && s[30] == b'n' && s[31] == b'd' && s[32] == b'e' && s[33] == b'x' && s[34] == b'a'
+        && s[35] == b'b' && s[36] == b'l' && s[37] == b'e'
+    {
+        return Some(ShareFile::Indexable);
+    }
+    if n == 33 && s[29] == b'g' && s[30] == b'o' && s[31] == b'n' && s[32] == b'e' {
+        return Some(ShareFile::Gone);
+    }
+    if (n == 65 || n == 66) && s[61] == b'.' && hex32(s, 29) {
+        let jpg = n == 65 && s[62] == b'j' && s[63] == b'p' && s[64] == b'g';
+        let png = n == 65 && s[62] == b'p' && s[63] == b'n' && s[64] == b'g';
+        let gif = n == 65 && s[62] == b'g' && s[63] == b'i' && s[64] == b'f';
+        let webp = n == 66 && s[62] == b'w' && s[63] == b'e' && s[64] == b'b' && s[65] == b'p';
+        if jpg || png || gif || webp {
+            return Some(ShareFile::Image);
+        }
+    }
+    None
+}
+
 /// What `name` is; `None` if it isn't `valid`, or has no `/`.
+#[allow(clippy::collapsible_if)] // Verus doesn't read `if … && let`.
 pub fn kind(name: &str) -> (k: Option<Kind<'_>>)
     ensures
         kind_spec(name.spec_bytes(), k),
@@ -294,6 +444,11 @@ pub fn kind(name: &str) -> (k: Option<Kind<'_>>)
         && digits_from(s, 35)
     {
         return Some(Kind::Manifest { prefix: crate::split_after_ascii(name, 35).0 });
+    }
+    if s.len() > 29 && s[0] == b'p' && s[1] == b'/' && s[28] == b'/' && b32_26(s) {
+        if let Some(file) = share_file(s) {
+            return Some(Kind::Share { share: crate::split_after_ascii(name, 29).0, file });
+        }
     }
     Some(Kind::Other)
 }
@@ -334,6 +489,39 @@ mod tests {
         ] {
             assert!(matches!(kind(&other), Some(Kind::Other) | None), "{other}");
             assert_ne!(kind(&other), Some(Kind::Chunk));
+        }
+    }
+
+    #[test]
+    fn a_shares_files_are_told_apart_and_nothing_else_under_p_is_one() {
+        const ID: &str = "abcdefghijklmnopqrstuvwxyz";
+        let share = format!("p/{ID}/");
+        for (file, want) in [
+            ("index.html", ShareFile::Page),
+            ("manifest.json", ShareFile::Manifest),
+            ("indexable", ShareFile::Indexable),
+            ("gone", ShareFile::Gone),
+            (&*format!("{H}.jpg"), ShareFile::Image),
+            (&*format!("{H}.png"), ShareFile::Image),
+            (&*format!("{H}.gif"), ShareFile::Image),
+            (&*format!("{H}.webp"), ShareFile::Image),
+        ] {
+            assert_eq!(kind(&format!("{share}{file}")), Some(Kind::Share { share: &share, file: want }), "{file}");
+        }
+        assert_eq!(kind("p/234567abcdefghijklmnopqrst/gone"), Some(Kind::Share { share: "p/234567abcdefghijklmnopqrst/", file: ShareFile::Gone }));
+        for other in [
+            format!("{share}index.htm"),
+            format!("{share}page.html"),
+            format!("{share}{H}.svg"),
+            format!("{share}{H}.jpeg"),
+            format!("{share}{}.png", &H[1..]),
+            format!("{share}sub/index.html"),
+            "p/abcdefghijklmnopqrstuvwxy/index.html".into(),
+            "p/abcdefghijklmnopqrstuvwxy1/index.html".into(),
+            "p/abcdefghijklmnopqrstuvwxy8/index.html".into(),
+            format!("p/{ID}x/index.html"),
+        ] {
+            assert!(matches!(kind(&other), Some(Kind::Other) | None), "{other}");
         }
     }
 

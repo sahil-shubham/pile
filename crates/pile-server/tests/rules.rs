@@ -9,10 +9,12 @@ use pile_protocol::api::{self, Event, InviteState, JoinState};
 use pile_protocol::device::{DeviceId, DeviceKey};
 use pile_protocol::hpke::KeyPair;
 use pile_protocol::invite::{self, Invite};
+use pile_protocol::replay::Entry;
 use pile_protocol::{b64, handover, request, sha256, unb64};
+use pile_server::control::Change;
 use pile_server::memory::Memory;
-use pile_server::registry::Setup;
-use pile_server::{Bell, Gateway, LocalControl, Registry, Request, Response};
+use pile_server::registry::{Fresh, Op, Setup};
+use pile_server::{Bell, Control, Gateway, LocalControl, Registry, Request, Response};
 
 const H: &str = "0123456789abcdef0123456789abcdef";
 const H2: &str = "fedcba9876543210fedcba9876543210";
@@ -71,7 +73,7 @@ impl World {
         let rung = Rung::default();
         let (registry, _) = block_on(Registry::load(&bucket, 1_000_000, 1)).unwrap();
         World {
-            server: Gateway { bucket: bucket.clone(), control: LocalControl::new(bucket.clone(), rung.clone(), registry), build: "test" },
+            server: Gateway { bucket: bucket.clone(), control: LocalControl::new(bucket.clone(), rung.clone(), registry), build: "test", bundle: None },
             bucket,
             rung,
             now: 1_000_000,
@@ -182,6 +184,37 @@ impl World {
     fn rung_since(&self, from: usize) -> Vec<(Event, Option<DeviceId>)> {
         self.rung.0.lock().unwrap()[from..].to_vec()
     }
+
+    /// A change under `m/` begun as the gateway begins it (the request's own `auth`), and
+    /// nothing more of its request.
+    fn begin(&mut self, key: &DeviceKey, name: &str, change: Change) {
+        let method = if change == Change::Write { "PUT" } else { "DELETE" };
+        let r = self.signed_request(key, method, &format!("/v1/o/{name}"), b"", &[], self.now);
+        let signed = request::verify(&r.method, &r.target, |n| {
+            r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str())
+        })
+        .unwrap();
+        let op = if change == Change::Write { Op::WriteManifest(&name[..35]) } else { Op::RemoveManifest(&name[..35]) };
+        block_on(self.server.control.auth(&signed, op, Fresh::Strict, Some((name, change)), self.now)).unwrap();
+    }
+
+    /// An unsigned request, as anyone's browser sends it.
+    fn public(&self, method: &str, target: &str, extra: &[(&str, &str)]) -> Answer {
+        let headers = extra.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())).collect();
+        self.raw(Request { method: method.into(), target: target.into(), headers, body: vec![] })
+    }
+
+    /// The Durable Object evicted and woken: a fresh control plane over the same bucket, with
+    /// the nonces and floor the last one stored (`LocalControl::unstored`).
+    fn wake(&mut self, stored: &mut Vec<Entry>, floor: &mut i64) {
+        let (f, fresh) = block_on(self.server.control.unstored());
+        stored.extend(fresh);
+        *floor = f.min(*floor);
+        let notes = block_on(self.server.control.notes());
+        let (control, _) = block_on(LocalControl::load_reconciled(self.bucket.clone(), self.rung.clone(), self.now, 2, notes)).unwrap();
+        block_on(control.resume_replay(*floor, stored));
+        self.server.control = control;
+    }
 }
 
 fn mac() -> DeviceKey {
@@ -282,11 +315,23 @@ fn a_request_sent_again_is_refused_and_so_is_one_signed_too_long_ago() {
     let again = Request { method: request.method.clone(), target: request.target.clone(), headers: request.headers.clone(), body: vec![] };
     assert_eq!(w.raw(request).status, 200);
     assert_eq!(w.raw(again).code(), "replayed");
-    // A write replayed is refused before it reaches the bucket.
+    // A write of a name that can be removed, sent again, is refused before the bucket.
+    let manifest = format!("m/{H}/000000000001");
+    let put = w.signed_request(&mac, "PUT", &format!("/v1/o/{manifest}"), b"m", &[("If-None-Match", "*")], w.now);
+    let put_again = Request { method: put.method.clone(), target: put.target.clone(), headers: put.headers.clone(), body: b"m".to_vec() };
+    assert_eq!(w.raw(put).status, 201);
+    let delete = w.signed_request(&mac, "DELETE", &format!("/v1/o/{manifest}"), b"", &[], w.now);
+    let delete_again = Request { method: delete.method.clone(), target: delete.target.clone(), headers: delete.headers.clone(), body: vec![] };
+    assert_eq!(w.raw(delete).status, 204);
+    // Neither brings the removed manifest back, nor removes again.
+    assert_eq!(w.raw(put_again).code(), "replayed");
+    assert_eq!(w.raw(delete_again).code(), "replayed");
+    assert!(w.bucket.contents().iter().all(|(n, _)| *n != manifest));
+    // A write-once write sent again finds its name taken: 412, nothing written, no nonce kept.
     let put = w.signed_request(&mac, "PUT", &format!("/v1/o/c/{H}"), b"x", &[("If-None-Match", "*")], w.now);
     let put_again = Request { method: put.method.clone(), target: put.target.clone(), headers: put.headers.clone(), body: b"x".to_vec() };
     assert_eq!(w.raw(put).status, 201);
-    assert_eq!(w.raw(put_again).code(), "replayed");
+    assert_eq!(w.raw(put_again).status, 412);
 
     let old = w.signed_request(&mac, "GET", "/v1/devices", b"", &[], w.now - 121);
     let stale = w.raw(old);
@@ -294,6 +339,8 @@ fn a_request_sent_again_is_refused_and_so_is_one_signed_too_long_ago() {
     assert_eq!(stale.json()["time"], w.now, "the refusal says the server's time, to sign with");
     let early = w.signed_request(&mac, "GET", "/v1/devices", b"", &[], w.now + 120);
     assert_eq!(w.raw(early).status, 200, "a clock two minutes fast is fine");
+    // Natively nothing stores the nonces, so nothing collects them for storing.
+    assert!(block_on(w.server.control.unstored()).1.is_empty());
 }
 
 #[test]
@@ -475,7 +522,6 @@ fn a_listing_comes_in_pages() {
 
 #[test]
 fn a_manifest_change_whose_end_was_lost_keeps_listings_honest_and_is_finished_after_the_grace() {
-    use pile_server::Control;
     use pile_server::control::{Change, PENDING_GRACE};
     let (mac, phone) = (mac(), phone());
     let mut w = World::with_first(&mac);
@@ -485,7 +531,7 @@ fn a_manifest_change_whose_end_was_lost_keeps_listings_honest_and_is_finished_af
     // The Mac's next write is begun and lands in the bucket, and then its request is dropped
     // (the client hung up): the generation never hears of it.
     let name = format!("m/{H}/000000000002");
-    block_on(w.server.control.manifest_begin(mac.id(), &name, Change::Write, w.now)).unwrap();
+    w.begin(&mac, &name, Change::Write);
     assert!(block_on(pile_server::put_note(&w.bucket, &name, b"m2".to_vec())).unwrap());
     let rung_before = w.rung.0.lock().unwrap().len();
 
@@ -511,7 +557,6 @@ fn a_manifest_change_whose_end_was_lost_keeps_listings_honest_and_is_finished_af
 
 #[test]
 fn a_manifest_change_still_on_its_way_is_not_finished_before_the_bucket_shows_it() {
-    use pile_server::Control;
     use pile_server::control::{Change, PENDING_GRACE};
     // Two ways a change used to be finished before its write landed: an upload slower than the
     // grace, and a fresh control plane (a new Durable Object instance) taking over a change
@@ -527,7 +572,7 @@ fn a_manifest_change_still_on_its_way_is_not_finished_before_the_bucket_shows_it
         let rung_before = w.rung.0.lock().unwrap().len();
 
         let name = format!("m/{H}/000000000002");
-        block_on(w.server.control.manifest_begin(mac.id(), &name, Change::Write, w.now)).unwrap();
+        w.begin(&mac, &name, Change::Write);
         if fresh_instance {
             let pending = w.server.control.pending();
             let notes = block_on(w.server.control.notes());
@@ -557,7 +602,6 @@ fn a_manifest_change_still_on_its_way_is_not_finished_before_the_bucket_shows_it
 
 #[test]
 fn a_stale_change_waits_for_the_bucket_to_show_it_done() {
-    use pile_server::Control;
     use pile_server::control::{Change, PENDING_GRACE};
     let (mac, phone) = (mac(), phone());
     let mut w = World::with_first(&mac);
@@ -569,7 +613,7 @@ fn a_stale_change_waits_for_the_bucket_to_show_it_done() {
     let rung_before = w.rung.0.lock().unwrap().len();
 
     // A removal whose delete hasn't reached the bucket past the grace stays pending.
-    block_on(w.server.control.manifest_begin(mac.id(), &old, Change::Removal, w.now)).unwrap();
+    w.begin(&mac, &old, Change::Removal);
     w.now += PENDING_GRACE + 1;
     assert!(w.look(&phone, &mut etag).is_some_and(|n| n.contains(&old)));
     // It lands, its end lost: listed gone at once, and finished (unrung, as a removal is)
@@ -585,7 +629,7 @@ fn a_stale_change_waits_for_the_bucket_to_show_it_done() {
     // A write whose request died before the bucket took it: never shown, so never finished
     // on time alone. Listings answer in full until it's sent again, which ends it.
     let name = format!("m/{H}/000000000002");
-    block_on(w.server.control.manifest_begin(mac.id(), &name, Change::Write, w.now)).unwrap();
+    w.begin(&mac, &name, Change::Write);
     for _ in 0..3 {
         w.now += PENDING_GRACE + 1;
         assert_eq!(w.look(&phone, &mut etag), Some(vec![]));
@@ -672,4 +716,189 @@ fn a_fresh_control_plane_takes_the_bucket_s_notes_over_its_own_copy() {
     assert!(problems.is_empty(), "{problems:?}");
     assert!(!block_on(control.is_active(phone.id())), "the removal in the bucket holds");
     assert!(block_on(control.is_active(mac.id())), "a note the bucket doesn't have isn't the registry's");
+}
+
+/// `docs/research/server-cpu.md` §5: the server checks a request once its body has arrived.
+#[test]
+fn a_32_mib_chunk_signed_270_s_before_it_reached_the_server_lands() {
+    let mac = mac();
+    let mut w = World::with_first(&mac);
+    let body = vec![0x42u8; 32 << 20];
+    let slow = w.signed_request(&mac, "PUT", &format!("/v1/o/c/{H}"), &body, &[("If-None-Match", "*")], w.now - 270);
+    let again = Request { method: slow.method.clone(), target: slow.target.clone(), headers: slow.headers.clone(), body: body.clone() };
+    assert_eq!(w.raw(slow).status, 201);
+    assert_eq!(w.bucket.contents().iter().find(|(n, _)| *n == format!("c/{H}")).map(|(_, b)| b.len()), Some(32 << 20));
+    // Sent again (a replay, or a retry whose answer was lost): the name is taken.
+    assert_eq!(w.raw(again).status, 412);
+    // The window is the upload's at 16 KB/s, no more: 2,217 s for 32 MiB.
+    let too_old = w.signed_request(&mac, "PUT", &format!("/v1/o/c/{H2}"), &body, &[("If-None-Match", "*")], w.now - 2218);
+    assert_eq!(w.raw(too_old).code(), "stale");
+    let just = w.signed_request(&mac, "PUT", &format!("/v1/o/c/{H2}"), &body, &[("If-None-Match", "*")], w.now - 2217);
+    assert_eq!(w.raw(just).status, 201);
+    // A small write-once write gets the skew and no more; a manifest's write, strict, too.
+    let small = w.signed_request(&mac, "PUT", &format!("/v1/o/o/{H}"), b"o", &[("If-None-Match", "*")], w.now - 121);
+    assert_eq!(w.raw(small).code(), "stale");
+    let manifest = w.signed_request(&mac, "PUT", &format!("/v1/o/m/{H}/1"), &body[..1 << 20], &[("If-None-Match", "*")], w.now - 200);
+    assert_eq!(w.raw(manifest).code(), "stale");
+}
+
+#[test]
+fn a_removed_devices_slow_upload_is_refused_however_young_its_window() {
+    let (mac, phone) = (mac(), phone());
+    let mut w = World::with_first(&mac);
+    w.add(&mac, &phone, 7);
+    let body = vec![0x17u8; 4 << 20];
+    // Signed while the phone was the pile's, arriving after its removal.
+    let slow = w.signed_request(&phone, "PUT", &format!("/v1/o/c/{H}"), &body, &[("If-None-Match", "*")], w.now - 60);
+    assert_eq!(w.send(&mac, "POST", &format!("/v1/devices/{}/remove", phone.id()), b"", &[]).status, 200);
+    assert_eq!(w.raw(slow).code(), "removed");
+    assert!(w.bucket.contents().iter().all(|(n, _)| *n != format!("c/{H}")));
+}
+
+/// The wake floor (`docs/research/server-cpu.md` §5): a Durable Object woken by a request knew
+/// no nonces and took nothing signed more than `GRACE` (2 s) before it woke. The nonces are now
+/// stored before each answer and taken back at the wake.
+#[test]
+fn a_request_signed_just_before_a_wake_is_taken_and_one_taken_before_it_is_not() {
+    let mac = mac();
+    let mut w = World::with_first(&mac);
+    // As the Durable Object starts: nothing stored yet, the floor of its start.
+    block_on(w.server.control.resume_replay(w.now - pile_protocol::replay::GRACE, &[]));
+    let (mut stored, mut floor) = (Vec::new(), i64::MAX);
+    let before = w.signed_request(&mac, "GET", "/v1/devices", b"", &[], w.now);
+    let before_again = Request { method: before.method.clone(), target: before.target.clone(), headers: before.headers.clone(), body: vec![] };
+    let manifest = format!("m/{H}/000000000001");
+    let put = w.signed_request(&mac, "PUT", &format!("/v1/o/{manifest}"), b"m", &[("If-None-Match", "*")], w.now);
+    let put_again = Request { method: put.method.clone(), target: put.target.clone(), headers: put.headers.clone(), body: b"m".to_vec() };
+    assert_eq!(w.raw(before).status, 200);
+    assert_eq!(w.raw(put).status, 201);
+    assert_eq!(w.send(&mac, "DELETE", &format!("/v1/o/{manifest}"), b"", &[]).status, 204);
+    // Signed, then held up on a slow network while the object is evicted; it wakes the object.
+    w.now += 30;
+    let held = w.signed_request(&mac, "GET", "/v1/devices", b"", &[], w.now - 30);
+    w.wake(&mut stored, &mut floor);
+    assert_eq!(w.raw(held).status, 200, "signed 30 s before the wake, inside the window: taken");
+    // What the object before took is refused by the woken one: the removed manifest stays removed.
+    assert_eq!(w.raw(before_again).code(), "replayed");
+    assert_eq!(w.raw(put_again).code(), "replayed");
+    assert!(w.bucket.contents().iter().all(|(n, _)| *n != manifest));
+    // And across a second wake, the first's and the second's.
+    let second = w.signed_request(&mac, "GET", "/v1/devices", b"", &[], w.now);
+    let second_again = Request { method: second.method.clone(), target: second.target.clone(), headers: second.headers.clone(), body: vec![] };
+    assert_eq!(w.raw(second).status, 200);
+    w.now += 5;
+    w.wake(&mut stored, &mut floor);
+    assert_eq!(w.raw(second_again).code(), "replayed");
+}
+
+const SHARE: &str = "abcdefghijklmnopqrstuvwxyz";
+
+#[test]
+fn a_shared_page_is_served_to_anyone_with_its_headers_and_nothing_else_is() {
+    let mac = mac();
+    let mut w = World::with_first(&mac);
+    let image = format!("{H}.png");
+    assert_eq!(w.put(&mac, &format!("p/{SHARE}/{image}"), b"png bytes").status, 201);
+    assert_eq!(w.put(&mac, &format!("p/{SHARE}/index.html"), b"<p>hello</p>").status, 201);
+    assert_eq!(w.put(&mac, &format!("p/{SHARE}/manifest.json"), b"{}").status, 201);
+    assert_eq!(w.put(&mac, &format!("c/{H}"), b"sealed").status, 201);
+
+    let page = w.public("GET", &format!("/p/{SHARE}/"), &[]);
+    assert_eq!((page.status, page.body.as_slice()), (200, &b"<p>hello</p>"[..]));
+    assert_eq!(page.header("Content-Type"), Some("text/html; charset=utf-8"));
+    assert_eq!(page.header("X-Robots-Tag"), Some("noindex"));
+    assert_eq!(page.header("Cache-Control"), Some("no-cache"));
+    assert_eq!(page.header("Referrer-Policy"), Some("no-referrer"));
+    assert_eq!(page.header("X-Content-Type-Options"), Some("nosniff"));
+    assert!(page.header("Content-Security-Policy").is_some_and(|c| c.starts_with("default-src 'none'")));
+    let png = w.public("GET", &format!("/p/{SHARE}/{image}"), &[]);
+    assert_eq!((png.status, png.header("Content-Type")), (200, Some("image/png")));
+    // Asked again with its ETag: 304, no body. HEAD: the headers alone.
+    let etag = page.header("ETag").unwrap().to_owned();
+    let again = w.public("GET", &format!("/p/{SHARE}/index.html"), &[("If-None-Match", &etag)]);
+    assert_eq!((again.status, again.body.len()), (304, 0));
+    let head = w.public("HEAD", &format!("/p/{SHARE}/"), &[]);
+    assert_eq!((head.status, head.body.len(), head.header("Content-Length")), (200, 0, Some("12")));
+    let dir = w.public("GET", &format!("/p/{SHARE}"), &[]);
+    assert_eq!((dir.status, dir.header("Location")), (301, Some(&*format!("/p/{SHARE}/"))));
+
+    // Nothing but a page and its images, whatever the path says.
+    for private in [
+        format!("/p/{SHARE}/manifest.json"),
+        format!("/p/{SHARE}/indexable"),
+        format!("/p/{SHARE}/gone"),
+        format!("/p/{SHARE}/../../v1/o/c/{H}"),
+        format!("/p/{SHARE}/%2e%2e/c/{H}"),
+        format!("/p/x/c/{H}"),
+        format!("/p/{SHARE}x/index.html"),
+        "/p/s/d/x.json".into(),
+    ] {
+        let a = w.public("GET", &private, &[]);
+        assert_eq!((a.status, a.body.as_slice()), (404, &b"This page isn't shared.\n"[..]), "{private}");
+    }
+    for refused in [("PUT", format!("/p/{SHARE}/index.html")), ("DELETE", format!("/p/{SHARE}/index.html")), ("GET", format!("/v1/o/c/{H}"))] {
+        assert!(w.public(refused.0, &refused.1, &[]).status >= 400, "{refused:?}");
+    }
+    // A device reads a share's files like any name.
+    assert_eq!(w.send(&mac, "GET", &format!("/v1/o/p/{SHARE}/manifest.json"), b"", &[]).body, b"{}");
+}
+
+#[test]
+fn a_share_may_be_indexed_its_page_replaced_and_its_images_never() {
+    let mac = mac();
+    let mut w = World::with_first(&mac);
+    let page = format!("p/{SHARE}/index.html");
+    assert_eq!(w.put(&mac, &page, b"one").status, 201);
+    // Indexing allowed: the flag's there.
+    assert_eq!(w.send(&mac, "PUT", &format!("/v1/o/p/{SHARE}/indexable"), b"", &[]).status, 201);
+    assert_eq!(w.public("GET", &format!("/p/{SHARE}/"), &[]).header("X-Robots-Tag"), None);
+    assert_eq!(w.send(&mac, "DELETE", &format!("/v1/o/p/{SHARE}/indexable"), b"", &[]).status, 204);
+    assert_eq!(w.public("GET", &format!("/p/{SHARE}/"), &[]).header("X-Robots-Tag"), Some("noindex"));
+    // The page written over, in one request (no If-None-Match); write-once, refused.
+    assert_eq!(w.put(&mac, &page, b"two").status, 412);
+    assert_eq!(w.send(&mac, "PUT", &format!("/v1/o/{page}"), b"two", &[]).status, 201);
+    assert_eq!(w.public("GET", &format!("/p/{SHARE}/"), &[]).body, b"two");
+    // Images, chunks and the tombstone are never written over.
+    let image = format!("p/{SHARE}/{H}.jpg");
+    assert_eq!(w.put(&mac, &image, b"jpg").status, 201);
+    assert_eq!(w.send(&mac, "PUT", &format!("/v1/o/{image}"), b"other", &[]).code(), "bad-request");
+    assert_eq!(w.send(&mac, "PUT", &format!("/v1/o/c/{H}"), b"x", &[]).code(), "bad-request");
+    assert_eq!(w.put(&mac, &format!("p/{SHARE}/gone"), b"").code(), "forbidden");
+    assert_eq!(w.put(&mac, &format!("p/{SHARE}/other.html"), b"x").code(), "forbidden");
+    // At most 8 MiB a file.
+    assert_eq!(w.put(&mac, &format!("p/{SHARE}/{H2}.png"), &vec![0; (8 << 20) + 1]).code(), "too-large");
+}
+
+#[test]
+fn a_share_taken_down_is_never_served_again() {
+    let (mac, phone) = (mac(), phone());
+    let mut w = World::with_first(&mac);
+    w.add(&mac, &phone, 7);
+    let image = format!("p/{SHARE}/{H}.gif");
+    assert_eq!(w.put(&mac, &format!("p/{SHARE}/index.html"), b"page").status, 201);
+    assert_eq!(w.put(&mac, &image, b"gif").status, 201);
+    // An image write signed before the takedown, still on its way.
+    let late = w.signed_request(&mac, "PUT", &format!("/v1/o/p/{SHARE}/{H2}.gif"), b"late", &[("If-None-Match", "*")], w.now);
+    let page_again = w.signed_request(&mac, "PUT", &format!("/v1/o/p/{SHARE}/index.html"), b"again", &[], w.now);
+
+    // Any of the pile's devices takes it down: 404 at once, everything but the tombstone gone.
+    assert_eq!(w.send(&phone, "DELETE", &format!("/v1/shares/{SHARE}"), b"", &[]).status, 204);
+    assert_eq!(w.public("GET", &format!("/p/{SHARE}/"), &[]).status, 404);
+    assert_eq!(w.public("GET", &format!("/p/{SHARE}/{H}.gif"), &[]).status, 404);
+    let left: Vec<String> = w.bucket.contents().into_iter().map(|(n, _)| n).filter(|n| n.starts_with("p/")).collect();
+    assert_eq!(left, [format!("p/{SHARE}/gone")]);
+    // The late write lands, and the page is even written again: still nothing served.
+    assert_eq!(w.raw(late).status, 201);
+    assert_eq!(w.raw(page_again).status, 201);
+    assert_eq!(w.public("GET", &format!("/p/{SHARE}/"), &[]).status, 404);
+    assert_eq!(w.public("GET", &format!("/p/{SHARE}/{H2}.gif"), &[]).status, 404);
+    // The tombstone can't be removed; taking it down again cleans up what landed.
+    assert_eq!(w.send(&mac, "DELETE", &format!("/v1/o/p/{SHARE}/gone"), b"", &[]).code(), "forbidden");
+    assert_eq!(w.send(&mac, "DELETE", &format!("/v1/shares/{SHARE}"), b"", &[]).status, 204);
+    let left: Vec<String> = w.bucket.contents().into_iter().map(|(n, _)| n).filter(|n| n.starts_with("p/")).collect();
+    assert_eq!(left, [format!("p/{SHARE}/gone")]);
+    // Only the pile's devices, and only a share's id.
+    assert_eq!(w.send(&stranger(), "DELETE", &format!("/v1/shares/{SHARE}"), b"", &[]).code(), "unknown-device");
+    assert_eq!(w.send(&mac, "DELETE", "/v1/shares/../c", b"", &[]).status, 404);
+    assert_eq!(w.send(&mac, "DELETE", "/v1/shares/ABC", b"", &[]).code(), "bad-request");
 }

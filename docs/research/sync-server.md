@@ -45,10 +45,10 @@ away and comes back on the same address loses nothing and the doorbell finds it.
   `Pile-Content-SHA256`, `Pile-Signature` over `pile-request-1\nMETHOD\ntarget\ntime\nnonce\nsha256`.
 - **Replays are refused, not only harmless**: ±120 s (not 5 minutes), signed with the server's clock (every answer
   carries `Pile-Time`; a stale request is sent again once at it, so device clocks needn't be right), and each
-  device's nonces remembered for the window. Memory only: a server (or a Durable Object waking) takes nothing signed
-  before it started, less 2 s for the request that woke it. The one gap: a Durable Object restarted (not
-  hibernated) within 2 s of a request could take that request once more, which by design does nothing new (writes
-  are write-once, removals and invites idempotent).
+  device's nonces remembered for the window. Two exceptions came later (below, "Slow uploads and the wake floor"): a
+  write of a name written once and never removed keeps no nonce and is taken as old as its upload could take, and the
+  Durable Object stores the nonces it keeps, so a woken object refuses what the instances before it took and needs no
+  floor of its start.
 - **The QR code has no one-time key**: HPKE's PSK mode, the PSK derived from the invite's secret, does what the
   inviting device's one-time X25519 key would (the joining device knows the key came from the device that showed the
   code, not from the server), and frees 32 bytes. A code is 8 + base64url(33 + address) characters: Sahil's style of
@@ -140,13 +140,46 @@ each fix has a test that fails without it.
 - **The lost-201 test** now loses the answer inside the native server (a fault that drops the request after the
   bucket write, before the response), not in a client wrapper.
 - **The budget counts the doorbell's second DO request** (the socket handed to the object after the check) and both of
-  a manifest change's (begun, finished).
+  a manifest change's (begun with the check since `/manifest-begin` was folded into `/auth`, finished).
 - **Deploy and the Phase 0 suite**: no deploy uploads over a script that's there; the `phase0` build is refused onto a
   bucket that holds devices (`s/` not empty), and `deploy` no longer offers `--phase0` (only the suite deploys it).
   The test client takes only `http://` to exactly `127.0.0.1` or `localhost` with a port (the URL's host, not a
   string prefix); undo asks the bucket itself whether it's there (a lock read can 404 on a bucket with no lock). The
   doorbell check asks the object's instance id (made in its constructor, `GET /phase0/instance`) before the idle (now
   30 s) and after the ring, and records whether the object was evicted (hibernated) in between or stayed in memory.
+- **Slow uploads and the wake floor** (`server-cpu.md` §5, fixed 2026-10-30). The server checks a request only once
+  its body has arrived, so on a slow uplink a large write was always stale (past 120 s), and any request signed more
+  than 2 s before it woke the Durable Object was refused (the woken object knew no nonces, so it took nothing signed
+  before its start). Now:
+  - a write of a name written once and never removed (`c/`, `o/`, `j/`: `gateway::write_once_window`, proved to be
+    exactly those) is taken if signed no more than `SKEW + length ÷ 16 KB/s` before (`replay::write_once_fresh`; a
+    32 MiB chunk: 37 minutes), keeps no nonce and meets no floor; sent again, its name is taken (412). The device must
+    still be active, so a removal is in force at once. Everything else (manifests, probes, shares, deletes, control
+    calls, reads) stays strict;
+  - the floor: of the two fixes `server-cpu.md` §5 weighed, the stored nonces were taken. A GRACE as long as the
+    network's delays would let a nonce seen just before an eviction be taken again after it: the Quint model's
+    `uploadsLargeGrace` brings a removed manifest back that way, and its trace replayed through the real code is
+    refused. The object now stores every nonce it keeps (`replay/<time ÷ 10>`, 40 bytes each, with the floor
+    `replay/floor`) before it answers, and a new instance takes them back (`Replay::resume`, proved: it refuses exactly
+    what the instances before it took, W1 over all of them). Expired spans are let go once past `SKEW`, the floor
+    stored past them first. About one storage write per strict request; the write-once writes, the bulk of a sync,
+    cost none;
+  - `/manifest-begin` is folded into `/auth`: the grant and the pending change are one call to the object, stored
+    before it answers, so a manifest write asks the object twice, not three times (about 0.9 ms less, §7 item 3), and a
+    refused request begins nothing. The Quint model's `begin` is now that call (S4's checks unchanged).
+  Tests: `rules.rs` (a 32 MiB chunk signed 270 s before it arrives lands, and again is 412; the window's edge; a
+  replayed manifest write and removal refused; a request signed 30 s before a wake taken, and what the instance before
+  took refused, across two wakes; a removed device's slow upload refused), `replay.rs` unit tests, Quint S5 and its
+  replays (`server_uploads.rs`).
+- **Shares**, built (§7.1): `p/<26 base32>/<file>`, the page `index.html`, its images `<32 hex>.(jpg|png|gif|webp)`,
+  the device's `manifest.json`, the `indexable` flag and the server's tombstone `gone` (`names::ShareFile`, nothing else
+  under `p/`). A device writes them signed (the page, its manifest and the flag in place; images once; 8 MiB each);
+  anyone reads the page and its images unsigned at `/p/<id>/`, never the Durable Object (`gateway::public_op`, proved
+  to be only those two kinds of file); `DELETE /v1/shares/<id>` writes the tombstone first, which nothing removes,
+  then removes the files, so a share taken down is never served again, even by a write that lands after it (Quint S6,
+  replayed). Headers: `X-Robots-Tag: noindex` unless the flag is there, `Cache-Control: no-cache` with an ETag (an
+  update or a takedown shows at once; a 304 costs a read), a CSP with no script, `nosniff`, `no-referrer`. Tests:
+  `rules.rs`, `pile-sync` `tests/server.rs` (over HTTP through `ServerStore::share_put`, `unshare`, `public_url`).
 
 Not built: per-IP rate limits (§4.8). A join costs the server a little only once its invite resolves, and a guessed
 invite dies after five wrong proofs, but nothing yet slows one address sending many requests.
@@ -157,8 +190,9 @@ Measured by `crates/pile-sync/tests/budget.rs` (`cargo test -p pile-sync --test 
 sync is run between two devices and counted, request by request: *before* as requests to the bucket (a folder store
 counting puts, gets, lists, removals, billed as S3/R2 would: puts and lists Class A, gets Class B, removals free);
 *after* as requests to `pile-server` and the bucket operations it made (each request is a Worker request; a Durable
-Object request for its check, plus two for each manifest written or removed, begun and finished, plus one for each
-doorbell opened, its socket handed to the object after the check).
+Object request for its check, which for a manifest written or removed also begins the change, plus one for each
+manifest written or removed, finished, plus one for each doorbell opened, its socket handed to the object after the
+check).
 Days are those costs times the assumptions in `Day`: a **normal day** has pile open 8 h on the Mac and 1 h on the
 phone (8 sessions), 30 + 10 bursts of writing; a **heavy day** 14 h and 4 h (25 sessions), 300 + 60 bursts. Before
 looks for news every 30 s while open; after every 5 minutes (the doorbell does the rest) and once per session.
@@ -211,6 +245,46 @@ Workers R2 Storage: Edit** (and, only for the CPU figure, **Account Analytics: R
 `~/.config/pile-poc/cloudflare.env` (`CLOUDFLARE_ACCOUNT_ID=…`, `CLOUDFLARE_API_TOKEN=…`) or the environment; an
 existing workers.dev subdomain on the account (the tool only reads it, and stops if there is none); R2 enabled. No
 wrangler, no Node.
+
+### In the app (2026-10-30)
+
+- **Packaging.** `scripts/bundle.sh` builds the Worker once (release, default features) with the deploy tool's
+  `bundle <file>` command (`Bundle::pack`: each module as `name\ttype\tlength\n` then its bytes) and puts
+  `pile-server.bundle` and `pile-server.bundle.sha256` in `pile.app/Contents/Resources`. pile reads it
+  (`pile_sync::server_bundle`, checked against the `.sha256`) and uploads it as it is; it never runs cargo. The
+  cargo path stays in the dev deploy tool only. Size, 2026-10-30: 1,437,798 bytes (395,425 gzipped): wasm
+  1,367,522 (385,974 gzipped), JS 70,072. The iPhone app doesn't carry it: the phone can't sign in with
+  Cloudflare (no loopback redirect), so it never installs or updates the server.
+- **Setup** (`pile_sync::cloudflare::worker`, Settings → Sign in with Cloudflare, a new pile, a build carrying the
+  bundle): one consent, `account-settings.read workers-r2.write workers-scripts.edit`; the account's workers.dev
+  subdomain read (none: stops, nothing made); bucket and Worker `pile-<8>`; the upload binds `BUCKET`, `DOORBELL`
+  (migration `v1`), `PILE_BUILD`, `PILE_BUNDLE` (the bundle's SHA-256, said back in `hello.bundle`) and
+  `PILE_SETUP` (secret_text, the setup code's verifier, an hour); workers.dev on; waits until `hello` names this
+  bundle; `c/` `o/` `j/` locked; this Mac joins with the setup code and a new key; the sign-in is revoked. Any
+  failure takes the Worker and bucket back. A build without the bundle signs in for a bucket as before.
+- **Update.** Settings' "pile's server" row shows the running bundle's hash; when pile.app's differs, Update…
+  asks one consent (`account-settings.read workers-scripts.edit`) and uploads over the Worker without the
+  setup secret or the migration.
+- **Devices.** Listed from the server (names sealed by the adding device). Add a device… shows a QR code and its
+  text (`pile:j1.…`, ten minutes, once); the joining device shows six digits, this one asks whether they match
+  and hands over the key only on a yes. Remove refuses the device from its next request. The phone adds and
+  removes as the Mac does. While in front, a server pile syncs when its doorbell rings (5 min otherwise, 30 s
+  with the doorbell down).
+- **One connection.** A server pile is the device's one Keychain connection (`Connection.server`); the CLI
+  uses it too and refuses `setup`/`join` on a device that syncs already. `ServerConnection` is gone.
+- **iPhone.** gpui-mobile never calls its open-URL callback, and its `gpui_ios_handle_open_url` is only wired
+  to an unused `deeplink` feature, so pile's own scene delegate (`main.m`, which GPUI's embedded mode leaves to
+  the app) takes `scene:openURLContexts:` and launch URLs to `pile_ios_open_url`; Info.plist registers the
+  `pile` scheme. No vendor patch. The Camera opening a `pile:j1.` code opens Settings and joins (not yet tried
+  on a device).
+- **OAuth client.** The dashboard's "Workers · Edit" is `workers-scripts.edit` ("Workers Editor") in Cloudflare's
+  scope catalog (`GET /oauth/scopes`, 2026-10-30); `workers-scripts.write` exists there too but the client picker
+  doesn't offer it. pile's client accepts `workers-scripts.edit`: authorization requests for both consents reach
+  the login page (a `state` shorter than 8 characters is refused before anything is checked).
+- **Tests.** `crates/pile/tests/sync_server.rs` (stand-in Cloudflare running `pile-server-native` as the
+  Worker): set up on Mac A, add B by its code with the six digits compared, both sync, remove B and B is
+  refused; update after one consent; a build without the bundle; a bad code. Snapshots: the `server…` states
+  of `crates/pile/examples/snapshot.rs`.
 
 ## Does it only work on Cloudflare?
 
@@ -457,8 +531,8 @@ refused.
 | `POST /v1/join`, `GET /v1/join/<id>` | Whoever holds the invite | Joins, then fetches the sealed key |
 | `GET /v1/devices`, `POST /v1/devices/<id>/remove` | A device | The list; removing one |
 | `GET /v1/events` (WebSocket) | A device | The doorbell (§4.7) |
-| `PUT`/`DELETE /v1/shares/<id>/…` | A device | Publish, unshare (§7.1) |
-| `GET /s/<id>/…` | Anyone | A shared page |
+| `PUT`/`DELETE /v1/o/p/<id>/<file>`, `DELETE /v1/shares/<id>` | A device | Publish, take down (§7.1) |
+| `GET /p/<id>/…` | Anyone | A shared page (built: §7.1 and "Shares" above) |
 | `POST /v1/senders`, `POST /in/<sender token>` | A device; then a sender | Make an inbox sender; drop a sealed item (§7.2) |
 | `POST /v1/recover` | Whoever has the recovery words | Register a device with the owner key, after a wait (§6.2) |
 
@@ -478,7 +552,7 @@ The app gets a `ServerStore` implementing today's `Store` trait over the first f
 | `probe/` | The connection check | Create, read, delete | As today |
 | `s/` | The server's device list, invites | Nothing directly | Server only |
 | `i/` | Inbox items | Read, list, claim once, delete | §7.2 |
-| `p/` | Shared pages | Through `/v1/shares` only | Public, by design |
+| `p/` | Shared pages | Write (the page's own files in place), read, delete; take a share down | Public, by design; anyone reads the page and its images |
 
 What this still can't stop: a device holding the key can write a *chunk* that another device would later want (chunk
 names are keyed hashes, `lib.rs:955-957`, opaque to the server). Today's read-back check catches that
@@ -617,11 +691,11 @@ scopes instead of today's (`cloudflare.rs:46-50`):
 |---|---|---|
 | `account-settings.read` | Pick the account | Same |
 | `workers-r2.write` | Make the bucket, set its lock | Same |
-| `workers-scripts.write` | Upload the Worker, its Durable Object, turn on its `workers.dev` address | **New** |
+| `workers-scripts.edit` | Upload the Worker, its Durable Object, turn on its `workers.dev` address | **New** |
 | `account-api-tokens.write` | — | **Gone**: no token is minted for anyone |
 
 The scope ids are in Cloudflare's own CLI's catalog ([`scopes.ts`](https://github.com/cloudflare/workers-sdk/blob/main/packages/workers-auth/src/cf/scopes.ts));
-pile's OAuth client must list `workers-scripts.write` in its registration (`sync-release.md` §2.5).
+pile's OAuth client must list `workers-scripts.edit` in its registration (`sync-release.md` §2.5).
 
 Then, in order, each undone if a later one fails (as `Session::undo` does today):
 1. Make the bucket `pile-<8 letters>` and its lock (as today).
@@ -657,7 +731,7 @@ your bucket has moved (decision 5). A clean cutover; two ways of adding devices 
 ### 5.4 Updates
 
 The app carries the server build. When the app needs a newer server, Settings says so and **Update** asks Cloudflare
-for consent again (`workers-scripts.write`), uploads, checks `/v1/hello`, revokes. Updates should be rare: the server
+for consent again (`workers-scripts.edit`), uploads, checks `/v1/hello`, revokes. Updates should be rare: the server
 is small, and old servers keep working with new apps for everything they already did.
 
 The alternative that avoids the consent: since 2026-09-15 Cloudflare has **per-Worker roles**; a token with *Editor* on
@@ -701,7 +775,7 @@ flowchart TD
 
 - **Nothing is re-uploaded.** The sync state file is named by a hash of the encryption key, not the endpoint
   (`lib.rs:380-381`), so switching from R2's S3 endpoint to the server keeps every device's place.
-- **The consent** for the move asks `account-settings.read`, `workers-scripts.write` and, this once,
+- **The consent** for the move asks `account-settings.read`, `workers-scripts.edit` and, this once,
   `account-api-tokens.write` to delete the two old tokens (`pile · <device> · <date> · <id>`, found by name as
   *Remove* does today, `PLAN-sync.md:493`). If the iPhone hasn't moved before the consent's token expires, the Mac
   asks again to finish; or you delete them in the dashboard and pile checks they no longer work.
@@ -718,7 +792,7 @@ Today: words → sign in with Cloudflare → pick the bucket → a new token (`P
    with the owner key derived from the words. No Cloudflare sign-in, and it works on the iPhone too, which today has to
    go through a dashboard token (`recovery-kit.md` §4.4).
 3. **If it doesn't** (deleted, account changes): sign in with Cloudflare (`account-settings.read`,
-   `workers-scripts.write`), pick the bucket, the words must open the pile (`opens_pile`, as today), and pile
+   `workers-scripts.edit`), pick the bucket, the words must open the pile (`opens_pile`, as today), and pile
    **re-deploys the server**, which finds its list in `s/`. So yes: recovery re-deploys the server, only when it's gone
    or older than the app.
 
@@ -746,13 +820,15 @@ R2 makes a whole bucket public or none of it ([public buckets](https://developer
 which is why `sync-offering.md` §4 needed a second bucket and a domain. The server removes that problem: it reads
 `p/` and serves it; the bucket stays private.
 
-- **Publishing**: the device renders the page (static HTML, no JavaScript, images beside it, `PLAN-roadmap.md` on
-  sharing) and `PUT`s it under `/v1/shares/<id>/`. The id is 128 random bits (26 characters), never derived from the
-  note, so it can't be guessed or linked back. Address: `https://pile-j0urnal1.<sub>.workers.dev/s/<id>/`, or your
-  domain if you add one.
-- **Served with**: `X-Robots-Tag: noindex`, `Referrer-Policy: no-referrer`, a Content-Security-Policy allowing no
-  scripts, `Cache-Control: max-age=60`. No listing of `p/` exists.
-- **Unsharing** deletes `p/<id>/`; gone within a minute (the cache). A re-share gets a new id.
+- **Publishing** (built, 2026-10-30): the device renders the page (static HTML, no JavaScript, images beside it,
+  `PLAN-roadmap.md` on sharing) and `PUT`s it as `/v1/o/p/<id>/index.html` with its images beside it. The id is 128
+  random bits (26 base32 characters), never derived from the note, so it can't be guessed or linked back. Address:
+  `https://<server>/p/<id>/`.
+- **Served with**: `X-Robots-Tag: noindex` (unless the share's `indexable` flag is there), `Referrer-Policy:
+  no-referrer`, a Content-Security-Policy allowing no scripts, `Cache-Control: no-cache` with an ETag. Only devices
+  list `p/`.
+- **Unsharing** (`DELETE /v1/shares/<id>`) writes the share's tombstone, then removes its files: 404 at once and for
+  good, whatever lands later. A re-share gets a new id.
 - Shared pages are plaintext by design: the server and Cloudflare can read what you published.
 
 ### 7.2 The inbox
@@ -811,7 +887,7 @@ Same `pile-server` core; a hosted build adds what the personal one doesn't have:
 
 | Phase | What | Done when | Effort `[INFERENCE]` |
 |---|---|---|---|
-| **0. Check Cloudflare** | Against a throwaway account: upload a Rust Worker with OAuth `workers-scripts.write`; R2 binding `put` with `If-None-Match: *` refuses a second write atomically (two at once); the bucket lock binds the binding; CPU per proxied 32 MiB write on the free plan; `workers.dev` subdomain creation; whether OAuth can grant the per-Worker roles | Each answered in this file | 1–2 days |
+| **0. Check Cloudflare** | Against a throwaway account: upload a Rust Worker with OAuth `workers-scripts.edit`; R2 binding `put` with `If-None-Match: *` refuses a second write atomically (two at once); the bucket lock binds the binding; CPU per proxied 32 MiB write on the free plan; `workers.dev` subdomain creation; whether OAuth can grant the per-Worker roles | Each answered in this file | 1–2 days |
 | **1. Device list, QR, storage gate** | `pile-protocol`; `pile-server` core; `pile-server-native` over a folder; `ServerStore` in `pile-sync`; invites, join, remove; Settings → Devices through the server; the QR code | Two devices sync through a native server in tests; a removed one is refused; the bucket holds nothing readable | 2 weeks |
 | **2. Cloudflare build and your move** | `pile-server-worker`; setup and update in `cloudflare.rs`; moving a bucket (§6.1); recovery with the server (§6.2); the kit line; per-device minting removed | `pile-j0urnal1` runs through your Worker, no tokens left in the account | 1–1.5 weeks |
 | **3. Doorbell** | Durable Object hub, native hub, the app's socket while in front, slower polling | Mac → iPhone in about a second in a test; idle sockets cost nothing | 1 week |

@@ -184,4 +184,11 @@ impl pile_server::Bucket for R2 {
     async fn delete(&self, name: &str) -> io::Result<()> {
         self.remove(name).await.map_err(io::Error::other)
     }
+
+    /// The binding's `head`: the object's metadata, no body.
+    async fn exists(&self, name: &str) -> io::Result<bool> {
+        let promise = self.bucket.head(name.to_owned()).map_err(js_error)?;
+        let found = JsFuture::from(promise).await.map_err(js_error)?;
+        Ok(!found.is_null() && !found.is_undefined())
+    }
 }

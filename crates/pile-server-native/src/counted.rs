@@ -95,9 +95,9 @@ impl Counts {
         bump(&self.requests);
         match route {
             Some(Route::Hello) => bump(&self.hello),
-            Some(Route::Get(_)) => bump(&self.gets),
+            Some(Route::Get(_) | Route::Public { .. } | Route::PublicDir(_)) => bump(&self.gets),
             Some(Route::Put(_)) => bump(&self.puts),
-            Some(Route::Delete(_)) => bump(&self.deletes),
+            Some(Route::Delete(_) | Route::Unshare(_)) => bump(&self.deletes),
             Some(Route::List { .. }) => bump(&self.lists),
             Some(Route::Control(_)) => bump(&self.control),
             Some(Route::Events) => bump(&self.sockets),

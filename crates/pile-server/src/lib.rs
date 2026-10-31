@@ -114,6 +114,10 @@ pub trait Bucket {
     ) -> impl Future<Output = io::Result<Page>>;
     /// Removes `name`; nothing there is fine.
     fn delete(&self, name: &str) -> impl Future<Output = io::Result<()>>;
+    /// Whether `name` is there, without its bytes (R2's `head`); by default, a read.
+    fn exists(&self, name: &str) -> impl Future<Output = io::Result<bool>> {
+        async move { Ok(self.get(name).await?.is_some()) }
+    }
 }
 
 impl<T: Bucket> Bucket for std::sync::Arc<T> {
@@ -144,6 +148,9 @@ impl<T: Bucket> Bucket for std::sync::Arc<T> {
     }
     fn delete(&self, name: &str) -> impl Future<Output = io::Result<()>> {
         (**self).delete(name)
+    }
+    fn exists(&self, name: &str) -> impl Future<Output = io::Result<bool>> {
+        (**self).exists(name)
     }
 }
 

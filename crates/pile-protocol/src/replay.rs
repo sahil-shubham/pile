@@ -1,20 +1,30 @@
-//! Refusing a request sent again (`docs/research/sync-server.md` §4.2). A signed request is
-//! taken once: its time must be within `SKEW` of the server's clock, and its nonce not seen
-//! from that device before. Nonces are kept only as long as their requests could still be
-//! taken, so the memory is bounded by what arrives in `2 × SKEW`.
+//! Refusing a request sent again (`docs/research/sync-server.md` §4.2,
+//! `docs/research/server-cpu.md` §5). A signed request is taken once: its time must be within
+//! `SKEW` of the server's clock, and its nonce not seen from that device before. Nonces are kept
+//! only as long as their requests could still be taken, so the memory is bounded by what
+//! arrives in `2 × SKEW`.
 //!
-//! What the server remembers lives in memory. A server that starts (or, on Cloudflare, a
-//! Durable Object that wakes) knows no nonces, so it takes nothing signed before it started
-//! (`floor`), less `GRACE` for the request that woke it. A request is never refused for
-//! being early or late by up to `SKEW`; devices sign with the server's time (`api::Refusal`
-//! carries it), so their clocks needn't be right.
+//! A write of a name that is written once and never removed (a chunk, a snapshot, a join note:
+//! `pile_server::gateway::write_once_window`) is the exception: sent again, it's refused by the
+//! name being taken (412), so it keeps no nonce, and its time may be as old as its upload could
+//! take at `RATE` (`write_once_fresh`). The server's checks are made only once the upload has
+//! arrived, so a large body on a slow uplink would otherwise always be stale.
 //!
-//! Proved with Verus (`scripts/check-verus.sh`; specs/README.md, Verus, W1 and W2), whatever the
-//! clock does: a request (device, nonce, time) is taken at most once, and refused as stale only
-//! outside the window or before the floor, as a replay only if that nonce was taken. The sets
-//! are trusted (`Kept`, checked against a map by a property test).
+//! What the server remembers lives in memory, and on Cloudflare also in the Durable Object's
+//! storage: every nonce kept is stored before its request is answered, and a woken object takes
+//! them back (`resume`), so it refuses exactly what its predecessors took and needs no floor
+//! at its start. A server with nothing stored (natively, a process that starts) takes nothing
+//! signed before it started (`starting`'s floor), less `GRACE` for the request that started it.
+//! A request is never refused for being early or late by up to `SKEW`; devices sign with the
+//! server's time (`api::Refusal` carries it), so their clocks needn't be right.
+//!
+//! Proved with Verus (`scripts/check-verus.sh`; specs/README.md, Verus, W1 to W4), whatever the
+//! clock does: a request (device, nonce, time) is taken at most once, by one server or by the
+//! woken ones after it; refused as stale only outside the window or before the floor, as a
+//! replay only if that nonce was taken; a write-once write is refused exactly outside its own
+//! window. The sets are trusted (`Kept`, checked against a map by a property test).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 use vstd::prelude::*;
 
@@ -25,12 +35,19 @@ verus! {
 /// How far a request's time may be from the server's, either way.
 pub const SKEW: i64 = 120;
 
-/// How long before it started a server still takes a request from: the one that woke it was
-/// signed a moment before.
+/// How long before it started a server with nothing stored still takes a request from: the one
+/// that started it was signed a moment before.
 pub const GRACE: i64 = 2;
+
+/// The slowest upload a write-once write is allowed for, in bytes a second (about 128 kbit/s):
+/// its time may be `SKEW + length / RATE` old (a 32 MiB chunk: about 37 minutes).
+pub const RATE: u64 = 16_000;
 
 /// Nonces kept at most; past it, the oldest go and nothing older than them is taken.
 const MAX_KEPT: usize = 200_000;
+
+/// A nonce as it's stored: its device, the nonce, the time its request was signed at.
+pub type Entry = (DeviceId, [u8; 16], i64);
 
 /// Why a request wasn't taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,12 +66,12 @@ pub struct ExDeviceId(DeviceId);
 /// A device's nonce.
 pub type Key = (DeviceId, [u8; 16]);
 
-/// The nonces kept, each with the time its request was signed at: a hash set to find one, an
+/// The nonces kept, each with the time its request was signed at: a hash map to find one, an
 /// ordered set to forget the oldest. Trusted, as the map `model` describes:
 /// `tests::kept_is_the_map_the_proofs_assume` runs it against one.
 #[verifier::external_body]
 struct Kept {
-    seen: HashSet<(DeviceId, [u8; 16])>,
+    seen: HashMap<(DeviceId, [u8; 16]), i64>,
     by_time: BTreeSet<(i64, DeviceId, [u8; 16])>,
 }
 
@@ -66,7 +83,7 @@ impl Kept {
         ensures
             kept.model() == Map::<Key, i64>::empty(),
     {
-        Kept { seen: HashSet::new(), by_time: BTreeSet::new() }
+        Kept { seen: HashMap::new(), by_time: BTreeSet::new() }
     }
 
     /// Keeps `key`, signed at `time`, unless it's kept already.
@@ -76,11 +93,34 @@ impl Kept {
             inserted == !old(self).model().contains_key(key),
             final(self).model() == if inserted { old(self).model().insert(key, time) } else { old(self).model() },
     {
-        if !self.seen.insert(key) {
+        if self.seen.contains_key(&key) {
             return false;
         }
+        self.seen.insert(key, time);
         self.by_time.insert((time, key.0, key.1));
         true
+    }
+
+    /// The time `key` is kept at.
+    #[verifier::external_body]
+    fn time_of(&self, key: Key) -> (time: Option<i64>)
+        ensures
+            time matches Some(t) ==> self.model().contains_key(key) && self.model()[key] == t,
+            time is None ==> !self.model().contains_key(key),
+    {
+        self.seen.get(&key).copied()
+    }
+
+    /// Keeps `key` at `time`, in place of any time it had.
+    #[verifier::external_body]
+    fn set(&mut self, key: Key, time: i64)
+        ensures
+            final(self).model() == old(self).model().insert(key, time),
+    {
+        if let Some(was) = self.seen.insert(key, time) {
+            self.by_time.remove(&(was, key.0, key.1));
+        }
+        self.by_time.insert((time, key.0, key.1));
     }
 
     /// Forgets the nonces signed before `time`.
@@ -158,6 +198,31 @@ proof fn lemma_forget(taken: Set<(Key, i64)>, before: Map<Key, i64>, after: Map<
     }
 }
 
+/// W4: a write-once write signed at `time` is taken at `now` if it's no more than `SKEW` early,
+/// and no older than `SKEW` plus the time `len` bytes take at `RATE`.
+pub open spec fn write_once_spec(time: i64, len: u64, now: i64) -> bool {
+    time - now <= SKEW && now - time <= SKEW + (len / RATE) as int
+}
+
+/// Whether a write of a name written once and never removed, `len` bytes signed at `time`, is
+/// in its window at `now`. It keeps no nonce: sent again, the name is taken.
+pub fn write_once_fresh(time: i64, len: u64, now: i64) -> (ok: bool)
+    ensures
+        ok == write_once_spec(time, len, now),
+{
+    // At most u64::MAX / 16,000, far inside an i64.
+    let late = SKEW + (len / RATE) as i64;
+    !(time > saturating_add(now, SKEW)) && !(time < saturating_sub(now, late))
+}
+
+/// W3: what the servers before a woken one must have stored for it: every request taken at or
+/// after `floor`, with its time, and nothing that wasn't taken.
+pub open spec fn stored_spec(taken: Set<(Key, i64)>, entries: Seq<Entry>, floor: i64) -> bool {
+    &&& forall|k: Key, t: i64| #[trigger] taken.contains((k, t)) && t >= floor
+        ==> exists|j: int| 0 <= j < entries.len() && entries[j] == (k.0, k.1, t)
+    &&& forall|j: int| 0 <= j < entries.len() ==> taken.contains((((#[trigger] entries[j]).0, entries[j].1), entries[j].2))
+}
+
 pub struct Replay {
     floor: i64,
     kept: Kept,
@@ -188,6 +253,80 @@ impl Replay {
             replay.floor() == now - GRACE || now - GRACE < i64::MIN,
     {
         Replay { floor: saturating_sub(now, GRACE), kept: Kept::new(), taken: Ghost(Set::empty()) }
+    }
+
+    /// A server woken with what the ones before it stored (`stored_spec`): their floor, and
+    /// the nonces they took at or after it. It refuses everything they took (W1 goes on over
+    /// `taken`, theirs), and nothing signed after `floor` for being before its start. A nonce
+    /// stored at two times (the same nonce signed twice) keeps the later; the earlier time is
+    /// refused from then on.
+    pub fn resume(floor: i64, entries: &[Entry], Ghost(taken): Ghost<Set<(Key, i64)>>) -> (replay: Replay)
+        requires
+            stored_spec(taken, entries@, floor),
+        ensures
+            replay.inv(),
+            replay.taken() == taken,
+            replay.floor() >= floor,
+    {
+        let mut kept = Kept::new();
+        let mut low = floor;
+        let mut i: usize = 0;
+        while i < entries.len()
+            invariant
+                i <= entries.len(),
+                low >= floor,
+                stored_spec(taken, entries@, floor),
+                forall|k: Key| #[trigger] kept.model().contains_key(k) ==> taken.contains((k, kept.model()[k])),
+                forall|j: int| 0 <= j < i ==> (#[trigger] entries@[j]).2 < low
+                    || (kept.model().contains_key((entries@[j].0, entries@[j].1))
+                        && kept.model()[(entries@[j].0, entries@[j].1)] == entries@[j].2),
+            decreases entries.len() - i,
+        {
+            let (device, nonce, time) = entries[i];
+            assert(taken.contains(((device, nonce), time)));
+            if time >= low {
+                let key = (device, nonce);
+                match kept.time_of(key) {
+                    None => {
+                        kept.insert_new(key, time);
+                    },
+                    Some(was) => {
+                        if time > was {
+                            // The earlier time is refused from now on. Injected bug
+                            // (`--cfg verus_bug_resume_keeps_earlier`): it isn't, so a request
+                            // taken at it could be taken again.
+                            #[cfg(not(verus_bug_resume_keeps_earlier))]
+                            if low <= was {
+                                low = was + 1;
+                            }
+                            kept.set(key, time);
+                        } else if time < was && low <= time {
+                            low = time + 1;
+                        }
+                    },
+                }
+            }
+            i += 1;
+        }
+        proof {
+            assert forall|k: Key, t: i64| #[trigger] taken.contains((k, t))
+                implies (kept.model().contains_key(k) && kept.model()[k] == t) || t < low by {
+                if t >= low {
+                    let j = choose|j: int| 0 <= j < entries@.len() && entries@[j] == (k.0, k.1, t);
+                    assert(entries@[j].2 == t);
+                    assert((entries@[j].0, entries@[j].1) == k);
+                }
+            }
+        }
+        Replay { floor: low, kept, taken: Ghost(taken) }
+    }
+
+    /// The floor, for storing beside the nonces (`stored_spec`).
+    pub fn floor_now(&self) -> (floor: i64)
+        ensures
+            floor == self.floor(),
+    {
+        self.floor
     }
 
     /// Takes a request signed at `time` with `nonce` by `device`, or says why not.
@@ -308,9 +447,54 @@ mod tests {
         assert_eq!(r.take(D, 1000, [1; 16], 1050), Err(Refused::Stale));
     }
 
+    #[test]
+    fn a_write_once_write_may_be_as_old_as_its_upload_and_keeps_no_nonce() {
+        let now = 10_000;
+        let len = 32 << 20;
+        // 32 MiB at RATE: 2,097 s, plus the skew.
+        let late = SKEW + (len / RATE) as i64;
+        assert_eq!(late, 2217);
+        assert!(write_once_fresh(now - 270, len, now));
+        assert!(write_once_fresh(now - late, len, now));
+        assert!(!write_once_fresh(now - late - 1, len, now));
+        assert!(write_once_fresh(now + SKEW, len, now));
+        assert!(!write_once_fresh(now + SKEW + 1, len, now));
+        // A small body gets the skew and no more.
+        assert!(write_once_fresh(now - SKEW, 1000, now));
+        assert!(!write_once_fresh(now - SKEW - 1, 1000, now));
+        // Extremes don't overflow.
+        assert!(!write_once_fresh(i64::MIN, u64::MAX, i64::MAX));
+        assert!(!write_once_fresh(i64::MAX, 0, i64::MIN));
+        assert!(write_once_fresh(i64::MIN, u64::MAX, i64::MIN + 10));
+    }
+
+    #[test]
+    fn a_woken_server_refuses_what_the_ones_before_it_took_and_nothing_else() {
+        // The first instance takes three requests and goes; what it stored wakes the next.
+        let mut first = Replay::starting(1000);
+        for n in 1..=3u8 {
+            first.take(D, 1000 + n as i64, [n; 16], 1010).unwrap();
+        }
+        let stored: Vec<Entry> = (1..=3u8).map(|n| (D, [n; 16], 1000 + n as i64)).collect();
+        let mut woken = Replay::resume(first.floor_now(), &stored, Ghost::assume_new());
+        // Signed before the wake and never seen: taken (the old floor refused it).
+        assert_eq!(woken.take(D, 1020, [9; 16], 1100), Ok(()));
+        // Taken by the first: refused, as a replay.
+        for n in 1..=3u8 {
+            assert_eq!(woken.take(D, 1000 + n as i64, [n; 16], 1100), Err(Refused::Replayed));
+        }
+        // The same nonce stored at two times keeps the later; the earlier is refused as stale.
+        let twice = [(D, [7; 16], 1050), (D, [7; 16], 1040)];
+        let mut woken = Replay::resume(900, &twice, Ghost::assume_new());
+        assert_eq!(woken.take(D, 1050, [7; 16], 1100), Err(Refused::Replayed));
+        assert_eq!(woken.take(D, 1040, [7; 16], 1100), Err(Refused::Stale));
+        assert_eq!(woken.take(D, 1041, [8; 16], 1100), Ok(()));
+    }
+
     #[derive(Clone, Debug)]
     enum KeptOp {
         Insert(u8, u8, i64),
+        Set(u8, u8, i64),
         Forget(i64),
     }
 
@@ -318,13 +502,14 @@ mod tests {
         use proptest::prelude::*;
         prop_oneof![
             (0..3u8, 0..4u8, 0..20i64).prop_map(|(d, n, t)| KeptOp::Insert(d, n, t)),
+            (0..3u8, 0..4u8, 0..20i64).prop_map(|(d, n, t)| KeptOp::Set(d, n, t)),
             (0..22i64).prop_map(KeptOp::Forget),
         ]
     }
 
     proptest::proptest! {
-        /// `Kept` is the map `Kept::model` the proofs take it for: `insert_new`, `forget_before`
-        /// and `oldest` against a `BTreeMap` from nonce to time.
+        /// `Kept` is the map `Kept::model` the proofs take it for: `insert_new`, `set`,
+        /// `forget_before`, `time_of` and `oldest` against a `BTreeMap` from nonce to time.
         #[test]
         fn kept_is_the_map_the_proofs_assume(ops in proptest::collection::vec(kept_op(), 0..60)) {
             let mut kept = Kept::new();
@@ -339,15 +524,27 @@ mod tests {
                             model.insert(key, t);
                         }
                     }
+                    KeptOp::Set(d, n, t) => {
+                        let key = (DeviceId([d; 16]), [n; 16]);
+                        kept.set(key, t);
+                        model.insert(key, t);
+                    }
                     KeptOp::Forget(t) => {
                         kept.forget_before(t);
                         model.retain(|_, at| *at >= t);
                     }
                 }
                 proptest::prop_assert_eq!(kept.len(), model.len());
+                proptest::prop_assert_eq!(kept.by_time.len(), model.len());
                 proptest::prop_assert_eq!(kept.oldest(), model.values().min().copied());
+                for d in 0..3u8 {
+                    for n in 0..4u8 {
+                        let key = (DeviceId([d; 16]), [n; 16]);
+                        proptest::prop_assert_eq!(kept.time_of(key), model.get(&key).copied());
+                    }
+                }
                 for (key, at) in &model {
-                    proptest::prop_assert!(kept.seen.contains(key) && kept.by_time.contains(&(*at, key.0, key.1)));
+                    proptest::prop_assert!(kept.seen.get(key) == Some(at) && kept.by_time.contains(&(*at, key.0, key.1)));
                 }
             }
         }

@@ -33,4 +33,6 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     "cfg(verus_keep_ghost_body)",
     "cfg(verus_bug_gateway_removes_chunks)",
     "cfg(verus_bug_registry_any_bound)",
+    "cfg(verus_bug_window_takes_manifests)",
+    "cfg(verus_bug_public_reads_manifest)",
 ] }

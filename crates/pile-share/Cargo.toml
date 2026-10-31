@@ -1,0 +1,22 @@
+[package]
+name = "pile-share"
+description = "A note as a public web page: pile's Markdown rendered to one static HTML page, its images, and the files a share is"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# The editor's parser and options, so a shared page reads the note as the page does (docs/research/sharing.md §5).
+pile-markdown = { path = "../pile-markdown" }
+# The images a page shows, re-encoded: resized for a reading column, their metadata (EXIF, GPS) left behind.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
+# An image's shared name: its content's hash.
+blake3 = "1"
+# A share's id: 128 random bits.
+getrandom = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = { version = "3.27.0", default-features = false }

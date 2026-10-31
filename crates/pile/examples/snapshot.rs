@@ -15,7 +15,8 @@
 //! `PILE_SNAPSHOT_POINTER=450,20` moves the pointer there (points from the window's top left)
 //! before the screenshot, for what changes under it (the week strip, the back and forward
 //! buttons); `PILE_SNAPSHOT_POINTER_MS=75` takes the picture that long after (default 400, past
-//! any fade).
+//! any fade). `PILE_SNAPSHOT_SHARE=1` opens File → Share… on the note shown (`tick`: its first linked
+//! note ticked; `publish`: ticked and shared, the address printed).
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -200,6 +201,33 @@ fn main() {
         });
         cx.run_until_parked();
     }
+    // PILE_SNAPSHOT_SHARE=1: File → Share… on the note shown, its sheet over the page. `tick` also ticks the first
+    // note it links to; `publish` ticks it and shares (the pages go to the pile's `.pile/shares/` unless it syncs
+    // through a server), and the picture is the sheet as it is after.
+    if let Ok(share) = std::env::var("PILE_SNAPSHOT_SHARE") {
+        cx.update_window(handle, |_, window, cx| window.dispatch_action(Box::new(pile::ShareNote), cx))
+            .unwrap();
+        let settle = |cx: &mut HeadlessAppContext, steps: usize| {
+            for _ in 0..steps {
+                cx.advance_clock(std::time::Duration::from_millis(100));
+                cx.run_until_parked();
+            }
+        };
+        settle(&mut cx, 10);
+        let sheet = cx
+            .update(|cx| pad.read(cx).share_sheet().cloned())
+            .expect("File → Share… opens the share sheet on a note");
+        if matches!(share.as_str(), "tick" | "publish") {
+            cx.update(|cx| sheet.update(cx, |sheet, cx| sheet.toggle_linked(0, cx)));
+        }
+        if share == "publish" {
+            cx.update(|cx| sheet.update(cx, |sheet, cx| sheet.share(cx)));
+            settle(&mut cx, 30);
+            if let Some(url) = cx.update(|cx| sheet.read(cx).url().map(str::to_owned)) {
+                eprintln!("shared: {url}");
+            }
+        }
+    }
     // Stand still long enough for the caret's line to show its age.
     // PILE_SNAPSHOT_SETTINGS=<state>: Settings instead (the sheet over the page with
     // PILE_SNAPSHOT_PHONE), with no Cloudflare client and the agent's zero-retention list a small
@@ -228,15 +256,33 @@ fn main() {
     };
     let mut tall_window = None;
     let mut page = None;
+    // pile's server for the `server…` states, kept up until the picture is taken.
+    let mut _server_running = None;
+    let mut joining_mac = None;
     let bucket = scratch.path().join("bucket");
     if let Some(state) = settings.as_deref() {
         let connected = matches!(state, "connected" | "kit" | "kit-check" | "words");
-        let set_up = connected || matches!(state, "agent" | "agent-open");
+        let on_server = state.starts_with("server");
+        let set_up = connected || on_server || matches!(state, "agent" | "agent-open");
         assert!(
             !set_up || std::env::var_os("PILE_DIR").is_none(),
             "PILE_SNAPSHOT_SETTINGS={state} sets up sync and the agent: only in a scratch pile"
         );
         let secrets = Arc::new(pile::sync::InMemory::default());
+        // `server…`: a pile on pile's own server (the native one, over a scratch folder), this
+        // Mac its first device, a laptop added and an old phone removed; `server-join` is the
+        // phone, not syncing yet, given the Mac's code.
+        if on_server {
+            use pile::sync::Secrets as _;
+            let running = server_pile(&scratch.path().join("server"), state == "server-update");
+            if state == "server-join" {
+                joining_mac = Some(running.1.clone());
+            } else {
+                secrets.save(&running.1).unwrap();
+            }
+            cx.update(|cx| cx.set_global(pile::settings_page::ServerBundleSource(Some(running.2.clone()))));
+            _server_running = Some(running);
+        }
         if connected {
             use pile::sync::Secrets as _;
             std::fs::create_dir_all(&bucket).unwrap();
@@ -278,11 +324,12 @@ fn main() {
                 api: "https://api.cloudflare.com/client/v4".into(),
                 port: 0,
                 s3_endpoint: None,
+                workers_dev: None,
             });
             cx.set_global(pile::settings_page::CloudflareClient(client));
             pile::agent::use_credentials(std::rc::Rc::new(pile::agent::MemoryCredentials::default()), cx);
             pile::sync::init(Some("Mac".into()), secrets, cx);
-            if connected {
+            if connected || on_server {
                 pile::sync::sync_now(cx);
                 let an_hour_ago = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1);
                 cx.set_global(pile::backup::BackupStatus {
@@ -406,12 +453,51 @@ fn main() {
         if state == "waiting" {
             // The wait for the browser runs off the UI thread and blocks it until it ends:
             // drawn as it starts, then let go.
-            waiting = Some(page);
+            waiting = Some(page.clone());
         } else {
             for _ in 0..4 {
                 cx.advance_clock(std::time::Duration::from_millis(100));
                 cx.run_until_parked();
             }
+        }
+        // The server's states go over the network (threads): stepped until they show.
+        let until = |cx: &mut HeadlessAppContext, text: &str| {
+            for _ in 0..1000 {
+                cx.run_until_parked();
+                if cx.update(|cx| page.read(cx).visible_text(cx)).contains(text) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("{state}: never showed {text:?}");
+        };
+        match state {
+            "server" | "server-update" => until(&mut cx, "Laptop — added"),
+            "server-add" | "server-compare" => {
+                until(&mut cx, "Laptop — added");
+                cx.update_window(handle, |_, window, cx| page.update(cx, |page, cx| page.server_add_named("iPhone", window, cx)))
+                    .unwrap();
+                until(&mut cx, "pile:j1.");
+                if state == "server-compare" {
+                    let text = cx.update(|cx| page.read(cx).visible_text(cx));
+                    let code = text.lines().find(|l| l.starts_with("pile:j1.")).unwrap().to_owned();
+                    std::thread::spawn(move || {
+                        let invite = pile_protocol::invite::Invite::parse(&code).unwrap();
+                        let key = pile_protocol::device::DeviceKey::generate().unwrap();
+                        let _ = pile_sync::server::ServerStore::join(&invite, key, std::time::Duration::from_secs(60), |_| {});
+                    });
+                    until(&mut cx, "Does iPhone show");
+                }
+            }
+            "server-join" => {
+                let mac: pile_sync::connection::Connection = joining_mac.take().unwrap();
+                let store = mac.server.as_ref().unwrap().store().unwrap();
+                let invitation = store.invite(false, "iPhone", &mac.keys().unwrap()).unwrap();
+                let code = invitation.code();
+                cx.update_window(handle, |_, window, cx| page.update(cx, |page, cx| page.open_code(&code, window, cx))).unwrap();
+                until(&mut cx, "shows ");
+            }
+            _ => {}
         }
     }
     // PILE_SNAPSHOT_KIT_HTML=path, connected: the recovery kit's page for the scratch connection,
@@ -475,4 +561,42 @@ fn main() {
     if let Some(page) = waiting {
         cx.update(|cx| page.update(cx, |page, cx| page.cancel_sign_in(cx)));
     }
+}
+
+/// pile's own server, natively over `dir`, with this Mac as its first device, a laptop added
+/// by it and an old phone added and then removed: the server, this Mac's connection, and the
+/// bundle Settings would put up (the one the server runs, or with `newer` another).
+fn server_pile(
+    dir: &std::path::Path,
+    newer: bool,
+) -> (pile_server_native::Running, pile_sync::connection::Connection, Arc<pile_sync::server_bundle::ServerBundle>) {
+    use pile_sync::server::ServerStore;
+    let made = |n: u8| {
+        let js = format!("export default {{}} // {n}\n");
+        let file = format!("shim.js\tapplication/javascript+module\t{}\n{js}", js.len());
+        Arc::new(pile_sync::server_bundle::ServerBundle::parse(file.as_bytes()).unwrap())
+    };
+    let running_bundle = made(1);
+    let options = pile_server_native::Options { bundle: Some(running_bundle.sha256.clone()), ..Default::default() };
+    let running = pile_server_native::Running::folder(dir, options).unwrap();
+    let setup = running.started.setup.clone().unwrap();
+    let key = pile_protocol::device::DeviceKey::generate().unwrap();
+    let store = ServerStore::setup(&setup, key.clone()).unwrap();
+    let master = pile_sync::Keys::generate().unwrap();
+    let keys = pile_sync::Keys::new(&master);
+    for (name, removed) in [("Laptop", false), ("Old iPhone", true)] {
+        let invitation = store.invite(false, name, &keys).unwrap();
+        let invite = invitation.invite.clone();
+        let joining = std::thread::spawn(move || {
+            let key = pile_protocol::device::DeviceKey::generate().unwrap();
+            ServerStore::join(&invite, key, std::time::Duration::from_secs(30), |_| {}).unwrap().0.device()
+        });
+        store.confirm(&invitation, Some(&master), std::time::Duration::from_secs(30), |_| true).unwrap();
+        let device = joining.join().unwrap();
+        if removed {
+            store.remove(device).unwrap();
+        }
+    }
+    let mac = pile_sync::connection::Connection::on_server(store.server(), &key, &master);
+    (running, mac, if newer { made(2) } else { running_bundle })
 }

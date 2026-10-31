@@ -3,10 +3,12 @@
 //! /v1/events`) is checked by the gateway the same way, then handed to the object, whose
 //! socket the device keeps.
 //!
-//! Each request asks the object once (its device's grant, `/auth`; or the control request
-//! itself, `/call`); a manifest written or removed asks twice more, before the bucket is
-//! touched (`/manifest-begin`, stored as pending) and after (`/manifests`). On the free plan's
-//! 100,000 Durable Object requests a day, that's about as many Worker requests.
+//! Each signed request asks the object once (its device's grant, `/auth`, which also begins a
+//! manifest's change, stored as pending before it answers; or the control request itself,
+//! `/call`); a manifest written or removed asks once more after the bucket's part
+//! (`/manifests`). On the free plan's 100,000 Durable Object requests a day, that's about as
+//! many Worker requests. A shared page's reader (`GET /p/…`) never asks the object: only the
+//! bucket.
 
 use js_sys::Uint8Array;
 use pile_protocol::api::{Code, Gen};
@@ -14,7 +16,7 @@ use pile_protocol::device::DeviceId;
 use pile_protocol::request::Signed;
 use pile_server::control::{Call, Change, Control, Grant, wire};
 use pile_server::gateway::{Route, refusal, route};
-use pile_server::registry::{Op, Refused};
+use pile_server::registry::{Fresh, Op, Refused};
 use pile_server::{Gateway, Head, Request as PileRequest, Response as PileResponse};
 use serde::Serialize;
 use worker::{Context, Env, Method, RequestInit, Result, Stub, event};
@@ -45,7 +47,12 @@ async fn fetch(request: web_sys::Request, env: Env, _ctx: Context) -> Result<web
     if head.target.starts_with("/phase0/") {
         return crate::phase0::answer(&env, head, body, now).await;
     }
-    let gateway = Gateway { bucket: R2::of(&env)?, control: DoControl::of(&env)?, build: env!("CARGO_PKG_VERSION") };
+    let gateway = Gateway {
+        bucket: R2::of(&env)?,
+        control: DoControl::of(&env)?,
+        build: env!("CARGO_PKG_VERSION"),
+        bundle: env.var("PILE_BUNDLE").ok().map(|v| v.to_string()),
+    };
     if route(&head.method, &head.target) == Some(Route::Events) {
         return events(&gateway, &request, &head, now).await;
     }
@@ -135,22 +142,33 @@ impl DoControl {
 }
 
 impl Control for DoControl {
-    async fn auth(&self, signed: &Signed, op: Op<'_>, now: i64) -> std::result::Result<Grant, Refused> {
-        let auth = wire::Auth { signed: signed.into(), op: wire::OpWire::of(op), now };
+    /// Answered once the object has stored the nonce it kept, and the change `begin` makes as
+    /// pending: one it doesn't hear the end of is finished on its own once the bucket shows it
+    /// done, so no listing is taken as current meanwhile.
+    async fn auth(
+        &self,
+        signed: &Signed,
+        op: Op<'_>,
+        fresh: Fresh,
+        begin: Option<(&str, Change)>,
+        now: i64,
+    ) -> std::result::Result<Grant, Refused> {
+        let auth = wire::Auth {
+            signed: signed.into(),
+            op: wire::OpWire::of(op),
+            write_once: match fresh {
+                Fresh::WriteOnce { len } => Some(len),
+                Fresh::Strict => None,
+            },
+            begin: begin.map(|(name, change)| wire::Begin { name: name.to_owned(), change }),
+            now,
+        };
         let (_, body) = self.ask("/auth", &auth).await?;
         let granted: wire::Granted = serde_json::from_slice(&body).map_err(unavailable)?;
         match (DeviceId::parse(&granted.device), Gen::parse(&granted.generation)) {
             (Some(device), Some(generation)) => Ok(Grant { device, generation, pending: granted.pending }),
             _ => Err(unavailable("a grant that doesn't read")),
         }
-    }
-
-    /// Answered once the object has stored the change as pending: one it doesn't hear the end
-    /// of is finished on its own once the bucket shows it done, so no listing is taken as
-    /// current meanwhile.
-    async fn manifest_begin(&self, by: DeviceId, name: &str, change: Change, now: i64) -> std::result::Result<(), Refused> {
-        let begin = wire::Begin { by: by.to_string(), name: name.to_owned(), change, now };
-        self.ask("/manifest-begin", &begin).await.map(drop)
     }
 
     /// The generation after a manifest written or removed; `None` if the object didn't say

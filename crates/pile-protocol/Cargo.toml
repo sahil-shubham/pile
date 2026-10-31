@@ -51,4 +51,5 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     "cfg(verus_bug_request_space)",
     "cfg(verus_bug_invite_max_server)",
     "cfg(verus_bug_replay_floor_stays)",
+    "cfg(verus_bug_resume_keeps_earlier)",
 ] }

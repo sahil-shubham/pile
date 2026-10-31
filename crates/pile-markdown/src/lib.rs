@@ -11,6 +11,7 @@ pub mod change;
 pub mod colour;
 pub mod commands;
 pub mod decoration;
+pub mod events;
 pub mod focus;
 #[cfg(feature = "fuzz")]
 #[doc(hidden)]

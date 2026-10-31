@@ -1,14 +1,22 @@
-//! CPU per request on a real Worker (`docs/research/server-cpu.md`): the `cpu` build of
-//! pile's Worker deployed for the run to a `pile-poc-*` Worker and bucket of its own, taken back
-//! at the end whatever happens. `cargo test -p pile-sync --test worker_cpu -- --ignored
-//! --nocapture`, with the credentials as for `tests/worker.rs` (and *Account Analytics: Read*,
-//! which this needs).
+//! CPU per request on a real Worker (`docs/research/server-cpu.md`): a build of pile's Worker
+//! deployed for the run to a `pile-poc-*` Worker and bucket of its own, taken back at the end
+//! whatever happens. `cargo test -p pile-sync --test worker_cpu -- --ignored --nocapture`, with
+//! the credentials as for `tests/worker.rs` (and *Account Analytics: Read*, which this needs).
+//! Two runs:
+//!
+//! - `cpu_per_request_on_a_real_worker`: the `cpu` build's experiments, every way of handling a
+//!   body side by side (the doc's tables);
+//! - `the_shipped_requests_stay_under_half_the_cpu_budget`: the shipped build, every kind of
+//!   request it answers, warm, at the body sizes it takes; each kind's median CPU must stay
+//!   under 5 ms, half the free plan's 10 (§7, item 2), so a route that reads a body can't ship
+//!   unnoticed.
 //!
 //! Each request is sent alone, at least two seconds after the one before, so the analytics'
 //! row for its second (`workersInvocationsAdaptive`, one row a second) is its own; the CPU
 //! routes also pad their answer to a size of the request's own (`tag`), which the row's
-//! response size confirms. What it found goes to `target/pile-poc/cpu-run.json` (every
-//! request, its row) and a table on stderr; the doc is written from those by hand.
+//! response size confirms. What it found goes to `target/pile-poc/cpu-run.json` (or
+//! `budget-run.json`: every request, its row) and a table on stderr; the doc is written from
+//! those by hand.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -354,22 +362,24 @@ fn report(samples: &[Sample], path: &std::path::Path) {
     }
 }
 
-#[test]
-#[ignore = "needs a Cloudflare account: CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN, or ~/.config/pile-poc/cloudflare.env"]
-fn cpu_per_request_on_a_real_worker() {
+/// Deploys the build with `features` for the run, runs `go` against it, reads the analytics
+/// while the Worker is still there, and takes everything back whatever happened: the samples,
+/// each with its row (also written to `target/pile-poc/<file>`). `None` without credentials.
+fn on_a_real_worker(label: &str, features: &[&str], file: &str, go: impl FnOnce(&Bench, &Deployed)) -> Option<Vec<Sample>> {
     let credentials = match Credentials::load() {
         Ok(credentials) => credentials,
         Err(missing) => {
             eprintln!("{missing}");
-            return;
+            return None;
         }
     };
     let account = Account::new(Guarded::new(credentials));
-    let deployed = match deploy::deploy(&account, true, || bundle::build(true, &["cpu"])) {
+    let phase0 = !features.is_empty();
+    let deployed = match deploy::deploy(&account, phase0, || bundle::build(true, features)) {
         Ok(deployed) => deployed,
         Err(stopped) => panic!("the deploy stopped: {stopped}"),
     };
-    eprintln!("cpu: {} up in {:.1} s, wasm {} bytes", deployed.name, deployed.took.as_secs_f64(), deployed.wasm_size);
+    eprintln!("{label}: {} up in {:.1} s, wasm {} bytes", deployed.name, deployed.took.as_secs_f64(), deployed.wasm_size);
     let since = Timestamp::now() - SignedDuration::from_secs(120);
     let tls = ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::NativeTls)
@@ -385,12 +395,12 @@ fn cpu_per_request_on_a_real_worker() {
         last: RefCell::new(Instant::now()),
         next_tag: RefCell::new(0),
     };
-    let ran = catch_unwind(AssertUnwindSafe(|| experiments(&bench, &deployed)));
+    let ran = catch_unwind(AssertUnwindSafe(|| go(&bench, &deployed)));
 
     // Whatever happened: the analytics read while the Worker is there, then everything taken
     // back.
     let mut samples = bench.samples.take();
-    let path = bundle::target().join("pile-poc").join("cpu-run.json");
+    let path = bundle::target().join("pile-poc").join(file);
     report(&samples, &path);
     let until = Timestamp::now() + SignedDuration::from_secs(30);
     let read = catch_unwind(AssertUnwindSafe(|| {
@@ -398,17 +408,118 @@ fn cpu_per_request_on_a_real_worker() {
         let rows = rows(&account, &deployed.name, since, until, last);
         attribute(&mut samples, &rows);
         report(&samples, &path);
-        std::fs::write(path.with_file_name("cpu-rows.json"), serde_json::to_string_pretty(&rows).unwrap()).unwrap();
+        std::fs::write(path.with_extension("rows.json"), serde_json::to_string_pretty(&rows).unwrap()).unwrap();
     }));
     match deploy::undo(&account, &deployed.name) {
-        Ok(undone) => eprintln!("cpu: {undone}"),
-        Err(e) => eprintln!("cpu: undo refused: {e}"),
+        Ok(undone) => eprintln!("{label}: {undone}"),
+        Err(e) => eprintln!("{label}: undo refused: {e}"),
     }
     let left = (account.scripts().map(|s| s.contains(&deployed.name)), account.poc_buckets().map(|b| b.contains(&deployed.name)));
-    eprintln!("cpu: afterwards the script is there: {:?}, the bucket: {:?}", left.0, left.1);
+    eprintln!("{label}: afterwards the script is there: {:?}, the bucket: {:?}", left.0, left.1);
     for outcome in [ran, read] {
         if let Err(panic) = outcome {
             resume_unwind(panic);
         }
     }
+    Some(samples)
+}
+
+#[test]
+#[ignore = "needs a Cloudflare account: CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN, or ~/.config/pile-poc/cloudflare.env"]
+fn cpu_per_request_on_a_real_worker() {
+    on_a_real_worker("cpu", &["cpu"], "cpu-run.json", experiments);
+}
+
+/// A share's id: 26 characters of base32.
+fn a_share() -> String {
+    random::<26>().unwrap().iter().map(|b| b"abcdefghijklmnopqrstuvwxyz234567"[(b % 32) as usize] as char).collect()
+}
+
+/// Every kind of request the shipped Worker answers, as a device (or a shared page's reader)
+/// sends it, once the isolate is warm.
+fn shipped_kinds(bench: &Bench, run: &Deployed) {
+    let mac = ServerStore::setup(&run.setup, bench.key.clone()).unwrap();
+    // A new isolate's first request costs 12–32 ms (§3.1): not what's measured.
+    for _ in 0..3 {
+        let _ = mac.hello();
+    }
+    let sizes = [KIB, MIB, 8 * MIB];
+    let bodies: Vec<Vec<u8>> = sizes.iter().map(|&s| bytes_of(s)).collect();
+    for _ in 0..REPEATS {
+        bench.shipped("hello", 0, || mac.hello().map(|h| h.build));
+    }
+    let mut chunks = Vec::new();
+    for (size, body) in sizes.iter().zip(&bodies) {
+        for _ in 0..REPEATS {
+            let name = format!("c/{}", a_key());
+            bench.shipped("put", *size, || mac.put_new(&name, body).map(|w| w.to_string()));
+            chunks.push((*size, name));
+        }
+    }
+    for (size, name) in &chunks {
+        bench.shipped("get", *size, || mac.get(name).map(|b| format!("{} bytes", b.map_or(0, |b| b.len()))));
+    }
+    let prefix = format!("m/{}", a_key());
+    for seq in 1..=REPEATS {
+        let name = format!("{prefix}/{seq}");
+        bench.shipped("manifest put", KIB, || mac.put_new(&name, &bodies[0]).map(|w| w.to_string()));
+    }
+    for seq in 1..REPEATS {
+        let name = format!("{prefix}/{seq}");
+        bench.shipped("manifest delete", 0, || mac.delete(&name).map(|()| "removed".into()));
+    }
+    for _ in 0..REPEATS {
+        bench.shipped("list m/", 0, || mac.list("m/").map(|n| format!("{} names", n.len())));
+        bench.shipped("list c/", 0, || mac.list("c/").map(|n| format!("{} names", n.len())));
+        bench.shipped("devices", 0, || mac.devices().map(|d| format!("{} devices", d.devices.len())));
+    }
+    // A shared page: written, read by anyone, taken down.
+    let share = a_share();
+    let image = format!("p/{share}/{}.png", a_key());
+    bench.shipped("share put", MIB, || mac.share_put(&image, &bodies[1]).map(|w| w.to_string()));
+    for _ in 0..REPEATS {
+        bench.shipped("share put", KIB, || mac.share_put(&format!("p/{share}/index.html"), &bodies[0]).map(|w| w.to_string()));
+    }
+    let page = mac.public_url(&share);
+    let image_url = format!("{}/{image}", bench.url);
+    for url in [&page, &image_url] {
+        for _ in 0..REPEATS {
+            bench.shipped("public get", if *url == page { KIB } else { MIB }, || {
+                let mut r = bench.http.get(url.as_str()).call().map_err(std::io::Error::other)?;
+                let status = r.status().as_u16();
+                let read = r.body_mut().with_config().limit(16 << 20).read_to_vec().map_err(std::io::Error::other)?;
+                if status != 200 {
+                    return Err(std::io::Error::other(format!("{status}")));
+                }
+                Ok(format!("{} bytes", read.len()))
+            });
+        }
+    }
+    bench.shipped("unshare", 0, || mac.unshare(&share).map(|()| "taken down".into()));
+}
+
+#[test]
+#[ignore = "needs a Cloudflare account: CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN, or ~/.config/pile-poc/cloudflare.env"]
+fn the_shipped_requests_stay_under_half_the_cpu_budget() {
+    let Some(samples) = on_a_real_worker("budget", &[], "budget-run.json", shipped_kinds) else {
+        return;
+    };
+    // §7, item 2: each kind's median, warm, at each body size, under half the free plan's 10 ms.
+    const BUDGET_MS: f64 = 5.0;
+    let mut groups: BTreeMap<(String, usize), Vec<f64>> = BTreeMap::new();
+    for s in &samples {
+        assert_ne!(s.status, 0, "{} {} wasn't answered: {}", s.label, size_name(s.size), s.said);
+        let cpu = s.row.as_ref().and_then(|r| r["max"]["cpuTime"].as_f64()).map(|us| us / 1000.0);
+        groups.entry((s.label.clone(), s.size)).or_default().extend(cpu);
+    }
+    let mut over = Vec::new();
+    for ((label, size), cpu) in &mut groups {
+        assert!(!cpu.is_empty(), "no analytics row for {label} {}: the run can't say", size_name(*size));
+        let median = median(cpu);
+        eprintln!("budget: {label} {}: median {median:.2} ms", size_name(*size));
+        if median >= BUDGET_MS {
+            over.push(format!("{label} {} ({median:.2} ms)", size_name(*size)));
+        }
+    }
+    assert!(over.is_empty(), "over half the CPU budget: {}", over.join(", "));
 }

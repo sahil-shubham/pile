@@ -137,6 +137,7 @@ fn stand_in(fake: Fake) -> (Cloudflare, Server) {
         api: format!("{}/client/v4", server.url),
         port: 0,
         s3_endpoint: Some(server.url.clone()),
+        workers_dev: None,
     };
     (cloudflare, server)
 }

@@ -1238,6 +1238,14 @@ pub fn doc_id(page: &Page, path: &Path, pile: &PileDir) -> String {
     resolve_id(page, path, &pile.private(), pile.writer())
 }
 
+/// The id a page inside the pile at `private`'s parent goes by before copies are told apart
+/// (`doc_id`): its own id, or one from its path relative to the pile. It reads nothing but the
+/// page, so a copy of the whole pile elsewhere gives every page the same id it has here (`pile
+/// check`).
+pub fn id_in_pile(page: &Page, path: &Path, private: &Path) -> String {
+    own_id(page).map_or_else(|| path_id(path, private), str::to_owned)
+}
+
 /// `doc_id`, for the pile's private folder and the writer this device writes as.
 ///
 /// A copy of a page (Finder's Duplicate) carries the page's own id, so both would write one

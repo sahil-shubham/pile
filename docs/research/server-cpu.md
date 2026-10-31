@@ -227,6 +227,24 @@ Judged:
 
 Until one of these lands, parts must finish inside the window on a slow uplink (§7, item 4).
 
+### Fixed (2026-10-30)
+
+Both parts landed as recommended (`sync-server.md`, "Slow uploads and the wake floor"):
+
+- **The window.** A write to `c/`, `o/` or `j/` (`gateway::write_once_window`; future asset parts are to join it) is
+  taken if signed no more than `SKEW + length ÷ 16,000 B/s` before (`replay::write_once_fresh`: 2,217 s for 32 MiB),
+  keeps no nonce and meets no floor; the device must still be active. Everything else stays strict. Verus proves the
+  window is exactly those names (G4) and that none of them can be removed or written over (N5), so a write sent again
+  can only find its name taken.
+- **The wake floor: stored nonces, not a larger grace.** The Durable Object stores every nonce it keeps before it
+  answers and a woken instance takes them back (`Replay::resume`, proved to refuse exactly what was taken before, W3).
+  A larger grace was rejected: a nonce seen just before an eviction could be taken again once within it, and the
+  Quint model shows that bringing a removed manifest back (`uploadsLargeGrace`, must fail). Cost: one storage write
+  per strict request; write-once writes add none.
+- `/manifest-begin` is folded into `/auth` (§7, item 3): a manifest write asks the object twice.
+
+So 32 MiB parts are no longer refused for time; their size is a question of retrying a broken upload on a phone.
+
 ## 6. The options, judged
 
 | Option | CPU per request (measured) | Bucket key | Server reads content | Write-once | Removal immediate | Free tier | Verdict |
@@ -249,10 +267,11 @@ Until one of these lands, parts must finish inside the window on a slow uplink (
    16 KiB. A future route that reads, hashes, decrypts, resizes or parses a body would cost 6–45 ms per MiB.
    Once the per-isolate flexibility is used up, that request is cut at 10 ms and can leave the isolate failing
    (§3.5). The check belongs in the CPU suite: assert each shipped kind's warm median CPU stays under half the
-   budget (5 ms), whatever the body size. Run it as Phase 0 runs, by hand and `--ignored`.
+   budget (5 ms), whatever the body size. Run it as Phase 0 runs, by hand and `--ignored`. **Built:**
+   `worker_cpu.rs` `the_shipped_requests_stay_under_half_the_cpu_budget` (§9).
 3. **Give the heaviest request some headroom.** A manifest write makes three object calls (4–7 ms). Folding
    `/manifest-begin` into `/auth` (one call that grants and stores the pending change) would save about 0.9 ms.
-   That is optional, and it's a change to `pile-server`'s control protocol.
+   **Done** (§5, "Fixed").
 4. **Size parts by upload time, not CPU, and stop refusing slow uploads.** Signatures are checked after the
    upload (§5). Until the replay rules change, a part must arrive well inside 120 s on a slow uplink:
    **4 MiB parts** (about 34 s at 1 Mbit/s). By the same argument, `MAX_CHUNK`'s 32 MiB is too large for
@@ -262,7 +281,8 @@ Until one of these lands, parts must finish inside the window on a slow uplink (
    - a ticket only if large bodies ever go to deletable names;
    - and, separately, the 2 s wake floor made to stop refusing requests signed just before a wake.
 
-   This is `pile-protocol`'s and the gateway's to change; this note changes neither.
+   This is `pile-protocol`'s and the gateway's to change; this note changes neither. **Done** (§5, "Fixed"):
+   slow parts are no longer refused, so the 4 MiB limit above no longer applies.
 5. **Don't build** a JS passthrough, `FixedLengthStream`, multipart, presigned URLs or temporary credentials for
    pile's own server. None lowers CPU that matters, and the last two give the server a bucket key and delay
    removal.
@@ -291,8 +311,16 @@ Until one of these lands, parts must finish inside the window on a slow uplink (
 ## 9. Rerunning
 
 `cargo test -p pile-sync --test worker_cpu -- --ignored --nocapture`, with the credentials as for
-`tests/worker.rs` plus *Account Analytics: Read*. It uploads about 200 MiB. It waits up to 30 minutes for the
-analytics (they were more than 10 minutes late once) before taking everything back, and keeps the waiting
-Worker up meanwhile. It writes every request and its row to `target/pile-poc/cpu-run.json` and the analytics
-rows to `cpu-rows.json`, and prints the table. The `burn` requests at the end are meant to exhaust the
-isolate's flexibility; the Worker fails from then on (§3.5), so they go last.
+`tests/worker.rs` plus *Account Analytics: Read*. Two tests, each on a `pile-poc-*` Worker of its own, taken back
+after:
+
+- `cpu_per_request_on_a_real_worker` (the `cpu` build's experiments) uploads about 200 MiB. It waits up to 30 minutes
+  for the analytics (they were more than 10 minutes late once) before taking everything back, and keeps the waiting
+  Worker up meanwhile. It writes every request and its row to `target/pile-poc/cpu-run.json` and the analytics rows
+  to `cpu-run.rows.json`, and prints the table. The `burn` requests at the end are meant to exhaust the isolate's
+  flexibility; the Worker fails from then on (§3.5), so they go last.
+- `the_shipped_requests_stay_under_half_the_cpu_budget` (the shipped build) sends every kind the server answers,
+  warm (three hellos first, outside the count): hello; chunk writes and reads at 1 KiB, 1 MiB and 8 MiB; manifest
+  writes and removals; listings of `m/` and `c/`; the device list; a share's page and image written, read unsigned,
+  taken down. It fails if any kind's median CPU at any size is 5 ms or more, or has no analytics row
+  (`budget-run.json`). Not run in this change: it needs the account.

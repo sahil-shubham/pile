@@ -39,6 +39,7 @@ pub mod devices;
 pub mod crypto;
 pub mod phrase;
 pub mod server;
+pub mod server_bundle;
 pub mod store;
 #[cfg(test)]
 mod test_http;
@@ -337,6 +338,111 @@ pub struct Report {
     pub problems: Vec<String>,
 }
 
+/// The part of a sync state's name that says which connection key it's for (`Sync::state_path`):
+/// a keyed hash, which says nothing of the key.
+pub fn state_tag(keys: &Keys) -> String {
+    keys.name("sync state")[..16].to_owned()
+}
+
+/// What one of the sync states in a pile's `.pile/sync/` says, for `pile check`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct StateSummary {
+    /// Its file's name.
+    pub file: String,
+    /// The device it's for.
+    pub writer: String,
+    /// The connection key it's for (`state_tag`); empty for one kept before states were per key.
+    pub key_tag: String,
+    /// When it was last written (RFC 3339): the last sync that changed anything.
+    pub saved: Option<String>,
+    /// The number of this device's latest manifest (what it last pushed), and the documents
+    /// that names: what other devices get of this one's.
+    pub pushed: Option<u64>,
+    pub pushed_docs: BTreeSet<String>,
+    /// Each other device's manifest last taken (what was last pulled from it), by writer.
+    pub pulled: BTreeMap<String, Pulled>,
+    /// Bytes of other devices' history taken in, all told.
+    pub received_bytes: u64,
+    /// Why it couldn't be read, if it couldn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreadable: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Pulled {
+    /// The device's name, as its manifest gives it.
+    pub name: String,
+    pub seq: u64,
+}
+
+/// Every sync state kept in the pile whose private folder is `private`, by file name. Reads only.
+pub fn state_summaries(private: &Path) -> io::Result<Vec<StateSummary>> {
+    let dir = private.join("sync");
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let file = entry.file_name().to_string_lossy().into_owned();
+        let Some(stem) = file.strip_suffix(".json") else {
+            continue;
+        };
+        let (writer, key_tag) = stem.split_once('.').unwrap_or((stem, ""));
+        let saved = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| jiff::Timestamp::try_from(t).ok())
+            .map(|t| t.to_string());
+        let mut summary = StateSummary {
+            file: file.clone(),
+            writer: writer.to_owned(),
+            key_tag: key_tag.to_owned(),
+            saved,
+            pushed: None,
+            pushed_docs: BTreeSet::new(),
+            pulled: BTreeMap::new(),
+            received_bytes: 0,
+            unreadable: None,
+        };
+        match std::fs::read(entry.path())
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| serde_json::from_slice::<State>(&bytes).map_err(|e| e.to_string()))
+        {
+            Ok(state) => {
+                if let Some(published) = &state.published {
+                    summary.pushed = Some(published.seq);
+                    summary.pushed_docs = published.docs.keys().cloned().collect();
+                }
+                summary.pulled = state
+                    .seen
+                    .iter()
+                    .map(|(writer, seen)| {
+                        let pulled = Pulled {
+                            name: seen.name.clone(),
+                            seq: seen.seq,
+                        };
+                        (writer.clone(), pulled)
+                    })
+                    .collect();
+                summary.received_bytes = state
+                    .received
+                    .values()
+                    .flat_map(BTreeMap::values)
+                    .flat_map(BTreeMap::values)
+                    .sum();
+            }
+            Err(e) => summary.unreadable = Some(e),
+        }
+        out.push(summary);
+    }
+    out.sort_by(|a, b| a.file.cmp(&b.file));
+    Ok(out)
+}
+
 pub struct Sync<'a> {
     pile: &'a PileDir,
     store: &'a dyn Store,
@@ -384,14 +490,13 @@ impl<'a> Sync<'a> {
         self.pile.writer()
     }
 
-    /// `.pile/sync/<writer>.<keyed hash>.json`: one per connection key, so a device that moves
-    /// to another bucket starts over there rather than taking this one's record for it.
+    /// `.pile/sync/<writer>.<keyed hash>.json`: one per connection key (`state_tag`), so a device
+    /// that moves to another bucket starts over there rather than taking this one's record for it.
     fn state_path(&self) -> PathBuf {
-        let tag = &self.keys.name("sync state")[..16];
         self.pile
             .private()
             .join("sync")
-            .join(format!("{}.{tag}.json", self.writer()))
+            .join(format!("{}.{}.json", self.writer(), state_tag(self.keys)))
     }
 
     /// Where the state was kept before it was per connection (2026-10-19), read until the first

@@ -10,8 +10,9 @@
 //! doc carries.
 //!
 //! On Cloudflare: every request to the server is a Worker request and one Durable Object
-//! request (its check), plus two more for a manifest written or removed (the change begun
-//! before the bucket's part, finished after it); opening the doorbell is a Worker request and
+//! request (its check, which for a manifest written or removed also begins the change before
+//! the bucket's part), plus one more for a manifest written or removed (the change finished
+//! after it); opening the doorbell is a Worker request and
 //! two Durable Object requests (the check, then the socket handed to the object); the
 //! doorbell's pings are free and an idle socket costs no duration
 //! (https://developers.cloudflare.com/durable-objects/platform/pricing/). An R2 write or listing
@@ -132,9 +133,10 @@ fn before_cost([puts, gets, lists, deletes, _]: [u64; 5]) -> Cost {
 fn after_cost(spent: Tally, manifest_changes: u64) -> Cost {
     Cost {
         requests: spent.requests as f64,
-        // One check per request but `hello`; two more per manifest written or removed (begun,
-        // finished); one more per doorbell opened (its socket, handed to the object).
-        objects: (spent.requests - spent.hello + 2 * manifest_changes + spent.sockets) as f64,
+        // One check per request but `hello` (a manifest's also begins its change); one more per
+        // manifest written or removed (finished); one more per doorbell opened (its socket,
+        // handed to the object).
+        objects: (spent.requests - spent.hello + manifest_changes + spent.sockets) as f64,
         class_a: spent.class_a() as f64,
         class_b: spent.class_b() as f64,
     }

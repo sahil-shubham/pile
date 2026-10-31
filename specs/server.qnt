@@ -1,12 +1,16 @@
 // pile's sync server (crates/pile-server, run natively or as a Cloudflare Worker with a Durable
-// Object): the design as built at commit 2b9773f, as four models, each with the server's claims
-// about it and the older designs it replaced. specs/README.md lists every check and what it shows.
+// Object): the design as built, as six models, each with the server's claims about it and the
+// older designs it replaced. specs/README.md lists every check and what it shows.
 //
 //   registry          S1  a removed device is never let in again
 //   invites           S2  an invite makes one device, and a guesser gets MISSES tries
 //   confidentiality   S3  the server never holds the pile's key, an invite's secret or any text
 //   manifests         S4  every manifest change is eventually listed by every device that keeps
 //                         listing (G5's part on the server)
+//   uploads           S5  a slow upload by an active device eventually lands; a request sent
+//                         again changes nothing, across Durable Object wakes too
+//   shares            S6  a shared page exposes nothing outside its share, and a share taken
+//                         down is never served again
 //
 // Each design switch is a constant; the modules at the end are the instances checked.
 
@@ -453,8 +457,9 @@ module confidentiality {
 
 // S4 (G5 on the server). A device lists `m/` with the generation it last saw (`If-None-Match`);
 // the server answers 304 without touching the bucket when the generation hasn't moved and no
-// change is pending (gateway.rs:262-271). A change under `m/` is begun with the control plane
-// (`manifest_begin`, stored by the Durable Object before it answers), done in the bucket, and
+// change is pending (gateway.rs `Route::List`). A change under `m/` is begun with the control
+// plane (by the writing request's own `Control::auth`, its `begin`: one call with the grant,
+// stored by the Durable Object before it answers), done in the bucket, and
 // finished (`manifests_changed`: the generation moves). On Cloudflare the gateway runs in the
 // Worker and the control plane in the Durable Object: a reset of the object doesn't stop a
 // Worker's request, so a write can land after the instance that began it is gone.
@@ -529,9 +534,11 @@ module manifests {
     readersKeep,
   }
 
-  // Control::manifest_begin: into memory, then stored before the object answers. `kept`:
-  // storing worked; if not, the request fails before the bucket is touched (the entry stays
-  // in memory: a change never done, which costs listings their 304 until the instance goes).
+  // Control::auth with the change's `begin` (it was a call of its own, /manifest-begin, until
+  // folded into /auth): the device let in, the change into memory, then stored before the
+  // object answers. `kept`: storing worked; if not, the request fails before the bucket is
+  // touched (the entry stays in memory: a change never done, which costs listings their 304
+  // until the instance goes). A refused request begins nothing, so it isn't a step here.
   action begin(kept: bool): bool = all {
     not(NO_BEGIN), live, wstage == "idle", wch != NO_CHANGE,
     // One pending change per name (a map by name, control.rs:107): a removal begun replaces
@@ -731,6 +738,324 @@ module manifests {
   }))
 }
 
+// S5. How fresh a signed request must be (docs/research/server-cpu.md §5;
+// pile_protocol::replay, registry::Fresh, gateway::write_once_window, the Durable Object's
+// stored nonces in doorbell.rs). The server checks a request only once its body has arrived,
+// so an upload's signature is as old as the upload. The adversary has every request the device
+// ever signed and sends any of them again, at any time. The Durable Object is evicted between
+// any two steps and woken by the next request. One device sends, in order, a chunk (`c/`,
+// written once and never removed; slow: 1.92 MB on a slow uplink), a manifest (`m/`, which can
+// be removed) and the manifest's removal, each retried once with a fresh signature if refused.
+// Another device may remove it at any time (acknowledged).
+module uploads {
+  // Before the fix: every write strict, as everything else (its time within SKEW, its nonce
+  // kept). Built: a write of a name written once and never removed is taken as old as its
+  // upload (SKEW + length ÷ RATE), without a nonce.
+  const STRICT_WRITE_ONCE: bool
+  // What a woken object knows of the nonces taken before it. "floor" (before the fix): nothing,
+  // so it takes nothing signed before it woke (less GRACE: in this model, a tick). "grace" (the
+  // other fix judged): nothing, and no floor (a GRACE as long as the network's delays). "stored"
+  // (built): every nonce is stored before its request is answered, and taken back at the wake.
+  const WAKE: str
+  // Seeded bug: deletable names' requests taken in the write-once window too.
+  const RELAX_DELETABLE: bool
+
+  // Time in ticks of 60 s: SKEW (120 s) is 2 ticks; the chunk's own allowance at RATE is 2
+  // more (1,920,000 bytes at 16,000 B/s: 120 s); its upload takes 3 to arrive. A small request
+  // takes 0 or 1. Ages stop at CAP, past every window.
+  pure val SKEW = 2
+  pure val LEN = 2
+  pure val LONG = 3
+  pure val CAP = 5
+  pure val ATTEMPTS = 2
+  // The device's program, in order.
+  pure val PROGRAM = ["chunk", "put", "del"]
+  pure val KINDS = Set("chunk", "put", "del")
+
+  // A request the device signed: its age (ticks since signing), whether the object woke since
+  // (more than GRACE after it was signed), whether it was ever taken, whether its nonce is in
+  // the running object's memory and in its storage, and the device's own copy still on its
+  // way (arriving `dur` ticks after signing).
+  type Signed = { signed: bool, age: int, wake: bool, taken: bool, mem: bool, store: bool, inflight: bool, dur: int }
+  pure val UNSIGNED: Signed = { signed: false, age: 0, wake: false, taken: false, mem: false, store: false, inflight: false, dur: 0 }
+  // The latest answer: to which kind, whether the device's own copy, whether that request
+  // was taken before, its age, and what it was: "written" (201), "taken" (412), "deleted"
+  // (204), "stale", "replayed", "removed".
+  type Ans = { kind: str, own: bool, again: bool, age: int, status: str }
+  pure val NO_ANS: Ans = { kind: "", own: false, again: false, age: 0, status: "" }
+
+  var reqs: str -> List[Signed]   // each kind's attempts
+  var stage: int               // the device's next step in PROGRAM (3: done)
+  var att: int                 // its attempt at that step
+  var chunk: bool              // the bucket holds the chunk
+  var manifest: bool           // ... and the manifest
+  var live: bool               // an instance of the object is running
+  var removed: bool            // the device's removal was acknowledged
+  var deleted: bool            // the device's removal of its manifest was done
+  var last: Ans
+
+  pure def accepted(s: str): bool = s == "written" or s == "taken" or s == "deleted"
+  pure def window(k: str): int = if (k == "chunk") SKEW + LEN else SKEW
+  def relaxed(k: str): bool = if (k == "chunk") not(STRICT_WRITE_ONCE) else RELAX_DELETABLE
+  def at(k: str, n: int): Signed = reqs.get(k)[n]
+  def mapRecs(f: Signed => Signed): str -> List[Signed] = KINDS.mapBy(k => [f(reqs.get(k)[0]), f(reqs.get(k)[1])])
+
+  action init = all {
+    reqs' = KINDS.mapBy(_ => [UNSIGNED, UNSIGNED]),
+    stage' = 0, att' = 0, chunk' = false, manifest' = false, live' = true, removed' = false, deleted' = false,
+    last' = NO_ANS,
+  }
+
+  // The device signs its next step's attempt and sends it.
+  action send(dur: int): bool = all {
+    stage < 3, att < ATTEMPTS,
+    val k = PROGRAM[stage]
+    all {
+      not(at(k, att).signed),
+      dur == (if (k == "chunk") LONG else dur),
+      reqs' = reqs.set(k, reqs.get(k).replaceAt(att, { ...UNSIGNED, signed: true, inflight: true, dur: dur })),
+    },
+    stage' = stage, att' = att, chunk' = chunk, manifest' = manifest, live' = live, removed' = removed, deleted' = deleted,
+    last' = NO_ANS,
+  }
+
+  // What a request finding no object running does: it wakes one, which knows nothing signed
+  // before (more than a tick, i.e. GRACE, earlier) as its own.
+  def awake: str -> List[Signed] = if (live) reqs else mapRecs(r => if (r.signed and r.age > 0) { ...r, wake: true } else r)
+
+  // Request (k, n) reaches the server: the device's own copy (`own`, exactly when its upload
+  // ends), or the adversary's (any time). A request finding no object running wakes one.
+  action arrive(k: str, n: int, own: bool): bool = all {
+    at(k, n).signed,
+    if (own) at(k, n).inflight and at(k, n).age == at(k, n).dur and PROGRAM[stage] == k and att == n else true,
+    val r = awake.get(k)[n]
+    val strict = not(relaxed(k))
+    // Registry::auth: the device must be active, whatever the window; then the window.
+    val refusal =
+      if (removed) "removed"
+      else if (not(strict)) (if (r.age > window(k)) "stale" else "")
+      else if (r.age > SKEW or (WAKE == "floor" and r.wake)) "stale"
+      else if (r.mem or (WAKE == "stored" and r.store)) "replayed"
+      else ""
+    val status =
+      if (refusal != "") refusal
+      else if (k == "chunk") (if (chunk) "taken" else "written")
+      else if (k == "put") (if (manifest) "taken" else "written")
+      else "deleted"
+    val ok = accepted(status)
+    val after = { ...r,
+      taken: r.taken or ok,
+      mem: r.mem or (ok and strict),
+      store: r.store or (ok and strict and WAKE == "stored"),
+      inflight: if (own) false else r.inflight,
+    }
+    all {
+      reqs' = awake.set(k, awake.get(k).replaceAt(n, after)),
+      live' = true,
+      chunk' = (chunk or (k == "chunk" and status == "written")),
+      manifest' = if (k == "put" and status == "written") true else if (k == "del" and status == "deleted") false else manifest,
+      deleted' = (deleted or (k == "del" and status == "deleted")),
+      last' = { kind: k, own: own, again: r.taken, age: r.age, status: status },
+      stage' = if (own and ok) stage + 1 else stage,
+      att' = if (own) (if (ok) 0 else att + 1) else att,
+    },
+    removed' = removed,
+  }
+
+  // A tick of 60 s; nothing on its way is late (each arrives at its time).
+  action tick = all {
+    KINDS.forall(k => reqs.get(k).foldl(true, (acc, r) => acc and not(r.inflight and r.age >= r.dur))),
+    reqs' = mapRecs(r => if (r.signed) { ...r, age: if (r.age < CAP) r.age + 1 else CAP } else r),
+    stage' = stage, att' = att, chunk' = chunk, manifest' = manifest, live' = live, removed' = removed, deleted' = deleted,
+    last' = NO_ANS,
+  }
+
+  // The object evicted: its memory goes, its storage stays.
+  action evict = all {
+    live,
+    live' = false, reqs' = mapRecs(r => { ...r, mem: false }),
+    stage' = stage, att' = att, chunk' = chunk, manifest' = manifest, removed' = removed, deleted' = deleted,
+    last' = NO_ANS,
+  }
+
+  // Another device removes this one (acknowledged); its request wakes the object too.
+  action remove = all {
+    not(removed),
+    removed' = true, live' = true, reqs' = awake,
+    stage' = stage, att' = att, chunk' = chunk, manifest' = manifest, deleted' = deleted,
+    last' = NO_ANS,
+  }
+
+  action sendAny = any { send(0), send(1), send(LONG) }
+  action arriveOwn = any {
+    nondet k = KINDS.oneOf()
+    nondet n = 0.to(ATTEMPTS - 1).oneOf()
+    arrive(k, n, true),
+  }
+
+  action step = any {
+    sendAny,
+    nondet k = KINDS.oneOf()
+    nondet n = 0.to(ATTEMPTS - 1).oneOf()
+    nondet own = Set(true, false).oneOf()
+    arrive(k, n, own),
+    tick,
+    evict,
+    remove,
+  }
+
+  // For the replays (crates/pile-specs tests/server_uploads.rs): the same steps, drawn so that
+  // random traces get through the device's program: the device's own steps weighted up, the
+  // removal only once the chunk was taken.
+  action stepReplay = any {
+    sendAny,
+    arriveOwn,
+    arriveOwn,
+    tick,
+    nondet k = KINDS.oneOf()
+    nondet n = 0.to(ATTEMPTS - 1).oneOf()
+    arrive(k, n, false),
+    evict,
+    all { stage >= 1, remove },
+  }
+
+  // The device keeps going (each step sent, its own copy arriving at its time) and time passes;
+  // nothing forces an eviction, a removal or a replay.
+  val vars = (reqs, stage, att, chunk, manifest, live, removed, deleted, last)
+  temporal fairness = and { weakFair(sendAny, vars), weakFair(arriveOwn, vars), weakFair(tick, vars) }
+
+  // S5 (the claim, liveness): a slow upload by an active device eventually lands. Must FAIL
+  // before the fix (STRICT_WRITE_ONCE: every attempt arrives older than SKEW).
+  temporal SlowUploadLands = fairness implies eventually(chunk or removed)
+
+  // S5a: the device's own request, never taken before, arriving inside its window, is never
+  // refused as stale (in particular: one signed just before the object woke). Must FAIL before
+  // the fix, both for the slow chunk and for the wake floor.
+  val FreshNeverRefused: bool = not(last.own and not(last.again) and not(removed) and last.status == "stale" and last.age <= window(last.kind))
+
+  // S5b: a request sent again that changes a deletable name is refused: none is taken twice.
+  val DeletableTakenOnce: bool = not(last.kind != "chunk" and last.again and accepted(last.status))
+
+  // S5c: so a manifest removed stays removed (no replayed write brings it back).
+  val DeletedStaysDeleted: bool = deleted implies not(manifest)
+
+  // S5d: a write-once write sent again is harmless: the name is taken (412), nothing written.
+  val ReplayedWriteOnceHarmless: bool = (last.kind == "chunk" and last.again and accepted(last.status)) implies last.status == "taken"
+
+  // S5e: removal is immediate: nothing from a removed device is taken, however young its window.
+  val RemovedRefused: bool = not(removed and accepted(last.status))
+
+  val Safety: bool = and { FreshNeverRefused, DeletableTakenOnce, DeletedStaysDeleted, ReplayedWriteOnceHarmless, RemovedRefused }
+
+  // Checked to FAIL (not vacuous): a write-once write is sent again and answered.
+  val NoChunkReplayed: bool = not(last.kind == "chunk" and last.again)
+  // Checked to FAIL (not vacuous): the manifest is written and removed.
+  val NeverDeleted: bool = not(deleted)
+}
+
+// S6. Shared pages (crates/pile-server/src/gateway.rs `public_op`, `serve`, the unshare route;
+// pile_protocol::names::ShareFile). Anyone may ask for any name through the public route. The
+// sharing device writes the share's files (each write possibly still on its way, landing
+// later), removes them, and takes the share down. A request signed before the takedown may
+// land after it.
+module shares {
+  // Before the tombstone: a share is taken down by removing its files.
+  const NO_TOMBSTONE: bool
+  // Seeded bug: the public route serves any name that's there.
+  const SERVE_ANY: bool
+
+  // The pile's own names (a chunk, a manifest, a server note) and the share's files, its
+  // tombstone, and a name pile doesn't use.
+  pure val PILE = Set("c", "m", "s")
+  pure val FILES = Set("page", "img", "manifest", "indexable")
+  pure val PUBLIC = Set("page", "img")
+  pure val NAMES = PILE.union(FILES).union(Set("gone", "other"))
+
+  var bucket: Set[str]
+  var late: Set[str]          // the device's writes on their way
+  var unshared: bool          // a takedown was acknowledged
+  var served: str             // the latest public answer: the name served, "" for 404
+  var servedAfter: bool       // anything of the share served after the takedown
+
+  action init = all { bucket' = PILE, late' = Set(), unshared' = false, served' = "", servedAfter' = false }
+
+  // The device signs and sends a write of `f` (the honest app never shares again once taken
+  // down; what it sent before can still land).
+  action send(f: str): bool = all {
+    FILES.contains(f), not(late.contains(f)), not(unshared),
+    late' = late.union(Set(f)),
+    bucket' = bucket, unshared' = unshared, served' = "", servedAfter' = servedAfter,
+  }
+
+  // It reaches the bucket (a write in place for the page's own files, write-once for images:
+  // either way the name is there after it).
+  action land(f: str): bool = all {
+    late.contains(f),
+    late' = late.exclude(Set(f)), bucket' = bucket.union(Set(f)),
+    unshared' = unshared, served' = "", servedAfter' = servedAfter,
+  }
+
+  action delete(f: str): bool = all {
+    FILES.contains(f),
+    bucket' = bucket.exclude(Set(f)),
+    late' = late, unshared' = unshared, served' = "", servedAfter' = servedAfter,
+  }
+
+  // `DELETE /v1/shares/<id>`: the tombstone first (built), then the files.
+  action unshare = all {
+    bucket' = (if (NO_TOMBSTONE) bucket else bucket.union(Set("gone"))).exclude(FILES),
+    unshared' = true,
+    late' = late, served' = "", servedAfter' = servedAfter,
+  }
+
+  // Anyone asks for `n` unsigned (`GET /p/<id>/…`; or any other path to it).
+  action read(n: str): bool = all {
+    NAMES.contains(n),
+    val ok =
+      if (SERVE_ANY) bucket.contains(n)
+      else PUBLIC.contains(n) and bucket.contains(n) and (NO_TOMBSTONE or not(bucket.contains("gone")))
+    all {
+      served' = if (ok) n else "",
+      servedAfter' = (servedAfter or (ok and unshared and FILES.contains(n))),
+    },
+    bucket' = bucket, late' = late, unshared' = unshared,
+  }
+
+  action step = any {
+    nondet f = FILES.oneOf()
+    any { send(f), land(f), delete(f) },
+    unshare,
+    nondet n = NAMES.oneOf()
+    read(n),
+  }
+
+  // For the replays (tests/server_shares.rs): the same steps, the takedown at most once and the
+  // writes and reads weighted up, so random traces serve pages before it and try after it.
+  action stepReplay = any {
+    nondet f = FILES.oneOf()
+    send(f),
+    nondet f = FILES.oneOf()
+    land(f),
+    nondet f = PUBLIC.oneOf()
+    land(f),
+    nondet f = FILES.oneOf()
+    delete(f),
+    all { not(unshared), bucket.contains("page"), unshare },
+    nondet n = NAMES.oneOf()
+    read(n),
+    nondet n = PUBLIC.oneOf()
+    read(n),
+  }
+
+  // S6 (the claims): a public answer is a share's page or image, nothing else of the bucket...
+  val SharesOnlyPublic: bool = served == "" or PUBLIC.contains(served)
+  // ... and a share taken down is never served again, whatever lands after.
+  val GoneNeverServed: bool = not(servedAfter)
+  val Shares: bool = SharesOnlyPublic and GoneNeverServed
+  // Checked to FAIL (not vacuous): a page is served.
+  val NothingServed: bool = served == ""
+}
+
 module registryBuilt {
   import registry(LOAD_FROM_COPY = false, ACK_ON_COPY_FAILURE = false).*
 }
@@ -784,4 +1109,33 @@ module manifestsBeforeFix {
 }
 module manifestsOld {
   import manifests(NO_BEGIN = true, GRACE_ON_TIME = false, LOAD_FINISHES = false).*
+}
+
+module uploadsBuilt {
+  import uploads(STRICT_WRITE_ONCE = false, WAKE = "stored", RELAX_DELETABLE = false).*
+}
+module uploadsOld {
+  import uploads(STRICT_WRITE_ONCE = true, WAKE = "floor", RELAX_DELETABLE = false).*
+}
+module uploadsStrictWriteOnce {
+  import uploads(STRICT_WRITE_ONCE = true, WAKE = "stored", RELAX_DELETABLE = false).*
+}
+module uploadsWakeFloor {
+  import uploads(STRICT_WRITE_ONCE = false, WAKE = "floor", RELAX_DELETABLE = false).*
+}
+module uploadsLargeGrace {
+  import uploads(STRICT_WRITE_ONCE = false, WAKE = "grace", RELAX_DELETABLE = false).*
+}
+module uploadsRelaxDeletable {
+  import uploads(STRICT_WRITE_ONCE = false, WAKE = "stored", RELAX_DELETABLE = true).*
+}
+
+module sharesBuilt {
+  import shares(NO_TOMBSTONE = false, SERVE_ANY = false).*
+}
+module sharesNoTombstone {
+  import shares(NO_TOMBSTONE = true, SERVE_ANY = false).*
+}
+module sharesServeAny {
+  import shares(NO_TOMBSTONE = false, SERVE_ANY = true).*
 }

@@ -144,6 +144,12 @@ pub struct Options {
     pub clock: Clock,
     /// What a test makes go wrong inside the server.
     pub faults: Faults,
+    /// A setup code's verifier to take, as a Worker takes its `PILE_SETUP` binding, in place of
+    /// making a code of its own (a stand-in for Cloudflare running this server as the Worker
+    /// Settings uploaded).
+    pub setup_given: Option<Setup>,
+    /// The bundle's hash it says in `hello`, as a Worker says its `PILE_BUNDLE` (the stand-in).
+    pub bundle: Option<String>,
 }
 
 type Native = Gateway<Arc<Counted<Faulty<Storage>>>, LocalControl<Arc<Counted<Faulty<Storage>>>, Hub>>;
@@ -209,7 +215,10 @@ pub async fn start(listener: tokio::net::TcpListener, bucket: Storage, options: 
     let now = clock.now();
     let epoch = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
     let (control, problems) = LocalControl::load(bucket.clone(), hub.clone(), now, epoch).await?;
-    let setup = if options.setup || !control.has_devices().await {
+    let setup = if let Some(given) = &options.setup_given {
+        control.add_setup(given, now).await.map_err(|r| io::Error::other(r.message))?;
+        None
+    } else if options.setup || !control.has_devices().await {
         let code = Invite::generate(&url, invite::SETUP)?;
         let setup = Setup { id: code.id, verifier: code.verifier(), expires: now + SETUP_LIFETIME };
         control.add_setup(&setup, now).await.map_err(|r| io::Error::other(r.message))?;
@@ -218,7 +227,7 @@ pub async fn start(listener: tokio::net::TcpListener, bucket: Storage, options: 
         None
     };
     let server = Arc::new(Server {
-        gateway: Gateway { bucket, control, build: env!("CARGO_PKG_VERSION") },
+        gateway: Gateway { bucket, control, build: env!("CARGO_PKG_VERSION"), bundle: options.bundle },
         hub,
         counts: counts.clone(),
         clock: clock.clone(),

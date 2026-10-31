@@ -11,6 +11,9 @@ void pile_ios_register(void);
 // pile: how to keep running in the back (begin returns a UIBackgroundTaskIdentifier, end takes
 // it), so the sync started going there finishes. Call before pile_ios_register.
 void pile_ios_set_background_task(uint64_t (*begin)(void), void (*end)(uint64_t task));
+// pile: a URL opened from outside (another device's code, `pile:j1.…`). Any time, launch included:
+// pile keeps it until its page is up, then opens Settings and joins with it.
+void pile_ios_open_url(const char *url);
 
 // gpui-mobile: GPUI draws into a view controller the app places, instead of its own window.
 // Call before gpui_ios_run_demo.

@@ -36,6 +36,10 @@ pub enum Key {
     /// (before devices had their own, or a bucket whose key was entered by hand). It can't be
     /// cut off alone.
     Shared,
+    /// A device on pile's own server, by its id there: removing it there refuses it from its
+    /// next request. When it was added (and by which device), and removed if it was (seconds
+    /// since 1970).
+    Server { id: String, added: i64, by: Option<String>, removed: Option<i64> },
 }
 
 impl Key {
@@ -43,9 +47,40 @@ impl Key {
     pub fn token(&self) -> Option<(&str, &str)> {
         match self {
             Key::Own { token, name } | Key::Invited { token, name } => Some((token, name)),
-            Key::Shared => None,
+            Key::Shared | Key::Server { .. } => None,
         }
     }
+}
+
+/// The devices on pile's own server (`store`), this one (named `name`) first, then the others by
+/// name, removed ones last: each named as the device that added it sealed its name (`keys`
+/// open it; the server can't); one whose name doesn't open, as its id's start.
+pub fn on_server(store: &crate::server::ServerStore, keys: &crate::Keys, name: &str) -> io::Result<Vec<Device>> {
+    let me = store.device().to_string();
+    let listed = store.devices()?;
+    let mut out: Vec<Device> = listed
+        .devices
+        .iter()
+        .map(|d| {
+            let this = d.id == me;
+            Device {
+                writer: None,
+                name: if this {
+                    name.to_owned()
+                } else {
+                    crate::server::ServerStore::device_name(keys, d).unwrap_or_else(|| format!("Device {}", &d.id[..d.id.len().min(8)]))
+                },
+                this,
+                key: Key::Server { id: d.id.clone(), added: d.added, by: d.by.clone(), removed: d.removed.as_ref().map(|r| r.at) },
+                removable: !this && d.removed.is_none(),
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        let gone = |d: &Device| matches!(d.key, Key::Server { removed: Some(_), .. });
+        (!a.this, gone(a), a.name.to_lowercase()).cmp(&(!b.this, gone(b), b.name.to_lowercase()))
+    });
+    Ok(out)
 }
 
 /// The devices syncing through `connection`'s bucket, this one (named `name`) first, the rest
@@ -54,6 +89,9 @@ impl Key {
 /// its note, and one that never syncs with a key of its own shows once its writing arrives.
 /// A device whose token was removed is left out (its writing stays in the pile).
 pub fn list(pile: &PileDir, connection: &Connection, name: &str) -> io::Result<Vec<Device>> {
+    if let Some(server) = &connection.server {
+        return on_server(&server.store()?, &connection.keys()?, name);
+    }
     let (store, keys) = (connection.store()?, connection.keys()?);
     let seen = Sync::new(pile, store.as_ref(), &keys, name)
         .load_state()

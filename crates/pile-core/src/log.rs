@@ -1390,6 +1390,47 @@ pub fn state_at(
     Ok(replay(&objects, &records, |r| after(r)).map(|(state, _)| (state.seq, state.text)))
 }
 
+/// What a writer's history of a document replays to (`replay_latest`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Replayed {
+    pub seq: u64,
+    pub text: String,
+    /// The latest `save`: (sequence number, state hash).
+    pub saved: Option<(u64, String)>,
+}
+
+/// The latest state of `writer`'s history of a document, found as `DocLog::open` finds it (the
+/// newest segment whose opening snap verifies, replayed up to the first record that doesn't), but
+/// writing nothing: no torn tail is cut, nothing is set aside or moved, no snap is taken. For
+/// `pile check`, which must leave the pile as it found it. `None` if no segment verifies; an
+/// error, as opening would give, if the history holds a format this build can't read.
+pub fn replay_latest(private: &Path, writer: &str, doc_id: &str) -> io::Result<Option<Replayed>> {
+    let (doc, dir) = doc_dirs(private, writer, doc_id);
+    let objects = private.join("objects");
+    let paths = writer_segments(&doc, &dir)?;
+    for path in &paths {
+        if format::of_file(path)? > format::reads() {
+            return Err(format::newer_error("This page's history"));
+        }
+    }
+    for (i, path) in paths.iter().enumerate().rev() {
+        let records = scan(&disk::read(path)?).records;
+        let Some((mut state, _)) = replay(&objects, &records, |_| false) else {
+            continue;
+        };
+        let says_saved = matches!(records.first(), Some(Record::Snap { sv: Some(_), .. }));
+        if state.saved.is_none() && !says_saved {
+            state.saved = last_save_in(&paths[..i], state.seq)?;
+        }
+        return Ok(Some(Replayed {
+            seq: state.seq,
+            text: state.text,
+            saved: state.saved,
+        }));
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

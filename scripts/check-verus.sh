@@ -26,8 +26,11 @@ BUGS=(
   pile-protocol:verus_bug_request_space
   pile-protocol:verus_bug_invite_max_server
   pile-protocol:verus_bug_replay_floor_stays
+  pile-protocol:verus_bug_resume_keeps_earlier
   pile-server:verus_bug_gateway_removes_chunks
   pile-server:verus_bug_registry_any_bound
+  pile-server:verus_bug_window_takes_manifests
+  pile-server:verus_bug_public_reads_manifest
   pile-merge:verus_bug_split_origin
   pile-core:verus_bug_scan_next_at_newline
   pile-core:verus_bug_cut_at_good_len

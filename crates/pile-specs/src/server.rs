@@ -14,7 +14,9 @@ use pile_protocol::device::{DeviceId, DeviceKey};
 use pile_protocol::hpke::KeyPair;
 use pile_protocol::invite::{self, Invite};
 use pile_protocol::{b64, handover, hex, request, sha256, unb64};
-use pile_server::control::Pending;
+use pile_server::control::{Change, Pending};
+use pile_server::registry::{Fresh, Op};
+use pile_server::Control as _;
 use pile_server::memory::Memory;
 use pile_server::registry::Setup;
 use pile_server::{Bucket, Gateway, LocalControl, Object, Page, Put, PutError, Request, Silent};
@@ -104,7 +106,7 @@ impl Pile {
         let bucket = Shared::default();
         let now = 1_000_000;
         let (registry, _) = block_on(pile_server::Registry::load(&bucket, now, 1)).unwrap();
-        let server = Gateway { bucket: bucket.clone(), control: LocalControl::new(bucket.clone(), Silent, registry), build: "replay" };
+        let server = Gateway { bucket: bucket.clone(), control: LocalControl::new(bucket.clone(), Silent, registry), build: "replay", bundle: None };
         let mut pile = Pile { bucket, server: Some(server), now, epoch: 1, received: Vec::new(), nonce: 0, keys: BTreeMap::new() };
         // "A" by the setup code, then "A" invites "B" and "C".
         let setup = Invite { flags: invite::SETUP, id: [0xaa; 16], secret: [0xbb; 16], server: SERVER.into() };
@@ -134,7 +136,7 @@ impl Pile {
         let (control, problems) = block_on(LocalControl::load_reconciled(self.bucket.clone(), Silent, self.now, self.epoch, known)).unwrap();
         assert!(problems.is_empty(), "{problems:?}");
         control.restore_pending(pending);
-        self.server = Some(Gateway { bucket: self.bucket.clone(), control, build: "replay" });
+        self.server = Some(Gateway { bucket: self.bucket.clone(), control, build: "replay", bundle: None });
     }
 
     /// `request`, cut: the instance goes while the bucket writes it sent are on their way.
@@ -163,6 +165,12 @@ impl Pile {
 
     /// The device the models call `device` sends a signed request.
     pub fn send(&mut self, device: &str, method: &str, target: &str, body: &[u8], extra: &[(&str, &str)]) -> Answer {
+        let request = self.sign(device, method, target, body, extra);
+        self.deliver(request)
+    }
+
+    /// A request `device` signs now, to be delivered (`deliver`) now or later, once or more.
+    pub fn sign(&mut self, device: &str, method: &str, target: &str, body: &[u8], extra: &[(&str, &str)]) -> Request<Vec<u8>> {
         self.nonce += 1;
         let mut nonce = [0u8; 16];
         nonce[..8].copy_from_slice(&self.nonce.to_be_bytes());
@@ -172,19 +180,46 @@ impl Pile {
             request::sign(key, method, target, now, &nonce, &sha256(body)).into_iter().map(|(n, v)| (n.to_owned(), v)).collect();
         headers.push(("Content-Length".into(), body.len().to_string()));
         headers.extend(extra.iter().map(|(n, v)| ((*n).to_owned(), (*v).to_owned())));
-        let mut shown = format!("{method} {target}\n").into_bytes();
-        for (n, v) in &headers {
+        Request { method: method.into(), target: target.into(), headers, body: body.to_vec() }
+    }
+
+    /// `request` reaches the server now (kept in `received`).
+    pub fn deliver(&mut self, request: Request<Vec<u8>>) -> Answer {
+        let mut shown = format!("{} {}\n", request.method, request.target).into_bytes();
+        for (n, v) in &request.headers {
             shown.extend_from_slice(format!("{n}: {v}\n").as_bytes());
         }
-        shown.extend_from_slice(body);
+        shown.extend_from_slice(&request.body);
         self.received.push(shown);
-        let request = Request { method: method.into(), target: target.into(), headers, body: body.to_vec() };
-        let response = block_on(self.server().handle(request, now));
+        let response = block_on(self.server().handle(request, self.now));
         Answer { status: response.status, body: response.body.unwrap_or_default(), headers: response.headers }
+    }
+
+    /// Anyone's unsigned request (a shared page's reader).
+    pub fn public(&mut self, method: &str, target: &str) -> Answer {
+        self.deliver(Request { method: method.into(), target: target.into(), headers: Vec::new(), body: Vec::new() })
     }
 
     pub fn send_json<T: serde::Serialize>(&mut self, device: &str, method: &str, target: &str, value: &T) -> Answer {
         self.send(device, method, target, &serde_json::to_vec(value).unwrap(), &[])
+    }
+
+    /// A change under `m/` begun as the gateway begins it: the writing request's own `auth`
+    /// (`Control::auth` with its `begin`), and nothing more of that request.
+    pub fn begin(&mut self, device: &str, name: &str, change: Change) {
+        self.nonce += 1;
+        let mut nonce = [0u8; 16];
+        nonce[..8].copy_from_slice(&self.nonce.to_be_bytes());
+        let (method, op) = match change {
+            Change::Write => ("PUT", Op::WriteManifest(&name[..35])),
+            Change::Removal => ("DELETE", Op::RemoveManifest(&name[..35])),
+        };
+        let now = self.now;
+        let target = format!("/v1/o/{name}");
+        let headers = request::sign(self.key(device), method, &target, now, &nonce, &sha256(b""));
+        let signed = request::verify(method, &target, |n| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str()))
+            .expect("a request just signed");
+        block_on(self.control().auth(&signed, op, Fresh::Strict, Some((name, change)), now)).expect("the device is let in");
     }
 
     /// `by` makes `invite` (`POST /v1/invites`): the status.

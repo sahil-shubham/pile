@@ -41,7 +41,7 @@ use pile_protocol::api::{Code, TIME};
 use pile_protocol::request::{self, Signed};
 use pile_server::control::{Control, wire};
 use pile_server::gateway::refusal;
-use pile_server::registry::{Op, Refused};
+use pile_server::registry::{Fresh, Op, Refused};
 use pile_server::{Bucket as _, Head, Put, Response as PileResponse};
 use serde_json::{Value, json};
 use wasm_bindgen::prelude::*;
@@ -197,7 +197,7 @@ pub async fn answer(env: &Env, request: &web_sys::Request, head: Head, body: Bod
     let granted = GRANTED.with(|g| g.borrow().as_deref() == Some(key_b64.as_str()));
     if variant == "auth" || !granted {
         let control = DoControl::of(env)?;
-        if let Err(no) = control.auth(&signed, Op::Any, now).await {
+        if let Err(no) = control.auth(&signed, Op::Any, Fresh::Strict, None, now).await {
             return Ok(into_response(refusal(&no, now)));
         }
         GRANTED.with(|g| *g.borrow_mut() = Some(key_b64));
@@ -220,7 +220,7 @@ pub async fn answer(env: &Env, request: &web_sys::Request, head: Head, body: Bod
             Ok(json!(ok))
         }
         "json" => {
-            let auth = wire::Auth { signed: (&signed).into(), op: wire::OpWire::of(Op::Any), now };
+            let auth = wire::Auth { signed: (&signed).into(), op: wire::OpWire::of(Op::Any), write_once: None, begin: None, now };
             let mut bytes = 0;
             for _ in 0..n {
                 let text = serde_json::to_vec(&auth).expect("a wire request serializes");

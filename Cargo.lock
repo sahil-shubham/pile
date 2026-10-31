@@ -6028,17 +6028,23 @@ dependencies = [
  "image",
  "jiff",
  "jpeg-decoder",
+ "libc",
  "nucleo-matcher",
+ "objc2 0.6.5",
  "pile-agent",
  "pile-core",
  "pile-editor",
  "pile-markdown",
  "pile-protocol",
+ "pile-server",
+ "pile-server-native",
+ "pile-share",
  "pile-sync",
  "pile-vim",
  "pulldown-cmark",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "smallvec",
  "syntect",
  "tempfile",
@@ -6111,6 +6117,7 @@ dependencies = [
 name = "pile-ios"
 version = "0.0.1"
 dependencies = [
+ "futures",
  "gpui-kit",
  "gpui-pre-mobile",
  "log",
@@ -6221,6 +6228,19 @@ dependencies = [
  "web-sys",
  "worker",
  "worker-sys",
+]
+
+[[package]]
+name = "pile-share"
+version = "0.0.1"
+dependencies = [
+ "blake3",
+ "getrandom 0.2.17",
+ "image",
+ "pile-markdown",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

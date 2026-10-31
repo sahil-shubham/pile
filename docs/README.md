@@ -25,6 +25,8 @@ Research (dated snapshots with sources; plans cite them by section):
 
 | File | What |
 |---|---|
+| `research/sharing.md` | Public link sharing, as built: what a share is (`p/<id>/` files), the id, rendering with the editor's parser, images stripped of metadata, links to shared and unshared notes, updating and unsharing, what's public, the words, the server interface |
+| `research/migration.md` | Moving the journal from per-device bucket tokens onto pile's own server without losing anything: `pile check` (fingerprint, bucket list, compare), the safety nets, each step and what it writes, going back at each step, what can't be undone, the rehearsal on a copy and on 2,000 pages, what's missing |
 | `research/delta-local.md` | Delta reverse-engineered on this Mac: per-thread clones, data layout, no sandbox, ACP/MCP in the binary |
 | `research/agent-extensibility.md` | rmcp, MCP config formats across 9 clients, Agent Skills spec + dirs, ACP registry and Zed's dual architecture |
 | `research/sandboxing.md` | Seatbelt status, Codex/Anthropic/Gemini profiles, Rust crates, bhatti/krucible numbers, clonefile, proxies |

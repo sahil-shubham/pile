@@ -1,7 +1,7 @@
 //! `specs/server.qnt` `manifests` (S4, G5 on the server) against the real control plane and
-//! gateway, as the model's `stepReplay` drives them: the writer's change begun
-//! (`Control::manifest_begin`), the bucket's part (straight from the Worker, so written to the
-//! bucket here), its end (`manifests_changed`) arrived or lost, the grace passing
+//! gateway, as the model's `stepReplay` drives them: the writer's change begun (the writing
+//! request's own `Control::auth`, its `begin`), the bucket's part (straight from the Worker, so
+//! written to the bucket here), its end (`manifests_changed`) arrived or lost, the grace passing
 //! (`finish_stale`, on any request), the Durable Object reset and started again with its stored
 //! pending changes (`restore_pending`), and readers listing `m/` with their ETag as
 //! `ServerStore` does.
@@ -97,7 +97,7 @@ impl Real {
             "init" | "pick" | "abandon" => {}
             "begin" => {
                 let change = if wch.rm { Change::Removal } else { Change::Write };
-                block_on(self.pile.control().manifest_begin(a, &name(wch.n), change, now)).unwrap();
+                self.pile.begin("A", &name(wch.n), change);
                 if pick_bool(p, "kept") {
                     self.keep();
                 }

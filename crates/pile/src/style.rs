@@ -129,7 +129,8 @@ pub struct Space {
     pub chrome: Pixels,
     /// Height of pile's own title bar, which also holds the window buttons.
     pub titlebar: Pixels,
-    /// Where the window buttons sit, from the window's top-left corner.
+    /// Where the window buttons sit, from the window's top-left corner: AppKit's are 14 pt
+    /// circles, so 13 pt down centres them in the 40 pt title bar, on the title's line.
     pub window_buttons: Point<Pixels>,
     /// Width of the sidebar.
     pub sidebar: Pixels,
@@ -215,7 +216,7 @@ impl Style {
                 side: px(32.),
                 chrome: px(14.),
                 titlebar: px(40.),
-                window_buttons: point(px(16.), px(14.)),
+                window_buttons: point(px(16.), px(13.)),
                 sidebar: px(240.),
             },
             caret: Caret {

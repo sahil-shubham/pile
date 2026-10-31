@@ -1,8 +1,9 @@
 //! `pile sync server …`: syncing through pile's own server from a terminal
-//! (`docs/research/sync-server.md`), for trying the proof of concept end to end before
-//! Settings knows about it. The connection (the server, this device's own key, the pile's
-//! encryption key) is kept in the Keychain beside the bucket connection, under the same
-//! account (`PILE_SYNC_ACCOUNT`), and changes nothing of it.
+//! (`docs/research/sync-server.md`), as Settings does. The connection (the server, this
+//! device's own key, the pile's encryption key) is this device's one sync connection in the
+//! Keychain (`Connection` with `server`, under `PILE_SYNC_ACCOUNT`): setting up or joining is
+//! refused on a device that syncs through a bucket already, so nothing replaces that by
+//! accident; moving a pile onto a server waits for its own, checked step.
 
 use std::time::{Duration, Instant};
 
@@ -12,25 +13,24 @@ use pile_protocol::api::Event;
 use pile_protocol::device::{DeviceId, DeviceKey};
 use pile_protocol::invite::{self, Invite};
 use pile_sync::connection::{self, Connection};
-use pile_sync::server::{Doorbell, ServerConnection, ServerStore, Woken};
+use pile_sync::server::{Doorbell, ServerStore, Woken};
 use pile_sync::{Keys, Sync, check_store, phrase};
 
 use crate::sync::{account, ask_or_blank, ask_secret, ask_secret_or_blank, print_words};
 
-const USAGE: &str = "usage: pile sync server setup | invite <device> [--has-key] | join | devices | remove <device> | kit | now | watch | status | forget\n\
+const USAGE: &str = "usage: pile sync server setup | invite <device> | join | devices | remove <device> | kit | now | watch | status | forget\n\
 setup     connect this device as a server's first, with the setup code the server printed (asked for), and the pile's \
 recovery words if it holds a pile already (blank for a new pile)\n\
 invite    add the device named <device>: shows a QR code (and its text) that works once, for ten minutes, waits for \
 that device to join, checks it's the one that scanned it, asks you to compare the code both show, and hands it the key \
-sealed to it; --has-key for a device that syncs this pile already (its key isn't sent)\n\
-join      connect this device with an invite another showed (asked for, not typed after `join`)\n\
+sealed to it\n\
 devices   the server's devices, with who added each and which were removed\n\
 remove    remove a device (its id, or the start of its id, or its name): the server refuses it from its next request\n\
 kit       print the 24 recovery words that open this pile if every device is lost, and the server it's on\n\
 now       sync this pile once through the server\n\
 watch     sync, then again whenever another device publishes (the doorbell), or every few minutes\n\
 status    where this device syncs through, and whether the server answers\n\
-forget    remove this device's server connection from the Keychain (nothing on the server changes)";
+forget    remove this device's connection from the Keychain (nothing on the server changes)";
 
 /// How long `invite` waits for the device to join.
 const INVITE_WAIT: Duration = Duration::from_secs(invite::LIFETIME as u64);
@@ -39,6 +39,7 @@ pub fn cli(args: &[String]) -> Result<(), String> {
     let e = |e: std::io::Error| e.to_string();
     match args.first().map(String::as_str) {
         Some("setup") => {
+            unconnected()?;
             let code = ask_secret("Setup code: ")?;
             let setup = Invite::parse(&code).map_err(|e| e.to_string())?;
             let words = ask_secret_or_blank("Recovery words, if this pile exists already (blank for a new pile): ")?;
@@ -61,17 +62,17 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("kit") => {
-            let connection = load()?;
+            let (connection, server) = load()?;
             let master = connection.master().map_err(e)?;
             let answer = ask_or_blank(&format!(
                 "Show the recovery words for the pile on {}? Anyone who sees them and can read that server's \
                  bucket can read your notes. [y/N] ",
-                connection.server
+                server
             ))?;
             if !matches!(answer.to_lowercase().as_str(), "y" | "yes") {
                 return Err("Not shown.".into());
             }
-            println!("pile's server · {}", connection.server);
+            println!("pile's server · {server}");
             print_words(&phrase::words(&master));
             eprintln!(
                 "Write them on paper and keep it with your important papers: with the server (a new setup code \
@@ -81,14 +82,13 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("invite") => {
-            let has_key = args.iter().any(|a| a == "--has-key");
-            let name = args[1..].iter().filter(|a| *a != "--has-key").cloned().collect::<Vec<_>>().join(" ");
+            let name = args[1..].join(" ");
             if name.trim().is_empty() {
                 return Err("`pile sync server invite <device>`: the device's name, like iPhone".into());
             }
-            let connection = load()?;
-            let (store, keys) = (connection.store().map_err(e)?, connection.keys().map_err(e)?);
-            let invitation = store.invite(has_key, name.trim(), &keys).map_err(e)?;
+            let (connection, _) = load()?;
+            let (store, keys) = (connection.store_on_server()?, connection.keys().map_err(e)?);
+            let invitation = store.invite(false, name.trim(), &keys).map_err(e)?;
             let code = invitation.code();
             if let Some((_, qr)) = pile_protocol::qr::terminal(&code) {
                 println!("{qr}");
@@ -100,11 +100,12 @@ pub fn cli(args: &[String]) -> Result<(), String> {
                 let answer = ask_or_blank(&format!("{name} shows a code: is it {code}? [y/N] ")).unwrap_or_default();
                 matches!(answer.to_lowercase().as_str(), "y" | "yes")
             };
-            let device = store.confirm(&invitation, (!has_key).then_some(&master), INVITE_WAIT, approve).map_err(e)?;
+            let device = store.confirm(&invitation, Some(&master), INVITE_WAIT, approve).map_err(e)?;
             println!("Added {name} ({device}).");
             Ok(())
         }
         Some("join") => {
+            unconnected()?;
             if args.len() > 1 {
                 return Err("`pile sync server join` asks for the invite; don't type it after `join`, where your shell's history keeps it".into());
             }
@@ -119,22 +120,14 @@ pub fn cli(args: &[String]) -> Result<(), String> {
                 eprintln!("Waiting for it to confirm…");
             };
             let (store, handed) = ServerStore::join(&invite, key.clone(), INVITE_WAIT, show).map_err(e)?;
-            let master = match handed {
-                Some(master) => master,
-                // Moving to the server: the key is the one this device syncs this pile with.
-                None => Connection::load(&account())
-                    .map_err(e)?
-                    .ok_or("this invite is for a device that syncs this pile already, and this one doesn't")?
-                    .master()
-                    .map_err(e)?,
-            };
+            let master = handed.ok_or("the inviting device handed over no key")?;
             finish(&store, &key, &master)?;
             println!("Connected to pile's server at {} ({}).", store.server(), store.device());
             Ok(())
         }
         Some("devices") => {
-            let connection = load()?;
-            let (store, keys) = (connection.store().map_err(e)?, connection.keys().map_err(e)?);
+            let (connection, _) = load()?;
+            let (store, keys) = (connection.store_on_server()?, connection.keys().map_err(e)?);
             print_devices(&store, &keys)
         }
         Some("remove") => {
@@ -142,8 +135,8 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             if which.trim().is_empty() {
                 return Err("`pile sync server remove <device>`: its id (from `devices`), the start of it, or its name".into());
             }
-            let connection = load()?;
-            let (store, keys) = (connection.store().map_err(e)?, connection.keys().map_err(e)?);
+            let (connection, _) = load()?;
+            let (store, keys) = (connection.store_on_server()?, connection.keys().map_err(e)?);
             let devices = store.devices().map_err(e)?;
             let matching: Vec<&pile_protocol::api::Device> = devices
                 .devices
@@ -165,8 +158,8 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("now") => {
-            let connection = load()?;
-            let (store, keys) = (connection.store().map_err(e)?, connection.keys().map_err(e)?);
+            let (connection, _) = load()?;
+            let (store, keys) = (connection.store_on_server()?, connection.keys().map_err(e)?);
             let report = sync_once(&pile()?, &store, &keys)?;
             println!("sent {} chunks; updated {}, made {}", report.sent, report.updated.len(), report.made.len());
             for problem in &report.problems {
@@ -175,10 +168,10 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Some("watch") => {
-            let connection = load()?;
+            let (connection, _) = load()?;
             // One store for every sync: it keeps the manifests' listing, so a sync that finds
             // nothing new costs the bucket nothing.
-            let (pile, store, keys) = (pile()?, connection.store().map_err(e)?, connection.keys().map_err(e)?);
+            let (pile, store, keys) = (pile()?, connection.store_on_server()?, connection.keys().map_err(e)?);
             let bell = Doorbell::open(&store);
             loop {
                 match sync_once(&pile, &store, &keys) {
@@ -207,28 +200,66 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             }
         }
         Some("status") => {
-            match ServerConnection::load(&account()).map_err(e)? {
+            match Connection::load(&account()).map_err(e)?.filter(|c| c.server.is_some()) {
                 None => println!("not connected to a server: `pile sync server setup` or `pile sync server join`"),
                 Some(connection) => {
-                    let store = connection.store().map_err(e)?;
+                    let store = connection.store_on_server()?;
                     println!("server {} · this device {}", store.server(), store.device());
                     match store.hello() {
-                        Ok(hello) => println!("it answers: protocols {:?}, build {}, bucket {}", hello.protocols, hello.build, hello.bucket),
+                        Ok(hello) => println!(
+                            "it answers: protocols {:?}, build {}, bucket {}{}",
+                            hello.protocols,
+                            hello.build,
+                            hello.bucket,
+                            hello.bundle.map_or(String::new(), |b| format!(", bundle {b}"))
+                        ),
                         Err(error) => println!("it doesn't answer: {error}"),
                     }
                 }
             }
             Ok(())
         }
-        Some("forget") => ServerConnection::forget(&account()).map_err(e),
+        Some("forget") => {
+            load()?;
+            Connection::forget(&account()).map_err(e)
+        }
         _ => Err(USAGE.into()),
     }
 }
 
-fn load() -> Result<ServerConnection, String> {
-    ServerConnection::load(&account())
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "not connected to a server: `pile sync server setup` or `pile sync server join`".into())
+/// This device's connection, when it's to pile's server, and the server's address.
+fn load() -> Result<(Connection, String), String> {
+    let connection = Connection::load(&account()).map_err(|e| e.to_string())?;
+    match connection {
+        Some(c) if c.server.is_some() => {
+            let url = c.server.as_ref().map(|s| s.url.clone()).unwrap_or_default();
+            Ok((c, url))
+        }
+        Some(_) => Err("this device syncs through a bucket, not pile's server: `pile sync …`".into()),
+        None => Err("not connected to a server: `pile sync server setup` or `pile sync server join`".into()),
+    }
+}
+
+/// Refuses to connect a device that syncs already: its connection would be replaced.
+fn unconnected() -> Result<(), String> {
+    match Connection::load(&account()).map_err(|e| e.to_string())? {
+        None => Ok(()),
+        Some(c) => Err(format!(
+            "this device syncs through {} already, and connecting would replace that: `pile sync forget` first, or \
+             try it on another pile with PILE_SYNC_ACCOUNT=<name>",
+            c.place()
+        )),
+    }
+}
+
+trait OnServer {
+    fn store_on_server(&self) -> Result<ServerStore, String>;
+}
+
+impl OnServer for Connection {
+    fn store_on_server(&self) -> Result<ServerStore, String> {
+        self.server.as_ref().ok_or("not a server connection")?.store().map_err(|e| e.to_string())
+    }
 }
 
 /// Checks the server takes this device's writing as a bucket would (`check_store`, unchanged
@@ -240,7 +271,7 @@ fn finish(store: &ServerStore, key: &DeviceKey, master: &[u8; 32]) -> Result<(),
     if connection::holds_pile(store).map_err(|e| e.to_string())? && !connection::opens_pile(store, &keys).map_err(|e| e.to_string())? {
         return Err("the server holds a pile this key doesn't open: these are another pile's words".into());
     }
-    ServerConnection::new(store.server(), key, master).save(&account()).map_err(|e| e.to_string())
+    Connection::on_server(store.server(), key, master).save(&account()).map_err(|e| e.to_string())
 }
 
 fn pile() -> Result<PileDir, String> {

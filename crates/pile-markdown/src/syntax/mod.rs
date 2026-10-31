@@ -408,10 +408,14 @@ pub fn lone_dash_underline(heading: &str) -> bool {
     heading.trim_end().rsplit_once('\n').is_some_and(|(_, underline)| underline.ends_with('-') && !underline.ends_with("--"))
 }
 
-/// The options pile parses with, for the fuzz targets' raw parser runs.
-#[cfg(feature = "fuzz")]
+/// The options pile parses with: for the fuzz targets' raw parser runs, and for [`crate::events`].
 pub(crate) fn parser_options() -> crate::pulldown::Options {
     ingest::options()
+}
+
+/// The end of `doc`'s frontmatter (its closing line, before the line break), if it has one: for [`crate::events`].
+pub(crate) fn frontmatter_end(doc: &Text) -> Option<usize> {
+    frontmatter::scan(doc).map(|fm| fm.end())
 }
 
 /// Documents above this size widen to a full parse on a background task instead of in the keystroke (D7, I10).

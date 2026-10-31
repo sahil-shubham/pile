@@ -237,14 +237,7 @@ fn settle_front(cx: &mut App) {
     {
         return;
     }
-    let timer = front.then(|| {
-        cx.spawn(async move |cx| {
-            loop {
-                cx.background_executor().timer(EVERY).await;
-                cx.update(sync_now);
-            }
-        })
-    });
+    let timer = front.then(|| timer(cx));
     let state = cx.global_mut::<State>();
     state.front = front;
     state.timer = timer;
@@ -257,6 +250,48 @@ fn settle_front(cx: &mut App) {
     }
     sync_now(cx);
     let_go_if_idle(cx);
+}
+
+/// What syncs while pile is in front: every 30 seconds through a bucket; through pile's own
+/// server, whenever another device publishes (its doorbell rings) and otherwise every 5 minutes,
+/// or every 30 seconds while the doorbell is down (`Doorbell::next`). The doorbell is a thread of
+/// its own, so its long waits hold no executor; it stops once this is dropped and it next wakes.
+fn timer(cx: &mut App) -> Task<()> {
+    let store = cx
+        .try_global::<State>()
+        .and_then(|state| state.connection.as_ref()?.server.as_ref()?.store().ok());
+    let Some(store) = store else {
+        return cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor().timer(EVERY).await;
+                cx.update(sync_now);
+            }
+        });
+    };
+    let (ring, mut rung) = futures::channel::mpsc::unbounded::<()>();
+    std::thread::spawn(move || {
+        use pile_protocol::api::Event;
+        use pile_sync::server::{Doorbell, Woken};
+        let bell = Doorbell::open(&store);
+        let mut since = std::time::Instant::now();
+        loop {
+            match bell.next(since) {
+                // Who joined says nothing of what to take in.
+                Woken::Event(Event::Added { .. }) => continue,
+                _ => {
+                    if ring.unbounded_send(()).is_err() {
+                        return;
+                    }
+                    since = std::time::Instant::now();
+                }
+            }
+        }
+    });
+    cx.spawn(async move |cx| {
+        while futures::StreamExt::next(&mut rung).await.is_some() {
+            cx.update(sync_now);
+        }
+    })
 }
 
 /// How the system keeps pile running after it goes to the back (iOS: `beginBackgroundTask`):
@@ -303,7 +338,7 @@ pub fn link(cx: &App) -> Option<String> {
     cx.try_global::<State>()?
         .connection
         .as_ref()
-        .filter(|c| c.minted.is_none())
+        .filter(|c| c.minted.is_none() && c.server.is_none())
         .map(Connection::link)
 }
 
@@ -546,6 +581,128 @@ pub fn devices(cx: &mut App) -> Task<Result<Vec<pile_sync::devices::Device>, Str
     })
 }
 
+// ---- pile's own server ----------------------------------------------------------------------
+
+/// How long adding a device by its QR code waits for it to join, and joining for the device
+/// that showed the code to confirm: the invite's lifetime.
+pub const INVITE_WAIT: Duration = Duration::from_secs(pile_protocol::invite::LIFETIME as u64);
+
+/// This device's connection to pile's server, if it syncs through one.
+fn on_server(cx: &App) -> Result<(Connection, pile_sync::server::ServerStore), String> {
+    let connection = connection(cx).ok_or("This device doesn't sync.")?;
+    let store = connection
+        .server
+        .as_ref()
+        .ok_or("This device doesn't sync through pile's server.")?
+        .store()
+        .map_err(|e| e.to_string())?;
+    Ok((connection, store))
+}
+
+/// What pile's server says of itself (its build, and the bundle it runs), off the UI thread.
+pub fn server_hello(cx: &mut App) -> Task<Result<pile_protocol::api::Hello, String>> {
+    let store = match on_server(cx) {
+        Ok((_, store)) => store,
+        Err(e) => return Task::ready(Err(e)),
+    };
+    cx.background_spawn(async move { store.hello().map_err(|e| format!("pile's server doesn't answer: {e}")) })
+}
+
+/// Removes the device `id` from pile's server: it's refused from its next request, and every
+/// open device is told.
+pub fn remove_from_server(id: &str, cx: &mut App) -> Task<Result<(), String>> {
+    let store = match on_server(cx) {
+        Ok((_, store)) => store,
+        Err(e) => return Task::ready(Err(e)),
+    };
+    let Some(id) = pile_protocol::device::DeviceId::parse(id) else {
+        return Task::ready(Err("That isn't a device of this pile's.".into()));
+    };
+    cx.background_spawn(async move {
+        store.remove(id).map(drop).map_err(|e| format!("Couldn't remove it: {e}"))
+    })
+}
+
+/// Adding a device to pile's server: its one-time code (for the QR code), and the wait for it
+/// to join, which sends the comparison code both devices show (`compare`, with where the
+/// person's answer goes: whether they match) and then how it ended (`done`). The wait runs on
+/// a thread of its own, as long as the invite lasts, so it never holds an executor.
+pub struct Adding {
+    pub code: String,
+    pub compare: futures::channel::mpsc::UnboundedReceiver<(String, std::sync::mpsc::Sender<bool>)>,
+    pub done: futures::channel::oneshot::Receiver<Result<(), String>>,
+}
+
+/// Invites the device named `name` to pile's server (`ServerStore::invite`), and waits for it
+/// (`ServerStore::confirm`): the key goes to it sealed, once the person says the codes match.
+pub fn add_to_server(name: &str, cx: &mut App) -> Task<Result<Adding, String>> {
+    let (connection, store) = match on_server(cx) {
+        Ok(found) => found,
+        Err(e) => return Task::ready(Err(e)),
+    };
+    let name = name.to_owned();
+    cx.background_spawn(async move {
+        let keys = connection.keys().map_err(|e| e.to_string())?;
+        let master = connection.master().map_err(|e| e.to_string())?;
+        let invitation = store.invite(false, &name, &keys).map_err(|e| format!("Couldn't make the invite: {e}"))?;
+        let code = invitation.code();
+        let (ask, compare) = futures::channel::mpsc::unbounded();
+        let (end, done) = futures::channel::oneshot::channel();
+        std::thread::spawn(move || {
+            let approve = |shown: &str| {
+                let (answer, answered) = std::sync::mpsc::channel();
+                ask.unbounded_send((shown.to_owned(), answer)).is_ok() && answered.recv().unwrap_or(false)
+            };
+            let added = store.confirm(&invitation, Some(&master), INVITE_WAIT, approve).map(drop).map_err(|e| match e.kind() {
+                io::ErrorKind::TimedOut => "Nobody joined within ten minutes: the code has expired. Add the device again.".to_owned(),
+                _ => format!("Not added: {e}"),
+            });
+            end.send(added).ok();
+        });
+        Ok(Adding { code, compare, done })
+    })
+}
+
+/// Joining pile's server with the code another device showed (its QR code, or its text):
+/// the comparison code to check against the other device's, once it's known, and the join.
+pub struct ServerJoin {
+    pub compare: futures::channel::oneshot::Receiver<String>,
+    pub done: Task<Result<(), String>>,
+}
+
+/// Joins pile's server with `code` (`ServerStore::join`, on a thread of its own: it waits as
+/// long as the invite lasts): sends the comparison code through `compare`, waits for the device
+/// that showed the code to confirm, then keeps the connection with the key it handed over, and
+/// syncs (`connect`).
+pub fn join_server(code: &str, cx: &mut App) -> Result<ServerJoin, String> {
+    let invite = pile_protocol::invite::Invite::parse(code).map_err(|_| "That isn't a code from pile.".to_owned())?;
+    if invite.setup() {
+        return Err("That's a server's setup code, not another device's.".into());
+    }
+    let (show, compare) = futures::channel::oneshot::channel();
+    let (end, joined) = futures::channel::oneshot::channel();
+    std::thread::spawn(move || {
+        let joining = || {
+            let key = pile_protocol::device::DeviceKey::generate().map_err(|e| e.to_string())?;
+            let (store, handed) = pile_sync::server::ServerStore::join(&invite, key.clone(), INVITE_WAIT, |code| {
+                show.send(code.to_owned()).ok();
+            })
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::TimedOut => "The other device didn't confirm in time. Ask it for a new code.".to_owned(),
+                _ => format!("Couldn't join: {e}"),
+            })?;
+            let master = handed.ok_or("The other device handed over no key.")?;
+            Ok::<_, String>(Connection::on_server(store.server(), &key, &master))
+        };
+        end.send(joining()).ok();
+    });
+    let done = cx.spawn(async move |cx| {
+        let connection = joined.await.map_err(|_| "The join stopped.".to_owned())??;
+        cx.update(|cx| connect(connection, Joining::Own, cx)).await
+    });
+    Ok(ServerJoin { compare, done })
+}
+
 /// Forgets this device's connection. Nothing in the bucket or the pile changes; syncing stops,
 /// and a sync still running says nothing when it ends.
 pub fn disconnect(cx: &mut App) -> Result<(), String> {
@@ -565,6 +722,11 @@ fn keep(connection: Option<Connection>, cx: &mut App) {
     state.connection = connection;
     state.connected += 1;
     state.last = None;
+    // In front: what syncs follows the connection (a server's doorbell, or the 30 seconds).
+    if state.front {
+        let timer = timer(cx);
+        cx.global_mut::<State>().timer = Some(timer);
+    }
 }
 
 /// Syncs now (on the background executor) if this device is connected; one at a time, a

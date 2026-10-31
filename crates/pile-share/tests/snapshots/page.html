@@ -1,0 +1,91 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="light dark">
+<title>Spring &lt;garden&gt;</title>
+<meta name="description" content="The beds by the wall get morning sun, so the ferns go there. Tomatoes need more. Dig">
+<meta property="og:type" content="article">
+<meta property="og:title" content="Spring &lt;garden&gt;">
+<meta property="og:description" content="The beds by the wall get morning sun, so the ferns go there. Tomatoes need more. Dig">
+<meta property="og:url" content="https://pile.example/p/x/">
+<meta name="twitter:card" content="summary">
+<style>
+:root{--paper:#fbfaf7;--ink:#1f1d1a;--muted:#77736b;--faint:#b4afa6;--accent:#2f6aa3;--quote:rgba(31,29,26,0.78);--code-bg:rgba(180,175,166,0.22);--head-bg:rgba(180,175,166,0.12);--rule:#b4afa6;--hl-yellow:rgba(255,243,163,0.65);--hl-green:rgba(187,250,187,0.65);--hl-blue:rgba(173,204,255,0.65);--hl-pink:rgba(255,184,235,0.65);--hl-purple:rgba(210,179,255,0.65);--hl-red:rgba(255,85,130,0.65);--hl-orange:rgba(255,184,108,0.65);--hl-cyan:rgba(171,247,247,0.65);--hl-grey:rgba(202,207,217,0.65);--c1:#77736b;--c2:#4e7a3a;--c3:#9a5b13;--c4:#8a3f8f;--c5:#1e7a7a;--c6:#2f6aa3;--c7:#a8433a;--c8:#5f5b54;}
+@media (prefers-color-scheme:dark){:root{--paper:#1b1a18;--ink:#e8e5df;--muted:#9a958c;--faint:#5e5a54;--accent:#86aedb;--quote:rgba(232,229,223,0.78);--code-bg:rgba(94,90,84,0.22);--head-bg:rgba(94,90,84,0.12);--rule:#5e5a54;--hl-yellow:rgba(255,243,163,0.3);--hl-green:rgba(187,250,187,0.3);--hl-blue:rgba(173,204,255,0.3);--hl-pink:rgba(255,184,235,0.3);--hl-purple:rgba(210,179,255,0.3);--hl-red:rgba(255,85,130,0.3);--hl-orange:rgba(255,184,108,0.3);--hl-cyan:rgba(171,247,247,0.3);--hl-grey:rgba(202,207,217,0.3);--c1:#9a958c;--c2:#9cc28a;--c3:#e0a86a;--c4:#c59bd8;--c5:#7cc4c0;--c6:#86aedb;--c7:#e59a8f;--c8:#b4afa6;}}
+*,*::before,*::after{box-sizing:border-box}
+html{background:var(--paper);color:var(--ink);-webkit-text-size-adjust:100%;text-size-adjust:100%}
+body{margin:0;font:16px/1.65 Iosevka,"Iosevka Term",ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace;font-variant-ligatures:none;overflow-wrap:break-word}
+main{max-width:918px;margin:0 auto;padding:40px 32px 24px}
+article>:first-child{margin-top:0}
+h1,h2,h3,h4,h5,h6{font-weight:700;line-height:1.4;margin:1.2em 0 .5em}
+h1{font-size:2em}h2{font-size:1.5em}h3{font-size:1.25em}h4,h5,h6{font-size:1em}
+p,ul,ol,blockquote,pre,.table{margin:0 0 .9em}
+a{color:var(--accent);text-decoration:underline;text-decoration-thickness:1px;text-underline-offset:.18em}
+strong{font-weight:700}
+del{color:var(--muted)}
+mark{color:inherit;border-radius:2px;padding:0 .1em}
+code{font:inherit;background:var(--code-bg);border-radius:3px;padding:0 .25em}
+pre{background:var(--code-bg);border-radius:4px;padding:.7em 1ch;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;white-space:pre}
+code.math{background:none;font-style:italic;padding:0}
+code.math.display{display:block;text-align:center;margin:.4em 0}
+pre.math{background:none;text-align:center;font-style:italic}
+blockquote{color:var(--quote);border-left:2px solid var(--faint);padding:0 0 0 1.5ch;margin-left:0}
+ul,ol{padding-left:4ch}
+li{margin:.1em 0}
+li>ul,li>ol{margin:0}
+li.task{list-style:none;position:relative}
+li.task>.box,li.task>p>.box{position:absolute;left:-2.8ch;top:.32em;width:1em;height:1em;border:1.5px solid var(--faint);border-radius:3px}
+li.done>.box,li.done>p>.box{background:var(--accent);border-color:var(--accent)}
+li.done>.box::after,li.done>p>.box::after{content:"";position:absolute;left:.3em;top:.08em;width:.25em;height:.5em;border:solid var(--paper);border-width:0 .13em .13em 0;transform:rotate(45deg)}
+li.done>.t,li.done>p>.t{color:var(--muted);text-decoration:line-through}
+hr{border:0;border-top:1px solid var(--rule);margin:1.6em 0}
+.table{overflow-x:auto}
+table{border-collapse:collapse}
+th,td{border:1px solid var(--faint);padding:.3ch .75ch;vertical-align:top}
+th{background:var(--head-bg);font-weight:700;text-align:left}
+img{max-width:100%;height:auto;vertical-align:bottom;border-radius:2px}
+.missing{color:var(--muted);font-style:italic}
+.source{white-space:pre-wrap;color:var(--muted)}
+.title{margin-bottom:.8em}
+footer{max-width:918px;margin:0 auto;padding:8px 32px 40px;color:var(--muted);font-size:12px}
+@media (max-width:600px){body{font-size:15px}main{padding:24px 18px 16px}footer{padding:8px 18px 32px}h1{font-size:1.7em}h2{font-size:1.35em}ul,ol{padding-left:3.2ch}}
+@media print{html{background:#fff;color:#000}main{max-width:none}footer{display:none}}
+mark.yellow{background:var(--hl-yellow)}
+mark.green{background:var(--hl-green)}
+mark.blue{background:var(--hl-blue)}
+mark.pink{background:var(--hl-pink)}
+mark.purple{background:var(--hl-purple)}
+mark.red{background:var(--hl-red)}
+mark.orange{background:var(--hl-orange)}
+mark.cyan{background:var(--hl-cyan)}
+mark.grey{background:var(--hl-grey)}
+.c1{color:var(--c1)}
+.c2{color:var(--c2)}
+.c3{color:var(--c3)}
+.c4{color:var(--c4)}
+.c5{color:var(--c5)}
+.c6{color:var(--c6)}
+.c7{color:var(--c7)}
+.c8{color:var(--c8)}
+</style>
+</head>
+<body>
+<main>
+<article>
+<h1 class="title">Spring &lt;garden&gt;</h1>
+<p>The beds by the wall get morning sun, so the ferns go there.<br>
+Tomatoes need more.</p>
+<h2 id="plan">Plan</h2>
+<ul>
+<li class="task"><span class="box" role="img" aria-label="to do"></span><span class="t">Dig</span></li>
+</ul>
+</article>
+</main>
+<footer>Shared with pile</footer>
+</body>
+</html>

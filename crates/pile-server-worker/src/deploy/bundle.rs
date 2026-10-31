@@ -37,6 +37,21 @@ pub struct Bundle {
     pub wasm_gzip_size: usize,
 }
 
+impl Bundle {
+    /// The bundle as one file, the one pile.app carries (`scripts/bundle.sh`; read back by
+    /// `pile_sync::server_bundle`): each module, main module first, as a header line
+    /// `<name>\t<content type>\t<length>\n` and then its bytes. Its SHA-256 is the bundle's hash,
+    /// which the Worker is told it runs (`PILE_BUNDLE`) and Settings compares.
+    pub fn pack(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.modules.iter().map(|m| m.name.len() + 64 + m.bytes.len()).sum());
+        for module in &self.modules {
+            out.extend_from_slice(format!("{}\t{}\t{}\n", module.name, module.content_type, module.bytes.len()).as_bytes());
+            out.extend_from_slice(&module.bytes);
+        }
+        out
+    }
+}
+
 /// The workspace this crate is in.
 pub fn workspace() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).expect("crates/<crate> in a workspace").to_owned()

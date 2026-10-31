@@ -27,6 +27,18 @@
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<!-- pile: another device's code for pile's server (its QR code, `pile:j1.…`) opens pile, which joins (main.m). -->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>quest.pile.join</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>pile</string>
+			</array>
+		</dict>
+	</array>
 	<!-- The scene lifecycle, which the iOS 27 SDK requires: one scene, PileSceneDelegate (main.m). -->
 	<key>UIApplicationSceneManifest</key>
 	<dict>

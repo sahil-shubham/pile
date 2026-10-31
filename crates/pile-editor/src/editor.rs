@@ -1511,6 +1511,18 @@ impl MarkdownEditor {
         (layout.grids[g].max_scroll() > 0.0).then_some((i, g))
     }
 
+    /// Whether a wheel or trackpad scroll at window point `p` with x delta `delta_x` (positive moves the content
+    /// right) would scroll a table under it sideways: one that overflows and isn't at that edge already. A host
+    /// asks at a horizontal gesture's start, to tell a scroll from a swipe between pages.
+    pub fn scrolls_sideways(&self, p: Point<Pixels>, delta_x: Pixels) -> bool {
+        if delta_x == Pixels::ZERO || !self.view.placement.is_some_and(|placement| placement.bounds.contains(&p)) {
+            return false;
+        }
+        let Some((i, g)) = self.grid_under(p) else { return false };
+        let grid = &self.view.laid[&i].grids[g];
+        if delta_x > Pixels::ZERO { grid.scroll >= 0.01 } else { grid.scroll <= grid.max_scroll() - 0.01 }
+    }
+
     // --- Table columns (`e6/tables.md` §4.7). ---
 
     /// A left press on a table's column border: one click starts dragging it, a double click fits the column left of

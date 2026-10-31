@@ -21,7 +21,7 @@
 mod editor_demo;
 
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::App;
@@ -40,6 +40,30 @@ pub extern "C" fn pile_ios_set_background_task(
     end: extern "C" fn(u64),
 ) {
     let _ = BACKGROUND_TASK.set((begin, end));
+}
+
+/// URLs opened from outside (`pile_ios_open_url`), waiting for the page: the receiving end is
+/// taken once pile is up.
+type Opened = (futures::channel::mpsc::UnboundedSender<String>, Mutex<Option<futures::channel::mpsc::UnboundedReceiver<String>>>);
+static OPENED: LazyLock<Opened> = LazyLock::new(|| {
+    let (tx, rx) = futures::channel::mpsc::unbounded();
+    (tx, Mutex::new(Some(rx)))
+});
+
+/// Called by the app with a URL opened from outside: another device's code for pile's server
+/// (the Camera scanning its QR code opens `pile:j1.…`). Kept until pile is up, then Settings
+/// opens and joins with it (`pile::settings_page::opened`).
+///
+/// # Safety
+/// `url` is null or a NUL-terminated string that lives for the call (main.m's `UTF8String`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pile_ios_open_url(url: *const std::ffi::c_char) {
+    if url.is_null() {
+        return;
+    }
+    // SAFETY: main.m passes a NUL-terminated UTF-8 string that lives for the call.
+    let url = unsafe { std::ffi::CStr::from_ptr(url) }.to_string_lossy().into_owned();
+    let _ = OPENED.0.unbounded_send(url);
 }
 
 /// Registers pile as the app GPUI runs. Called once, before `gpui_ios_run_demo`, when UIKit has
@@ -128,6 +152,16 @@ pub extern "C" fn pile_ios_register() {
         first.update(cx, |_, window, _| {
             pile::perf::start(&private, main_at, window, pad);
         });
+        // Codes opened from outside, at launch or later.
+        if !bench && let Some(mut opened) = OPENED.1.lock().ok().and_then(|mut rx| rx.take()) {
+            cx.spawn(async move |cx| {
+                use futures::StreamExt;
+                while let Some(url) = opened.next().await {
+                    cx.update(|cx| pile::settings_page::opened(&url, cx));
+                }
+            })
+            .detach();
+        }
         if bench {
             println!("{}", device_state());
         }

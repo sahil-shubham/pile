@@ -28,8 +28,8 @@ use pile_protocol::api::{self, Code, Event, Gen, JoinState};
 use pile_protocol::device::{DeviceId, DeviceKey, DevicePublic};
 use pile_protocol::hpke::KeyPair;
 use pile_protocol::invite::{self, Invite};
-use pile_protocol::{b64, handover, hex, request, sha256, unb64, unb64_exact};
-use serde::{Deserialize, Serialize};
+use pile_protocol::{b64, handover, request, sha256, unb64, unb64_exact};
+use serde::Deserialize;
 
 use crate::crypto::Keys;
 use crate::store::Store;
@@ -426,6 +426,41 @@ impl ServerStore {
             None => names.remove(name),
         };
     }
+
+    /// Writes a shared page's file (`p/<26 base32>/<file>`, `pile_protocol::names::ShareFile`):
+    /// the page (`index.html`), its `manifest.json` and the `indexable` flag in place of what's
+    /// there; an image once (`Ok(false)` if its name is taken). Public from then on, by the
+    /// user's choice: these bytes are not sealed.
+    pub fn share_put(&self, name: &str, bytes: &[u8]) -> io::Result<bool> {
+        use pile_protocol::names::{Kind, ShareFile};
+        let replaceable = matches!(
+            pile_protocol::names::kind(name),
+            Some(Kind::Share { file: ShareFile::Page | ShareFile::Manifest | ShareFile::Indexable, .. })
+        );
+        let extra: &[(&str, &str)] = if replaceable { &[] } else { &[("If-None-Match", "*")] };
+        let reply = self.send("PUT", &format!("/v1/o/{name}"), bytes, extra)?;
+        match reply.status {
+            201 => Ok(true),
+            412 => Ok(false),
+            status => Err(refused(status, &reply.body, &format!("sharing {name}"))),
+        }
+    }
+
+    /// Takes a share down for good (`DELETE /v1/shares/<id>`): the server answers 404 for all of
+    /// it from then on, whatever lands later, and removes its files. The id is never served
+    /// again; sharing again takes a new one. Sent again, it finishes a cleanup that failed.
+    pub fn unshare(&self, id: &str) -> io::Result<()> {
+        let reply = self.send("DELETE", &format!("/v1/shares/{id}"), b"", &[])?;
+        match reply.status {
+            204 => Ok(()),
+            status => Err(refused(status, &reply.body, &format!("taking down share {id}"))),
+        }
+    }
+
+    /// Where anyone reads share `id`'s page: `<server>/p/<id>/`.
+    pub fn public_url(&self, id: &str) -> String {
+        format!("{}/p/{id}/", self.inner.base)
+    }
 }
 
 impl Store for ServerStore {
@@ -757,67 +792,6 @@ impl ServerStore {
         };
         stop.hold(None);
         ended
-    }
-}
-
-/// This device's connection to pile's own server, kept in the Keychain as the bucket connection
-/// is: on a Mac in the login keychain, on the iPhone readable after first unlock and on that
-/// phone only, never in its backups. The server, this device's own key, the pile's encryption
-/// key.
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
-pub struct ServerConnection {
-    pub server: String,
-    /// The device key's seed, hex.
-    pub device_key: String,
-    /// The pile's encryption key, hex.
-    pub key: String,
-}
-
-impl std::fmt::Debug for ServerConnection {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ServerConnection").field("server", &self.server).finish_non_exhaustive()
-    }
-}
-
-const SERVICE: &str = "quest.pile.sync.server";
-
-impl ServerConnection {
-    pub fn new(server: &str, device: &DeviceKey, master: &[u8; 32]) -> ServerConnection {
-        ServerConnection { server: server.to_owned(), device_key: hex(&device.seed()), key: hex(master) }
-    }
-
-    pub fn device_key(&self) -> io::Result<DeviceKey> {
-        pile_protocol::unhex::<32>(&self.device_key)
-            .map(|seed| DeviceKey::from_seed(&seed))
-            .ok_or_else(|| io::Error::other("the kept device key isn't well formed"))
-    }
-
-    pub fn master(&self) -> io::Result<[u8; 32]> {
-        pile_protocol::unhex::<32>(&self.key).ok_or_else(|| io::Error::other("the kept key isn't well formed"))
-    }
-
-    pub fn keys(&self) -> io::Result<Keys> {
-        Ok(Keys::new(&self.master()?))
-    }
-
-    pub fn store(&self) -> io::Result<ServerStore> {
-        ServerStore::new(&self.server, self.device_key()?)
-    }
-
-    pub fn load(account: &str) -> io::Result<Option<ServerConnection>> {
-        match crate::connection::keychain::get(SERVICE, account)? {
-            Some(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(io::Error::other),
-            None => Ok(None),
-        }
-    }
-
-    pub fn save(&self, account: &str) -> io::Result<()> {
-        let json = serde_json::to_vec(self).map_err(io::Error::other)?;
-        crate::connection::keychain::set(SERVICE, account, &json)
-    }
-
-    pub fn forget(account: &str) -> io::Result<()> {
-        crate::connection::keychain::delete(SERVICE, account)
     }
 }
 

@@ -1,10 +1,10 @@
 //! The week strip (look.md §20): on a day page, or one of its stems, the title bar shows that
-//! day's week, Monday to Sunday, instead of the title. Each day is a label to click, with a dot
-//! under it per note that day has. The strip is dim until the pointer is over it, so it reads as
-//! the quiet title it replaces, and it fades between the two rather than switching; the open
-//! note's day sits in a tinted chip, today's label is in the accent whichever day is open, and
-//! the open note's own dot is the accent. The full date stays the window's title (Window menu,
-//! Mission Control).
+//! day's week, Monday to Sunday, instead of the title. Each day is a label to click, on the line
+//! the title and the window buttons are on, with a dot under it per note that day has. The strip
+//! is dim until the pointer is over it, so it reads as the quiet title it replaces, and it fades
+//! between the two rather than switching; the open note's day sits in a tinted chip, today's
+//! label is in the accent whichever day is open, and the open note's own dot is the accent. The
+//! full date stays the window's title (Window menu, Mission Control).
 //!
 //! Mac only. On the iPhone the week takes the top bar's whole width in Iosevka and more in Menlo
 //! (the phone's fallback), each day narrower than a finger, and a phone has no pointer to
@@ -40,6 +40,15 @@ const MOST_DOTS: usize = 4;
 /// Inside a day's label, left and right; between two days.
 const DAY_PADDING: Pixels = px(6.);
 const DAY_GAP: Pixels = px(2.);
+/// A day's label is one line this tall. Its box (the open day's chip, what a click hits) has
+/// `ABOVE` over the line and `BELOW` under the dots, even around the letters and the dots: the
+/// line keeps 2.5 pt above its letters' tops.
+const LABEL_LINE: Pixels = px(15.);
+const ABOVE: Pixels = px(1.5);
+const BELOW: Pixels = px(4.);
+/// A dot's size, and between the label's line and the dots and between two dots.
+const DOT: Pixels = px(3.);
+const DOT_GAP: Pixels = px(2.);
 
 /// The strip's state in a window: the week listed, and how bright it is.
 #[derive(Default)]
@@ -260,7 +269,7 @@ impl Pad {
                     .flatten()
                     .map(|at| at.min(shown - 1));
                 let dots = (0..shown).map(move |d| {
-                    div().size(px(3.)).rounded_full().bg(if lit == Some(d) {
+                    div().size(DOT).rounded_full().bg(if lit == Some(d) {
                         accent
                     } else {
                         plain
@@ -273,15 +282,20 @@ impl Pad {
                     .flex_col()
                     .items_center()
                     .px(DAY_PADDING)
-                    .pt(px(2.))
-                    .pb(px(3.))
+                    .pt(ABOVE)
+                    .pb(BELOW)
                     .rounded(px(5.))
                     .when(date == open.0, |d| d.bg(p.faint.opacity(0.22)))
                     .when(date == today, |d| d.font_weight(FontWeight::BOLD))
                     .text_color(if date == today { accent } else { plain })
-                    .line_height(px(15.))
+                    .line_height(LABEL_LINE)
+                    // The label straight in the day's column, not in a box of its own: the title
+                    // bar sizes the strip from its contents, and a box around each label is
+                    // measured over and over in that, every frame (+6% of the frame bench's
+                    // instructions).
                     .child(SharedString::from(label(date, i == 0)))
-                    .child(div().mt(px(2.)).h(px(3.)).flex().gap(px(2.)).children(dots))
+                    // A row as tall with no dots, so the labels stay put.
+                    .child(div().mt(DOT_GAP).h(DOT).flex().gap(DOT_GAP).children(dots))
                     // A day is a button, not the title bar: pressing it doesn't move the window.
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
@@ -292,6 +306,11 @@ impl Pad {
             div()
                 .id("week")
                 .debug_selector(|| "week".to_owned())
+                // The title bar centres the strip. A margin over it as much taller than the room
+                // above the labels as the dots' row is puts the labels' line, not the days'
+                // boxes, on its centre line, with the title, back and forward and the window
+                // buttons; the dots hang below. Outside the strip: no hover there.
+                .mt(DOT_GAP + DOT + BELOW - ABOVE)
                 .flex()
                 .items_center()
                 .gap(DAY_GAP)

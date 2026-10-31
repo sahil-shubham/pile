@@ -3,7 +3,8 @@
 //! under the pointer the same way (`fade`); with nothing to go back or forward to, one is fainter
 //! and doesn't answer the pointer or a click (a press there moves the window, as the rest of the
 //! bar does). Their keys are in a tooltip, and in the Go menu as Back and Forward. Mac only: the
-//! iPhone has no window buttons beside them and no pointer to light them.
+//! iPhone has no window buttons beside them and no pointer to light them. A mouse's back and
+//! forward buttons and the trackpad's swipes do the same (`swipe`).
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -15,8 +16,9 @@ use super::fade::{Fade, mix};
 use crate::style::Style;
 
 /// The window buttons' width from where they start (`Space::window_buttons`): AppKit's three
-/// 14 pt buttons, 6 pt apart.
-const WINDOW_BUTTONS: Pixels = px(54.);
+/// 14 pt circles, 9 pt apart, as measured from AppKit's own buttons on 2026-10-30. gpui moves
+/// them but keeps AppKit's spacing; pile doesn't ask AppKit for it.
+const WINDOW_BUTTONS: Pixels = px(60.);
 /// Between the window buttons and back, and around the pair.
 const GAP: Pixels = px(10.);
 /// A button's square.

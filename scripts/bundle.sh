@@ -9,6 +9,11 @@
 #   scripts/bundle.sh --icon           regenerate bundle/pile.icns from bundle/icon.swift
 #   PILE_FEATURES=profiler scripts/bundle.sh    build with cargo features (the launch bench does)
 #
+# pile.app carries pile's own server (the Cloudflare Worker Settings puts up for a new pile):
+# built once here (release, default features; needs `rustup target add wasm32-unknown-unknown`)
+# into Contents/Resources/pile-server.bundle, beside its SHA-256 (pile-server.bundle.sha256).
+# pile uploads that file as it is; it never builds the Worker itself.
+#
 # Signing: $PILE_SIGN_IDENTITY, else the first "Developer ID Application" or "Apple Development"
 # identity in your keychain, else ad hoc. A real identity keeps the app's identity stable across
 # rebuilds, so macOS remembers "Always Allow" for pile's keychain item.
@@ -32,15 +37,19 @@ fi
 features=()
 [[ -n "${PILE_FEATURES:-}" ]] && features=(--features "$PILE_FEATURES")
 cargo build --release -q -p pile "${features[@]+"${features[@]}"}"
+target=${CARGO_TARGET_DIR:-target}
+server_bundle=$target/release/pile-server.bundle
+cargo run -q -p pile-server-worker --bin deploy -- bundle "$server_bundle"
 
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 build=$(git rev-parse --short HEAD 2>/dev/null || echo dev)
-target=${CARGO_TARGET_DIR:-target}
 app=$target/release/bundle/pile.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$target/release/pile" "$app/Contents/MacOS/pile"
 cp bundle/pile.icns "$app/Contents/Resources/pile.icns"
+cp "$server_bundle" "$app/Contents/Resources/pile-server.bundle"
+(cd "$app/Contents/Resources" && shasum -a 256 pile-server.bundle >pile-server.bundle.sha256)
 sed -e "s/@VERSION@/$version/" -e "s/@BUILD@/$build/" bundle/Info.plist >"$app/Contents/Info.plist"
 
 identity=${PILE_SIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null |

@@ -5,9 +5,11 @@
 //! | Request | Signed by | Body → answer |
 //! |---|---|---|
 //! | `GET /v1/hello` | nobody | → `Hello` |
-//! | `PUT /v1/o/<name>`, `If-None-Match: *` | a device | the bytes → 201, or 412 if the name is taken |
+//! | `PUT /v1/o/<name>`, `If-None-Match: *` | a device | the bytes → 201, or 412 if the name is taken; a share's page, manifest and flag also without the header, in place |
 //! | `GET /v1/o/<name>` | a device | → the bytes, or 404 |
 //! | `DELETE /v1/o/<name>` | a device | → 204 |
+//! | `DELETE /v1/shares/<id>` | a device | → 204: the share taken down for good |
+//! | `GET /p/<id>/`, `GET /p/<id>/<image>` (and `HEAD`) | anyone | → a shared page or its image, or 404 |
 //! | `GET /v1/list?prefix=…&after=…` | a device | → `ListPage`; `If-None-Match` with the `ETag` a listing under `m/` gave → 304 if no manifest changed |
 //! | `POST /v1/invites` | a device | `NewInvite` → 201 |
 //! | `GET /v1/invites/<id>` | the device that made it | → `InviteStatus` |
@@ -35,6 +37,9 @@ pub struct Hello {
     pub protocols: Vec<u32>,
     /// The server's build (its crate version).
     pub build: String,
+    /// The lowercase hex SHA-256 of the bundle the Worker was deployed with; none natively.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<String>,
     /// `bell` (the doorbell).
     pub features: Vec<String>,
     /// Where it keeps the bucket: `folder`, `s3`, `r2`.
