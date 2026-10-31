@@ -148,13 +148,16 @@ current folder opening in their own window (`research/notes-corpus.md` §B 3.8).
   - **Share** at the right, on any page pile would share: notes, day pages and their stems *(Built,
     2026-10-31; day pages too since the same day, sharing.md §1)*: what File → Share… and **⌘⇧S** do (free in
     every keymap: gpui-base's, pile-editor's, the viewer's, and Vim takes no ⌘ keys): a popover under the button
-    (on the iPhone the same as a compact sheet from the bottom), 320 × 308 pt in every state so nothing jumps
-    (redone 2026-10-31 from Sahil's screenshots). On a day page the button sits right of the week strip and never
+    (on the iPhone the same as a compact sheet from the bottom), 320 pt wide and as tall as the note needs: it
+    opens once the notes it links to are listed, with the same rows in every state, so it never changes size
+    while it's open (redone 2026-10-31 from Sahil's screenshots). On a day page the button sits right of the week
+    strip and never
     over it. Top to bottom: a title ("Share this note" / "Share this day"), "Anyone with the link can read it."
-    ("…this whole day." on a day page), the middle, a status line that's always there (empty when there's
-    nothing to say), and a row of 32 pt buttons. Not shared: the middle is the notes it links to (a day's stems
-    too), unticked, under "Also share:", and "Let search engines list it"; then a full-width Share, which becomes
-    a spinner and "Sharing…", dead, the same size, while it works. Shared: the link in a read-only field,
+    ("…this whole day." on a day page), the link field, the options, a one-line status line (empty when
+    there's nothing to say), and a row of 32 pt buttons. Not shared: the field says "The link appears here once
+    shared"; the options are the notes it links to (a day's stems too), unticked, under "Also share:" (four and
+    half of the next show; more scroll), and "Let search engines list it"; then a full-width Share, which becomes
+    a spinner and "Sharing…", dead, the same size, while it works. Shared: the link in the field,
     cut in the middle, with Copy in it (a check and "Copied" for 1.5 s), and under it the same options, saying
     what's published ("Also shared:", ticked where shared; search engines as set): changing one waits for
     Update. The status line says "Shared · 5 min ago" or "Changed since shared" (the note saved, or an option

@@ -574,7 +574,7 @@ impl ShareSheet {
         }
     }
 
-    /// The notes it links to, to tick: none while they're listed or if there are none.
+    /// The notes it links to, to tick: none if there are none. Four show; more scroll.
     fn linked_rows(&self, style: &Style, cx: &mut Context<Self>) -> Option<gpui_kit::Div> {
         let linked = self.linked.as_ref().filter(|l| !l.is_empty())?;
         let focused = self.focused();
@@ -582,6 +582,8 @@ impl ShareSheet {
             let shared = l.shared.is_some();
             let ticked = shared || self.ticked.contains(&l.path);
             let row = option_row(("share-linked", i), focused == Control::Linked(i), style)
+                // Their own height in the scrolling list, not squeezed to fit it.
+                .flex_none()
                 .child(checkbox(ticked, shared, style))
                 .child(div().min_w_0().truncate().child(l.title.clone()))
                 .when(shared, |row| row.child(div().flex_none().child("· shared")));
@@ -597,20 +599,31 @@ impl ShareSheet {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.))
+                .gap(px(ROW_GAP))
                 .child(div().px(px(4.)).child(if self.entry.is_some() {
                     "Also shared:"
                 } else {
                     "Also share:"
                 }))
-                .children(rows),
+                .child(
+                    div()
+                        .id("share-linked-list")
+                        .debug_selector(|| "share-linked-list".to_owned())
+                        .flex()
+                        .flex_col()
+                        .gap(px(ROW_GAP))
+                        .max_h(px((ROW + ROW_GAP) * ROWS_SHOWN))
+                        .overflow_y_scroll()
+                        .children(rows),
+                ),
         )
     }
 
-    /// The link, middle-truncated, with Copy inside the field.
+    /// The link, middle-truncated, with Copy inside the field; before a share, the same field saying the link
+    /// will be there, so the popover is the same size before and after.
     fn link_field(
         &self,
-        url: &str,
+        url: Option<&str>,
         style: &Style,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
@@ -640,10 +653,8 @@ impl ShareSheet {
             .child(icon(glyph, px(14.), colour))
             .when(copied, |d| d.text_color(p.accent).child("Copied"))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.press(Control::Copy, cx)));
-        div()
-            .id("share-link")
-            .debug_selector(|| "share-link".to_owned())
-            .h(px(32.))
+        let field = div()
+            .h(px(FIELD))
             .pl(px(8.))
             .pr(px(3.))
             .flex()
@@ -653,13 +664,23 @@ impl ShareSheet {
             .border_1()
             .border_color(p.faint)
             .bg(p.faint.opacity(0.12))
+            .text_size(fine(style));
+        let Some(url) = url else {
+            return field
+                .id("share-link-to-come")
+                .debug_selector(|| "share-link-to-come".to_owned())
+                .text_color(p.muted)
+                .child("The link appears here once shared");
+        };
+        field
+            .id("share-link")
+            .debug_selector(|| "share-link".to_owned())
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
-                    .text_size(fine(style))
                     .text_color(p.ink)
                     // "Copied" takes room from the link while it shows.
                     .child(SharedString::from(middle_truncated(
@@ -844,11 +865,15 @@ fn spinner(id: &'static str, colour: Hsla) -> impl IntoElement {
     )
 }
 
-/// The popover's size on the Mac: the same in every state.
+/// The popover's width on the Mac. Its height is what the note needs (`Render`), the same in every state.
 const WIDTH: gpui_kit::Pixels = px(320.);
-const HEIGHT: gpui_kit::Pixels = px(308.);
-/// The sheet's height on the phone (without the home indicator's room).
-const PHONE_HEIGHT: gpui_kit::Pixels = px(340.);
+/// An option row, the gap between rows, and how many linked notes show before the list scrolls: four and half
+/// of the next, so it's plain there are more.
+const ROW: f32 = 22.;
+const ROW_GAP: f32 = 2.;
+const ROWS_SHOWN: f32 = 4.5;
+/// The link field's height.
+const FIELD: f32 = 30.;
 
 impl Render for ShareSheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -875,38 +900,38 @@ impl Render for ShareSheet {
                     .child(self.line()),
             );
 
-        // The middle: the options before a share, the link after.
-        let middle = div()
-            .id("share-middle")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .text_size(fine(&style))
-            .text_color(p.muted);
-        // The same options before and after a share: after, they say what's published, and a change waits for
-        // Update ("Changed since shared").
+        // The middle, the same in every state so the popover never changes size while it's open: the link field
+        // (saying where the link will be, before a share), then the options. After a share they say what's
+        // published, and a change waits for Update ("Changed since shared").
         let listed = option_row("share-index", focused == Control::Index, &style)
             .debug_selector(|| "share-index".to_owned())
             .cursor_pointer()
             .child(checkbox(self.index, false, &style))
             .child("Let search engines list it")
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.press(Control::Index, cx)));
-        let middle = match self.entry.clone() {
-            None => middle,
-            Some(entry) => middle.child(self.link_field(&entry.url, &style, cx)),
-        }
-        .children(self.linked_rows(&style, cx))
-        .child(listed);
+        let url = self.entry.as_ref().map(|e| e.url.clone());
+        let middle = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .text_size(fine(&style))
+            .text_color(p.muted)
+            .child(self.link_field(url.as_deref(), &style, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(ROW_GAP))
+                    .children(self.linked_rows(&style, cx))
+                    .child(listed),
+            );
 
         // Always there, so nothing moves when it fills.
         let problem = matches!(self.status, Status::Problem { .. });
         let status = div()
             .id("share-status")
             .debug_selector(|| "share-status".to_owned())
-            .h(px(18.))
+            .h(px(16.))
             .flex()
             .items_center()
             .gap(px(8.))
@@ -1024,7 +1049,7 @@ impl Render for ShareSheet {
             .absolute()
             .flex()
             .flex_col()
-            .gap(px(10.))
+            .gap(px(8.))
             .bg(p.paper)
             .border_1()
             .border_color(p.faint.opacity(0.6))
@@ -1038,7 +1063,6 @@ impl Render for ShareSheet {
                 card.left_0()
                     .right_0()
                     .bottom_0()
-                    .h(PHONE_HEIGHT + touch::HOME)
                     .rounded_t(px(12.))
                     .px(px(18.))
                     .pt(px(18.))
@@ -1049,7 +1073,6 @@ impl Render for ShareSheet {
                 card.top(style.space.titlebar - px(4.))
                     .right(style.space.chrome)
                     .w(WIDTH)
-                    .h(HEIGHT)
                     .rounded(px(8.))
                     .p(px(14.))
             })
@@ -1061,7 +1084,7 @@ impl Render for ShareSheet {
                     .flex_none()
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
+                    .gap(px(6.))
                     .child(status)
                     .child(actions),
             );
@@ -1086,7 +1109,9 @@ impl Render for ShareSheet {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.close(cx)),
             )
-            .child(card)
+            // Drawn once the notes it links to are listed (off the UI thread, a moment), so it opens at the size
+            // it keeps: the same structure in every state, so nothing changes size while it's open.
+            .when(self.linked.is_some(), |d| d.child(card))
     }
 }
 

@@ -644,3 +644,41 @@ fn the_popover_works_from_the_keyboard(cx: &mut TestAppContext) {
     app.wait(50);
     assert!(app.sheet().is_none());
 }
+
+/// The popover is as tall as the note needs: shortest with nothing to offer, taller with linked notes, and no
+/// taller past four of them (the rest scroll).
+#[gpui_kit::test]
+fn the_popover_is_as_tall_as_the_note_needs(cx: &mut TestAppContext) {
+    let (_dir, pile) = disk();
+    let alone = note(&pile, "notes/Alone.md", "Nothing linked.\n");
+    let two = note(&pile, "notes/Two.md", "[[A]] and [[B]].\n");
+    let links: String = (0..10).map(|i| format!("[[N{i}]] ")).collect();
+    let ten = note(&pile, "notes/Ten.md", &format!("{links}\n"));
+    let names = ["A".to_owned(), "B".to_owned()]
+        .into_iter()
+        .chain((0..10).map(|i| format!("N{i}")));
+    for name in names {
+        note(&pile, &format!("notes/{name}.md"), "x\n");
+    }
+    let mut app = launch(cx, &pile);
+    let height = |app: &mut App, path: &PathBuf| {
+        app.show(Shown::File(path.clone()));
+        app.click("share-button");
+        let card = app.card();
+        app.cx.simulate_keystrokes(app.window, "escape");
+        app.wait(50);
+        card.size.height
+    };
+    let (none, some, many) = (
+        height(&mut app, &alone),
+        height(&mut app, &two),
+        height(&mut app, &ten),
+    );
+    assert!(none < some, "{none:?} < {some:?}");
+    assert!(some < many, "{some:?} < {many:?}");
+    let row = gpui_kit::px(22. + 2.);
+    assert!(
+        many - some < row * 3.,
+        "four and a half rows show, the rest scroll: {some:?} → {many:?}"
+    );
+}

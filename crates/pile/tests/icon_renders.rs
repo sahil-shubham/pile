@@ -55,10 +55,11 @@ impl Win {
         let today = day_of(&now());
         std::fs::write(
             pile.day_page(today),
-            format!("The morning went to the garden; [[{today}.work]], then [[Reading]].\n"),
+            format!("The morning went to [[{today}.work]], the evening to [[{today}.garden]].\n"),
         )
         .unwrap();
         std::fs::write(pile.days().join(format!("{today}.work.md")), "Standup.\n").unwrap();
+        std::fs::write(pile.days().join(format!("{today}.garden.md")), "Beans.\n").unwrap();
         std::fs::create_dir_all(root.join("notes")).unwrap();
         std::fs::write(
             root.join("notes/Bio-Hackathon.md"),
@@ -71,6 +72,15 @@ impl Win {
         )
         .unwrap();
         std::fs::write(root.join("notes/Seed list.md"), "Tomatoes.\n").unwrap();
+        // A note linking to ten others.
+        let plants = [
+            "Tomato", "Basil", "Beans", "Peas", "Chard", "Kale", "Leeks", "Mint", "Sage", "Thyme",
+        ];
+        for plant in plants {
+            std::fs::write(root.join(format!("notes/{plant}.md")), "x\n").unwrap();
+        }
+        let links: Vec<String> = plants.iter().map(|p| format!("[[{p}]]")).collect();
+        std::fs::write(root.join("notes/Plants.md"), format!("{}.\n", links.join(", "))).unwrap();
         std::fs::write(root.join("notes/garden.png"), b"not really a png").unwrap();
         std::fs::write(root.join("notes/receipt.pdf"), b"%PDF").unwrap();
         // Bio-Hackathon is shared (long ago, so it's changed since); Reading isn't.
@@ -410,7 +420,13 @@ fn share_popovers(win: &mut Win) {
     win.cx.update(|cx| pile::share::use_place(place, cx));
     win.show("notes/Seed list.md");
     win.share();
+    win.shot("share-nolinks");
     state(win, "share-error", |s, cx| s.share(cx), false);
+    win.close_share();
+
+    win.show("notes/Plants.md");
+    win.share();
+    win.shot("share-ten");
     win.close_share();
 }
 
