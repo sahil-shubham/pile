@@ -342,7 +342,8 @@ fn this_device() -> Option<String> {
 }
 
 /// This device's connection as the Keychain holds it for pile's account (`PILE_SYNC_ACCOUNT`),
-/// without secrets: none, or one.
+/// without secrets: none, or one, and during a move the one kept beside it (its kind ends
+/// "(kept beside, for going back)" or "(kept from a move)").
 fn connections() -> Vec<ConnectionPrint> {
     let account = crate::sync::account();
     let c = match pile_sync::connection::Connection::load(&account) {
@@ -353,8 +354,19 @@ fn connections() -> Vec<ConnectionPrint> {
             return Vec::new();
         }
     };
+    let mut out = vec![connection_print(&c, &account)];
+    if let Some(kept) = &c.moving {
+        let mut print = connection_print(kept, &account);
+        print.kind.push_str(if kept.server.is_none() { " (kept beside, for going back)" } else { " (kept from a move)" });
+        out.push(print);
+    }
+    out
+}
+
+fn connection_print(c: &pile_sync::connection::Connection, account: &str) -> ConnectionPrint {
     let key_tag = c.keys().ok().map(|k| pile_sync::state_tag(&k));
-    let print = match &c.server {
+    let account = account.to_owned();
+    match &c.server {
         Some(server) => ConnectionPrint {
             kind: "pile's server".into(),
             account,
@@ -384,8 +396,7 @@ fn connections() -> Vec<ConnectionPrint> {
                 key_tag,
             }
         }
-    };
-    vec![print]
+    }
 }
 
 /// The fingerprint of the pile at `folder` (resolved), its pages checked against `writer`'s
@@ -771,12 +782,14 @@ pub struct Differences {
     pub other: Vec<String>,
 }
 
-/// Lists every object in the bucket this device's connection reaches, into `out` or stdout.
+/// Lists every object in the bucket this device's connection reaches, into `out` or stdout: its
+/// bucket's, or, on pile's server during a move, the bucket's kept beside (its key still works).
 fn list_bucket(out: Option<&Path>) -> Result<(), String> {
     let account = crate::sync::account();
-    let connection = pile_sync::connection::Connection::load(&account)
+    let kept = pile_sync::connection::Connection::load(&account)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("this device keeps no sync connection (Keychain account {account})"))?;
+    let connection = kept.bucket_side().unwrap_or(&kept);
     let store = connection.store().map_err(|e| e.to_string())?;
     let started = Instant::now();
     let objects = store

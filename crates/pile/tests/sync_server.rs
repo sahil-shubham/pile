@@ -158,6 +158,10 @@ fn stand_in() -> StandIn {
                     cloud.uploads.push(meta);
                     ok("{}")
                 }
+                ("GET", p) if p.ends_with("/settings") => {
+                    let bucket = cloud.uploads.iter().rev().find_map(|m| binding(m, "BUCKET").and_then(|b| b["bucket_name"].as_str()).map(str::to_owned));
+                    ok(&serde_json::json!({ "bindings": [{ "type": "r2_bucket", "name": "BUCKET", "bucket_name": bucket }] }).to_string())
+                }
                 ("DELETE", _) => ok("{}"),
                 _ => r#"{"success":false,"errors":[{"code":7003,"message":"No route"}]}"#.into(),
             };
@@ -390,6 +394,7 @@ fn a_newer_bundle_in_pile_app_updates_the_server_after_one_consent(cx: &mut Test
     let update = cloud.uploads.last().unwrap();
     assert_eq!(binding(update, "PILE_BUNDLE").unwrap()["text"], newer.sha256.as_str());
     assert!(binding(update, "PILE_SETUP").is_none(), "the spent setup code isn't sent again");
+    assert_eq!(binding(update, "BUCKET"), binding(&cloud.uploads[0], "BUCKET"), "bound to the bucket it was bound to");
     assert!(update.get("migrations").is_none(), "the doorbell's class is kept, not made again");
     assert_eq!(cloud.scripts.len(), 1, "the same Worker");
     drop(cloud);

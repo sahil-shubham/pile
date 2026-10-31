@@ -35,6 +35,29 @@ struct Place {
 }
 
 fn place(connection: &Connection) -> Place {
+    if let Some(server) = &connection.server {
+        // The address without its scheme: the kit loads nothing, and holds no link.
+        let host = connection.place();
+        let bucket = match (&server.bucket, &server.account) {
+            (Some(bucket), Some(account)) => format!(" Its bucket: Cloudflare R2, account ID {account}, bucket {bucket}."),
+            (Some(bucket), None) => format!(" Its bucket: {bucket}."),
+            _ => String::new(),
+        };
+        let on_cloudflare = pile_sync::cloudflare::worker_of(&server.url).is_some();
+        return Place {
+            where_: format!("pile's server: {host}.{bucket}"),
+            recover: if on_cloudflare {
+                "Install pile on a Mac. In Terminal, run pile sync server recover, give it the server's address \
+                 above, allow pile in Cloudflare with the login above, and type the words. pile brings back your \
+                 notes and their history. If the server is gone, choose Recover with your recovery words… in \
+                 Settings → Sync instead, and pick the bucket above."
+            } else {
+                "On the computer that runs pile-server, run pile-server --setup: it prints a setup code. Install \
+                 pile on a new device and run pile sync server setup with that code and these words. pile brings \
+                 back your notes and their history."
+            },
+        };
+    }
     let account = connection
         .minted
         .as_ref()
@@ -229,5 +252,35 @@ mod tests {
         for loads in ["<script", "src=", "href=", "url(", "@import", "http://", "https://"] {
             assert!(!html.contains(loads), "{loads}");
         }
+    }
+
+    #[test]
+    fn a_server_pile_s_kit_names_the_server_and_its_bucket_and_how_to_recover_through_it() {
+        let master = [0x5au8; 32];
+        let key = pile_protocol::device::DeviceKey::from_seed(&[7; 32]);
+        let mut connection = Connection::on_server("https://pile-k3f9abcd.someone.workers.dev", &key, &master);
+        let server = connection.server.as_mut().unwrap();
+        server.bucket = Some("pile-j0urnal1".into());
+        server.account = Some("0123456789abcdef0123456789abcdef".into());
+        let words = phrase::words(&master);
+        let html = page(&connection, &words, "Sahil's MacBook Pro", "2026-10-31");
+        for there in [
+            "pile's server: pile-k3f9abcd.someone.workers.dev.",
+            "Its bucket: Cloudflare R2, account ID 0123456789abcdef0123456789abcdef, bucket pile-j0urnal1.",
+            "pile sync server recover",
+        ] {
+            assert!(html.contains(&escape(there)), "{there}");
+        }
+        for secret in [connection.key.as_str(), connection.server.as_ref().unwrap().device_key.as_str()] {
+            assert!(!html.contains(secret), "{secret}");
+        }
+        for loads in ["<script", "src=", "href=", "url(", "@import", "http://", "https://"] {
+            assert!(!html.contains(loads), "{loads}");
+        }
+
+        // Its own pile-server: a setup code from it.
+        let own = Connection::on_server("https://pile.example.net", &key, &master);
+        let html = page(&own, &words, "Sahil's MacBook Pro", "2026-10-31");
+        assert!(html.contains("pile-server --setup"), "{html}");
     }
 }

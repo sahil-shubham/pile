@@ -75,6 +75,18 @@ final class PileUITests: XCTestCase {
         XCTAssertTrue(keyboard.waitForExistence(timeout: 10), "the panel is still out")
     }
 
+    func testTheTopBarsLeftButtonBringsOutThePanel() throws {
+        at(0.5, 0.92).tap()
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 10), "no keyboard after a tap")
+
+        // The sidebar button: a 44-point square 4 points in from the left, on the title bar's
+        // middle (40 points tall, under the status bar's 62).
+        point(4 + 22, 62 + 20).tap()
+        // The panel takes the keys from the page, so the keyboard goes.
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5), "the panel didn't come out")
+        screenshot("panel from the button")
+    }
+
     func testSettingsOpensFromThePanelAndDoneClosesIt() throws {
         at(0.005, 0.3).press(forDuration: 0.05, thenDragTo: at(0.7, 0.3))
         sleep(1)

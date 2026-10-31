@@ -36,6 +36,34 @@ struct Fake {
     no_token_list: bool,
     /// Tokens can't be deleted.
     no_delete: bool,
+    /// Where every Worker answers (`Cloudflare::workers_dev`): a native server standing in.
+    worker: Option<String>,
+    /// The account's Worker scripts: each one's name and its last upload, as sent.
+    scripts: Scripts,
+    /// Uploading a script is refused.
+    upload_fails: bool,
+}
+
+/// The stand-in account's Worker scripts: (name, the last upload's body as text).
+#[derive(Clone, Default)]
+struct Scripts(Arc<Mutex<Vec<(String, String)>>>);
+
+impl Scripts {
+    fn names(&self) -> Vec<String> {
+        self.0.lock().unwrap().iter().map(|(n, _)| n.clone()).collect()
+    }
+
+    fn upload(&self, name: &str) -> Option<String> {
+        self.0.lock().unwrap().iter().find(|(n, _)| n == name).map(|(_, u)| u.clone())
+    }
+}
+
+/// The bucket an upload binds as `BUCKET`.
+fn bound_in(upload: &str) -> Option<String> {
+    let at = upload.find(r#""name":"BUCKET""#)?;
+    let object = &upload[upload[..at].rfind('{')?..at + upload[at..].find('}')?];
+    let start = object.find(r#""bucket_name":""#)? + r#""bucket_name":""#.len();
+    Some(object[start..start + object[start..].find('"')?].to_owned())
 }
 
 /// The stand-in account's tokens: `token-id`, `token-id-2`, … with values `token-value`, ….
@@ -85,6 +113,7 @@ fn stand_in(fake: Fake) -> (Cloudflare, Server) {
     let lock: Arc<Mutex<Value>> = Arc::new(Mutex::new(json!({
         "rules": fake.rules.clone().unwrap_or(json!([]))
     })));
+    let workers_dev = fake.worker.clone();
     let server = serve(move |r: &Request| {
         let path = r.path();
         match (r.method.as_str(), path) {
@@ -137,7 +166,7 @@ fn stand_in(fake: Fake) -> (Cloudflare, Server) {
         api: format!("{}/client/v4", server.url),
         port: 0,
         s3_endpoint: Some(server.url.clone()),
-        workers_dev: None,
+        workers_dev,
     };
     (cloudflare, server)
 }
@@ -230,6 +259,31 @@ fn api(fake: &Fake, lock: &Mutex<Value>, r: &Request, path: &str) -> Reply {
             ok(json!({ "id": id }))
         }
         ("DELETE", p) if p.starts_with(&format!("{buckets}/")) => ok(json!({})),
+        ("GET", p) if p == format!("/accounts/{ACCOUNT}/workers/subdomain") => ok(json!({ "subdomain": "someone" })),
+        ("GET", p) if p == format!("/accounts/{ACCOUNT}/workers/scripts") => {
+            ok(json!(fake.scripts.names().iter().map(|n| json!({ "id": n })).collect::<Vec<_>>()))
+        }
+        ("PUT", _) if fake.upload_fails => refused(400, 10021, "Uploaded script has errors"),
+        ("PUT", p) if p.starts_with(&format!("/accounts/{ACCOUNT}/workers/scripts/")) => {
+            let name = p.rsplit('/').next().unwrap().to_owned();
+            let mut scripts = fake.scripts.0.lock().unwrap();
+            scripts.retain(|(n, _)| *n != name);
+            scripts.push((name, r.text()));
+            ok(json!({}))
+        }
+        ("POST", p) if p.ends_with("/subdomain") => ok(json!({ "enabled": true })),
+        ("GET", p) if p.ends_with("/settings") => {
+            let name = p.trim_end_matches("/settings").rsplit('/').next().unwrap();
+            match fake.scripts.upload(name).and_then(|u| bound_in(&u)) {
+                Some(bucket) => ok(json!({ "bindings": [{ "type": "r2_bucket", "name": "BUCKET", "bucket_name": bucket }] })),
+                None => refused(404, 10007, "This Worker doesn't exist"),
+            }
+        }
+        ("DELETE", p) if p.starts_with(&format!("/accounts/{ACCOUNT}/workers/scripts/")) => {
+            let name = p.split('?').next().unwrap().rsplit('/').next().unwrap().to_owned();
+            fake.scripts.0.lock().unwrap().retain(|(n, _)| *n != name);
+            ok(json!({}))
+        }
         _ => refused(404, 7003, "No route for that URI"),
     }
 }
@@ -1672,4 +1726,115 @@ fn a_token_a_failed_recovery_couldnt_remove_is_named() {
         other => panic!("{other:?}"),
     }
     assert_eq!(tokens.names(), [adding.name], "still there, and named");
+}
+
+// ---- Moving a bucket pile onto pile's server -------------------------------------------------
+
+/// A bundle as pile.app would carry one (a made-up Worker), and pile's server standing in for
+/// it, answering that it runs that bundle.
+fn worker_standing_in() -> (crate::server_bundle::ServerBundle, pile_server_native::Running, tempfile::TempDir) {
+    let js = "export default {} // onto\n";
+    let file = format!("shim.js\tapplication/javascript+module\t{}\n{js}", js.len());
+    let bundle = crate::server_bundle::ServerBundle::parse(file.as_bytes()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let options = pile_server_native::Options { bundle: Some(bundle.sha256.clone()), ..Default::default() };
+    let running = pile_server_native::Running::folder(dir.path(), options).unwrap();
+    (bundle, running, dir)
+}
+
+#[test]
+fn putting_the_server_onto_a_bucket_that_s_there_binds_it_as_it_is_and_makes_or_locks_nothing() {
+    let (bundle, worker, _dir) = worker_standing_in();
+    let fake = Fake { worker: Some(worker.url().to_owned()), ..Fake::default() };
+    let scripts = fake.scripts.clone();
+    let (session, server, _) = signed_in(fake);
+    let installed = session.install_server_onto(ACCOUNT, "pile-j0urnal1", &bundle).unwrap();
+    assert_eq!(installed.bucket, "pile-j0urnal1");
+    assert!(installed.name.starts_with("pile-") && installed.name != "pile-j0urnal1", "{}", installed.name);
+    assert_eq!(installed.locked, None, "the bucket's lock isn't touched");
+    assert_eq!(installed.url, worker.url());
+    let asked = requests_of(&server);
+    assert!(!asked.iter().any(|a| a.contains("/r2/")), "no bucket made, read or locked: {asked:?}");
+    for wanted in [
+        format!("GET /client/v4/accounts/{ACCOUNT}/workers/subdomain"),
+        format!("PUT /client/v4/accounts/{ACCOUNT}/workers/scripts/{}", installed.name),
+        format!("POST /client/v4/accounts/{ACCOUNT}/workers/scripts/{}/subdomain", installed.name),
+    ] {
+        assert!(asked.contains(&wanted), "{wanted}: {asked:?}");
+    }
+    let upload = scripts.upload(&installed.name).unwrap();
+    assert_eq!(bound_in(&upload).as_deref(), Some("pile-j0urnal1"), "bound to the bucket as it is");
+    assert!(upload.contains(r#""name":"PILE_SETUP""#) && upload.contains(r#""type":"secret_text""#));
+
+    // Updating it later keeps it bound to that bucket, not one of its own name.
+    session.update_server(&installed.name, worker.url(), &bundle).unwrap();
+    let asked = requests_of(&server);
+    assert!(asked.contains(&format!("GET /client/v4/accounts/{ACCOUNT}/workers/scripts/{}/settings", installed.name)));
+    let update = scripts.upload(&installed.name).unwrap();
+    assert_eq!(bound_in(&update).as_deref(), Some("pile-j0urnal1"));
+    assert!(!update.contains("PILE_SETUP"), "the spent setup code isn't sent again");
+
+    // A new setup code, for recovering through the server: the same bucket, a new PILE_SETUP.
+    let fresh = session.fresh_setup(&installed.name, worker.url(), &bundle).unwrap();
+    assert!(fresh.setup() && fresh.server == worker.url());
+    let again = scripts.upload(&installed.name).unwrap();
+    assert_eq!(bound_in(&again).as_deref(), Some("pile-j0urnal1"));
+    assert!(again.contains(&pile_protocol::hex(&fresh.id)), "its verifier, by its id");
+}
+
+#[test]
+fn a_server_put_onto_a_bucket_that_fails_is_taken_back_and_the_bucket_never_is() {
+    let (bundle, worker, _dir) = worker_standing_in();
+    let (session, server, _) = signed_in(Fake { worker: Some(worker.url().to_owned()), upload_fails: true, ..Fake::default() });
+    let failure = session.install_server_onto(ACCOUNT, "pile-j0urnal1", &bundle).unwrap_err();
+    assert!(failure.to_string().contains("Uploaded script has errors"), "{failure}");
+    let asked = requests_of(&server);
+    assert!(asked.iter().any(|a| a.starts_with("DELETE") && a.contains("/workers/scripts/pile-")), "the Worker taken back: {asked:?}");
+    assert!(!asked.iter().any(|a| a.contains("/r2/")), "the bucket never touched: {asked:?}");
+}
+
+#[test]
+fn finishing_a_move_deletes_only_the_keys_pile_made_for_the_bucket_this_device_s_last() {
+    use crate::moving::{self, Finishing, OldToken};
+    let bucket = tempfile::tempdir().unwrap();
+    let fake = Fake::default();
+    let tokens = fake.tokens.clone();
+    let (someone_else, _) = tokens.make("Someone's own token, for their website");
+    let (mac, _) = tokens.make("pile · Mac · 2026-10-25 · ab12");
+    let (phone, _) = tokens.make("pile · iPhone · 2026-10-26 · cd34");
+    let (_ipad, _) = tokens.make("pile · iPad · 2026-10-27 · ef56");
+    let (session, server) = signed_in_over(fake, bucket.path());
+    let on_bucket = Connection {
+        key_id: mac.clone(),
+        minted: Some(Minted { account: ACCOUNT.into(), name: "pile · Mac · 2026-10-25 · ab12".into() }),
+        invites: vec![Invite { token: phone.clone(), name: "pile · iPhone · 2026-10-26 · cd34".into(), device: "iPhone".into() }],
+        unfinished: vec![Unfinished { name: "pile · iPad · 2026-10-27 · ef56".into(), device: "iPad".into() }],
+        ..minted_mac(bucket.path())
+    };
+    let moved = moving::onto(on_bucket.clone(), crate::connection::Server::new("http://127.0.0.1:1", &pile_protocol::device::DeviceKey::generate().unwrap()));
+    let finishing = Finishing {
+        account: Some(ACCOUNT.into()),
+        tokens: vec![
+            OldToken { id: phone.clone(), name: "pile · iPhone · 2026-10-26 · cd34".into(), device: "iPhone".into(), own: false },
+            OldToken { id: mac.clone(), name: "pile · Mac · 2026-10-25 · ab12".into(), device: "Mac".into(), own: true },
+        ],
+        unfinished: on_bucket.unfinished.clone(),
+        waiting: Vec::new(),
+    };
+    let mut said = Vec::new();
+    let finished = moving::finish(Some(&session), &moved, &finishing, &mut |s| said.push(s.to_owned())).unwrap();
+    assert_eq!(tokens.ids(), [someone_else], "only pile's keys for the bucket went");
+    assert_eq!(finished.deleted.len(), 2);
+    assert_eq!(finished.cleaned, 1, "the key an unfinished add left");
+    assert_eq!(moving::stage(&finished.connection), moving::Stage::Server);
+    assert!(finished.connection.moving.is_none() && finished.connection.server == moved.server);
+    let deletes: Vec<String> = requests_of(&server).into_iter().filter(|a| a.starts_with("DELETE")).collect();
+    assert!(deletes.last().is_some_and(|d| d.ends_with(&format!("/tokens/{mac}"))), "this device's own key last: {deletes:?}");
+    assert!(said.iter().any(|s| s.contains("Checking Cloudflare lists none of them")), "{said:?}");
+
+    // Waiting for a device, or a Cloudflare that won't delete: nothing changes on this device.
+    let waiting = Finishing { waiting: vec!["iPhone".into()], ..finishing.clone() };
+    assert!(moving::finish(Some(&session), &moved, &waiting, &mut |_| {}).is_err());
+    let (stubborn, _) = signed_in_over(Fake { no_delete: true, ..Fake::default() }, bucket.path());
+    assert!(moving::finish(Some(&stubborn), &moved, &finishing, &mut |_| {}).is_err());
 }

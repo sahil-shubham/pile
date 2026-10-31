@@ -7,6 +7,14 @@ GPUI's own sources are the registry copies pile builds against (`Cargo.lock`: `g
 `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/`. `[INFERENCE]` marks what I concluded but didn't observe.
 Mockups and their HTML sources are in [`icons/`](icons/).
 
+**Built, 2026-10-31,** with every recommended default (decisions 1–7: Lucide at 1.5, Share hidden on days, the
+tree's C, stems under their day, the shared dot, both iPhone buttons), and decision 3 changed: Share has **⌘⇧S**,
+free in every keymap (gpui-base's, pile-editor's, the image viewer's; pile's Vim takes no ⌘ keys) and meaning
+nothing else in pile, which has no Save As. The icons are Lucide 1.43.0 as gpui-kit-assets 0.7.3 vendors it (the
+version already in the registry), not 1.66.0; the seven shapes are the same. Code: `crates/pile/src/icon.rs`,
+`pad/nav.rs`, `pad/titlebar.rs` (the bar as a cached view, render-cost.md E2), `sidebar.rs`; tests in
+`tests/{back_forward,share,sidebar,touch,titlebar,icon_renders}.rs` and the XCUITest's top-bar tap.
+
 ## Summary
 
 | Question | Recommendation |

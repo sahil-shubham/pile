@@ -68,6 +68,13 @@ pub struct Connection {
     /// (the server holds the bucket) and `key` is the pile's key, as for any connection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<Server>,
+    /// The other side of a move between a bucket and pile's server over it, while the move
+    /// isn't finished (`moving`, `pile sync server move`): on the server, the bucket
+    /// connection it moved from, whose token still works, so going back is putting it in
+    /// place again; back on the bucket, the server connection, so moving again is one step.
+    /// Finishing the move deletes the bucket's tokens and drops it. Never in a link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moving: Option<Box<Connection>>,
 }
 
 /// pile's own server, as a device that syncs through it keeps it.
@@ -81,6 +88,14 @@ pub struct Server {
     /// Cloudflare), for updating it; others read it from a workers.dev address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker: Option<String>,
+    /// The bucket behind it, when this device knows: it put the server up, or moved onto it
+    /// from that bucket. For the recovery kit, which says where the notes are if the server
+    /// goes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket: Option<String>,
+    /// The Cloudflare account the bucket and the Worker are in, when this device knows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 impl std::fmt::Debug for Server {
@@ -91,7 +106,7 @@ impl std::fmt::Debug for Server {
 
 impl Server {
     pub fn new(url: &str, device: &pile_protocol::device::DeviceKey) -> Server {
-        Server { url: url.to_owned(), device_key: to_hex(&device.seed()), worker: None }
+        Server { url: url.to_owned(), device_key: to_hex(&device.seed()), ..Server::default() }
     }
 
     pub fn device_key(&self) -> io::Result<pile_protocol::device::DeviceKey> {
@@ -181,6 +196,7 @@ impl std::fmt::Debug for Connection {
             .field("unfinished", &self.unfinished)
             .field("kit", &self.kit)
             .field("server", &self.server)
+            .field("moving", &self.moving)
             .finish_non_exhaustive()
     }
 }
@@ -196,6 +212,16 @@ impl Connection {
     /// The bucket for R2, Cloudflare's account id given.
     pub fn r2(account: &str, bucket: &str, key_id: &str, secret: &str) -> io::Result<Connection> {
         Connection::s3(&r2_endpoint(account)?, "auto", bucket, key_id, secret)
+    }
+
+    /// A folder (`file:///<path>`: one another program syncs, a disk, a stand-in for a bucket),
+    /// with a new encryption key, as links take one.
+    pub fn folder(endpoint: &str) -> io::Result<Connection> {
+        let endpoint = endpoint.trim().trim_end_matches('/');
+        if !endpoint.starts_with("file:///") || !endpoint_ok(endpoint) {
+            return Err(invalid("A folder is file:/// and its full path, like file:///Volumes/Disk/pile."));
+        }
+        Ok(Connection { endpoint: endpoint.to_owned(), key: to_hex(&Keys::generate()?), ..Connection::default() })
     }
 
     /// A bucket at any S3-compatible endpoint (`https://host[:port]`), with a new encryption
@@ -284,6 +310,7 @@ impl Connection {
             unfinished: Vec::new(),
             kit: None,
             server: None,
+            moving: None,
         })
     }
 
@@ -372,15 +399,26 @@ impl Connection {
     }
 
     /// Everything another device needs to join, as one line: this connection, but never the
-    /// devices this one added or is adding.
+    /// devices this one added or is adding, nor the other side of a move.
     pub fn link(&self) -> String {
         let shared = Connection {
             invites: Vec::new(),
             unfinished: Vec::new(),
+            moving: None,
             ..self.clone()
         };
         let json = serde_json::to_vec(&shared).expect("a connection serializes");
         format!("{LINK}{}", to_hex(&json))
+    }
+
+    /// The bucket this device reaches straight, with a key: this connection when it's a
+    /// bucket's, or the bucket kept beside a server connection while a move to it isn't
+    /// finished (`moving`). `None` on a server with nothing kept.
+    pub fn bucket_side(&self) -> Option<&Connection> {
+        if self.server.is_none() {
+            return Some(self);
+        }
+        self.moving.as_deref().filter(|kept| kept.server.is_none())
     }
 
     pub fn from_link(link: &str) -> io::Result<Connection> {
@@ -391,7 +429,8 @@ impl Connection {
         if !endpoint_ok(&connection.endpoint) {
             return Err(not_https());
         }
-        Ok(connection)
+        // A link carries no move: what a device goes back to is only ever what it had.
+        Ok(Connection { moving: None, ..connection })
     }
 
     /// Takes this connection's token for the device `writer` (named `device`), as it starts

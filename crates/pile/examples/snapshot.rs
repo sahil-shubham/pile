@@ -261,7 +261,7 @@ fn main() {
     let mut joining_mac = None;
     let bucket = scratch.path().join("bucket");
     if let Some(state) = settings.as_deref() {
-        let connected = matches!(state, "connected" | "kit" | "kit-check" | "words");
+        let connected = matches!(state, "connected" | "kit" | "kit-check" | "words" | "move" | "moved" | "move-finish");
         let on_server = state.starts_with("server");
         let set_up = connected || on_server || matches!(state, "agent" | "agent-open");
         assert!(
@@ -496,6 +496,21 @@ fn main() {
                 let code = invitation.code();
                 cx.update_window(handle, |_, window, cx| page.update(cx, |page, cx| page.open_code(&code, window, cx))).unwrap();
                 until(&mut cx, "shows ");
+            }
+            // Settings → Move to pile's server, with the native server over the bucket's
+            // folder and its setup code: the steps as they went, then what finishing deletes.
+            "moved" | "move-finish" => {
+                until(&mut cx, "Move to pile's server");
+                let running = pile_server_native::Running::folder(&bucket, pile_server_native::Options::default()).unwrap();
+                let code = running.started.setup.clone().unwrap().code();
+                // Kept up until the picture is taken.
+                std::mem::forget(running);
+                cx.update_window(handle, |_, window, cx| page.update(cx, |page, cx| page.move_with(&code, window, cx))).unwrap();
+                until(&mut cx, "Moved: this device syncs through pile's server.");
+                if state == "move-finish" {
+                    cx.update_window(handle, |_, _, cx| page.update(cx, |page, cx| page.check_finish(cx))).unwrap();
+                    until(&mut cx, "Delete these keys");
+                }
             }
             _ => {}
         }

@@ -1,22 +1,23 @@
-//! The share sheet (File → Share…): over the page, it says plainly that a shared page is public, offers the notes
-//! this one links to (each unticked: sharing a note shares only it), whether search engines may list it, and
-//! Share; once shared, the link with Copy link, Update (the page changes only then) and Unshare (deleted for good).
-//! The work is `share`'s, off the UI thread.
+//! Share (the title bar's Share button, ⌘⇧S, File → Share…): a small popover under the button on the Mac, the
+//! same as a compact sheet from the bottom on the iPhone. Not shared: one line saying it's public to anyone with
+//! the link, Share, and quietly under it the notes this one links to (unticked: sharing a note shares only it)
+//! and whether search engines may list it. Shared: the link with Copy link, then Update · Unshare… quietly (the
+//! page changes only on Update; Unshare asks once, then deletes it for good), and "Changed since shared" when
+//! the note was saved after its last share. Esc or a click outside closes it. The work is `share`'s, off the UI
+//! thread; nothing is drawn while it's closed.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable,
-    FontWeight, MouseButton, Render, SharedString, Window, div, px,
+    App, ClickEvent, ClipboardItem, Context, EventEmitter, FocusHandle, Focusable, FontWeight,
+    MouseButton, Render, SharedString, Window, div, px,
 };
 use pile_core::PileDir;
 use pile_editor::Highlighter;
 
-use crate::settings_page::{
-    buttons, danger_button, fact, fine, group, primary, row_item, secondary, text_button, toggle,
-};
+use crate::settings_page::{fact, fine, primary, text_button};
 use crate::share::{self, Entry, Linked, Place, Request};
 use crate::style::Style;
 use crate::touch;
@@ -27,7 +28,7 @@ pub const CONTEXT: &str = "ShareSheet";
 gpui_kit::actions!(
     pile,
     [
-        /// Esc in the share sheet: closes it.
+        /// Esc in Share's popover: closes it.
         CloseShareSheet,
     ]
 );
@@ -48,7 +49,6 @@ pub struct ShareSheet {
     pile: PileDir,
     place: Place,
     note: PathBuf,
-    title: String,
     /// The note's text as it was on screen when the sheet opened.
     text: String,
     /// The notes it links to, once listed.
@@ -58,8 +58,10 @@ pub struct ShareSheet {
     /// Its share, once it has one.
     entry: Option<Entry>,
     status: Status,
-    /// Unshare was clicked once: the sheet asks before deleting.
+    /// Unshare was clicked once: it asks before deleting.
     confirming: bool,
+    /// The note was saved after its last share: the page shows an older version.
+    changed: bool,
     highlighter: Arc<dyn Highlighter>,
     focus: FocusHandle,
 }
@@ -86,6 +88,9 @@ impl ShareSheet {
             .of(&share::relative(&pile, &note), &place.name)
             .cloned();
         let index = entry.as_ref().is_some_and(|e| e.index);
+        let changed = entry
+            .as_ref()
+            .is_some_and(|e| saved_since(&note, e.updated));
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         // The folder's notes are walked off the UI thread to find what the links lead to.
@@ -104,7 +109,6 @@ impl ShareSheet {
         })
         .detach();
         ShareSheet {
-            title: share::title_of(&note),
             pile,
             place,
             note,
@@ -115,6 +119,7 @@ impl ShareSheet {
             entry,
             status: Status::Idle,
             confirming: false,
+            changed,
             highlighter: crate::code_highlight::Syntect::shared(cx),
             focus,
         }
@@ -147,7 +152,17 @@ impl ShareSheet {
         )
     }
 
-    /// What the sheet last said.
+    /// Whether the note was saved after its last share ("Changed since shared").
+    pub fn changed(&self) -> bool {
+        self.changed
+    }
+
+    /// Whether search engines may list it.
+    pub fn listed(&self) -> bool {
+        self.index
+    }
+
+    /// What it last said.
     pub fn status(&self) -> Option<String> {
         match &self.status {
             Status::Idle => None,
@@ -226,6 +241,7 @@ impl ShareSheet {
                             }
                         }
                         this.ticked.clear();
+                        this.changed = false;
                         this.entry = Some(entry);
                     }
                     Err(e) => this.status = Status::Problem(format!("Couldn't share: {e}")),
@@ -267,7 +283,8 @@ impl ShareSheet {
                 match result {
                     Ok(()) => {
                         this.entry = None;
-                        this.status = Status::Done("Unshared. The link no longer opens anything; sharing again makes a new one.".into());
+                        this.changed = false;
+                        this.status = Status::Done("Unshared: the link opens nothing now.".into());
                     }
                     Err(e) => this.status = Status::Problem(format!("Couldn't unshare: {e}")),
                 }
@@ -284,107 +301,101 @@ impl ShareSheet {
         cx.notify();
     }
 
-    fn linked_rows(&self, style: &Style, cx: &mut Context<Self>) -> AnyElement {
-        let p = style.palette;
-        let Some(linked) = &self.linked else {
-            return fact(style, "Finding the notes it links to…", p.muted).into_any_element();
-        };
-        if linked.is_empty() {
-            return fact(style, "It links to no other notes.", p.muted).into_any_element();
-        }
-        let rows =
-            linked
-                .iter()
-                .enumerate()
-                .map(|(i, l)| {
-                    let ticked = self.ticked.contains(&l.path);
-                    let label = div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(checkbox(
-                            ticked || l.shared.is_some(),
-                            l.shared.is_some(),
-                            style,
-                        ))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .min_w_0()
-                                .child(l.title.clone())
-                                .children(l.shared.as_ref().map(|_| {
-                                    fact(style, "Shared already: the link to it works", p.muted)
-                                })),
-                        );
-                    let row = row_item(style, label, None, None);
-                    if l.shared.is_some() {
-                        div().child(row).into_any_element()
-                    } else {
-                        div()
-                            .id(("share-linked", i))
-                            .cursor_pointer()
-                            .hover(|d| d.bg(p.faint.opacity(0.12)))
-                            .child(row)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.toggle_linked(i, cx)
-                            }))
-                            .into_any_element()
-                    }
-                })
-                .collect();
-        group(style, rows).into_any_element()
+    /// The notes it links to, to tick: none while they're listed or if there are none.
+    fn linked_rows(&self, style: &Style, cx: &mut Context<Self>) -> Option<gpui_kit::Div> {
+        let linked = self.linked.as_ref().filter(|l| !l.is_empty())?;
+        let rows = linked.iter().enumerate().map(|(i, l)| {
+            let shared = l.shared.is_some();
+            let ticked = shared || self.ticked.contains(&l.path);
+            let row = div()
+                .id(("share-linked", i))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(checkbox(ticked, shared, style))
+                .child(div().min_w_0().truncate().child(l.title.clone()))
+                .when(shared, |row| row.child("· shared"));
+            if shared {
+                row
+            } else {
+                row.cursor_pointer().on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_linked(i, cx)),
+                )
+            }
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child("Also share:")
+                .children(rows),
+        )
     }
 }
 
 /// What Share or Update says once done.
 fn done_line(first: bool, also: usize) -> String {
-    let others = match also {
-        0 => String::new(),
-        1 => " With it, the note you ticked.".into(),
-        n => format!(" With it, the {n} notes you ticked."),
-    };
-    if first {
-        format!("Shared, and the link is copied.{others}")
+    let what = if first {
+        "Shared. Link copied."
     } else {
-        format!("Updated: the page shows this version now.{others}")
+        "Updated."
+    };
+    match also {
+        0 => what.to_owned(),
+        1 => format!("{what} With 1 linked note."),
+        n => format!("{what} With {n} linked notes."),
     }
 }
 
-/// When it was shared, as people say it.
-fn shared_when(updated: i64) -> String {
-    let Ok(at) = jiff::Timestamp::from_second(updated) else {
-        return String::new();
-    };
-    let tz = jiff::tz::TimeZone::system();
-    let at = at.to_zoned(tz.clone());
-    let today = jiff::Timestamp::now().to_zoned(tz).date();
-    if at.date() == today {
-        format!("Shared today at {}", at.strftime("%H:%M"))
-    } else {
-        format!("Shared on {}", at.strftime("%-d %b %Y"))
-    }
+/// Whether `note` was saved after `updated` (Unix seconds): one look at the file as Share opens.
+fn saved_since(note: &std::path::Path, updated: i64) -> bool {
+    std::fs::metadata(note)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .is_some_and(|at| at.as_secs() as i64 > updated)
 }
 
-/// A box, ticked or not; `fixed` when it can't be changed.
+/// A small box, ticked or not; `fixed` when it can't be changed.
 fn checkbox(on: bool, fixed: bool, style: &Style) -> gpui_kit::Div {
     let p = style.palette;
     let colour = if fixed { p.faint } else { p.accent };
     div()
         .flex_none()
-        .size(px(18.))
-        .rounded(px(4.))
+        .size(px(13.))
+        .rounded(px(3.))
         .border_1()
-        .border_color(if on { colour } else { p.faint })
+        .border_color(if on { colour } else { p.muted.opacity(0.6) })
         .bg(if on { colour } else { p.paper })
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(12.))
+        .text_size(px(9.))
+        .line_height(px(13.))
         .font_weight(FontWeight::BOLD)
         .text_color(p.paper)
         .when(on, |d| d.child("✓"))
 }
+
+/// A quiet word that does something: muted, ink under the pointer.
+fn quiet_button(
+    id: &'static str,
+    text: &'static str,
+    style: &Style,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let p = style.palette;
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .cursor_pointer()
+        .text_color(p.muted)
+        .hover(move |d| d.text_color(p.ink))
+        .child(text)
+}
+
+/// The popover's width on the Mac.
+const WIDTH: gpui_kit::Pixels = px(300.);
 
 impl Render for ShareSheet {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -393,97 +404,101 @@ impl Render for ShareSheet {
         let phone = touch::enabled(cx);
         let busy = matches!(self.status, Status::Busy(_));
 
-        let header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(12.))
-            .child(
-                div()
-                    .text_size(style.type_.ui_size * 1.125)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("Share “{}”", self.title)),
-            )
-            .child(
-                text_button("share-done", "Done", p.accent, &style)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx))),
-            );
-
-        let link = self.entry.as_ref().map(|entry| {
-            let control = secondary("share-copy", "Copy link", &style)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_link(cx)));
-            let under: (SharedString, gpui_kit::Hsla) =
-                (shared_when(entry.updated).into(), p.muted);
-            group(
-                &style,
-                vec![
-                    row_item(
-                        &style,
-                        div().text_color(p.accent).child(entry.url.clone()),
-                        Some(under),
-                        Some(control.into_any_element()),
-                    )
-                    .into_any_element(),
-                ],
-            )
-        });
-
-        let index_row = {
-            let label = div()
+        let main = match &self.entry {
+            None => div()
                 .flex()
-                .flex_col()
-                .child("Let search engines list it")
-                .child(div().text_size(fine(&style)).text_color(p.muted).child(
-                    "Off: the page asks them not to. Anyone with the link can still read it.",
-                ));
-            let switch = div()
-                .id("share-index")
-                .cursor_pointer()
-                .child(toggle(self.index, &style))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_index(cx)));
-            group(
-                &style,
-                vec![
-                    row_item(&style, label, None, Some(switch.into_any_element()))
-                        .into_any_element(),
-                ],
-            )
-        };
-
-        let actions = if self.confirming {
-            buttons()
-                .child(fact(
-                    &style,
-                    "Delete this page? Its link stops working, for good.",
-                    p.danger,
-                ))
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(div().flex_1().min_w_0().child(share::PUBLIC_LINE))
                 .child(
-                    danger_button("share-unshare-yes", "Unshare", &style)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.unshare(cx))),
-                )
-                .child(
-                    text_button("share-unshare-no", "Cancel", p.accent, &style).on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_unshare(cx)),
-                    ),
-                )
-        } else if self.entry.is_some() {
-            buttons()
-                .child(
-                    primary("share-update", "Update", &style)
+                    primary("share-share", "Share", &style)
+                        .debug_selector(|| "share-share".to_owned())
                         .when(busy, |b| b.opacity(0.5))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.share(cx))),
+                ),
+            Some(entry) => div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .id("share-link")
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(p.accent)
+                        .child(SharedString::from(entry.url.clone())),
                 )
                 .child(
-                    danger_button("share-unshare", "Unshare", &style)
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.unshare(cx))),
-                )
-        } else {
-            buttons().child(
-                primary("share-share", "Share", &style)
-                    .when(busy, |b| b.opacity(0.5))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.share(cx))),
+                    primary("share-copy", "Copy link", &style)
+                        .debug_selector(|| "share-copy".to_owned())
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.copy_link(cx))),
+                ),
+        };
+
+        // Quiet: what else goes with a first share, or what to do with one made.
+        let quiet = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .text_size(fine(&style))
+            .text_color(p.muted);
+        let quiet = if self.entry.is_none() {
+            let listed = div()
+                .id("share-index")
+                .debug_selector(|| "share-index".to_owned())
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .cursor_pointer()
+                .child(checkbox(self.index, false, &style))
+                .child("Let search engines list it")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_index(cx)));
+            quiet.children(self.linked_rows(&style, cx)).child(listed)
+        } else if self.confirming {
+            quiet.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_color(p.danger)
+                            .child("Delete the page for good?"),
+                    )
+                    .child(
+                        text_button("share-unshare-yes", "Unshare", p.danger, &style)
+                            .debug_selector(|| "share-unshare-yes".to_owned())
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.unshare(cx))),
+                    )
+                    .child(quiet_button("share-unshare-no", "Cancel", &style).on_click(
+                        cx.listener(|this, _: &ClickEvent, _, cx| this.cancel_unshare(cx)),
+                    )),
             )
+        } else {
+            quiet
+                .when(self.changed, |q| q.child("Changed since shared"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            quiet_button("share-update", "Update", &style)
+                                .when(busy, |b| b.opacity(0.5))
+                                .on_click(
+                                    cx.listener(|this, _: &ClickEvent, _, cx| this.share(cx)),
+                                ),
+                        )
+                        .child("·")
+                        .child(
+                            quiet_button("share-unshare", "Unshare…", &style).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| this.unshare(cx)),
+                            ),
+                        ),
+                )
         };
 
         let status = match &self.status {
@@ -495,38 +510,40 @@ impl Render for ShareSheet {
 
         let card = div()
             .id("share-sheet-card")
+            .debug_selector(|| "share-sheet-card".to_owned())
+            .absolute()
             .flex()
             .flex_col()
-            .gap(px(14.))
-            .w_full()
-            .max_w(px(if phone { 10_000. } else { 560. }))
-            .max_h_full()
-            .overflow_y_scroll()
-            .p(px(if phone { 18. } else { 22. }))
-            .rounded(px(if phone { 0. } else { 10. }))
+            .gap(px(12.))
+            .bg(p.paper)
             .border_1()
             .border_color(p.faint.opacity(0.6))
-            .bg(p.paper)
             .shadow_lg()
             .text_color(p.ink)
             .font_family(style.type_.body_family.clone())
             .text_size(style.type_.ui_size)
-            .line_height(gpui_kit::relative(1.45))
+            .line_height(gpui_kit::relative(1.4))
+            .when(phone, |card| {
+                // A compact sheet from the bottom, clear of the home indicator.
+                card.left_0()
+                    .right_0()
+                    .bottom_0()
+                    .rounded_t(px(12.))
+                    .px(px(18.))
+                    .pt(px(18.))
+                    .pb(touch::HOME + px(12.))
+            })
+            .when(!phone, |card| {
+                // Under the title bar's Share button, its right edge on the button's.
+                card.top(style.space.titlebar - px(4.))
+                    .right(style.space.chrome)
+                    .w(WIDTH)
+                    .rounded(px(8.))
+                    .p(px(14.))
+            })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(header)
-            .child(div().text_color(p.muted).child(share::PUBLIC_LINE))
-            .children(link)
-            .child(crate::settings_page::overline(&style, "Notes it links to"))
-            .child(fact(&style, "Only this note is shared unless you tick others. Links to notes you don't share show as plain text.", p.muted))
-            .child(self.linked_rows(&style, cx))
-            .child(index_row)
-            .child(fact(
-                &style,
-                "Pictures it shows go with it, without their file names or where they were taken. Frontmatter, history and threads stay here.",
-                p.muted,
-            ))
-            .child(fact(&style, format!("Published to {}.", self.place.label), p.muted))
-            .child(actions)
+            .child(main)
+            .child(quiet)
             .children(status);
 
         div()
@@ -536,10 +553,8 @@ impl Render for ShareSheet {
             .on_action(cx.listener(|this, _: &CloseShareSheet, _, cx| this.close(cx)))
             .on_action(cx.listener(|this, _: &crate::CloseWindow, _, cx| this.close(cx)))
             .size_full()
-            .flex()
-            .justify_center()
-            .when(!phone, |d| d.items_start().pt(px(64.)).px(px(24.)))
-            .bg(p.ink.opacity(0.18))
+            // A click anywhere outside closes it; on the phone the page dims behind the sheet.
+            .when(phone, |d| d.bg(p.ink.opacity(0.18)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.close(cx)),
@@ -554,10 +569,11 @@ mod tests {
 
     #[test]
     fn what_share_and_update_say() {
-        assert_eq!(done_line(true, 0), "Shared, and the link is copied.");
+        assert_eq!(done_line(true, 0), "Shared. Link copied.");
         assert_eq!(
-            done_line(false, 2),
-            "Updated: the page shows this version now. With it, the 2 notes you ticked."
+            done_line(true, 1),
+            "Shared. Link copied. With 1 linked note."
         );
+        assert_eq!(done_line(false, 2), "Updated. With 2 linked notes.");
     }
 }

@@ -480,3 +480,31 @@ fn the_touch_menu_shows_in_a_threads_card(cx: &mut TestAppContext) {
     phone.long_press(&card, len - 2);
     phone.bounds("touch-menu");
 }
+
+#[gpui_kit::test]
+fn the_top_bars_left_button_opens_the_panel(cx: &mut TestAppContext) {
+    let (_dir, pile) = pile("Morning.\n");
+    let mut phone = launch(cx, &pile, true);
+    let button = phone.bounds("toggle-sidebar");
+    assert_eq!(button.size, size(pile::touch::ROW, pile::touch::ROW), "a finger's square");
+    assert!(f32::from(button.left()) < 10., "at the left: {button:?}");
+    let mut visual = VisualTestContext::from_window(phone.window, phone.cx);
+    assert!(visual.debug_bounds("go-back").is_none(), "no back or forward on the phone");
+    assert!(visual.debug_bounds("share-button").is_none(), "no Share on a day page");
+    phone.tap_on("toggle-sidebar");
+    assert!(phone.panel_open());
+}
+
+#[gpui_kit::test]
+fn the_top_bars_right_button_on_a_note_opens_the_share_sheet(cx: &mut TestAppContext) {
+    let (_dir, pile) = pile("Morning.\n");
+    let mut phone = launch(cx, &pile, true);
+    let note = idea(&pile);
+    phone.cx.update(|cx| pile::windows::open(&note, None, cx));
+    phone.settle();
+    let button = phone.bounds("share-button");
+    assert_eq!(button.size, size(pile::touch::ROW, pile::touch::ROW));
+    assert!(f32::from(button.right()) > WIDTH - 10., "at the right: {button:?}");
+    phone.tap_on("share-button");
+    assert!(phone.cx.update(|cx| phone.pad.read(cx).share_sheet().is_some()));
+}

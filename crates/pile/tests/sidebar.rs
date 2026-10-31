@@ -82,6 +82,22 @@ impl Bar<'_> {
     fn events(&self) -> Vec<SidebarEvent> {
         self.events.borrow().clone()
     }
+
+    fn marks(&mut self) -> Vec<Option<&'static str>> {
+        self.cx.update(|cx| self.sidebar.read(cx).row_marks())
+    }
+
+    /// Clicks the middle of what the last frame drew for `selector`.
+    fn click(&mut self, selector: &'static str) {
+        let mut visual = VisualTestContext::from_window(self.window, self.cx);
+        visual.run_until_parked();
+        let at = visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is drawn"))
+            .center();
+        visual.simulate_click(at, gpui_kit::Modifiers::none());
+        self.cx.run_until_parked();
+    }
 }
 
 /// A pile with three day pages, a notes folder with a nested file, a top-level page and hidden
@@ -493,4 +509,201 @@ fn writing_that_changes_no_file_row_never_redraws_the_files(cx: &mut TestAppCont
 #[gpui_kit::test]
 fn writing_that_changes_no_heading_never_redraws_the_outline(cx: &mut TestAppContext) {
     writing_that_changes_no_row(cx, View::Outline);
+}
+
+#[gpui_kit::test]
+fn a_folders_chevron_opens_and_closes_it_and_keeps_the_selection(cx: &mut TestAppContext) {
+    let (_dir, pile) = pile();
+    let mut bar = launch(cx, &pile);
+    assert_eq!(
+        bar.marks(),
+        [Some("closed"), Some("closed"), Some("closed"), None]
+    );
+
+    bar.keys("down down down");
+    assert_eq!(bar.selected(), "readme.md");
+    bar.click("sidebar disclosure notes");
+    assert_eq!(
+        bar.rows(),
+        [
+            "agent/",
+            "days/",
+            "notes/",
+            "  ideas/",
+            "  todo.md",
+            "readme.md"
+        ]
+    );
+    assert_eq!(bar.marks()[2], Some("open"));
+    assert_eq!(bar.selected(), "readme.md");
+    assert!(bar.events().is_empty(), "the chevron opens no file");
+
+    bar.click("sidebar disclosure notes");
+    assert_eq!(bar.rows(), ["agent/", "days/", "notes/", "readme.md"]);
+    assert_eq!(bar.marks()[2], Some("closed"));
+    assert_eq!(bar.selected(), "readme.md");
+    assert!(bar.events().is_empty());
+}
+
+/// The pile, with stems of the 3rd (one with a stem of its own) and a stem of a day with no
+/// page yet.
+fn pile_with_stems() -> (tempfile::TempDir, PileDir) {
+    let (dir, pile) = pile();
+    for name in [
+        "2026-10-03.work.md",
+        "2026-10-03.work.agenda.md",
+        "2026-10-03.Home.md",
+        "2026-10-04.zed.md",
+    ] {
+        std::fs::write(pile.days().join(name), "text\n").unwrap();
+    }
+    (dir, pile)
+}
+
+#[gpui_kit::test]
+fn a_days_stems_nest_under_its_page(cx: &mut TestAppContext) {
+    let (_dir, pile) = pile_with_stems();
+    let mut bar = launch(cx, &pile);
+
+    bar.keys("down right");
+    // Closed at first; the stem with no page yet stays a row of its own, by its full name.
+    assert_eq!(
+        bar.rows(),
+        [
+            "agent/",
+            "days/",
+            "  2026-10-04.zed.md",
+            "  2026-10-03.md",
+            "  2026-10-02.md",
+            "  2026-10-01.md",
+            "notes/",
+            "readme.md",
+        ]
+    );
+    assert_eq!(
+        bar.marks()[1..6],
+        [Some("open"), None, Some("closed"), None, None]
+    );
+
+    bar.click("sidebar disclosure 2026-10-03.md");
+    assert_eq!(
+        bar.rows()[3..7],
+        [
+            "  2026-10-03.md",
+            "    .Home",
+            "    .work",
+            "  2026-10-02.md"
+        ]
+    );
+    assert_eq!(bar.marks()[3..6], [Some("open"), None, Some("closed")]);
+    assert_eq!(bar.selected(), "days/");
+    assert!(bar.events().is_empty());
+
+    bar.click("sidebar disclosure 2026-10-03.work.md");
+    assert_eq!(
+        bar.rows()[3..8],
+        [
+            "  2026-10-03.md",
+            "    .Home",
+            "    .work",
+            "      .agenda",
+            "  2026-10-02.md"
+        ]
+    );
+
+    // A stem opens as a page does.
+    bar.keys("down down down down down");
+    assert_eq!(bar.selected(), "      .agenda");
+    bar.keys("enter");
+    assert_eq!(
+        bar.events(),
+        [SidebarEvent::Open(file(
+            pile.root(),
+            "days/2026-10-03.work.agenda.md"
+        ))]
+    );
+}
+
+#[gpui_kit::test]
+fn a_shown_stem_opens_its_days_page(cx: &mut TestAppContext) {
+    let (_dir, pile) = pile_with_stems();
+    let mut bar = launch(cx, &pile);
+    let agenda = file(pile.root(), "days/2026-10-03.work.agenda.md");
+
+    bar.update(|s, cx| s.set_current(Some(agenda.clone()), "text\n".into(), cx));
+    assert_eq!(
+        bar.rows()[3..8],
+        [
+            "  2026-10-03.md",
+            "    .Home",
+            "    .work",
+            "      .agenda",
+            "  2026-10-02.md"
+        ]
+    );
+    assert_eq!(bar.selected(), "      .agenda");
+
+    // Closing the day keeps the selection on it, the nearest row shown.
+    bar.keys("left left left");
+    assert_eq!(bar.selected(), "  2026-10-03.md");
+    bar.keys("left");
+    assert_eq!(bar.rows()[3..5], ["  2026-10-03.md", "  2026-10-02.md"]);
+    assert_eq!(bar.marks()[3], Some("closed"));
+}
+
+#[gpui_kit::test]
+fn files_that_arent_pages_are_marked(cx: &mut TestAppContext) {
+    let (dir, pile) = pile();
+    std::fs::write(dir.path().join("notes/photo.PNG"), b"").unwrap();
+    std::fs::write(dir.path().join("notes/data.csv"), b"").unwrap();
+    let mut bar = launch(cx, &pile);
+
+    bar.keys("down down right");
+    assert_eq!(
+        bar.rows(),
+        [
+            "agent/",
+            "days/",
+            "notes/",
+            "  ideas/",
+            "  data.csv",
+            "  photo.PNG",
+            "  todo.md",
+            "readme.md",
+        ]
+    );
+    assert_eq!(
+        bar.marks(),
+        [
+            Some("closed"),
+            Some("closed"),
+            Some("open"),
+            Some("closed"),
+            Some("file"),
+            Some("image"),
+            None,
+            None,
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn private_mode_leaves_the_rows_as_they_are(cx: &mut TestAppContext) {
+    let (_dir, pile) = pile_with_stems();
+    let mut bar = launch(cx, &pile);
+    bar.keys("down right");
+    bar.click("sidebar disclosure 2026-10-03.md");
+    let (rows, marks) = (bar.rows(), bar.marks());
+
+    // The mode retitles every window of the pile, so the app has one registered.
+    bar.cx.update(|cx| {
+        pile::windows::init(pile.clone(), cx);
+        pile::private::toggle(cx);
+    });
+    bar.cx.run_until_parked();
+    assert_eq!(bar.rows(), rows);
+    assert_eq!(bar.marks(), marks);
+    // Disguised, the tree still draws, chevrons and all.
+    bar.click("sidebar disclosure 2026-10-03.md");
+    assert_eq!(bar.rows()[3..5], ["  2026-10-03.md", "  2026-10-02.md"]);
 }

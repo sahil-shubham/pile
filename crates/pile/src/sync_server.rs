@@ -3,7 +3,8 @@
 //! device's own key, the pile's encryption key) is this device's one sync connection in the
 //! Keychain (`Connection` with `server`, under `PILE_SYNC_ACCOUNT`): setting up or joining is
 //! refused on a device that syncs through a bucket already, so nothing replaces that by
-//! accident; moving a pile onto a server waits for its own, checked step.
+//! accident; moving a pile onto a server is its own, checked step (`move`, `pile_sync::moving`,
+//! `docs/research/migration.md`).
 
 use std::time::{Duration, Instant};
 
@@ -12,13 +13,16 @@ use pile_core::time::now;
 use pile_protocol::api::Event;
 use pile_protocol::device::{DeviceId, DeviceKey};
 use pile_protocol::invite::{self, Invite};
+use pile_sync::cloudflare::{self, Cloudflare, Session, SignIn};
 use pile_sync::connection::{self, Connection};
+use pile_sync::moving::{self, How, Progress, Stage, Step};
 use pile_sync::server::{Doorbell, ServerStore, Woken};
+use pile_sync::server_bundle::ServerBundle;
 use pile_sync::{Keys, Sync, check_store, phrase};
 
-use crate::sync::{account, ask_or_blank, ask_secret, ask_secret_or_blank, print_words};
+use crate::sync::{CONSENT_TIMEOUT, account, ask_or_blank, ask_secret, ask_secret_or_blank, print_words};
 
-const USAGE: &str = "usage: pile sync server setup | invite <device> | join | devices | remove <device> | kit | now | watch | status | forget\n\
+const USAGE: &str = "usage: pile sync server setup | invite <device> | join | devices | remove <device> | kit | now | watch | status | forget | move [--rollback | --finish] | recover\n\
 setup     connect this device as a server's first, with the setup code the server printed (asked for), and the pile's \
 recovery words if it holds a pile already (blank for a new pile)\n\
 invite    add the device named <device>: shows a QR code (and its text) that works once, for ten minutes, waits for \
@@ -30,7 +34,16 @@ kit       print the 24 recovery words that open this pile if every device is los
 now       sync this pile once through the server\n\
 watch     sync, then again whenever another device publishes (the doorbell), or every few minutes\n\
 status    where this device syncs through, and whether the server answers\n\
-forget    remove this device's connection from the Keychain (nothing on the server changes)";
+forget    remove this device's connection from the Keychain (nothing on the server changes)\n\
+move      move this device from the bucket it syncs straight to onto pile's server in front of that same bucket, \
+step by step: asks for the server's setup code (or an invite from a device already on it), or, left blank, puts \
+pile's server onto the bucket with Cloudflare; nothing in the bucket is rewritten, no words are typed (the key is \
+this device's), and the bucket connection is kept\n\
+move --rollback   sync straight to the bucket again (the server is kept beside: `move` moves onto it again)\n\
+move --finish     once every device is on the server: list the bucket's keys pile made, ask, delete them, and \
+check they're gone; going back needs a new key after that\n\
+recover   every device is lost: a new setup code from pile's server on Cloudflare (one consent), then this \
+device joins it with the recovery words (for your own `pile-server`: `pile-server --setup`, then `setup`)";
 
 /// How long `invite` waits for the device to join.
 const INVITE_WAIT: Duration = Duration::from_secs(invite::LIFETIME as u64);
@@ -72,12 +85,12 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             if !matches!(answer.to_lowercase().as_str(), "y" | "yes") {
                 return Err("Not shown.".into());
             }
-            println!("pile's server · {server}");
+            println!("{}", kit_line(&connection));
             print_words(&phrase::words(&master));
             eprintln!(
                 "Write them on paper and keep it with your important papers: with the server (a new setup code \
-                 from it, `pile-server --setup`), they bring your notes back if every device is lost. Never type \
-                 them anywhere but pile."
+                 from it: `pile sync server recover` for one on Cloudflare, `pile-server --setup` for your own), \
+                 they bring your notes back if every device is lost. Never type them anywhere but pile."
             );
             Ok(())
         }
@@ -200,11 +213,27 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             }
         }
         Some("status") => {
-            match Connection::load(&account()).map_err(e)?.filter(|c| c.server.is_some()) {
-                None => println!("not connected to a server: `pile sync server setup` or `pile sync server join`"),
+            let kept = Connection::load(&account()).map_err(e)?;
+            if let Some(c) = kept.as_ref().filter(|c| moving::stage(c) == Stage::Back) {
+                let server = c.moving.as_deref().and_then(|s| s.server.as_ref()).map(|s| s.url.clone()).unwrap_or_default();
+                println!(
+                    "this device syncs straight to {} (it went back from a move); pile's server {server} is kept: \
+                     `pile sync server move` moves onto it again",
+                    c.place()
+                );
+            }
+            match kept.filter(|c| c.server.is_some()) {
+                None => println!("not connected to a server: `pile sync server setup`, `join`, or `move`"),
                 Some(connection) => {
                     let store = connection.store_on_server()?;
                     println!("server {} · this device {}", store.server(), store.device());
+                    if let Some(bucket) = connection.bucket_side() {
+                        println!(
+                            "moving: the bucket {} is kept beside, its key still working: `pile sync server move \
+                             --rollback` goes back to it; `pile sync server move --finish` once every device is here",
+                            bucket.place()
+                        );
+                    }
                     match store.hello() {
                         Ok(hello) => println!(
                             "it answers: protocols {:?}, build {}, bucket {}{}",
@@ -223,8 +252,284 @@ pub fn cli(args: &[String]) -> Result<(), String> {
             load()?;
             Connection::forget(&account()).map_err(e)
         }
+        Some("move") => match args.get(1).map(String::as_str) {
+            None => move_onto(),
+            Some("--rollback") if args.len() == 2 => move_back(),
+            Some("--finish") if args.len() == 2 => move_finish(),
+            _ => Err("usage: pile sync server move [--rollback | --finish]".into()),
+        },
+        Some("recover") => recover(),
         _ => Err(USAGE.into()),
     }
+}
+
+/// The line a recovery kit has above the words: the server, and its bucket when known.
+fn kit_line(connection: &Connection) -> String {
+    let server = connection.server.as_ref().map(|s| s.url.as_str()).unwrap_or_default();
+    match connection.server.as_ref().and_then(|s| Some((s.bucket.as_deref()?, s.account.as_deref()))) {
+        Some((bucket, Some(account))) => format!("pile's server · {server} · Cloudflare account {account} · bucket {bucket}"),
+        Some((bucket, None)) => format!("pile's server · {server} · bucket {bucket}"),
+        None => format!("pile's server · {server}"),
+    }
+}
+
+/// Says how each of a move's steps goes, as it goes: its number and what it does, once, then
+/// what came of it.
+fn print_step(seen: &mut Vec<Step>, step: Step, progress: Progress) {
+    if !seen.contains(&step) {
+        seen.push(step);
+        let n = Step::ALL.iter().position(|s| *s == step).map_or(0, |i| i + 1);
+        println!("{n}/{}. {}", Step::ALL.len(), step.says());
+    }
+    match progress {
+        Progress::Started => {}
+        Progress::Done(said) => println!("     done: {said}"),
+        Progress::Skipped(why) => println!("     not needed: {why}"),
+        Progress::Failed(why) => println!("     STOPPED: {why}"),
+        Progress::Compare(code) => println!(
+            "     This device shows {code}: check the device that showed the invite shows the same, and confirm \
+             there. Waiting for it…"
+        ),
+    }
+}
+
+/// A Cloudflare sign-in asked for in the browser (`ask` starts it), for `why`.
+fn sign_in(ask: impl FnOnce(&Cloudflare) -> Result<(SignIn, String), cloudflare::Failure>, why: &str) -> Result<Session, String> {
+    let client = Cloudflare::configured().ok_or(
+        "This build of pile has no Cloudflare sign-in (it's built with PILE_CLOUDFLARE_CLIENT_ID): use a setup code instead.",
+    )?;
+    let (sign_in, url) = ask(&client).map_err(|e| e.to_string())?;
+    eprintln!("Allow pile in your browser to {why}: {url}");
+    let _ = std::process::Command::new("/usr/bin/open").arg(&url).status();
+    sign_in.finish(&std::sync::atomic::AtomicBool::new(false), CONSENT_TIMEOUT).map_err(|e| e.to_string())
+}
+
+/// This build's server bundle, for putting pile's server on Cloudflare.
+fn bundle() -> Result<ServerBundle, String> {
+    match ServerBundle::shipped() {
+        Some(bundle) => bundle.map_err(|e| format!("this build's server bundle doesn't read: {e}")),
+        None => Err("This build of pile carries no server (pile.app does; PILE_SERVER_BUNDLE names one for a build run from target/)".into()),
+    }
+}
+
+/// `pile sync server move`: from the bucket this device syncs straight to onto pile's server in
+/// front of it, each step printed (`pile_sync::moving`).
+fn move_onto() -> Result<(), String> {
+    let current = Connection::load(&account())
+        .map_err(|e| e.to_string())?
+        .ok_or("this device doesn't sync: there's nothing to move (`pile sync server setup` for a new pile)")?;
+    let pile = pile()?;
+    let stage = moving::stage(&current);
+    match stage {
+        Stage::Moved => {
+            return Err("this device has moved onto pile's server already: `pile sync server move --finish` once every \
+                        device is there, or `pile sync server move --rollback` to go back"
+                .into());
+        }
+        Stage::Server => return Err("this device syncs through pile's server already".into()),
+        Stage::Bucket | Stage::Back => {}
+    }
+    println!(
+        "Moving this device from {} onto pile's server in front of it. Quit pile on this device first: it syncs \
+         through the connection it had when it started. This device writes as {} before and after.",
+        current.place(),
+        pile.writer()
+    );
+    let mut session: Option<Session> = None;
+    let shipped;
+    let how = if stage == Stage::Back {
+        How::Again
+    } else {
+        let code = ask_secret_or_blank(&format!(
+            "Setup code of pile's server in front of {} (or an invite from a device on it); blank to put pile's \
+             server onto {} with Cloudflare: ",
+            current.place(),
+            current.place()
+        ))?;
+        if code.trim().is_empty() {
+            if moving::on_cloudflare(&current).is_none() {
+                return Err(format!("{} isn't a Cloudflare R2 bucket: put pile-server in front of it and move with its setup code", current.place()));
+            }
+            shipped = bundle()?;
+            let signed_in = session.insert(sign_in(SignIn::onto, "put its server in front of your bucket")?);
+            How::Install { session: signed_in, bundle: &shipped }
+        } else {
+            let code = Invite::parse(&code).map_err(|e| e.to_string())?;
+            How::Code { code, wait: INVITE_WAIT }
+        }
+    };
+    let mut seen = Vec::new();
+    let prepared = moving::prepare(&current, how, &mut |step, progress| print_step(&mut seen, step, progress));
+    if let Some(session) = &session {
+        session.revoke();
+    }
+    let prepared = prepared?;
+    print_step(&mut seen, Step::Switch, Progress::Started);
+    let switched = Connection::update(&account(), |kept| {
+        if !kept.same_place(&current) {
+            return Err(std::io::Error::other("this device's connection changed meanwhile"));
+        }
+        *kept = prepared.connection.clone();
+        Ok(())
+    });
+    if let Err(e) = switched {
+        let mut why = format!("{e}. This device still syncs straight to {}.", current.place());
+        if let Some(installed) = &prepared.installed {
+            why.push_str(&format!(" pile's server {} stays up; remove it in Cloudflare's dashboard if you won't move again.", installed.name));
+        }
+        print_step(&mut seen, Step::Switch, Progress::Failed(why.clone()));
+        return Err(why);
+    }
+    print_step(&mut seen, Step::Switch, Progress::Done(format!("{} is kept beside, its key still working", current.place())));
+    print_step(&mut seen, Step::FirstSync, Progress::Started);
+    let connection = prepared.connection;
+    let synced = connection.store_on_server().and_then(|store| sync_once(&pile, &store, &connection.keys().map_err(|e| e.to_string())?));
+    match synced {
+        Ok(report) => {
+            let said = match report.sent {
+                0 => "sent nothing: everything was in the bucket already".to_owned(),
+                n => format!("sent {n} chunks: writing that wasn't in the bucket yet"),
+            };
+            print_step(&mut seen, Step::FirstSync, Progress::Done(format!("{said}; updated {}, made {}", report.updated.len(), report.made.len())));
+            for problem in &report.problems {
+                eprintln!("     {problem}");
+            }
+        }
+        Err(e) => print_step(&mut seen, Step::FirstSync, Progress::Failed(format!("{e}. `pile sync server move --rollback` goes back"))),
+    }
+    println!(
+        "\nMoved. Check now: `pile check` against the fingerprint from before (`pile check --compare`), and \
+         `pile check --bucket` (through the bucket's key, still kept). `pile sync server move --rollback` goes back. \
+         Once every device is on the server, `pile sync server move --finish` deletes the bucket's old keys."
+    );
+    Ok(())
+}
+
+/// `pile sync server move --rollback`: straight to the bucket again, then a sync through it.
+fn move_back() -> Result<(), String> {
+    let current = Connection::load(&account()).map_err(|e| e.to_string())?.ok_or("this device doesn't sync")?;
+    let back = moving::back(&current).map_err(|e| e.to_string())?;
+    Connection::update(&account(), |kept| {
+        if *kept != current {
+            return Err(std::io::Error::other("this device's connection changed meanwhile: try again"));
+        }
+        *kept = back.clone();
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    println!("Back: this device syncs straight to {} again, with its key.", back.place());
+    let store = back.store().map_err(|e| e.to_string())?;
+    let keys = back.keys().map_err(|e| e.to_string())?;
+    match Sync::new(&pile()?, store.as_ref(), &keys, &connection::device_name()).run(&now()) {
+        Ok(report) => println!("Synced through it: sent {} chunks; updated {}, made {}", report.sent, report.updated.len(), report.made.len()),
+        Err(e) => eprintln!("Syncing through it didn't work: {e}"),
+    }
+    let server = current.server.as_ref().map(|s| s.url.as_str()).unwrap_or_default();
+    println!(
+        "pile's server at {server} is kept (this device stays on its list): `pile sync server move` moves onto it \
+         again. If you won't, remove its Worker in Cloudflare's dashboard; nothing of the pile is in it."
+    );
+    Ok(())
+}
+
+/// `pile sync server move --finish`: once every device is on the server, the bucket's old keys
+/// pile made, listed, asked for, deleted (this device's last) and checked gone.
+fn move_finish() -> Result<(), String> {
+    let current = Connection::load(&account()).map_err(|e| e.to_string())?.ok_or("this device doesn't sync")?;
+    let name = connection::device_name();
+    let finishing = moving::finishing(&pile()?, &current, &name).map_err(|e| e.to_string())?;
+    let bucket = current.bucket_side().map(Connection::place).unwrap_or_default();
+    if !finishing.waiting.is_empty() {
+        return Err(format!(
+            "Not yet: {} still sync{} straight to {bucket} (or hasn't synced through pile's server since moving). \
+             Move each (`pile sync server invite <name>` here, `pile sync server move` there with that invite), \
+             sync it once, then finish.",
+            finishing.waiting.join(", "),
+            if finishing.waiting.len() == 1 { "s" } else { "" }
+        ));
+    }
+    if finishing.account.is_none() {
+        println!(
+            "{bucket}'s key was entered by hand: pile didn't make it, so finishing deletes nothing. Delete it in your \
+             provider's dashboard once you're sure."
+        );
+    } else {
+        println!("Every device is on pile's server. Finishing deletes these keys to {bucket}, which pile made on Cloudflare:");
+        for token in &finishing.tokens {
+            let whose = if token.own { "this device's" } else { "a device this one added" };
+            println!("  {} ({whose}: {})", token.name, token.device);
+        }
+        for adding in &finishing.unfinished {
+            println!("  any key named {} (adding {} didn't finish)", adding.name, adding.device);
+        }
+        println!("Nothing else in your account is touched. After this, going back to the bucket takes a new key.");
+    }
+    let answer = ask_or_blank("Finish the move? [y/N] ")?;
+    if !matches!(answer.to_lowercase().as_str(), "y" | "yes") {
+        return Err("Not finished: nothing changed.".into());
+    }
+    let session = match finishing.account {
+        Some(_) => Some(sign_in(SignIn::tokens, "delete the bucket's old keys")?),
+        None => None,
+    };
+    let finished = moving::finish(session.as_ref(), &current, &finishing, &mut |said| println!("  {said}…"));
+    if let Some(session) = &session {
+        session.revoke();
+    }
+    let finished = finished.map_err(|e| e.to_string())?;
+    Connection::update(&account(), |kept| {
+        if !kept.same_place(&current) {
+            return Err(std::io::Error::other("this device's connection changed meanwhile"));
+        }
+        *kept = finished.connection.clone();
+        Ok(())
+    })
+    .map_err(|e| format!("The keys are deleted, but this device couldn't drop the bucket connection ({e}): run `pile sync server move --finish` again"))?;
+    if finished.still_taken {
+        eprintln!(
+            "Cloudflare deleted this device's old key, but {bucket} still took it a minute later; R2 may take a while \
+             longer to forget it."
+        );
+    }
+    println!(
+        "Finished: {} deleted{}. This device keeps no key to the bucket; it syncs through pile's server only.",
+        finished.deleted.len(),
+        if finished.cleaned > 0 { format!(", and {} left from adds that didn't finish", finished.cleaned) } else { String::new() }
+    );
+    Ok(())
+}
+
+/// `pile sync server recover`: every device is lost; a new setup code from pile's server on
+/// Cloudflare (`Session::fresh_setup`, one consent), then this device joins it with the
+/// recovery words, which must open the pile there.
+fn recover() -> Result<(), String> {
+    unconnected()?;
+    let url = ask_or_blank("pile's server's address, from your recovery kit (pile-….workers.dev): ")?;
+    let url = url.trim().trim_end_matches('/');
+    // The kit writes it without its scheme.
+    let url = if url.contains("://") { url.to_owned() } else { format!("https://{url}") };
+    let (name, _) = cloudflare::worker_of(&url).ok_or(
+        "That isn't a pile server on Cloudflare (https://pile-….<subdomain>.workers.dev). For your own pile-server: \
+         `pile-server --setup` there, then `pile sync server setup` here.",
+    )?;
+    let words = ask_secret("Recovery words: ")?;
+    let master = phrase::key(&words).map_err(|e| e.to_string())?;
+    let shipped = bundle()?;
+    let session = sign_in(SignIn::update, "give pile's server a new setup code")?;
+    let setup = session.fresh_setup(&name, &url, &shipped);
+    session.revoke();
+    let setup = setup.map_err(|e| e.to_string())?;
+    let key = DeviceKey::generate().map_err(|e| e.to_string())?;
+    let store = ServerStore::setup(&setup, key.clone()).map_err(|e| e.to_string())?;
+    let keys = Keys::new(&master);
+    if !connection::opens_pile(&store, &keys).map_err(|e| e.to_string())? {
+        return Err("These words don't open the pile on that server: check them against your kit. This device is on the \
+                    server's list now; remove it from another device if you find one."
+            .into());
+    }
+    finish(&store, &key, &master)?;
+    println!("Recovered: this device is on pile's server at {} ({}). `pile sync server now` brings the notes back.", store.server(), store.device());
+    Ok(())
 }
 
 /// This device's connection, when it's to pile's server, and the server's address.

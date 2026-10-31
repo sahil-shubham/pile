@@ -579,13 +579,56 @@ fn a_pile_in_a_bucket_moves_onto_a_server_over_that_bucket_in_place() {
     let straight = Device::new("01JA00000000000000000000CC", "reader");
     straight.sync(&bucket, &keys);
     assert_eq!(straight.read("days/2026-10-18.md"), mac.read("days/2026-10-18.md"));
-    // The server's devices see it once something passes through the server: the server answers
-    // listings from what went through it, so devices on the bucket and on the server at once can
-    // miss each other's writing for a while (the plan never has them mixed).
-    mac.write("days/2026-10-18.md", |b| format!("{b}and through the server again\n"));
-    mac.sync(&first, &keys);
+    // The server's devices get it too, with nothing passing through the server: once its look
+    // at the bucket is due (`BUCKET_CHECK`), the iPhone's next sync lists it.
+    server.started.clock.advance(pile_server::control::BUCKET_CHECK);
     iphone.sync(&phone, &keys);
     assert_eq!(iphone.read("days/2026-10-18.md"), mac.read("days/2026-10-18.md"));
+}
+
+/// A device still on a bucket connection and one on the server, over the same bucket (a move
+/// half done, or going back: `docs/research/migration.md`): each gets the other's writing with
+/// nothing else changing. The bucket device reads the bucket; the server device's listing
+/// finds what went straight to the bucket once the server's look at it is due
+/// (`BUCKET_CHECK`), and a device on the server with its doorbell open is rung for it.
+#[test]
+fn a_device_on_the_bucket_and_one_on_the_server_converge_with_nothing_else_changing() {
+    use pile_server::control::BUCKET_CHECK;
+    let pile = Pile::new();
+    let bucket = FolderStore::new(pile.dir.path());
+    let ipad = pile.add(&pile.first, "iPad");
+    let bell = Doorbell::open(&ipad);
+    wait_open(&bell);
+    let (mac, iphone) = (Device::new(MAC, "Mac"), Device::new(PHONE, "iPhone"));
+    let clock = &pile.server.started.clock;
+
+    // The iPhone, on the server, writes; the Mac, on the bucket, gets it.
+    iphone.write("a.md", |_| "from the server\n".into());
+    assert!(iphone.sync(&pile.first, &pile.keys).sent > 0);
+    mac.sync(&bucket, &pile.keys);
+    assert_eq!(mac.read("a.md").as_deref(), Some("from the server\n"));
+    // The Mac writes straight to the bucket; the iPhone gets it at its first sync past a look.
+    mac.write("b.md", |_| "from the bucket\n".into());
+    assert!(mac.sync(&bucket, &pile.keys).sent > 0);
+    clock.advance(BUCKET_CHECK);
+    iphone.sync(&pile.first, &pile.keys);
+    assert_eq!(iphone.read("b.md").as_deref(), Some("from the bucket\n"));
+    // The look rang the server's other devices, by the bucket.
+    let by_bucket = |e: &Event| matches!(e, Event::Manifests { by, .. } if by == pile_protocol::api::BY_BUCKET);
+    assert!(until(&bell, by_bucket).is_some(), "the iPad was rung, by the bucket");
+
+    // Both write the same page, each through its own connection: after a sync on each side
+    // and a look, both hold the same text with both lines.
+    mac.write("a.md", |b| format!("{b}the Mac, on the bucket\n"));
+    iphone.write("a.md", |b| format!("{b}the iPhone, on the server\n"));
+    mac.sync(&bucket, &pile.keys);
+    iphone.sync(&pile.first, &pile.keys);
+    mac.sync(&bucket, &pile.keys);
+    clock.advance(BUCKET_CHECK);
+    iphone.sync(&pile.first, &pile.keys);
+    let text = mac.read("a.md").unwrap();
+    assert_eq!(iphone.read("a.md").as_deref(), Some(&*text));
+    assert!(text.contains("the Mac, on the bucket") && text.contains("the iPhone, on the server"), "{text}");
 }
 
 fn until_for(bell: &Doorbell, wait: Duration, wanted: impl Fn(&Event) -> bool) -> Option<Event> {

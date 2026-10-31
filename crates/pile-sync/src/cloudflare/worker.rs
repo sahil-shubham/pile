@@ -15,9 +15,18 @@
 //! sign-in: nothing outlives it. A step that fails takes back what came before
 //! (`Session::take_back_server`).
 //!
+//! **Onto a bucket that's there** (`install_server_onto`, moving a pile that syncs straight to
+//! a bucket onto pile's server, `crate::moving`; consent `ONTO_SCOPES`): steps 1, 3 and 4 only,
+//! the Worker named `pile-<8>` (`pile-poc-<8>` before a rehearsal's `pile-poc-*` bucket) and bound to that bucket as it is. No bucket is made, nothing in
+//! it is read, written or rewritten, and its lock rules are neither read nor changed; what the
+//! server writes there from then on is its own notes under `s/`. Taking it back removes the
+//! Worker alone.
+//!
 //! Updating (`UPDATE_SCOPES`, one consent each time) uploads a newer bundle over the Worker the
-//! connection names, its bindings kept but the setup code (long spent), and waits for it to
-//! say it runs it.
+//! connection names, bound to the bucket it's bound to now (read from its settings), its other
+//! bindings kept but the setup code (long spent), and waits for it to say it runs it. A new
+//! setup code (`fresh_setup`, recovering through the server when every device is gone) is the
+//! same upload with a new `PILE_SETUP`.
 
 use std::time::{Duration, Instant};
 
@@ -35,6 +44,11 @@ pub const SERVER_SCOPES: [&str; 3] = ["account-settings.read", "workers-r2.write
 /// What updating pile's server asks for: the accounts (to find the Worker's) and Worker scripts.
 pub const UPDATE_SCOPES: [&str; 2] = ["account-settings.read", "workers-scripts.edit"];
 
+/// What putting pile's server onto a bucket that's there asks for: the accounts and Worker
+/// scripts, nothing of R2 (no bucket is made or locked; Cloudflare binds a bucket to a Worker
+/// on the Worker's permission alone).
+pub const ONTO_SCOPES: [&str; 2] = UPDATE_SCOPES;
+
 /// How long a setup code lasts: the device that made it uses it at once.
 pub const SETUP_LIFETIME: i64 = 3600;
 
@@ -51,17 +65,26 @@ impl SignIn {
     pub fn update(cloudflare: &super::Cloudflare) -> Result<(SignIn, String), Failure> {
         SignIn::asking(cloudflare, &UPDATE_SCOPES)
     }
+
+    /// Asking to put pile's server onto a bucket that's there (`ONTO_SCOPES`).
+    pub fn onto(cloudflare: &super::Cloudflare) -> Result<(SignIn, String), Failure> {
+        SignIn::asking(cloudflare, &ONTO_SCOPES)
+    }
 }
 
 /// pile's server, put up: its address and the code its first device joins with.
 #[derive(Debug)]
 pub struct Installed {
     pub url: String,
-    /// The Worker's name, and its bucket's.
+    /// The Worker's name.
     pub name: String,
+    /// The bucket it's bound to: the one made with it (of the same name), or the one it was
+    /// put onto.
+    pub bucket: String,
     pub setup: Invite,
-    /// Whether the history is locked; why not, if not (the server works either way).
-    pub locked: Result<(), String>,
+    /// Whether the history is locked; why not, if not (the server works either way). `None`
+    /// for a bucket that was there: its lock isn't touched.
+    pub locked: Option<Result<(), String>>,
     /// How to take it back, should this device not join it (`Session::take_back_server`).
     pub undo: ServerUndo,
 }
@@ -71,6 +94,7 @@ pub struct Installed {
 pub struct ServerUndo {
     account: String,
     name: String,
+    /// A bucket named `name` was made (never for a bucket that was there).
     bucket: bool,
     script: bool,
 }
@@ -134,31 +158,40 @@ impl Session {
         }
     }
 
+    /// A name for a new Worker: `pile-<8>`, free among the account's scripts; `pile-poc-<8>`
+    /// in front of a `pile-poc-*` bucket, so a rehearsal on one leaves nothing outside the
+    /// names the proof of concept's tools clean up (`docs/research/migration.md` §10).
+    fn new_worker_name(&self, account: &str, bucket: Option<&str>) -> Result<String, Failure> {
+        let scripts = self.scripts(account)?;
+        let poc = bucket.is_some_and(|b| b.starts_with("pile-poc-"));
+        loop {
+            let name = new_bucket_name()?;
+            let name = if poc { name.replacen("pile-", "pile-poc-", 1) } else { name };
+            if !scripts.contains(&name) {
+                return Ok(name);
+            }
+        }
+    }
+
     /// Puts pile's server up on `account` from `bundle` (see the module doc). On a failure,
     /// what was made is taken back before this returns.
     pub fn install_server(&self, account: &str, bundle: &ServerBundle) -> Result<Installed, Failure> {
         let subdomain = self.subdomain(account)?.ok_or(Failure::NoSubdomain)?;
-        let scripts = self.scripts(account)?;
-        let name = loop {
-            let name = new_bucket_name()?;
-            if !scripts.contains(&name) {
-                break name;
-            }
-        };
+        let name = self.new_worker_name(account, None)?;
         let url = self.worker_url(&name, &subdomain);
         let mut undo = ServerUndo { account: account.to_owned(), name: name.clone(), ..ServerUndo::default() };
-        match self.put_up(&mut undo, &url, bundle) {
+        match self.put_up(&mut undo, &url, &name, true, bundle) {
             Ok(setup) => {
                 let mut lock = Undo {
                     account: account.to_owned(),
-                    bucket: name,
+                    bucket: name.clone(),
                     created: true,
                     token: None,
                     token_name: None,
                     rules_before: None,
                 };
                 let locked = self.lock(&mut lock);
-                Ok(Installed { url, name: undo.name.clone(), setup, locked, undo })
+                Ok(Installed { url, name: undo.name.clone(), bucket: name, setup, locked: Some(locked), undo })
             }
             Err(failure) => {
                 self.take_back_server(&undo);
@@ -167,17 +200,45 @@ impl Session {
         }
     }
 
-    fn put_up(&self, undo: &mut ServerUndo, url: &str, bundle: &ServerBundle) -> Result<Invite, Failure> {
+    /// Puts pile's server up on `account` in front of `bucket`, which is there and holds a
+    /// pile (the caller checked, through its own key to it: nothing here reads the bucket),
+    /// as it is: no bucket made, nothing in it touched, its lock left as it is (see the module
+    /// doc). On a failure, the Worker is taken back before this returns; the bucket never is.
+    pub fn install_server_onto(&self, account: &str, bucket: &str, bundle: &ServerBundle) -> Result<Installed, Failure> {
+        let subdomain = self.subdomain(account)?.ok_or(Failure::NoSubdomain)?;
+        // Never the bucket's own name: taking back what this made then can't name the bucket.
+        let name = loop {
+            let name = self.new_worker_name(account, Some(bucket))?;
+            if name != bucket {
+                break name;
+            }
+        };
+        let url = self.worker_url(&name, &subdomain);
+        let mut undo = ServerUndo { account: account.to_owned(), name: name.clone(), ..ServerUndo::default() };
+        match self.put_up(&mut undo, &url, bucket, false, bundle) {
+            Ok(setup) => Ok(Installed { url, name, bucket: bucket.to_owned(), setup, locked: None, undo }),
+            Err(failure) => {
+                self.take_back_server(&undo);
+                Err(failure)
+            }
+        }
+    }
+
+    /// The bucket made (`make`: named as the Worker, `undo.name`) or taken as it is, then the
+    /// Worker bound to it with a new setup code, its address on, and the wait for it.
+    fn put_up(&self, undo: &mut ServerUndo, url: &str, bucket: &str, make: bool, bundle: &ServerBundle) -> Result<Invite, Failure> {
         let account = undo.account.clone();
         let name = undo.name.clone();
-        // Counted as made before the answer: one that went through though its answer didn't
-        // is taken back too.
-        undo.bucket = true;
-        self.call("POST", &format!("/accounts/{account}/r2/buckets"), Some(json!({ "name": name }))).map_err(no_r2)?;
+        if make {
+            // Counted as made before the answer: one that went through though its answer
+            // didn't is taken back too.
+            undo.bucket = true;
+            self.call("POST", &format!("/accounts/{account}/r2/buckets"), Some(json!({ "name": name }))).map_err(no_r2)?;
+        }
         let setup = Invite::generate(url, invite::SETUP).map_err(|e| Failure::Api(e.to_string()))?;
         let text = setup_text(&setup, unix_now() + SETUP_LIFETIME);
         undo.script = true;
-        self.upload(&account, &name, bundle, bindings(&name, bundle, Some(text)), true)?;
+        self.upload(&account, &name, bundle, bindings(bucket, bundle, Some(text)), true)?;
         self.call("POST", &format!("/accounts/{account}/workers/scripts/{name}/subdomain"), Some(json!({ "enabled": true })))?;
         self.wait_ready(url, bundle)?;
         Ok(setup)
@@ -225,8 +286,9 @@ impl Session {
         }
     }
 
-    /// Takes back what `install_server` made (best effort): the Worker (its Durable Object
-    /// goes with it), then the bucket, which Cloudflare removes only while it's empty.
+    /// Takes back what `install_server` or `install_server_onto` made (best effort): the
+    /// Worker (its Durable Object goes with it), then a bucket it made, which Cloudflare
+    /// removes only while it's empty. A bucket that was there is never removed.
     pub fn take_back_server(&self, undo: &ServerUndo) {
         let ServerUndo { account, name, .. } = undo;
         if undo.script
@@ -241,22 +303,52 @@ impl Session {
         }
     }
 
-    /// Uploads `bundle` over the Worker `name` (pile's server, answering at `url`) on whichever
-    /// of the signed-in accounts has it, keeping its bindings but the spent setup code, and
-    /// waits for it to say it runs it. Its bucket is the one of the same name, as
-    /// `install_server` made them.
-    pub fn update_server(&self, name: &str, url: &str, bundle: &ServerBundle) -> Result<(), Failure> {
-        let name = name.to_owned();
-        let mut found = None;
+    /// Which of the signed-in accounts has the Worker `name`.
+    fn worker_account(&self, name: &str) -> Result<String, Failure> {
         for account in self.accounts()? {
-            if self.scripts(&account.id)?.contains(&name) {
-                found = Some(account.id);
-                break;
+            if self.scripts(&account.id)?.iter().any(|s| s == name) {
+                return Ok(account.id);
             }
         }
-        let account = found.ok_or_else(|| Failure::NoWorker(name.clone()))?;
-        self.upload(&account, &name, bundle, bindings(&name, bundle, None), false)?;
+        Err(Failure::NoWorker(name.to_owned()))
+    }
+
+    /// The bucket the Worker `name` is bound to now (its `BUCKET`), from its settings: the
+    /// one of its own name, or one it was put onto.
+    fn bound_bucket(&self, account: &str, name: &str) -> Result<String, Failure> {
+        let settings = self.call("GET", &format!("/accounts/{account}/workers/scripts/{name}/settings"), None)?;
+        settings["result"]["bindings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|b| b["type"] == "r2_bucket" && b["name"] == "BUCKET")
+            .and_then(|b| b["bucket_name"].as_str())
+            .map(str::to_owned)
+            .ok_or_else(|| Failure::Api(format!("the Worker {name} has no bucket bound as pile's server's")))
+    }
+
+    /// Uploads `bundle` over the Worker `name` (pile's server, answering at `url`) on whichever
+    /// of the signed-in accounts has it, bound to the bucket it's bound to now, keeping its
+    /// bindings but the spent setup code, and waits for it to say it runs it.
+    pub fn update_server(&self, name: &str, url: &str, bundle: &ServerBundle) -> Result<(), Failure> {
+        let account = self.worker_account(name)?;
+        let bucket = self.bound_bucket(&account, name)?;
+        self.upload(&account, name, bundle, bindings(&bucket, bundle, None), false)?;
         self.wait_ready(url, bundle)
+    }
+
+    /// A new setup code for the Worker `name` (pile's server at `url`): `update_server`'s
+    /// upload with a new `PILE_SETUP`, good for an hour. What recovering through the server
+    /// takes when every device is gone: a device joins with it and the recovery words
+    /// (`ServerStore::setup`, then `opens_pile`), and the server keeps its devices and notes.
+    pub fn fresh_setup(&self, name: &str, url: &str, bundle: &ServerBundle) -> Result<Invite, Failure> {
+        let account = self.worker_account(name)?;
+        let bucket = self.bound_bucket(&account, name)?;
+        let setup = Invite::generate(url, invite::SETUP).map_err(|e| Failure::Api(e.to_string()))?;
+        let text = setup_text(&setup, unix_now() + SETUP_LIFETIME);
+        self.upload(&account, name, bundle, bindings(&bucket, bundle, Some(text)), false)?;
+        self.wait_ready(url, bundle)?;
+        Ok(setup)
     }
 }
 

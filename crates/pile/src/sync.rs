@@ -23,6 +23,7 @@ use pile_core::time::now;
 use pile_sync::Sync;
 use pile_sync::cloudflare::{self, Cloudflare, Session, SignIn};
 use pile_sync::connection::{self, Connection, Kit, Recovery, Unfinished};
+use pile_sync::moving;
 use pile_sync::phrase;
 
 use crate::windows;
@@ -144,6 +145,9 @@ pub struct State {
     /// The system keeping pile running for the sync it started going to the back: called once
     /// no sync is running or waiting.
     kept: Option<Kept>,
+    /// Waiting to hear how the next sync to start goes: how many chunks it sent, or what
+    /// stopped it (`sync_reporting`).
+    reports: Vec<futures::channel::oneshot::Sender<Result<usize, String>>>,
 }
 
 /// Asks the system to keep the app running for a while; what it returns says it's done.
@@ -204,6 +208,7 @@ pub fn init_with(name: Option<String>, secrets: Arc<dyn Secrets>, run: Arc<Run>,
         timer: None,
         keep_running: None,
         kept: None,
+        reports: Vec::new(),
     });
     // Every window says when it becomes active or stops being active.
     cx.observe_new::<gpui_kit::base::Root>(|_, window, cx| {
@@ -703,6 +708,157 @@ pub fn join_server(code: &str, cx: &mut App) -> Result<ServerJoin, String> {
     Ok(ServerJoin { compare, done })
 }
 
+// ---- moving between a bucket and pile's server ----------------------------------------------
+
+/// Where pile's server comes from, for a move started in Settings (`pile_sync::moving`).
+pub enum MoveFrom {
+    /// Put up on Cloudflare in front of the bucket, with this sign-in (`ONTO_SCOPES`) and the
+    /// bundle pile.app carries.
+    Install { session: Arc<Session>, bundle: Arc<pile_sync::server_bundle::ServerBundle> },
+    /// A setup code, or an invite from a device already on the server.
+    Code(pile_protocol::invite::Invite),
+    /// The server kept from a move this device went back from.
+    Again,
+}
+
+/// A move or its finish under way: each step as it goes, and how it ended.
+pub struct Moving<T> {
+    pub steps: futures::channel::mpsc::UnboundedReceiver<(moving::Step, moving::Progress)>,
+    pub done: Task<Result<T, String>>,
+}
+
+/// Moves this device from the bucket it syncs straight to onto pile's server in front of it:
+/// the checks and registering on a thread of their own (a join may wait for another device),
+/// then the switch (the bucket kept beside) and a first sync, which says what it sent. A server
+/// put up for the move is taken back if the switch fails.
+pub fn move_to_server(from: MoveFrom, cx: &mut App) -> Result<Moving<()>, String> {
+    let current = connection(cx).ok_or("This device doesn't sync.")?;
+    let (tell, steps) = futures::channel::mpsc::unbounded();
+    let (end, prepared) = futures::channel::oneshot::channel();
+    let told = tell.clone();
+    let checking = current.clone();
+    std::thread::spawn(move || {
+        let mut step = |step, progress| {
+            told.unbounded_send((step, progress)).ok();
+        };
+        let (how, session) = match &from {
+            MoveFrom::Install { session, bundle } => (moving::How::Install { session, bundle }, Some(session.clone())),
+            MoveFrom::Code(code) => (moving::How::Code { code: code.clone(), wait: INVITE_WAIT }, None),
+            MoveFrom::Again => (moving::How::Again, None),
+        };
+        end.send(moving::prepare(&checking, how, &mut step).map(|prepared| (prepared, session))).ok();
+    });
+    let done = cx.spawn(async move |cx| {
+        use moving::{Progress, Step};
+        let (prepared, session) = prepared.await.map_err(|_| "The move stopped.".to_owned())??;
+        tell.unbounded_send((Step::Switch, Progress::Started)).ok();
+        if let Err(mut why) = cx.update(|cx| switch(&current, prepared.connection.clone(), cx)) {
+            if let (Some(installed), Some(session)) = (prepared.installed, session) {
+                cx.background_spawn(async move { session.take_back_server(&installed.undo) }).await;
+                why.push_str(" pile's server was taken back.");
+            }
+            tell.unbounded_send((Step::Switch, Progress::Failed(why.clone()))).ok();
+            return Err(why);
+        }
+        let kept = format!("{} is kept beside, its key still working", current.place());
+        tell.unbounded_send((Step::Switch, Progress::Done(kept))).ok();
+        tell.unbounded_send((Step::FirstSync, Progress::Started)).ok();
+        let synced = cx.update(sync_reporting).await;
+        let said = match synced {
+            Ok(0) => Progress::Done("nothing needed sending: the bucket had everything already".into()),
+            Ok(n) => Progress::Done(format!("sent {n} pieces of writing the bucket didn't have yet")),
+            Err(e) => Progress::Failed(format!("{e}. Going back to the bucket is one step.")),
+        };
+        tell.unbounded_send((Step::FirstSync, said)).ok();
+        Ok(())
+    });
+    Ok(Moving { steps, done })
+}
+
+/// Goes back from a move: syncs straight to the bucket again (the server kept beside, for moving
+/// again), and syncs through it now.
+pub fn move_back(cx: &mut App) -> Result<(), String> {
+    let current = connection(cx).ok_or("This device doesn't sync.")?;
+    let back = moving::back(&current).map_err(|e| e.to_string())?;
+    switch(&current, back, cx)?;
+    sync_now(cx);
+    Ok(())
+}
+
+/// What finishing this device's move would delete, and which devices it waits for, off the UI
+/// thread.
+pub fn finishing(cx: &mut App) -> Task<Result<moving::Finishing, String>> {
+    let (Some(current), Some(state)) = (connection(cx), cx.try_global::<State>()) else {
+        return Task::ready(Err("This device doesn't sync.".into()));
+    };
+    let name = state.name.clone();
+    let pile = windows::pile(cx);
+    cx.background_spawn(async move { moving::finishing(&pile, &current, &name).map_err(|e| e.to_string()) })
+}
+
+/// Finishing a move under way: what it's doing, as it goes, and how it ended.
+pub struct FinishRun {
+    pub said: futures::channel::mpsc::UnboundedReceiver<String>,
+    pub done: Task<Result<moving::Finished, String>>,
+}
+
+/// Finishes this device's move as `finishing` says (`moving::finish`, with `session` when there
+/// are tokens to delete), then drops the bucket connection kept beside.
+pub fn finish_move(session: Option<Arc<Session>>, finishing: moving::Finishing, cx: &mut App) -> Result<FinishRun, String> {
+    let current = connection(cx).ok_or("This device doesn't sync.")?;
+    let (tell, said) = futures::channel::mpsc::unbounded();
+    let working = current.clone();
+    let done = cx.spawn(async move |cx| {
+        let finished = cx
+            .background_spawn(async move {
+                let mut progress = |said: &str| {
+                    tell.unbounded_send(said.to_owned()).ok();
+                };
+                moving::finish(session.as_deref(), &working, &finishing, &mut progress).map_err(|e| e.to_string())
+            })
+            .await?;
+        cx.update(|cx| switch(&current, finished.connection.clone(), cx)).map_err(|e| {
+            format!("The keys are deleted, but this device couldn't drop the bucket's connection ({e}). Finish again.")
+        })?;
+        Ok(finished)
+    });
+    Ok(FinishRun { said, done })
+}
+
+/// Puts `to` in place of `from` as this device's connection, only while it's still `from`, and
+/// syncs through it from now on.
+fn switch(from: &Connection, to: Connection, cx: &mut App) -> Result<(), String> {
+    let state = cx.try_global::<State>().ok_or("sync isn't running in this app")?;
+    let mut to = Some(to);
+    let kept = state
+        .secrets
+        .update(&mut |c| {
+            if !c.same_place(from) {
+                return Err(io::Error::other("this device's connection changed meanwhile"));
+            }
+            if let Some(to) = to.take() {
+                *c = to;
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("Couldn't keep the connection: {e}."))?;
+    keep(Some(kept), cx);
+    Ok(())
+}
+
+/// Syncs now, and says how many chunks that sync sent (or what stopped it): the next sync to
+/// start, should one be running.
+fn sync_reporting(cx: &mut App) -> Task<Result<usize, String>> {
+    let (tell, told) = futures::channel::oneshot::channel();
+    match cx.try_global::<State>() {
+        Some(state) if state.connection.is_some() => {}
+        _ => return Task::ready(Err("This device doesn't sync.".into())),
+    }
+    cx.global_mut::<State>().reports.push(tell);
+    sync_now(cx);
+    cx.spawn(async move |_| told.await.unwrap_or_else(|_| Err("The sync stopped.".into())))
+}
+
 /// Forgets this device's connection. Nothing in the bucket or the pile changes; syncing stops,
 /// and a sync still running says nothing when it ends.
 pub fn disconnect(cx: &mut App) -> Result<(), String> {
@@ -743,13 +899,18 @@ pub fn sync_now(cx: &mut App) {
         return;
     }
     let (run, name, connected) = (state.run.clone(), state.name.clone(), state.connected);
-    cx.global_mut::<State>().running = true;
+    let state = cx.global_mut::<State>();
+    state.running = true;
+    let reports = std::mem::take(&mut state.reports);
     let pile = windows::pile(cx);
     cx.spawn(async move |cx| {
         let result = cx
             .background_spawn(async move { run(&pile, &connection, &name) })
             .await;
         cx.update(|cx| {
+            for report in reports {
+                report.send(result.as_ref().map(|r| r.sent).map_err(|e| e.to_string())).ok();
+            }
             let last = match result {
                 Ok(report) => {
                     for problem in &report.problems {
@@ -858,8 +1019,8 @@ pub fn finished_adding(cx: &mut App, from: &Connection, name: &str) {
 
 const USAGE: &str = "usage: pile sync connect | invite <device> | link | kit | join | now | status | forget | server …\n\
 connect   ask for an S3-compatible bucket's details (its endpoint, or a Cloudflare account id for R2; the region; \
-the bucket; an access key id and secret), and its recovery words if it already holds a pile; check it, and keep it \
-in the Keychain (with a new encryption key for an empty bucket)\n\
+the bucket; an access key id and secret), or a folder (file:///…, as links take), and its recovery words if it \
+already holds a pile; check it, and keep it in the Keychain (with a new encryption key for an empty one)\n\
 invite    add the device named <device>: on a bucket pile made with Cloudflare, ask Cloudflare (in your browser) for \
 a key for that device alone and print its link, which works once; on a bucket entered by hand, print this device's \
 link (it holds the key: treat it as a password)\n\
@@ -885,29 +1046,45 @@ fn cli_run(args: &[String]) -> Result<(), String> {
     let saved = |c: &Connection| c.save(&account()).map_err(|e| e.to_string());
     match args.first().map(String::as_str) {
         Some("connect") => {
-            let endpoint = ask("Endpoint (https://…), or a Cloudflare account id for R2: ")?;
-            let endpoint = if endpoint.contains("://") {
-                endpoint
+            if let Some(kept) = Connection::load(&account()).map_err(|e| e.to_string())?
+                && kept.moving.is_some()
+            {
+                return Err(
+                    "this device is moving between its bucket and pile's server: finish or go back first \
+                     (`pile sync server move --finish` or `--rollback`), so neither connection is lost"
+                        .into(),
+                );
+            }
+            let endpoint = ask("Endpoint (https://…, or file:///… for a folder), or a Cloudflare account id for R2: ")?;
+            let folder = endpoint.trim().starts_with("file://");
+            let connection = if folder {
+                Connection::folder(&endpoint).map_err(|e| e.to_string())?
             } else {
-                connection::r2_endpoint(&endpoint).map_err(|e| e.to_string())?
+                let endpoint = if endpoint.contains("://") {
+                    endpoint
+                } else {
+                    connection::r2_endpoint(&endpoint).map_err(|e| e.to_string())?
+                };
+                let region = ask_or_blank(&format!(
+                    "Region (blank for {}): ",
+                    connection::region_for(&endpoint)
+                ))?;
+                let bucket = ask("Bucket: ")?;
+                let key_id = ask("Access Key ID: ")?;
+                let secret = ask_secret("Secret Access Key: ")?;
+                Connection::s3(&endpoint, &region, &bucket, &key_id, &secret)
+                    .map_err(|e| e.to_string())?
             };
-            let region = ask_or_blank(&format!(
-                "Region (blank for {}): ",
-                connection::region_for(&endpoint)
+            let words = ask_secret_or_blank(&format!(
+                "Recovery words, if this {} holds your pile already (blank for a new pile): ",
+                if folder { "folder" } else { "bucket" }
             ))?;
-            let bucket = ask("Bucket: ")?;
-            let key_id = ask("Access Key ID: ")?;
-            let secret = ask_secret("Secret Access Key: ")?;
-            let words = ask_secret_or_blank(
-                "Recovery words, if this bucket holds your pile already (blank for a new pile): ",
-            )?;
             let master = if words.trim().is_empty() {
                 None
             } else {
                 Some(phrase::key(&words).map_err(|e| e.to_string())?)
             };
-            let connection = Connection::s3(&endpoint, &region, &bucket, &key_id, &secret)
-                .map_err(|e| e.to_string())?
+            let connection = connection
                 .take_bucket(
                     master.as_ref(),
                     &connection::device_name(),
@@ -1054,6 +1231,7 @@ fn cli_run(args: &[String]) -> Result<(), String> {
         }
         Some("status") => {
             match Connection::load(&account()).map_err(|e| e.to_string())? {
+                Some(c) if c.server.is_some() => println!("connected: pile's server at {}", c.place()),
                 Some(c) => println!("connected: {} at {}", c.bucket, c.endpoint),
                 None => println!("not connected"),
             }

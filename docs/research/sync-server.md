@@ -19,7 +19,7 @@ holds the key, the bucket format unchanged, S3 and folder paths untouched.
 | Crate | What | Tests |
 |---|---|---|
 | `crates/pile-protocol` | No I/O, builds for wasm32. Device keys (Ed25519, id = SHA-256 of the key, 16 bytes); request signing; the replay window; invites (`pile:j1.<base64url>`) and the six-digit comparison code both devices show; HPKE (RFC 9180, X25519/HKDF-SHA256/ChaCha20-Poly1305, base and PSK); the sealed key hand-over; the bucket's name rules; the API's JSON; a terminal QR code (`qr` feature, `qrcodegen`) | 23: RFC 8032 and RFC 9180 A.2.1/A.2.2 vectors, a signing vector cross-checked with Node's `crypto.sign` and `shasum`, a pinned invite code |
-| `crates/pile-server` | The rules, against three traits: `Bucket` (get, put-if-absent with the signed SHA-256, list, delete), `Bell`, `Control`. `Registry` (devices, invites, removals, prefix bindings, nonces, manifest generation) kept as write-once notes in `s/`; `LocalControl` (with the manifest changes begun and not finished); `Gateway` (routes, signatures, name rules, bucket ops); an in-memory bucket | 17 (`tests/rules.rs`: every name rule allowed and refused; invites expired, used, raced, guessed to death; only the inviter confirms; removal at once, told, hung up, can't rejoin as itself; replay and stale; 304 listings; paging; a manifest change whose end was lost; one still on its way past the grace or a fresh instance, and one never landing, finished only once the bucket shows it; the cursor never naming `s/`; a fresh control plane taking the bucket's notes over its copy) |
+| `crates/pile-server` | The rules, against three traits: `Bucket` (get, put-if-absent with the signed SHA-256, list, delete), `Bell`, `Control`. `Registry` (devices, invites, removals, prefix bindings, nonces, manifest generation) kept as write-once notes in `s/`; `LocalControl` (with the manifest changes begun and not finished, and its throttled look at the bucket's `m/` for writing that went straight there); `Gateway` (routes, signatures, name rules, bucket ops); an in-memory bucket | 17 (`tests/rules.rs`: every name rule allowed and refused; invites expired, used, raced, guessed to death; only the inviter confirms; removal at once, told, hung up, can't rejoin as itself; replay and stale; 304 listings; manifests written or removed straight in the bucket listed once a look is due, and the server's own changes never moving the generation twice; paging; a manifest change whose end was lost; one still on its way past the grace or a fresh instance, and one never landing, finished only once the bucket shows it; the cursor never naming `s/`; a fresh control plane taking the bucket's notes over its copy) |
 | `crates/pile-server-native` | `pile-server --folder <dir> \| --s3 [--listen] [--url] [--setup] [--setup-file]`: axum over a folder (streamed, hashed, `link` into place) or S3 (spooled and checked, then `If-None-Match: *`; a bucket that overwrites is refused at start), the doorbell as in-process WebSockets, counters for every request and bucket operation, faults a test can cause inside it (an answer dropped after the write, a doorbell held after its check); makes a setup code (an hour) when it has no device, shown only on a terminal | 4 (the write-once check; the setup code kept out of a non-terminal's output, in a 0600 file), and through pile-sync's tests |
 | `crates/pile-sync/src/server.rs` | `ServerStore` (the `Store` trait over the server, so `Sync` runs unchanged; signs with server time; keeps the `m/` listing between syncs; follows no redirect), `Doorbell` (WebSocket thread asleep until its next 30 s ping, stopped by shutting its socket; reconnects, from a second again only after a connection that stayed up 30 s; `next`: 5 min with it, 30 s from the moment it drops without), `ServerConnection` (Keychain, `quest.pile.sync.server`, beside the bucket connection) | 3 unit, `tests/server.rs` (15), `simulation.rs` (the seeded three-device run, now also through the server), `budget.rs` |
 | `crates/pile/src/sync_server.rs` | `pile sync server setup \| invite <device> [--has-key] \| join \| devices \| remove <device> \| kit \| now \| watch \| status \| forget`; the invite prints its QR code, and both sides show the comparison code before the key goes | smoke-run by hand against `pile-server` (setup, now, status, devices, forget) |
@@ -180,6 +180,47 @@ each fix has a test that fails without it.
   replayed). Headers: `X-Robots-Tag: noindex` unless the flag is there, `Cache-Control: no-cache` with an ETag (an
   update or a takedown shows at once; a 304 costs a read), a CSP with no script, `nosniff`, `no-referrer`. Tests:
   `rules.rs`, `pile-sync` `tests/server.rs` (over HTTP through `ServerStore::share_put`, `unshare`, `public_url`).
+- **Writing that went straight to the bucket** (found by the migration rehearsal, `migration.md` §4, fixed
+  2026-10-31). A device still on a bucket connection (a move half done, or going back) writes and removes manifests
+  the generation never hears of, so the server's devices were told 304 until something else passed through it. Now
+  a listing of `m/` whose ETag is the generation, with nothing pending, has the control plane list `m/` itself once
+  `BUCKET_CHECK` (60 s) has passed since its last look, and compare names and ETags with what it knows: its last
+  look's listing, with every change made through it since (a write by the ETag its put was told, a removal; each
+  moved the generation as it was learned). A difference moves the generation (that listing answers in full) and
+  rings the other devices (`by: "bucket"`); a new instance lists `m/` as it loads, before any device holds its
+  epoch's generation. One more change to `finish_stale` came with it: a stale write the bucket doesn't show, with a
+  later manifest under its prefix there, is finished (its device writes one after another, so it landed and was
+  removed since, straight in the bucket by that device on a bucket connection; left pending it would cost every
+  listing its 304 for good, and should it land after all, a look finds it). The options judged:
+  - **List `m/` on every listing and compare**: right at once, but every look for news costs an R2 listing again
+    (each device's, every 5 minutes or 30 s): what the 304 was for.
+  - **A cursor over `m/`** (`startAfter` the last name seen): names aren't written in order across devices
+    (`m/<writer>/<n>`), and a cursor sees no removal. Not sound.
+  - **The Durable Object's alarm**, listing `m/` every so often: as cheap per look, but it wakes the object while
+    nobody is listening (a request and its duration each time) and needs a native twin; a listing when devices
+    look costs nothing when nobody does, and is the same code natively.
+  - **R2 event notifications** to a Queue: since 2026-02-04 on the free plan
+    ([changelog](https://developers.cloudflare.com/changelog/post/2026-02-04-queues-free-plan/): 10,000 operations
+    a day, 24 h retention; [R2 event notifications](https://developers.cloudflare.com/r2/buckets/event-notifications/)
+    take a `m/` prefix filter). But it's a queue, a consumer and a rule on the bucket to install and remove (on
+    `pile-j0urnal1`, a change to the bucket the move promises not to make), more consent, nothing natively, and a
+    message lost or past retention is a change never seen, so a look would still be needed behind it.
+  Taken: the look, throttled. Cost: at most one R2 listing (Class A) a pile a minute, only while devices look, and
+  one more at each new instance (in the Durable Object, which has its own CPU budget: the Worker's request does what
+  it did, its `/auth` one optional field longer). Checked: Quint S4 with a device writing straight to the bucket
+  (the design before must fail, as must a seeded one that takes a whole listing as known), replayed on the real code
+  (`server_manifests.rs`); Verus C1 (`look_due`, any clock, no overflow), C2 (`looks`), G7 (`not_modified`);
+  `rules.rs` (a write and a removal straight in the bucket listed once a look is due and rung by the bucket, none
+  before; the server's own changes and a fresh instance's load never move the generation twice); `tests/server.rs`
+  (a device on the bucket and one on the server converge with nothing else changing; the migration test ends so).
+- **Two Durable Object requests storing at once** (found on Cloudflare by the migration rehearsal, 2026-10-31,
+  `pile-poc-5oxzhp3h`: every join failed). `doorbell.rs` `keep` read its bookkeeping (the nonces not yet stored)
+  before the storage's awaits and wrote it after, so a second request storing meanwhile took the first's nonces off
+  the list and the first's `drain` ran past its end: a panic, the wasm instance broken, then `blockConcurrencyWhile`
+  timeouts. The native server never runs that code. Now `keep` runs one at a time. Test:
+  `crates/pile-server-worker/tests/workerd.rs` runs the release bundle in Miniflare (real DO storage and R2) with 64
+  signed requests at once, half writing notes; it panicked as on Cloudflare before the fix (`--ignored`: needs Node
+  and Miniflare).
 
 Not built: per-IP rate limits (§4.8). A join costs the server a little only once its invite resolves, and a guessed
 invite dies after five wrong proofs, but nothing yet slows one address sending many requests.
@@ -199,21 +240,27 @@ looks for news every 30 s while open; after every 5 minutes (the doorbell does t
 
 | | Before: bucket requests | Before: R2 Class A / B | After: Worker requests | After: DO requests | After: R2 Class A / B |
 |---|---|---|---|---|---|
-| One look for news, nothing new | 2 | 2 / 0 | 2 | 2 | **0 / 0** |
-| Sending one burst of writing | 4 | 4 / 0 | 4 | 6 | 2 / 0 |
+| One look for news, nothing new | 2 | 2 / 0 | 2 | 2 | **1 / 0** |
+| Sending one burst of writing | 4 | 4 / 0 | 4 | 5 | 2 / 0 |
 | Taking it in on the other device | 4 | 2 / 2 | 4 | 4 | 1 / 2 |
-| **A normal writing day** | 2,336 | 2,256 / 80 | **563** | 652 | **120 / 80** |
-| **A heavy day** | 5,810 | 5,090 / 720 | **3,390** | 4,136 | **1,080 / 720** |
-| First sync of a 20 MB pile (once) | 867 | 867 / 0 | 867 | 869 | 867 / 0 |
-| A phone joining it (once) | 874 | 7 / 866 | 880 | 882 | 9 / 866 |
+| **A normal writing day** | 2,336 | 2,256 / 80 | **563** | 612 | **237 / 80** |
+| **A heavy day** | 5,810 | 5,090 / 720 | **3,390** | 3,776 | **1,322 / 720** |
+| First sync of a 20 MB pile (once) | 867 | 867 / 0 | 867 | 868 | 867 / 0 |
+| A phone joining it (once) | 874 | 7 / 866 | 880 | 881 | 9 / 866 |
+
+(Measured again 2026-10-31, with the server's look at the bucket: a look for news every 5 minutes finds that look
+due, so it costs the one R2 listing of `m/` the look makes; the DO column also shows the change's begin folded into
+the request's own check.)
 
 Against the free limits (Workers [100,000 requests a day](https://developers.cloudflare.com/workers/platform/limits/);
 Durable Objects [100,000 requests and 13,000 GB-s a day, idle hibernating sockets unbilled, protocol pings free](https://developers.cloudflare.com/durable-objects/platform/pricing/);
 R2 [10 GB, 1 M Class A and 10 M Class B a month, listings are Class A](https://developers.cloudflare.com/r2/pricing/),
-all read 2026-10-29): a normal day is 0.6 % of the Worker day, 0.7 % of the DO day, and 3,600 Class A a month (0.4 %,
-against 6.8 % today); a heavy day 3.4 % / 4.1 % and 32,400 Class A a month (3.2 %, against 15 % today). The saving is the polling:
+all read 2026-10-29): a normal day is 0.6 % of the Worker day, 0.6 % of the DO day, and 7,110 Class A a month (0.7 %,
+against 6.8 % today); a heavy day 3.4 % / 3.8 % and 39,660 Class A a month (4.0 %, against 15 % today). The saving is the polling:
 a listing is Class A, today each device lists twice every 30 s, and through the server a look for news that finds
-none is answered 304 from the manifests' generation without touching R2. A first sync and a join are one request per
+none is answered 304 from the manifests' generation, touching R2 at most once a pile a minute: the control plane's
+own listing of `m/`, for manifests written straight to the bucket by a device still on a bucket connection
+(`control::BUCKET_CHECK`, `docs/research/migration.md` §7, item 6). A first sync and a join are one request per
 object either way (867 objects for 20 MB: chunks and snapshots); the free day takes about 115 such piles. CPU per
 request is measured in `server-cpu.md`: 2.3–7.1 ms warm for every shipped request kind, whatever the body's size.
 Not yet measured: the doorbell's real reconnect rate on a phone.

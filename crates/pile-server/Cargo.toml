@@ -35,4 +35,6 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     "cfg(verus_bug_registry_any_bound)",
     "cfg(verus_bug_window_takes_manifests)",
     "cfg(verus_bug_public_reads_manifest)",
+    "cfg(verus_bug_look_overflows)",
+    "cfg(verus_bug_not_modified_while_pending)",
 ] }

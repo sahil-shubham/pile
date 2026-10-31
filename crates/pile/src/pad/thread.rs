@@ -139,8 +139,12 @@ impl Pad {
 
     /// The page a thread note is about.
     pub(super) fn thread_about(&self) -> Option<PathBuf> {
-        let about = self.thread.as_ref()?.meta.about.as_ref()?;
-        Some(self.pile.root().join(about))
+        Some(self.pile.root().join(self.thread_about_name()?))
+    }
+
+    /// The page a thread note is about, as its note names it (relative to the pile).
+    pub(super) fn thread_about_name(&self) -> Option<&String> {
+        self.thread.as_ref()?.meta.about.as_ref()
     }
 
     /// Where the shown thread's answer stands; `None` when this isn't a thread note.

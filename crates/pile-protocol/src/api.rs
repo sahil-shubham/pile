@@ -271,7 +271,8 @@ pub struct Removal {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "event", rename_all = "lowercase")]
 pub enum Event {
-    /// A device published (or removed an old manifest): the others pull.
+    /// A device published (or removed an old manifest): the others pull. `by` is the device,
+    /// or `BY_BUCKET` for writing the server found in the bucket that didn't pass through it.
     Manifests { generation: String, by: String },
     /// Someone joined with an invite: the device that made it confirms.
     Joining { invite: String },
@@ -280,6 +281,10 @@ pub enum Event {
     /// A device was removed: every device is told.
     Removed { device: String, by: String },
 }
+
+/// `Event::Manifests`' `by` for manifests written or removed straight in the bucket (a device
+/// still on a bucket connection), which the server noticed on its own.
+pub const BY_BUCKET: &str = "bucket";
 
 /// The manifests' generation: which server run (`epoch`) and how many writes and removals
 /// under `m/` since. A device holding a listing at one generation knows the next is only its

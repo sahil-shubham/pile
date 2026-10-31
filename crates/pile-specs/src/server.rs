@@ -105,8 +105,8 @@ impl Pile {
     pub fn new() -> Pile {
         let bucket = Shared::default();
         let now = 1_000_000;
-        let (registry, _) = block_on(pile_server::Registry::load(&bucket, now, 1)).unwrap();
-        let server = Gateway { bucket: bucket.clone(), control: LocalControl::new(bucket.clone(), Silent, registry), build: "replay", bundle: None };
+        let (control, _) = block_on(LocalControl::load(bucket.clone(), Silent, now, 1)).unwrap();
+        let server = Gateway { bucket: bucket.clone(), control, build: "replay", bundle: None };
         let mut pile = Pile { bucket, server: Some(server), now, epoch: 1, received: Vec::new(), nonce: 0, keys: BTreeMap::new() };
         // "A" by the setup code, then "A" invites "B" and "C".
         let setup = Invite { flags: invite::SETUP, id: [0xaa; 16], secret: [0xbb; 16], server: SERVER.into() };
@@ -219,7 +219,7 @@ impl Pile {
         let headers = request::sign(self.key(device), method, &target, now, &nonce, &sha256(b""));
         let signed = request::verify(method, &target, |n| headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.as_str()))
             .expect("a request just signed");
-        block_on(self.control().auth(&signed, op, Fresh::Strict, Some((name, change)), now)).expect("the device is let in");
+        block_on(self.control().auth(&signed, op, Fresh::Strict, Some((name, change)), None, now)).expect("the device is let in");
     }
 
     /// `by` makes `invite` (`POST /v1/invites`): the status.

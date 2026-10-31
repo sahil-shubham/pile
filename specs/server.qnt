@@ -463,26 +463,47 @@ module confidentiality {
 // finished (`manifests_changed`: the generation moves). On Cloudflare the gateway runs in the
 // Worker and the control plane in the Durable Object: a reset of the object doesn't stop a
 // Worker's request, so a write can land after the instance that began it is gone.
+//
+// A device still syncing straight to the bucket (on a token: during a move onto the server, or
+// going back, docs/research/migration.md) writes and removes manifests the server never hears
+// of. Built: a listing that would answer 304 has the control plane look at the bucket's `m/`
+// once a look is due (`BUCKET_CHECK` since the last, control.rs `looks`), and move the
+// generation if it isn't what it knows (its last look's listing, with the changes made through
+// it since); a new instance lists `m/` as it loads.
 module manifests {
   // Before the review: no begin; the bucket's part, then the generation's bump, which can be
   // lost (the Worker out of time, the object not answering, the client hanging up).
   const NO_BEGIN: bool
   // Before 2b9773f: a change pending past PENDING_GRACE is finished on time alone, whether or
   // not its write is over (a slow upload). Built: only once the bucket shows it done
-  // (finish_stale, control.rs:219).
+  // (finish_stale, control.rs).
   const GRACE_ON_TIME: bool
   // Before 2b9773f: a new instance finishes the stored changes at once. Built: it keeps them
-  // pending (restore_pending, control.rs:192; doorbell.rs:105).
+  // pending (restore_pending, control.rs; doorbell.rs).
   const LOAD_FINISHES: bool
+  // A device writing straight to the bucket (the outside writer) is there.
+  const OUTSIDE: bool
+  // Built: the control plane's look at the bucket. Before (the design the migration rehearsal
+  // found wanting): none, so the server answers listings from what went through it.
+  const BUCKET_LOOK: bool
+  // Seeded: a whole listing's names are taken as known, the generation unmoved (sparing the
+  // look its own listing). Another reader can have listed before an outside write at the same
+  // generation, so a later look finding the bucket as known tells it nothing new.
+  const LISTING_TEACHES: bool
 
   type Device = str
-  // One reader ("A" writes): readers never change the server's state here (`ask`, `listing`
-  // and `listNow` keep it as it is), so what one reader sees doesn't depend on another, and
-  // a claim about every reader is a claim about each alone.
-  pure val READERS = Set("B")
+  // The readers ("A" writes through the server): a reader's look changes what the control
+  // plane knows and can move the generation, so what one reader sees can depend on another's
+  // listing; two where that's what's checked, one where the state space must stay small.
+  const READERS: Set[str]
   pure val MAX_WRITES = 2
   pure val MAX_REMOVALS = 1
   pure val MAX_RESETS = 1
+  // The outside writer: a manifest of its own (name 10), and one removal of an old manifest,
+  // one with a later one of its writer's in the bucket, as pile-sync removes old manifests (on
+  // a move the device on the bucket is "A" itself, under the same prefix: "A"'s are its own).
+  pure val OUTSIDE_NAMES = Set(10)
+  pure val MAX_OUTSIDE_REMOVALS = 1
 
   // A change under `m/`: the write or the removal of manifest `n`.
   type Change = { n: int, rm: bool }
@@ -497,14 +518,18 @@ module manifests {
   pure val NO_LISTING: Listed = { device: "", notModified: false }
 
   var bucket: Set[int]        // the manifests in the bucket
-  var writes: int             // manifests written so far (each a new name)
+  var writes: int             // manifests written so far by "A" (each a new name)
   var removals: int
+  var outsideWrites: int      // the outside writer's manifests so far
+  var outsideRemovals: int
   var live: bool              // an instance of the control plane is running
   var resets: int
-  var epoch: int              // every instance is a new epoch (doorbell.rs:95)
+  var epoch: int              // every instance is a new epoch (doorbell.rs)
   var gen: int                // the generation, in the instance's memory
   var pending: Set[Change]    // begun, not finished: in the instance's memory ...
   var stored: Set[Change]     // ... and as the Durable Object's storage holds them
+  var known: Set[int]         // the manifests the instance knows the bucket holds (Looked)
+  var lookDue: bool           // BUCKET_CHECK has passed since its last look
   var wstage: str             // the writer's request: "idle" | "begun" | "done" (bucket part over)
   var wch: Change             // its change
   var tag: Device -> Tag      // the generation each reader last listed at (its ETag)
@@ -514,15 +539,21 @@ module manifests {
 
   // Whether the bucket shows `c` done: a write's name there, a removal's gone.
   def isDone(c: Change): bool = if (c.rm) not(bucket.contains(c.n)) else bucket.contains(c.n)
+  // Whose manifest `n` is ("A"'s or the outside writer's: one prefix each), and whether the
+  // bucket holds a later one of that writer's.
+  def sameWriter(m: int, n: int): bool = OUTSIDE_NAMES.contains(m) == OUTSIDE_NAMES.contains(n)
+  def superseded(n: int): bool = bucket.exists(m => sameWriter(m, n) and m > n)
 
   action init = all {
-    bucket' = Set(), writes' = 0, removals' = 0, live' = true, resets' = 0, epoch' = 0, gen' = 0,
-    pending' = Set(), stored' = Set(), wstage' = "idle", wch' = NO_CHANGE,
+    bucket' = Set(), writes' = 0, removals' = 0, outsideWrites' = 0, outsideRemovals' = 0,
+    live' = true, resets' = 0, epoch' = 0, gen' = 0,
+    pending' = Set(), stored' = Set(), known' = Set(), lookDue' = false, wstage' = "idle", wch' = NO_CHANGE,
     tag' = READERS.mapBy(_ => NO_TAG), seen' = READERS.mapBy(_ => Set()), grant' = READERS.mapBy(_ => IDLE),
     listed' = NO_LISTING,
   }
 
   action readersKeep = all { tag' = tag, seen' = seen, grant' = grant, listed' = NO_LISTING }
+  action outsideKeep = all { outsideWrites' = outsideWrites, outsideRemovals' = outsideRemovals }
 
   // The writer picks its next change: a new manifest, or removing one in the bucket.
   action pick(c: Change): bool = all {
@@ -530,8 +561,8 @@ module manifests {
     if (c.rm) (removals < MAX_REMOVALS and bucket.contains(c.n)) else (writes < MAX_WRITES and c.n == writes + 1),
     wch' = c,
     bucket' = bucket, writes' = writes, removals' = removals, live' = live, resets' = resets, epoch' = epoch,
-    gen' = gen, pending' = pending, stored' = stored, wstage' = wstage,
-    readersKeep,
+    gen' = gen, pending' = pending, stored' = stored, known' = known, lookDue' = lookDue, wstage' = wstage,
+    readersKeep, outsideKeep,
   }
 
   // Control::auth with the change's `begin` (it was a call of its own, /manifest-begin, until
@@ -541,14 +572,15 @@ module manifests {
   // until the instance goes). A refused request begins nothing, so it isn't a step here.
   action begin(kept: bool): bool = all {
     not(NO_BEGIN), live, wstage == "idle", wch != NO_CHANGE,
-    // One pending change per name (a map by name, control.rs:107): a removal begun replaces
-    // a write of the same name left pending.
+    // One pending change per name (a map by name, control.rs): a removal begun replaces a
+    // write of the same name left pending.
     pending' = pending.filter(p => p.n != wch.n).union(Set(wch)),
     stored' = if (kept) pending.filter(p => p.n != wch.n).union(Set(wch)) else stored,
     wstage' = if (kept) "begun" else "idle",
     wch' = wch,
     bucket' = bucket, writes' = writes, removals' = removals, live' = live, resets' = resets, epoch' = epoch, gen' = gen,
-    readersKeep,
+    known' = known, lookDue' = lookDue,
+    readersKeep, outsideKeep,
   }
 
   // The bucket's part (put-if-absent, or the removal), straight from the Worker: it carries on
@@ -562,7 +594,8 @@ module manifests {
     removals' = if (wch.rm) removals + 1 else removals,
     wstage' = "done", wch' = wch,
     live' = live, resets' = resets, epoch' = epoch, gen' = gen, pending' = pending, stored' = stored,
-    readersKeep,
+    known' = known, lookDue' = lookDue,
+    readersKeep, outsideKeep,
   }
 
   // The request dies after its begin, before the bucket took anything.
@@ -570,9 +603,16 @@ module manifests {
     wstage == "begun",
     wstage' = "idle", wch' = NO_CHANGE,
     bucket' = bucket, writes' = writes, removals' = removals, live' = live, resets' = resets, epoch' = epoch,
-    gen' = gen, pending' = pending, stored' = stored,
-    readersKeep,
+    gen' = gen, pending' = pending, stored' = stored, known' = known, lookDue' = lookDue,
+    readersKeep, outsideKeep,
   }
+
+  // What the instance knows after a change made through it is finished (LocalControl::learn):
+  // a write the bucket took is known; a removal, if it was still pending as one, known gone.
+  def learn(k: Set[int], c: Change, wrote: bool, begunRemoval: bool): Set[int] =
+    if (not(c.rm) and wrote) k.union(Set(c.n))
+    else if (c.rm and begunRemoval) k.exclude(Set(c.n))
+    else k
 
   // Control::manifests_changed after the bucket's part, whatever the bucket said. `arrives`:
   // the call reached the control plane (it wakes an instance if none runs: `load` is fair);
@@ -582,26 +622,34 @@ module manifests {
     gen' = if (arrives) gen + 1 else gen,
     pending' = if (arrives) pending.filter(p => p.n != wch.n) else pending,
     stored' = if (arrives and kept) pending.filter(p => p.n != wch.n) else stored,
+    known' = if (arrives) learn(known, wch, true, pending.contains(wch)) else known,
     wstage' = "idle", wch' = NO_CHANGE,
     bucket' = bucket, writes' = writes, removals' = removals, live' = live, resets' = resets, epoch' = epoch,
-    readersKeep,
+    lookDue' = lookDue,
+    readersKeep, outsideKeep,
   }
 
-  // Any request, once a pending change is past the grace (finish_stale, control.rs:219):
-  // built, the changes the bucket shows done are finished; before 2b9773f, all of them. `kept`
-  // as above.
+  // Time passes (past PENDING_GRACE and BUCKET_CHECK: a look is due) and a request comes,
+  // which finishes every pending change past the grace (finish_stale, control.rs): built,
+  // those the bucket shows done, and a write with a later manifest of its writer's there
+  // (`superseded`: it landed and was removed since, by its device on a bucket connection);
+  // before 2b9773f, all of them. `kept` as above.
   action finishStale(kept: bool): bool = all {
     not(NO_BEGIN), live,
-    val finished = if (GRACE_ON_TIME) pending else pending.filter(c => isDone(c))
+    val finished = if (GRACE_ON_TIME) pending else pending.filter(c => isDone(c) or (not(c.rm) and superseded(c.n)))
     all {
-      finished != Set(),
-      gen' = gen + 1,
+      finished != Set() or not(lookDue),
+      gen' = if (finished != Set()) gen + 1 else gen,
       pending' = pending.exclude(finished),
       stored' = if (kept) pending.exclude(finished) else stored,
+      known' = known
+        .union(finished.filter(c => not(c.rm) and bucket.contains(c.n)).map(c => c.n))
+        .exclude(finished.filter(c => c.rm and not(bucket.contains(c.n))).map(c => c.n)),
     },
+    lookDue' = true,
     bucket' = bucket, writes' = writes, removals' = removals, live' = live, resets' = resets, epoch' = epoch,
     wstage' = wstage, wch' = wch,
-    readersKeep,
+    readersKeep, outsideKeep,
   }
 
   // The instance goes; a Worker's request in flight carries on.
@@ -609,33 +657,76 @@ module manifests {
     live, resets < MAX_RESETS,
     live' = false, resets' = resets + 1, pending' = Set(),
     bucket' = bucket, writes' = writes, removals' = removals, epoch' = epoch, gen' = gen, stored' = stored,
-    wstage' = wstage, wch' = wch,
-    readersKeep,
+    known' = known, lookDue' = lookDue, wstage' = wstage, wch' = wch,
+    readersKeep, outsideKeep,
   }
 
-  // A new instance, a new epoch. Built: the stored changes pending again; before 2b9773f: all
-  // finished at once (the generation moved).
+  // A new instance, a new epoch, its `m/` listed as it loads (LocalControl::knowing). Built:
+  // the stored changes pending again; before 2b9773f: all finished at once (the generation
+  // moved).
   action load = all {
     not(live),
     live' = true, epoch' = epoch + 1,
     gen' = if (LOAD_FINISHES and stored != Set()) 1 else 0,
     pending' = if (LOAD_FINISHES) Set() else stored,
     stored' = if (LOAD_FINISHES) Set() else stored,
+    known' = bucket, lookDue' = false,
     bucket' = bucket, writes' = writes, removals' = removals, resets' = resets, wstage' = wstage, wch' = wch,
+    readersKeep, outsideKeep,
+  }
+
+  // The outside writer writes its next manifest straight to the bucket.
+  action outsideWrite = all {
+    OUTSIDE, outsideWrites < OUTSIDE_NAMES.size(),
+    bucket' = bucket.union(Set(10 + outsideWrites)),
+    outsideWrites' = outsideWrites + 1, outsideRemovals' = outsideRemovals,
+    writes' = writes, removals' = removals, live' = live, resets' = resets, epoch' = epoch, gen' = gen,
+    pending' = pending, stored' = stored, known' = known, lookDue' = lookDue, wstage' = wstage, wch' = wch,
     readersKeep,
   }
 
-  action serverKeep = all {
-    bucket' = bucket, writes' = writes, removals' = removals, live' = live, resets' = resets, epoch' = epoch,
-    gen' = gen, pending' = pending, stored' = stored, wstage' = wstage, wch' = wch,
+  // ... and removes a manifest straight from the bucket: an old one (a later one of its
+  // writer's there), not the one "A" is removing through the server (one device doesn't remove
+  // a manifest both ways at once; left in, a request begun and refused again and again, its
+  // removal done outside, moves the generation without end).
+  action outsideRemove(n: int): bool = all {
+    OUTSIDE, outsideRemovals < MAX_OUTSIDE_REMOVALS,
+    bucket.contains(n), superseded(n), n != wch.n,
+    bucket' = bucket.exclude(Set(n)),
+    outsideRemovals' = outsideRemovals + 1, outsideWrites' = outsideWrites,
+    writes' = writes, removals' = removals, live' = live, resets' = resets, epoch' = epoch, gen' = gen,
+    pending' = pending, stored' = stored, known' = known, lookDue' = lookDue, wstage' = wstage, wch' = wch,
+    readersKeep,
   }
+
+  action writerKeep = all {
+    bucket' = bucket, writes' = writes, removals' = removals, live' = live, resets' = resets, epoch' = epoch,
+    stored' = stored, wstage' = wstage, wch' = wch, pending' = pending,
+    outsideKeep,
+  }
+
+  // The control plane's grant for a listing by `d` (Control::auth with its `look`): built, if
+  // the reader's ETag is the generation, nothing is pending and a look is due, it lists `m/`
+  // and moves the generation if the bucket isn't what it knows. The new generation, and what
+  // it knows and whether a look is still due, after.
+  def granted(d: Device): { gen: int, known: Set[int], lookDue: bool } =
+    val looks = BUCKET_LOOK and tag.get(d) == { epoch: epoch, gen: gen } and pending == Set() and lookDue
+    {
+      gen: if (looks and known != bucket) gen + 1 else gen,
+      known: if (looks) bucket else known,
+      lookDue: if (looks) false else lookDue,
+    }
 
   // A reader's listing, part 1: the control plane's grant (the generation, anything pending).
   action ask(d: Device): bool = all {
     live, grant.get(d).stage == "idle",
-    grant' = grant.set(d, { stage: "granted", tag: { epoch: epoch, gen: gen }, pending: pending != Set() }),
+    val g = granted(d)
+    all {
+      gen' = g.gen, known' = g.known, lookDue' = g.lookDue,
+      grant' = grant.set(d, { stage: "granted", tag: { epoch: epoch, gen: g.gen }, pending: pending != Set() }),
+    },
     tag' = tag, seen' = seen, listed' = NO_LISTING,
-    serverKeep,
+    writerKeep,
   }
 
   // Part 2, in the Worker: 304 if the reader's ETag is the grant's generation and nothing is
@@ -647,25 +738,30 @@ module manifests {
     all {
       seen' = if (notModified) seen else seen.set(d, bucket),
       tag' = if (notModified) tag else tag.set(d, g.tag),
+      known' = if (LISTING_TEACHES and not(notModified)) bucket else known,
       grant' = grant.set(d, IDLE),
       listed' = { device: d, notModified: notModified },
     },
-    serverKeep,
+    gen' = gen, lookDue' = lookDue,
+    writerKeep,
   }
 
   // Both parts back to back (the native server's one process; and what a replay can send as
   // one request).
   action listNow(d: Device): bool = all {
     live, grant.get(d).stage == "idle",
-    val g = { epoch: epoch, gen: gen }
-    val notModified = pending == Set() and tag.get(d) == g
+    val g = granted(d)
+    val t = { epoch: epoch, gen: g.gen }
+    val notModified = pending == Set() and tag.get(d) == t
     all {
+      gen' = g.gen, lookDue' = g.lookDue,
+      known' = if (LISTING_TEACHES and not(notModified)) bucket else g.known,
       seen' = if (notModified) seen else seen.set(d, bucket),
-      tag' = if (notModified) tag else tag.set(d, g),
+      tag' = if (notModified) tag else tag.set(d, t),
       grant' = grant,
       listed' = { device: d, notModified: notModified },
     },
-    serverKeep,
+    writerKeep,
   }
 
   pure val CHANGES = Set(1, 2).map(n => { n: n, rm: false }).union(Set(1, 2).map(n => { n: n, rm: true }))
@@ -684,8 +780,15 @@ module manifests {
     finishStale(kept),
   }
 
+  action outsider = any {
+    outsideWrite,
+    nondet n = Set(1, 2, 10).oneOf()
+    outsideRemove(n),
+  }
+
   action step = any {
     writer,
+    outsider,
     reset,
     load,
     nondet d = READERS.oneOf()
@@ -695,20 +798,23 @@ module manifests {
   // For replaying through the real gateway, where a listing is one request: listings whole.
   action stepReplay = any {
     writer,
+    outsider,
     reset,
     load,
     nondet d = READERS.oneOf()
     listNow(d),
   }
 
-  // Readers keep listing (a timer: every 30 s, or 5 min); a reset instance is started again
-  // by the next request; a request in flight ends (the bucket's part done or the request
-  // dead; its end arrived or lost). Nothing forces a change, a reset, the grace, or an end to
-  // arrive.
-  val vars = (bucket, writes, removals, live, resets, epoch, gen, pending, stored, wstage, wch, tag, seen, grant, listed)
+  // Readers keep listing (a timer: every 30 s, or 5 min), so time passes and their requests
+  // come (`finishStale`: past the grace and BUCKET_CHECK); a reset instance is started again
+  // by the next request; a request in flight ends (the bucket's part done or the request dead;
+  // its end arrived or lost). Nothing forces a change, a reset, or an end to arrive.
+  val vars = (bucket, writes, removals, outsideWrites, outsideRemovals, live, resets, epoch, gen, pending, stored,
+    known, lookDue, wstage, wch, tag, seen, grant, listed)
   temporal fairness = and {
-    weakFair(ask("B"), vars), weakFair(listing("B"), vars),
+    READERS.forall(d => weakFair(ask(d), vars) and weakFair(listing(d), vars)),
     weakFair(load, vars),
+    weakFair(finishStale(true) or finishStale(false), vars),
     weakFair(bucketPart or abandon, vars),
     weakFair(finish(true, true) or finish(true, false) or finish(false, true) or finish(false, false), vars),
   }
@@ -716,13 +822,17 @@ module manifests {
   val allSeen: bool = READERS.forall(d => seen.get(d) == bucket)
 
   // S4, G5 on the server (the claim): whatever happens, every reader that keeps listing
-  // eventually lists the bucket as it is: every manifest written, none removed.
+  // eventually lists the bucket as it is: every manifest written, none removed, whether it
+  // was written through the server or straight to the bucket.
   temporal EveryChangeSeen = fairness implies always(eventually(allSeen))
 
   // S4a, cost: a pending change the bucket shows done is eventually finished, so listings get
-  // their 304 back, once requests keep coming past the grace (finish_stale is fair).
-  temporal DoneChangesFinish = (fairness and weakFair(finishStale(true) or finishStale(false), vars))
-    implies CHANGES.forall(c => always(pending.contains(c) and isDone(c) implies eventually(not(pending.contains(c)))))
+  // their 304 back; or the bucket stops showing it done (a device on a bucket connection
+  // removed the write, and nothing later of its writer's is left there): then it waits, its
+  // listings answering in full, for that writer's next manifest (`superseded`).
+  temporal DoneChangesFinish = fairness
+    implies CHANGES.forall(c => always(pending.contains(c) and isDone(c)
+      implies eventually(not(pending.contains(c)) or not(isDone(c)))))
 
   // Checked to FAIL (so the passes above aren't vacuous): fairness doesn't force a manifest to
   // be written, so there is a fair run where none is.
@@ -730,11 +840,13 @@ module manifests {
 
   // A safety shadow of S4, for the simulator (which prints its traces as ITF): a reader is
   // stuck when its next listing would answer 304 though the bucket differs from what it last
-  // listed, and nothing still on its way will move the generation.
+  // listed, and nothing still on its way will move the generation: no change pending or on
+  // its way, and no look to come that would find the bucket other than known.
   val NotStuck: bool = not(READERS.exists(d => and {
     live, wstage == "idle", pending == Set(),
     tag.get(d) == { epoch: epoch, gen: gen },
     seen.get(d) != bucket,
+    not(BUCKET_LOOK) or known == bucket,
   }))
 }
 
@@ -1096,19 +1208,28 @@ module confidentialitySecretToServer {
 }
 
 module manifestsBuilt {
-  import manifests(NO_BEGIN = false, GRACE_ON_TIME = false, LOAD_FINISHES = false).*
+  import manifests(NO_BEGIN = false, GRACE_ON_TIME = false, LOAD_FINISHES = false, OUTSIDE = true, BUCKET_LOOK = true, LISTING_TEACHES = false, READERS = Set("B")).*
+}
+module manifestsBuiltTwoReaders {
+  import manifests(NO_BEGIN = false, GRACE_ON_TIME = false, LOAD_FINISHES = false, OUTSIDE = true, BUCKET_LOOK = true, LISTING_TEACHES = false, READERS = Set("B", "C")).*
+}
+module manifestsNoLook {
+  import manifests(NO_BEGIN = false, GRACE_ON_TIME = false, LOAD_FINISHES = false, OUTSIDE = true, BUCKET_LOOK = false, LISTING_TEACHES = false, READERS = Set("B")).*
+}
+module manifestsListingTeaches {
+  import manifests(NO_BEGIN = false, GRACE_ON_TIME = false, LOAD_FINISHES = false, OUTSIDE = true, BUCKET_LOOK = true, LISTING_TEACHES = true, READERS = Set("B", "C")).*
 }
 module manifestsGraceOnTime {
-  import manifests(NO_BEGIN = false, GRACE_ON_TIME = true, LOAD_FINISHES = false).*
+  import manifests(NO_BEGIN = false, GRACE_ON_TIME = true, LOAD_FINISHES = false, OUTSIDE = false, BUCKET_LOOK = false, LISTING_TEACHES = false, READERS = Set("B")).*
 }
 module manifestsLoadFinishes {
-  import manifests(NO_BEGIN = false, GRACE_ON_TIME = false, LOAD_FINISHES = true).*
+  import manifests(NO_BEGIN = false, GRACE_ON_TIME = false, LOAD_FINISHES = true, OUTSIDE = false, BUCKET_LOOK = false, LISTING_TEACHES = false, READERS = Set("B")).*
 }
 module manifestsBeforeFix {
-  import manifests(NO_BEGIN = false, GRACE_ON_TIME = true, LOAD_FINISHES = true).*
+  import manifests(NO_BEGIN = false, GRACE_ON_TIME = true, LOAD_FINISHES = true, OUTSIDE = false, BUCKET_LOOK = false, LISTING_TEACHES = false, READERS = Set("B")).*
 }
 module manifestsOld {
-  import manifests(NO_BEGIN = true, GRACE_ON_TIME = false, LOAD_FINISHES = false).*
+  import manifests(NO_BEGIN = true, GRACE_ON_TIME = false, LOAD_FINISHES = false, OUTSIDE = false, BUCKET_LOOK = false, LISTING_TEACHES = false, READERS = Set("B")).*
 }
 
 module uploadsBuilt {

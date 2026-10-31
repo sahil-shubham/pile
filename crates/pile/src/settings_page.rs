@@ -50,6 +50,7 @@ use crate::{
     IndentItem, NewLine, OutdentItem, agent, backup, recovery_kit, sync, touch, windows,
 };
 
+mod move_server;
 mod server;
 pub use server::{OpenedCode, ServerBundleSource, opened};
 
@@ -166,6 +167,8 @@ enum Part {
     Kit,
     /// Recover with your recovery words….
     Recover,
+    /// Moving between the bucket and pile's server.
+    Move,
 }
 
 /// How a device that doesn't sync yet is getting in: the three ways side by side, or the one
@@ -419,6 +422,10 @@ pub struct SettingsPage {
     listed_for: Option<String>,
     /// pile's own server: what it runs, adding a device to it, joining one.
     server: server::ServerPart,
+    /// Moving between the bucket and pile's server, and finishing it.
+    moving: move_server::MovePart,
+    /// The setup code (or invite) to move with.
+    move_code: Entity<InputState>,
     /// The recovery kit's step under its row.
     kit: KitStep,
     /// The three words typed back to check the kit.
@@ -554,6 +561,8 @@ impl SettingsPage {
             devices: None,
             listed_for: None,
             server: server::ServerPart::default(),
+            moving: move_server::MovePart::default(),
+            move_code: field("pile:j1.…", String::new(), true, window, cx),
             kit: KitStep::Closed,
             kit_check: std::array::from_fn(|_| field("", String::new(), false, window, cx)),
             words: field(WORDS_PLACEHOLDER, String::new(), false, window, cx),
@@ -2598,6 +2607,7 @@ impl SettingsPage {
                 if connection.server.is_some() {
                     self.server_text(&mut out);
                 }
+                self.move_text(&connection, cx, &mut out);
                 self.kit_text(&connection, cx, &mut out);
                 out.push(DEVICES_TITLE.into());
                 match &self.devices {
@@ -3296,6 +3306,7 @@ impl SettingsPage {
             .child(group(style, vec![place.into_any_element()]))
             .children(note(self.note_at(Part::Connected), style))
             .when(connection.server.is_some(), |s| s.child(self.server_rows(style, cx)))
+            .children(self.move_part(connection, style, window, cx))
             .child(self.kit_part(connection, style, window, cx))
             .child(self.devices_part(style, window, cx))
             .child(disconnect)

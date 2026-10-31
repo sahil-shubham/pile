@@ -31,6 +31,8 @@ BUGS=(
   pile-server:verus_bug_registry_any_bound
   pile-server:verus_bug_window_takes_manifests
   pile-server:verus_bug_public_reads_manifest
+  pile-server:verus_bug_look_overflows
+  pile-server:verus_bug_not_modified_while_pending
   pile-merge:verus_bug_split_origin
   pile-core:verus_bug_scan_next_at_newline
   pile-core:verus_bug_cut_at_good_len

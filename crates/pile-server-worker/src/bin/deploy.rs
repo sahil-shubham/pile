@@ -6,6 +6,11 @@
 //! - `deploy`: a new Worker and its bucket; prints its address and the first
 //!   device's setup code, as text and as a QR code. The phase 0 build is never deployed
 //!   from here, only by the Phase 0 suite (crates/pile-sync/tests/worker.rs);
+//! - `bucket`: a bare `pile-poc-*` bucket, for a scratch pile to sync straight to before it
+//!   moves onto pile's server (`docs/research/migration.md`'s rehearsal);
+//! - `onto <pile-poc-bucket>`: a new Worker in front of that bucket as it is (it must hold a
+//!   pile), and the first device's setup code, for `pile sync server move`; `undo <Worker>`
+//!   takes the Worker back alone;
 //! - `undo [<name>]`: takes one back (the last deploy's, from `target/pile-poc/last.json`);
 //! - `cleanup`: takes back every `pile-poc-*` Worker and bucket the account has;
 //! - `status`: what's there;
@@ -27,7 +32,7 @@ mod native {
     use pile_server_worker::deploy::guard::{Credentials, Guarded};
     use pile_server_worker::deploy::{self, Account, Record, bundle};
 
-    const USAGE: &str = "usage: deploy -- deploy | undo [<name>] | cleanup | status | bundle <file>";
+    const USAGE: &str = "usage: deploy -- deploy | bucket | onto <pile-poc-bucket> | undo [<name>] | cleanup | status | bundle <file>";
 
     pub fn main() -> ExitCode {
         let args: Vec<String> = std::env::args().skip(1).collect();
@@ -35,7 +40,7 @@ mod native {
         if let ["bundle", file] = args.as_slice() {
             return run_bundle(file);
         }
-        if !matches!(args.as_slice(), ["deploy"] | ["undo"] | ["undo", _] | ["cleanup"] | ["status"]) {
+        if !matches!(args.as_slice(), ["deploy"] | ["bucket"] | ["onto", _] | ["undo"] | ["undo", _] | ["cleanup"] | ["status"]) {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
@@ -48,7 +53,9 @@ mod native {
         };
         let account = Account::new(Guarded::new(credentials));
         let ok = match args.as_slice() {
-            ["deploy"] => run_deploy(&account),
+            ["deploy"] => run_deploy(&account, None),
+            ["bucket"] => run_bucket(&account),
+            ["onto", bucket] => run_deploy(&account, Some(bucket)),
             ["undo", rest @ ..] => run_undo(&account, rest.first().copied()),
             ["cleanup"] => run_cleanup(&account),
             _ => run_status(&account),
@@ -79,11 +86,19 @@ mod native {
     }
 
     /// The plain build only: the phase 0 build (its routes past the gate) is the suite's alone.
-    fn run_deploy(account: &Account) -> bool {
-        match deploy::deploy(account, false, || bundle::build(true, &[])) {
+    /// `onto`: in front of that POC bucket, as it is.
+    fn run_deploy(account: &Account, onto: Option<&str>) -> bool {
+        let deployed = match onto {
+            None => deploy::deploy(account, false, || bundle::build(true, &[])),
+            Some(bucket) => deploy::deploy_onto(account, bucket, || bundle::build(true, &[])),
+        };
+        match deployed {
             Ok(deployed) => {
                 let code = deployed.setup.code();
-                println!("The Worker {} is up at {}", deployed.name, deployed.url);
+                match onto {
+                    None => println!("The Worker {} is up at {}", deployed.name, deployed.url),
+                    Some(bucket) => println!("The Worker {} is up at {}, in front of {bucket} as it is", deployed.name, deployed.url),
+                }
                 println!(
                     "wasm: {} bytes, {} gzipped; took {:.1} s",
                     deployed.wasm_size,
@@ -94,7 +109,21 @@ mod native {
                 if let Some((version, qr)) = pile_protocol::qr::terminal(&code) {
                     println!("{qr}(QR version {version})");
                 }
-                println!("Take it back with: cargo run -p pile-server-worker --bin deploy -- undo");
+                println!("Take it back with: cargo run -p pile-server-worker --bin deploy -- undo {}", deployed.name);
+                true
+            }
+            Err(stopped) => {
+                eprintln!("{stopped}");
+                false
+            }
+        }
+    }
+
+    fn run_bucket(account: &Account) -> bool {
+        match deploy::bucket(account) {
+            Ok(name) => {
+                println!("The bucket {name} is made, with nothing in front of it.");
+                println!("Take it back with: cargo run -p pile-server-worker --bin deploy -- undo {name}");
                 true
             }
             Err(stopped) => {

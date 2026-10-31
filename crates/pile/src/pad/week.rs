@@ -18,6 +18,7 @@
 //! shown, a stem is made, or the window comes back to the front; the open day's page counts as
 //! soon as it has writing.
 
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::path::Path;
 
@@ -27,9 +28,10 @@ use gpui_kit::{
     px,
 };
 use jiff::Span;
+use jiff::Timestamp;
 use jiff::civil::Date;
 use pile_core::pile::day_of;
-use pile_core::time::now;
+use pile_core::time::{now, timestamp};
 
 use super::fade::{Fade, mix};
 use super::{Pad, Shown};
@@ -55,6 +57,21 @@ const DOT_GAP: Pixels = px(2.);
 pub(super) struct Strip {
     week: Option<Week>,
     fade: Fade,
+    /// How many times a week has been listed: the title bar is drawn again after each.
+    listed: u64,
+    /// When the day the strip marks as today ends (set as it's drawn).
+    until: Cell<Option<Timestamp>>,
+}
+
+/// What the strip shows, as far as drawing it again goes (`Pad::strip_state`).
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct StripState {
+    listed: u64,
+    fade: Fade,
+    /// The open day's page has writing but isn't listed yet: it has a dot all the same.
+    writing: bool,
+    /// The day marked as today is over.
+    passed: bool,
 }
 
 /// The week of the note shown, as last listed.
@@ -114,7 +131,7 @@ fn index_in(monday: Date, day: Date) -> Option<usize> {
 
 /// The day a file in `days/` is a note of, and whether it's that day's page: `2026-10-14.md` is
 /// the page, `2026-10-14.work.md` a stem, `2026-10-14.work.agenda.md` a stem's stem.
-fn note_of(name: &str) -> Option<(Date, bool)> {
+pub(crate) fn note_of(name: &str) -> Option<(Date, bool)> {
     let rest = name.strip_suffix(".md")?;
     let (date, stem) = rest.split_at_checked(10)?;
     let page = stem.is_empty();
@@ -127,7 +144,7 @@ fn note_of(name: &str) -> Option<(Date, bool)> {
 /// The order of one day's notes (names `note_of` takes): the page, then the stems by the parts
 /// of their names, so each stem's own stems follow it; case aside, as the Mac's file system
 /// names them.
-fn order(a: &str, b: &str) -> Ordering {
+pub(crate) fn order(a: &str, b: &str) -> Ordering {
     let parts = |name: &str| -> Vec<String> {
         let stem = &name[10..name.len() - ".md".len()];
         stem.split('.').skip(1).map(str::to_lowercase).collect()
@@ -173,9 +190,37 @@ impl Pad {
             }
             _ => None,
         };
+        self.week.listed = self.week.listed.wrapping_add(1);
         // Gone from the title bar, it can't know the pointer left it: it comes back at rest.
         if self.week.week.is_none() {
             self.week.fade = Fade::default();
+        }
+    }
+
+    /// What the strip shows now, cheaply (every frame): the title bar is drawn again only when
+    /// it changes.
+    pub(super) fn strip_state(&self, cx: &gpui_kit::App) -> StripState {
+        let Some(week) = &self.week.week else {
+            return StripState {
+                listed: self.week.listed,
+                ..StripState::default()
+            };
+        };
+        let writing = match &self.shown {
+            Some(Shown::Day(date)) => {
+                index_in(week.monday, *date).is_some_and(|i| {
+                    !week.notes[i]
+                        .iter()
+                        .any(|n| note_of(n).is_some_and(|(_, page)| page))
+                }) && self.editor.read(cx).text().len() > self.body_start(cx)
+            }
+            _ => false,
+        };
+        StripState {
+            listed: self.week.listed,
+            fade: self.week.fade,
+            writing,
+            passed: self.week.until.get().is_some_and(|end| timestamp() >= end),
         }
     }
 
@@ -251,7 +296,11 @@ impl Pad {
         if fading {
             window.request_animation_frame();
         }
-        let today = day_of(&now());
+        let now = now();
+        let today = day_of(&now);
+        // Drawn again once today is over, to mark the next day (`strip_state`).
+        let end = today.tomorrow().ok().and_then(|d| d.to_zoned(now.time_zone().clone()).ok());
+        self.week.until.set(end.map(|end| end.timestamp()));
         let p = style.palette;
         // Dim at rest, full under the pointer, and between them while it fades: the text's
         // colour, and the accent for today's label and the open note's dot.

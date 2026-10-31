@@ -66,8 +66,9 @@ mod peek;
 mod thread;
 mod fade;
 mod nav;
+mod titlebar;
 pub mod swipe;
-mod week;
+pub(crate) mod week;
 pub mod find;
 
 pub use link_menu::MenuShown;
@@ -216,7 +217,7 @@ pub struct Pad {
     quick_open: Option<Entity<QuickOpen>>,
     /// Settings, as a sheet over the page (touch mode; the Mac opens it in its own window).
     settings: Option<Entity<crate::settings_page::SettingsPage>>,
-    /// File → Share…: the share sheet over the page, while it's open (`share_sheet`).
+    /// Share's popover under the title bar's Share button (a sheet on the phone), while it's open (`share_sheet`).
     share_sheet: Option<Entity<crate::share_sheet::ShareSheet>>,
     /// A finger on the page in touch mode, the panel sliding, the page settling after a pull.
     gestures: gestures::Gestures,
@@ -301,10 +302,16 @@ pub struct Pad {
     find: Option<find::FindBar>,
     /// The title bar's week strip on a day page or stem: the week listed, how bright (`week`).
     week: week::Strip,
-    /// Back's and forward's brightness under the pointer (`nav`).
+    /// The title bar's buttons' brightness under the pointer (`nav`).
     nav: nav::Nav,
     /// A two-finger swipe to back or forward under way (`swipe`).
     swipe: swipe::Swipe,
+    /// Whether the note shown is shared (its dot on Share): read when it opens and after a
+    /// share or unshare (`read_shared`), never per frame.
+    shared: bool,
+    /// The title bar, a view of its own drawn only when what it shows changes (`titlebar`).
+    titlebar: Entity<titlebar::TitleBar>,
+    title_shows: titlebar::Shows,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -658,6 +665,12 @@ impl Pad {
             week: week::Strip::default(),
             nav: nav::Nav::default(),
             swipe: swipe::Swipe::default(),
+            shared: false,
+            titlebar: {
+                let pad = cx.weak_entity();
+                cx.new(|_| titlebar::TitleBar::new(pad))
+            },
+            title_shows: Default::default(),
             page_colours: (style.palette.paper, style.palette.ink),
             embedded,
             thread: None,
@@ -1235,6 +1248,8 @@ impl Pad {
             });
         self.shown = shown;
         self.list_week(cx);
+        self.shared = false;
+        self.read_shared(cx);
         match notice {
             Some(text) => self.say(text, Lasts::WithPage, cx),
             None => self.notice = None,
@@ -2125,12 +2140,49 @@ impl Pad {
         self.settings.clone()
     }
 
-    /// The share sheet, while it's open.
+    /// Share's popover, while it's open.
     pub fn share_sheet(&self) -> Option<&Entity<crate::share_sheet::ShareSheet>> {
         self.share_sheet.as_ref()
     }
 
-    /// File → Share…: the share sheet for the note shown, with its text as on screen. Not for a day page
+    /// Whether the note shown is shared: Share's dot.
+    pub fn is_shared(&self) -> bool {
+        self.shared
+    }
+
+    /// Reads whether the note shown is shared, at any place (`share::Registry`), off the UI
+    /// thread: when it opens, and after a share or an unshare (`share::refresh`).
+    pub fn read_shared(&mut self, cx: &mut Context<Self>) {
+        let note = match &self.shown {
+            Some(Shown::File(path)) if self.shareable() => path.clone(),
+            _ => {
+                if self.shared {
+                    self.shared = false;
+                    cx.notify();
+                }
+                return;
+            }
+        };
+        let pile = self.pile.clone();
+        let relative = crate::share::relative(&pile, &note);
+        let read = cx.background_spawn(async move {
+            let registry = crate::share::Registry::load(&pile);
+            registry.shares.iter().any(|e| e.note == relative)
+        });
+        cx.spawn(async move |this, cx| {
+            let shared = read.await;
+            this.update(cx, |pad, cx| {
+                if pad.shown.as_ref() == Some(&Shown::File(note)) && pad.shared != shared {
+                    pad.shared = shared;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Share (⌘⇧S, the title bar's button, File → Share…): the popover for the note shown, with its text as on screen. Not for a day page
     /// (the journal is never offered), a page with nothing written yet, or a file outside the pile.
     pub fn share_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.path() else { return };
@@ -2450,7 +2502,13 @@ impl Pad {
                 (line.into(), color)
             }
         };
-        Some(div().id("save-state").text_color(color).child(text))
+        Some(
+            div()
+                .id("save-state")
+                .debug_selector(|| "save-state".to_owned())
+                .text_color(color)
+                .child(text),
+        )
     }
 
     /// What the title bar says for Vim, where Vim shows its command line: the command being
@@ -2762,47 +2820,6 @@ impl Pad {
         self.caret_bounds(cx)
     }
 
-    /// pile's own title bar (`windows::titlebar`): back and forward after the window buttons
-    /// (`nav`), the title, or on a day page or one of its stems that day's week when it fits
-    /// (`week`), and at the right a failed save if there is one and "Today →" into a new day
-    /// (`day`). The title keeps clear of the buttons on both sides, so it stays centred.
-    fn titlebar(
-        &self,
-        style: &Style,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let beside = if touch::enabled(cx) {
-            px(0.)
-        } else {
-            nav::room_beside(style)
-        };
-        let room = window.viewport_size().width - beside * 2.;
-        let title = match self.render_week(style, room, window, cx) {
-            Some(week) => crate::windows::Title::Fitted(week.into_any_element()),
-            None => self.shown_title(cx).into(),
-        };
-        let nav = self.render_nav(style, window, cx);
-        let indicator = self.indicator(style, cx).map(IntoElement::into_any_element);
-        // A row for the two only while "Today →" shows: the title bar is laid out and painted
-        // every frame, so an empty one would cost every keystroke.
-        let trailing = match self.render_today_cue(style, cx) {
-            Some(cue) => Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .children(indicator)
-                    .child(cue)
-                    .into_any_element(),
-            ),
-            None => indicator,
-        };
-        crate::windows::titlebar(style, title, trailing)
-            .px(beside)
-            .children(nav)
-    }
-
     /// Focus back on the document; without one (a folder window, a card), on the sidebar or the
     /// window itself, so the window's keys keep working.
     fn back_to_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2878,7 +2895,7 @@ fn file_name(path: &Path) -> String {
     )
 }
 
-fn is_markdown(path: &Path) -> bool {
+pub(crate) fn is_markdown(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         matches!(
             e.to_ascii_lowercase().as_str(),
@@ -3313,6 +3330,7 @@ impl Render for Pad {
         // Touch mode: the panel over the page, and how far a pull has moved the page down.
         let panel = self.render_panel(window, cx);
         let pull = self.pull_offset(window, cx);
+        let titlebar = self.titlebar_element(&style, cx);
         let p = style.palette;
         let notice = self.notice.as_ref().map(|n| n.text.clone()).map(|text| {
             div()
@@ -3425,7 +3443,7 @@ impl Render for Pad {
             .on_action(cx.listener(|this, _: &ShowThreads, window, cx| {
                 this.open_sidebar(View::Threads, true, window, cx)
             }))
-            .child(self.titlebar(&style, window, cx))
+            .child(titlebar)
             .children(find_bar)
             .children(notice)
             .child(

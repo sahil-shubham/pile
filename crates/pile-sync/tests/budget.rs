@@ -200,9 +200,11 @@ fn measure_before() -> Costs {
     pile_sync::check_store(&store, &keys).unwrap();
     sync(&phone, &store, &keys);
     let join = before_cost(store.take());
-    measure_steady(&mac, &phone, &store, &store, &keys, &|| before_cost(store.take()), first, join)
+    measure_steady(&mac, &phone, &store, &store, &keys, &|| before_cost(store.take()), &|| {}, first, join)
 }
 
+/// Each kind of steady sync, measured; `elapse` is a look's worth of time passing (the server's
+/// `BUCKET_CHECK`: a look for news every 5 minutes always finds its look at the bucket due).
 #[allow(clippy::too_many_arguments)]
 fn measure_steady(
     mac: &Device,
@@ -211,11 +213,13 @@ fn measure_steady(
     phone_store: &dyn Store,
     keys: &Keys,
     spent: &dyn Fn() -> Cost,
+    elapse: &dyn Fn(),
     first: Cost,
     join: Cost,
 ) -> Costs {
     // The page the bursts go to exists on both; then what's left to say is said.
     mac.write("journal.md", |_| "# Journal\n".into());
+    elapse();
     for _ in 0..3 {
         sync(mac, mac_store, keys);
         sync(phone, phone_store, keys);
@@ -233,6 +237,7 @@ fn measure_steady(
     let report = sync(phone, phone_store, keys);
     assert_eq!((report.sent, report.updated.len()), (0, 0));
     spent();
+    elapse();
     let report = sync(phone, phone_store, keys);
     assert_eq!((report.sent, report.updated.len()), (0, 0));
     let idle = spent();
@@ -266,7 +271,8 @@ fn measure_after() -> Costs {
     let join = after_cost(tally(), phone_store.take()[4]);
     let tally = std::cell::RefCell::new(tally);
     let spent = || after_cost((tally.borrow_mut())(), mac_store.take()[4] + phone_store.take()[4]);
-    let mut costs = measure_steady(&mac, &phone, &mac_store, &phone_store, &keys, &spent, first, join);
+    let elapse = || server.started.clock.advance(pile_server::control::BUCKET_CHECK);
+    let mut costs = measure_steady(&mac, &phone, &mac_store, &phone_store, &keys, &spent, &elapse, first, join);
     let bell = pile_sync::server::Doorbell::open(&phone_store.inner);
     while !bell.is_open() {
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -335,9 +341,12 @@ fn the_request_budget() {
     println!("{}", row("First sync of a 20 MB pile", before.first, after.first));
     println!("{}", row("A phone joining it", before.join, after.join));
 
-    // What the server is for: a look for news that finds none costs no bucket operation, and a
-    // normal day costs a small part of the free plan's day.
-    assert_eq!((after.idle.class_a, after.idle.class_b), (0.0, 0.0), "{after:?}");
+    // What the server is for: a look for news that finds none costs at most one bucket
+    // operation, the server's own look at `m/` for writing that went straight to the bucket
+    // (one a pile per BUCKET_CHECK, which a look every 5 minutes always finds due), where a
+    // device on the bucket lists twice; and a normal day costs a small part of the free plan's
+    // day.
+    assert_eq!((after.idle.class_a, after.idle.class_b), (1.0, 0.0), "{after:?}");
     assert!(before.idle.class_a >= 2.0, "{before:?}");
     let normal = DAYS[0].after(&after);
     assert!(normal.requests < 2_000.0 && normal.objects < 2_500.0, "{normal:?}");

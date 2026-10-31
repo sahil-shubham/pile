@@ -71,14 +71,8 @@ impl World {
     fn new() -> World {
         let bucket = Arc::new(Memory::new());
         let rung = Rung::default();
-        let (registry, _) = block_on(Registry::load(&bucket, 1_000_000, 1)).unwrap();
-        World {
-            server: Gateway { bucket: bucket.clone(), control: LocalControl::new(bucket.clone(), rung.clone(), registry), build: "test", bundle: None },
-            bucket,
-            rung,
-            now: 1_000_000,
-            nonce: 0,
-        }
+        let (control, _) = block_on(LocalControl::load(bucket.clone(), rung.clone(), 1_000_000, 1)).unwrap();
+        World { server: Gateway { bucket: bucket.clone(), control, build: "test", bundle: None }, bucket, rung, now: 1_000_000, nonce: 0 }
     }
 
     fn signed_request(&mut self, key: &DeviceKey, method: &str, target: &str, body: &[u8], extra: &[(&str, &str)], time: i64) -> Request<Vec<u8>> {
@@ -195,7 +189,7 @@ impl World {
         })
         .unwrap();
         let op = if change == Change::Write { Op::WriteManifest(&name[..35]) } else { Op::RemoveManifest(&name[..35]) };
-        block_on(self.server.control.auth(&signed, op, Fresh::Strict, Some((name, change)), self.now)).unwrap();
+        block_on(self.server.control.auth(&signed, op, Fresh::Strict, Some((name, change)), None, self.now)).unwrap();
     }
 
     /// An unsigned request, as anyone's browser sends it.
@@ -500,6 +494,88 @@ fn a_listing_of_manifests_with_nothing_new_costs_the_bucket_nothing() {
 }
 
 #[test]
+fn manifests_written_or_removed_straight_in_the_bucket_are_listed_once_a_look_is_due() {
+    use pile_server::control::BUCKET_CHECK;
+    let (mac, phone) = (mac(), phone());
+    let mut w = World::with_first(&mac);
+    w.add(&mac, &phone, 7);
+    let mine = format!("m/{H}/000000000001");
+    assert_eq!(w.put(&mac, &mine, b"m").status, 201);
+    let mut etag = String::new();
+    assert_eq!(w.look(&phone, &mut etag), Some(vec![mine.clone()]));
+    let rung_before = w.rung.0.lock().unwrap().len();
+
+    // A device still on a bucket connection writes straight to the bucket: the server isn't
+    // told. Within BUCKET_CHECK of its last look the server answers from what it knows.
+    let theirs = format!("m/{H2}/000000000001");
+    assert!(block_on(pile_server::put_note(&w.bucket, &theirs, b"straight".to_vec())).unwrap());
+    w.now += BUCKET_CHECK - 1;
+    assert_eq!(w.look(&phone, &mut etag), None);
+    // Once a look is due, the listing that would answer 304 has it look: the generation moves,
+    // the listing is whole, and every device but the one listing is rung, by the bucket.
+    w.now += 1;
+    let before = etag.clone();
+    assert_eq!(w.look(&phone, &mut etag), Some(vec![mine.clone(), theirs.clone()]));
+    assert_eq!(api::Gen::parse(&etag), api::Gen::parse(&before).map(|g| g.next()));
+    let generation = etag.trim_matches('"').to_owned();
+    assert_eq!(w.rung_since(rung_before), vec![(Event::Manifests { generation, by: api::BY_BUCKET.into() }, Some(phone.id()))]);
+    // Nothing new is nothing new again, and a look that finds the bucket as known moves
+    // nothing and rings nobody.
+    assert_eq!(w.look(&phone, &mut etag), None);
+    w.now += BUCKET_CHECK;
+    assert_eq!(w.look(&phone, &mut etag), None);
+    assert_eq!(w.rung_since(rung_before).len(), 1);
+
+    // The Mac, on the server, sees it too: its ETag is older, so it lists whole.
+    let mut mac_etag = before;
+    assert_eq!(w.look(&mac, &mut mac_etag), Some(vec![mine.clone(), theirs.clone()]));
+
+    // A removal straight in the bucket: the same.
+    block_on(pile_server::Bucket::delete(&*w.bucket, &mine)).unwrap();
+    assert_eq!(w.look(&phone, &mut etag), None, "no look is due yet");
+    w.now += BUCKET_CHECK;
+    assert_eq!(w.look(&phone, &mut etag), Some(vec![theirs.clone()]));
+    assert_eq!(w.look(&mac, &mut mac_etag), Some(vec![theirs]));
+    assert_eq!(w.look(&mac, &mut mac_etag), None);
+}
+
+#[test]
+fn writing_through_the_server_moves_the_generation_once_and_its_looks_find_nothing_new() {
+    use pile_server::control::{BUCKET_CHECK, Change, PENDING_GRACE};
+    let (mac, phone) = (mac(), phone());
+    let mut w = World::with_first(&mac);
+    w.add(&mac, &phone, 7);
+    let mut etag = String::new();
+    w.look(&phone, &mut etag);
+    // A write and a removal through the server, each answered with its generation: what the
+    // server knows of the bucket takes them, so its looks after find nothing to move for.
+    let one = format!("m/{H}/000000000001");
+    let two = format!("m/{H}/000000000002");
+    assert_eq!(w.put(&mac, &one, b"m1").status, 201);
+    assert_eq!(w.put(&mac, &two, b"m2").status, 201);
+    assert_eq!(w.send(&mac, "DELETE", &format!("/v1/o/{one}"), b"", &[]).status, 204);
+    assert_eq!(w.look(&phone, &mut etag), Some(vec![two.clone()]));
+    w.now += BUCKET_CHECK;
+    assert_eq!(w.look(&phone, &mut etag), None);
+    // A write whose end was lost, finished past the grace once the bucket shows it: known too.
+    let three = format!("m/{H}/000000000003");
+    w.begin(&mac, &three, Change::Write);
+    assert!(block_on(pile_server::put_note(&w.bucket, &three, b"m3".to_vec())).unwrap());
+    w.now += PENDING_GRACE.max(BUCKET_CHECK) + 1;
+    assert_eq!(w.look(&phone, &mut etag), Some(vec![two.clone(), three.clone()]));
+    w.now += BUCKET_CHECK;
+    assert_eq!(w.look(&phone, &mut etag), None);
+    // A fresh instance lists `m/` as it loads: it knows the bucket, so its first look moves
+    // nothing (its new epoch has every device list once, whole).
+    let notes = block_on(w.server.control.notes());
+    let (control, _) = block_on(LocalControl::load_reconciled(w.bucket.clone(), w.rung.clone(), w.now, 2, notes)).unwrap();
+    w.server.control = control;
+    assert_eq!(w.look(&phone, &mut etag), Some(vec![two, three]));
+    w.now += BUCKET_CHECK;
+    assert_eq!(w.look(&phone, &mut etag), None);
+}
+
+#[test]
 fn a_listing_comes_in_pages() {
     let mac = mac();
     let mut w = World::with_first(&mac);
@@ -598,6 +674,31 @@ fn a_manifest_change_still_on_its_way_is_not_finished_before_the_bucket_shows_it
         assert_eq!(w.rung_since(rung_before), vec![(Event::Manifests { generation, by: mac.id().to_string() }, Some(mac.id()))]);
         assert_eq!(w.look(&phone, &mut etag), None);
     }
+}
+
+#[test]
+fn a_write_whose_end_was_lost_and_whose_device_removed_it_in_the_bucket_is_finished() {
+    use pile_server::control::{BUCKET_CHECK, Change, PENDING_GRACE};
+    let (mac, phone) = (mac(), phone());
+    let mut w = World::with_first(&mac);
+    w.add(&mac, &phone, 7);
+    let mut etag = String::new();
+    w.look(&phone, &mut etag);
+    // The Mac's write lands and its end is lost; then the Mac, back on its bucket connection,
+    // writes its next manifest and removes that one, straight in the bucket.
+    let (two, three) = (format!("m/{H}/000000000002"), format!("m/{H}/000000000003"));
+    w.begin(&mac, &two, Change::Write);
+    assert!(block_on(pile_server::put_note(&w.bucket, &two, b"m2".to_vec())).unwrap());
+    assert!(block_on(pile_server::put_note(&w.bucket, &three, b"m3".to_vec())).unwrap());
+    block_on(pile_server::Bucket::delete(&*w.bucket, &two)).unwrap();
+    assert_eq!(w.look(&phone, &mut etag), Some(vec![three.clone()]), "pending: listed in full");
+    // Past the grace the bucket never shows it again, but it holds a later manifest under its
+    // prefix: the write is over, so it's finished, not left costing every listing its 304.
+    w.now += PENDING_GRACE.max(BUCKET_CHECK) + 1;
+    assert_eq!(w.look(&phone, &mut etag), Some(vec![three.clone()]));
+    // The next look learns what went straight to the bucket (one more listing), then 304s.
+    assert_eq!(w.look(&phone, &mut etag), Some(vec![three]));
+    assert_eq!(w.look(&phone, &mut etag), None);
 }
 
 #[test]

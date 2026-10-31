@@ -279,6 +279,18 @@ with Files open; stock keystroke p50 0.49 → 0.45 ms, scroll p50 0.215 → 0.20
   sidebar notifies on every change it shows: everything it draws is its own state, and the rest refreshes the
   window (focus, private mode, style), or notifies the view itself (its scroll and scrollbar). Its one deferred
   effect, `scroll_to_item`, is covered by the out-of-view notify above.
+- **E2** (shipped later the same day, with the title bar's icons): the title bar is its own view
+  (`pad/titlebar.rs`), drawn from `Pad::render_titlebar` inside it. Rather than notifying it from each place
+  that changes what it shows, `Pad::render` compares a cheap record of all of it (`Shows`: the page, a thread's
+  page, the week strip's listing generation, fade, unlisted-page dot and midnight, back/forward emptiness, the
+  buttons' fades, the sidebar, the shared dot, a failed save or backup, Vim's line, "Today →", touch mode, the
+  appearance; nothing copied unless it changed) and puts the bar in uncached for the one frame something
+  changed, `.cached` otherwise. A notify issued during the draw would land a frame late, which is why it isn't
+  notified from `render`. Its fades notify it through `request_animation_frame` from inside the view. Tests in
+  `tests/titlebar.rs`: each input redraws it and shows, and typing on a day page or a note never draws it.
+  The direct section on this tree (not an A/B; the machine shared with other builds): 2.24 M instructions a key
+  closed, 5.18 M with the Outline, 4.40 M with Files (against 3.15 / 6.07 / 5.27 M in the table above, from an
+  older tree).
 
 What's left with the sidebar open (6.07 M Outline, 5.27 M Files, against 3.15 M closed) `[INFERENCE, not split]`:
 reading the headings with pulldown-cmark on each flush (Outline), `thread_items`, and the wider window's title bar and

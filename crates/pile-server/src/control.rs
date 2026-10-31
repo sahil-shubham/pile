@@ -16,6 +16,20 @@
 //! new" from then on. A change the bucket never shows (its request died before the bucket
 //! took it) stays pending until it's sent again, costing listings their 304, never a manifest.
 //!
+//! **Writing that didn't pass through it.** A device still syncing straight to the bucket (on
+//! a token, during a move or going back: `docs/research/migration.md`) writes and removes
+//! manifests the generation never hears of. So a listing of `m/` that would answer 304 (its
+//! `ETag` the generation, nothing pending) has the control plane look at the bucket itself
+//! when it last did `BUCKET_CHECK` or more ago (`look_due`): it lists `m/` and compares the
+//! names and ETags with what it knows (`Looked`: its last look's listing, with the changes
+//! made through it since); any difference moves the generation, so the listing answers 200,
+//! and rings the others (`api::BY_BUCKET`). Every change it knows of moved the generation as
+//! it learned it, so a listing that matches is nothing new to anyone. A new instance lists
+//! `m/` as it loads, before any device can hold its epoch's generation. At most one listing
+//! of `m/` a pile per `BUCKET_CHECK`, and only while devices look: the R2 operation a 304
+//! otherwise spares, a minute's worth at a time (`docs/research/server-cpu.md`: in the
+//! Durable Object, so none of the Worker's CPU).
+//!
 //! The nonces of the strict requests it lets in are kept by its `Registry`; a Durable Object
 //! stores them (`unstored`, `replay_floor`) before it answers, and a new instance takes them back
 //! (`resume_replay`), so a woken object refuses exactly what the ones before it took.
@@ -29,13 +43,57 @@ use pile_protocol::device::{DeviceId, DevicePublic};
 use pile_protocol::replay::Entry;
 use pile_protocol::request::Signed;
 use serde::{Deserialize, Serialize};
+use vstd::prelude::*;
 
 use crate::registry::{Fresh, Op, Refused, Registry, Setup};
-use crate::{Bell, Bucket, get_note, list_all};
+use crate::{Bell, Bucket, get_note, list_all, list_tagged};
 
 /// How long a begun change under `m/` may wait for its `manifests_changed` before the bucket
 /// is asked whether it's done; and how long until it's asked again, if it isn't.
 pub const PENDING_GRACE: i64 = 30;
+
+verus! {
+
+/// How long at least between two of the control plane's looks at the bucket's `m/`, for
+/// manifests written or removed straight there: one R2 listing a minute, at most, a pile.
+pub const BUCKET_CHECK: i64 = 60;
+
+/// C1: a look is due when none was made in this instance, when the last was `BUCKET_CHECK` or
+/// more ago, or when the clock went back past it.
+pub open spec fn look_due_spec(last: Option<i64>, now: int) -> bool {
+    match last {
+        None => true,
+        Some(l) => now < l || now - l >= BUCKET_CHECK,
+    }
+}
+
+/// Whether a look at the bucket is due at `now`, the last having been at `last`; for any
+/// clock, without overflow.
+pub fn look_due(last: Option<i64>, now: i64) -> (due: bool)
+    ensures
+        due == look_due_spec(last, now as int),
+{
+    match last {
+        None => true,
+        // Injected bug (`--cfg verus_bug_look_overflows`): the plain subtraction, which
+        // overflows for a clock far enough from the last look.
+        #[cfg(verus_bug_look_overflows)]
+        Some(l) => now < l || now - l >= BUCKET_CHECK,
+        #[cfg(not(verus_bug_look_overflows))]
+        Some(l) => now < l || (now as i128) - (l as i128) >= BUCKET_CHECK as i128,
+    }
+}
+
+/// C2: a listing of `m/` makes the control plane look exactly when it would otherwise answer
+/// 304 (the `ETag` it sent is the generation, nothing is pending) and a look is due.
+pub fn looks(current: bool, pending: bool, last: Option<i64>, now: i64) -> (l: bool)
+    ensures
+        l == (current && !pending && look_due_spec(last, now as int)),
+{
+    current && !pending && look_due(last, now)
+}
+
+} // verus!
 
 /// A device the registry let through, and the manifests' generation when it did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,21 +153,37 @@ pub trait Control {
     /// A device's signed request, for `op`, as fresh as `fresh` says. With `begin`, a write or
     /// removal (`Change`) of that name under `m/` by the device let in: recorded as pending
     /// (durably, where that means anything) before it answers; a refusal begins nothing, and an
-    /// error fails the request before the bucket is touched.
+    /// error fails the request before the bucket is touched. With `look`, a listing's first page
+    /// under `m/` and the generation its `ETag` names: if that's the generation, nothing is
+    /// pending and a look is due (`looks`), the bucket's `m/` is looked at first, and the
+    /// generation moves if it holds what this doesn't know.
     fn auth(
         &self,
         signed: &Signed,
         op: Op<'_>,
         fresh: Fresh,
         begin: Option<(&str, Change)>,
+        look: Option<Gen>,
         now: i64,
     ) -> impl Future<Output = Result<Grant, Refused>>;
     /// After the bucket's part of a change begun by `auth`, whatever the bucket said: the
-    /// pending entry is cleared, the generation moves on, and the others are rung if `ring`.
-    /// The generation after it; `None` if it isn't known (a control plane that didn't answer).
-    fn manifests_changed(&self, by: DeviceId, name: &str, ring: bool, now: i64) -> impl Future<Output = Option<Gen>>;
+    /// pending entry is cleared, the generation moves on, and if `written` (the ETag of the
+    /// manifest the bucket took) the others are rung. The generation after it; `None` if it
+    /// isn't known (a control plane that didn't answer).
+    fn manifests_changed(&self, by: DeviceId, name: &str, written: Option<&str>, now: i64) -> impl Future<Output = Option<Gen>>;
     /// A control request with its body: an answer's status and JSON.
     fn call(&self, call: &Call, signed: &Signed, body: &[u8], now: i64) -> impl Future<Output = Result<(u16, Vec<u8>), Refused>>;
+}
+
+/// What the control plane knows of the bucket's `m/` (`BUCKET_CHECK`).
+#[derive(Default)]
+struct Looked {
+    /// When it last listed `m/`; none: not in this instance.
+    at: Option<i64>,
+    /// The manifests it knows the bucket holds, name → ETag: its last listing, with every change
+    /// made through it since. Each moved the generation as it was learned. None: not known, so
+    /// the next look moves the generation whatever it finds.
+    known: Option<BTreeMap<String, String>>,
 }
 
 pub struct LocalControl<B, L> {
@@ -118,6 +192,7 @@ pub struct LocalControl<B, L> {
     registry: Mutex<Registry>,
     /// Changes under `m/` begun and not finished, by name.
     pending: std::sync::Mutex<BTreeMap<String, Begun>>,
+    looked: std::sync::Mutex<Looked>,
 }
 
 fn json<T: Serialize>(status: u16, value: &T) -> Result<(u16, Vec<u8>), Refused> {
@@ -128,22 +203,40 @@ fn body<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T, Refused> {
     serde_json::from_slice(bytes).map_err(|e| Refused::new(Code::BadRequest, format!("the body isn't right: {e}")))
 }
 
+/// The bucket's `m/`, name → ETag.
+async fn manifests_in<B: Bucket>(bucket: &B) -> io::Result<BTreeMap<String, String>> {
+    Ok(list_tagged(bucket, "m/").await?.into_iter().collect())
+}
+
 impl<B: Bucket, L: Bell> LocalControl<B, L> {
+    /// A control plane that knows nothing of the bucket's `m/` yet: its first look moves the
+    /// generation.
     pub fn new(bucket: B, bell: L, registry: Registry) -> Self {
-        LocalControl { bucket, bell, registry: Mutex::new(registry), pending: Default::default() }
+        LocalControl { bucket, bell, registry: Mutex::new(registry), pending: Default::default(), looked: Default::default() }
     }
 
-    /// The registry the bucket's notes say, for a server starting at `now`.
+    /// `new`, knowing the bucket's `m/` as it is at `now`: before any request, so no device
+    /// holds this generation yet (a bucket that doesn't answer leaves it unknown).
+    async fn knowing(bucket: B, bell: L, registry: Registry, now: i64) -> Self {
+        let control = LocalControl::new(bucket, bell, registry);
+        if let Ok(known) = manifests_in(&control.bucket).await {
+            *control.looked() = Looked { at: Some(now), known: Some(known) };
+        }
+        control
+    }
+
+    /// The registry the bucket's notes say, for a server starting at `now`, and its `m/`.
     pub async fn load(bucket: B, bell: L, now: i64, epoch: u64) -> io::Result<(Self, Vec<String>)> {
         let (registry, problems) = Registry::load(&bucket, now, epoch).await?;
-        Ok((LocalControl::new(bucket, bell, registry), problems))
+        Ok((LocalControl::knowing(bucket, bell, registry, now).await, problems))
     }
 
     /// The registry from the bucket's `s/`, in one listing, reading only the notes not in
     /// `known` (a Durable Object's copy): what a fresh Durable Object instance does every time.
     /// The bucket's notes are the registry: the server writes a note to the bucket before it
     /// keeps it anywhere, so a note only in `known` was never written and is dropped, and a
-    /// note `known` lacks (its copy lost, or reset before it was kept) is read.
+    /// note `known` lacks (its copy lost, or reset before it was kept) is read. Then its `m/`,
+    /// in one more listing.
     pub async fn load_reconciled(bucket: B, bell: L, now: i64, epoch: u64, known: Vec<(String, Vec<u8>)>) -> io::Result<(Self, Vec<String>)> {
         let mut known: BTreeMap<String, Vec<u8>> = known.into_iter().collect();
         let mut notes = Vec::new();
@@ -157,7 +250,7 @@ impl<B: Bucket, L: Bell> LocalControl<B, L> {
             }
         }
         let (registry, problems) = Registry::from_notes(notes, now, epoch);
-        Ok((LocalControl::new(bucket, bell, registry), problems))
+        Ok((LocalControl::knowing(bucket, bell, registry, now).await, problems))
     }
 
     pub fn bell(&self) -> &L {
@@ -203,6 +296,27 @@ impl<B: Bucket, L: Bell> LocalControl<B, L> {
         self.pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn looked(&self) -> std::sync::MutexGuard<'_, Looked> {
+        self.looked.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Looks at the bucket's `m/` for writing that didn't pass through this (`BUCKET_CHECK`):
+    /// if it isn't what's known, the generation moves and every device but `by` (whose
+    /// listing this is, and which lists now) is rung. A bucket that doesn't answer shows
+    /// nothing: looked at again once the next look is due.
+    async fn look(&self, registry: &mut Registry, by: DeviceId, now: i64) {
+        let listed = manifests_in(&self.bucket).await;
+        let mut looked = self.looked();
+        looked.at = Some(now);
+        let Ok(listed) = listed else { return };
+        if looked.known.as_ref() != Some(&listed) {
+            looked.known = Some(listed);
+            drop(looked);
+            let generation = registry.manifests_changed();
+            self.bell.ring(&Event::Manifests { generation: generation.to_string(), by: api::BY_BUCKET.into() }, Some(by));
+        }
+    }
+
     /// The changes under `m/` begun and not finished, for a Durable Object to keep.
     pub fn pending(&self) -> Vec<Pending> {
         let begun = self.begun();
@@ -241,12 +355,24 @@ impl<B: Bucket, L: Bell> LocalControl<B, L> {
     /// began with). Moving the generation before the write lands would let a device list
     /// between and keep that generation with the manifest missing; finished only once the
     /// bucket shows it, any listing under the new generation lists it.
+    ///
+    /// One more way a write is over: the bucket holds a later manifest under its prefix. A
+    /// device writes its manifests one after another, the next number after its last in the
+    /// bucket (`pile-sync` `push_dirty`), so this one landed and was removed since (by the
+    /// same device on a bucket connection, which removes its old manifests straight there), or
+    /// its request is long over. Left pending, it would cost every listing its 304 for good;
+    /// and should it land after all, the next look at the bucket finds it.
     async fn finish_stale(&self, registry: &mut Registry, now: i64) -> bool {
         let stale: Vec<(String, Begun)> =
             self.begun().iter().filter(|(_, b)| now - b.since > PENDING_GRACE).map(|(n, b)| (n.clone(), *b)).collect();
         for (name, begun) in stale {
             // A bucket that doesn't answer shows nothing: asked again later.
-            let done = holds(&self.bucket, &name).await.is_ok_and(|there| there == (begun.change == Change::Write));
+            let found = found(&self.bucket, &name).await;
+            let write = begun.change == Change::Write;
+            let mut done = found.as_ref().is_ok_and(|there| there.is_some() == write);
+            if write && !done && found.is_ok() {
+                done = superseded(&self.bucket, &name).await.unwrap_or(false);
+            }
             let mut pending = self.begun();
             match pending.get_mut(&name) {
                 // Begun again while the bucket was asked: that one's own.
@@ -254,7 +380,8 @@ impl<B: Bucket, L: Bell> LocalControl<B, L> {
                 Some(_) if done => {
                     pending.remove(&name);
                     drop(pending);
-                    self.finish(registry, begun.by, begun.change == Change::Write);
+                    self.learn(&name, Some(begun.change), found.ok().flatten().as_deref());
+                    self.finish(registry, begun.by, write);
                 }
                 Some(b) => b.since = now,
                 None => {}
@@ -262,29 +389,71 @@ impl<B: Bucket, L: Bell> LocalControl<B, L> {
         }
         !self.begun().is_empty()
     }
+
+    /// What's known of the bucket's `m/` takes a change made through this, as the generation
+    /// moves for it: a write the bucket took (`etag`), a removal. Anything else (a write that
+    /// didn't land, a change of a kind no longer known) is left to the next look.
+    fn learn(&self, name: &str, change: Option<Change>, etag: Option<&str>) {
+        if let Some(known) = self.looked().known.as_mut() {
+            match (etag, change) {
+                (Some(etag), _) => {
+                    known.insert(name.to_owned(), etag.to_owned());
+                }
+                (None, Some(Change::Removal)) => {
+                    known.remove(name);
+                }
+                (None, _) => {}
+            }
+        }
+    }
 }
 
-/// Whether the bucket has `name`: a listing of one name from it.
-async fn holds<B: Bucket>(bucket: &B, name: &str) -> io::Result<bool> {
+/// `name`'s ETag if the bucket has it: a listing of one name from it.
+async fn found<B: Bucket>(bucket: &B, name: &str) -> io::Result<Option<String>> {
     let page = bucket.list(name, None, 1).await?;
-    Ok(page.names.first().is_some_and(|(n, _)| n == name))
+    Ok(page.names.into_iter().next().filter(|(n, _)| n == name).map(|(_, etag)| etag))
+}
+
+/// Whether the bucket holds a manifest later than `name` under its prefix (`m/<writer>/`, the
+/// numbers zero-padded, so later is after): a listing of one name from it.
+async fn superseded<B: Bucket>(bucket: &B, name: &str) -> io::Result<bool> {
+    let Some(pile_protocol::names::Kind::Manifest { prefix }) = pile_protocol::names::kind(name) else {
+        return Ok(false);
+    };
+    let page = bucket.list(prefix, Some(name), 1).await?;
+    Ok(page.names.first().is_some_and(|(n, _)| n.as_str() > name))
 }
 
 impl<B: Bucket, L: Bell> Control for LocalControl<B, L> {
-    async fn auth(&self, signed: &Signed, op: Op<'_>, fresh: Fresh, begin: Option<(&str, Change)>, now: i64) -> Result<Grant, Refused> {
+    async fn auth(
+        &self,
+        signed: &Signed,
+        op: Op<'_>,
+        fresh: Fresh,
+        begin: Option<(&str, Change)>,
+        look: Option<Gen>,
+        now: i64,
+    ) -> Result<Grant, Refused> {
         let mut registry = self.registry.lock().await;
         let device = registry.auth(&self.bucket, signed, op, fresh, now).await?;
         let pending = self.finish_stale(&mut registry, now).await;
+        if let Some(tag) = look {
+            let last = self.looked().at;
+            if looks(tag == registry.generation(), pending, last, now) {
+                self.look(&mut registry, device, now).await;
+            }
+        }
         if let Some((name, change)) = begin {
             self.begun().insert(name.to_owned(), Begun { by: device, change, since: now });
         }
         Ok(Grant { device, generation: registry.generation(), pending })
     }
 
-    async fn manifests_changed(&self, by: DeviceId, name: &str, ring: bool, _now: i64) -> Option<Gen> {
+    async fn manifests_changed(&self, by: DeviceId, name: &str, written: Option<&str>, _now: i64) -> Option<Gen> {
         let mut registry = self.registry.lock().await;
-        self.begun().remove(name);
-        Some(self.finish(&mut registry, by, ring))
+        let begun = self.begun().remove(name);
+        self.learn(name, begun.map(|b| b.change), written);
+        Some(self.finish(&mut registry, by, written.is_some()))
     }
 
     async fn call(&self, call: &Call, signed: &Signed, bytes: &[u8], now: i64) -> Result<(u16, Vec<u8>), Refused> {
@@ -382,7 +551,8 @@ pub mod wire {
     }
 
     /// `POST /auth`: `write_once`, the length of a write-once write (`Fresh::WriteOnce`; none:
-    /// strict); `begin`, the change under `m/` the request makes.
+    /// strict); `begin`, the change under `m/` the request makes; `look`, the generation a
+    /// listing's first page under `m/` sent as its `ETag` (`Control::auth`).
     #[derive(Serialize, Deserialize, Clone, Debug)]
     pub struct Auth {
         pub signed: SignedWire,
@@ -391,6 +561,8 @@ pub mod wire {
         pub write_once: Option<u64>,
         #[serde(default)]
         pub begin: Option<Begin>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub look: Option<String>,
         pub now: i64,
     }
 
@@ -419,12 +591,14 @@ pub mod wire {
     }
 
     /// `POST /manifests`: answered with an `Answer` whose body is the generation after, as a
-    /// JSON string.
+    /// JSON string. `written`: the ETag of the manifest the bucket took (none for a removal, or
+    /// a write it didn't take).
     #[derive(Serialize, Deserialize, Clone, Debug)]
     pub struct Changed {
         pub by: String,
         pub name: String,
-        pub ring: bool,
+        #[serde(default)]
+        pub written: Option<String>,
         pub now: i64,
     }
 
@@ -470,7 +644,8 @@ pub mod wire {
                 let auth: Auth = serde_json::from_slice(bytes).map_err(parse_err)?;
                 let signed = auth.signed.signed().ok_or("a malformed signature")?;
                 let begin = auth.begin.as_ref().map(|b| (b.name.as_str(), b.change));
-                match control.auth(&signed, auth.op.op(), auth.fresh(), begin, auth.now).await {
+                let look = auth.look.as_deref().and_then(Gen::parse);
+                match control.auth(&signed, auth.op.op(), auth.fresh(), begin, look, auth.now).await {
                     Ok(g) => {
                         let granted = Granted { device: g.device.to_string(), generation: g.generation.to_string(), pending: g.pending };
                         Answer { status: 200, body: serde_json::to_string(&granted).expect("JSON"), refused: None }
@@ -481,7 +656,7 @@ pub mod wire {
             "/manifests" => {
                 let changed: Changed = serde_json::from_slice(bytes).map_err(parse_err)?;
                 let by = DeviceId::parse(&changed.by).ok_or("a malformed device")?;
-                let generation = control.manifests_changed(by, &changed.name, changed.ring, changed.now).await;
+                let generation = control.manifests_changed(by, &changed.name, changed.written.as_deref(), changed.now).await;
                 let generation = generation.expect("a local control plane knows its generation");
                 Answer { status: 200, body: serde_json::to_string(&generation.to_string()).expect("JSON"), refused: None }
             }

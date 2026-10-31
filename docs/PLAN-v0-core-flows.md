@@ -127,12 +127,36 @@ current folder opening in their own window (`research/notes-corpus.md` §B 3.8).
   the main window doesn't quit; ⌘Q does, and the Dock icon brings it back on today.
 - **No system title bar.** pile draws its own *(Built)*:
   - 40 px tall and the page's colour, with the window buttons inset at (16, 13): centred in the bar, on one line
-    with back and forward and the title (the week strip's labels too; their dots hang below) *(2026-10-30)*.
-  - **Back and forward** ‹ › right after the window buttons, on every page *(Built, 2026-10-29)*: what ⌘[ / ⌘] do,
-    with the key in a tooltip ("Back  ⌘["). Muted like the dim week strip, they fade up to full strength under the
-    pointer the same way, with a faint tint behind. With nothing to go back or forward to, one is fainter, doesn't
-    light up, and a press there moves the window like the rest of the bar. Mac only (the iPhone has no window
-    buttons beside them and no pointer).
+    with the buttons and the title (the week strip's labels too; their dots hang below) *(2026-10-30)*.
+  - **Icons** *(Built, 2026-10-31, `docs/research/icons.md`)*: seven Lucide glyphs at stroke 1.5
+    (`crates/pile/assets/icons`, ISC with Feather's MIT for the chevrons), compiled in and painted straight from
+    their bytes (`pile::icon`), so they need no asset source (the iPhone can't register one) and cost a frame one
+    atlas lookup each.
+  - **Sidebar, back and forward** right after the window buttons, on every page *(Built, 2026-10-29; the sidebar
+    button and the icons 2026-10-31)*: the sidebar button does what ⌘⇧L does and is in ink while the sidebar
+    shows; back and forward (Lucide chevrons) do what ⌘[ / ⌘] do. 22 pt squares, 16 pt glyphs, 6 pt between the
+    sidebar and back. Each names itself and its key in a tooltip ("Show Sidebar  ⌘⇧L", "Back  ⌘[") and to
+    accessibility (label, key, the sidebar's toggled state). Muted like the dim week strip, they fade up to full
+    strength under the pointer the same way, with a faint tint behind. With nothing to go back or forward to,
+    one is fainter, doesn't light up, and a press there moves the window like the rest of the bar.
+  - **Share** at the right, on a note pile would share and never on a day page or its stems *(Built,
+    2026-10-31)*: what File → Share… and **⌘⇧S** do (free in every keymap: gpui-base's, pile-editor's, the
+    viewer's, and Vim takes no ⌘ keys): a small popover under the button (on the iPhone the same as a compact
+    sheet from the bottom). Not shared: "Anyone with the link can read it." and Share, and quietly under them
+    the notes it links to, to tick ("Also share:"), and "Let search engines list it". Shared: the link with Copy
+    link, then "Update · Unshare…" (Unshare asks once), and "Changed since shared" when the note was saved after
+    its last share. Esc or a click outside closes it; nothing is drawn while it's closed. Once the note is
+    shared, a 5 pt accent dot on the button's corner ("Shared · Share…" in the tooltip). Whether it's shared is
+    read off the UI thread when the note opens and after any share or unshare, never per frame. A failed save
+    and "Today →" sit to its left.
+  - **The iPhone's top bar** *(Built, 2026-10-31)*: the sidebar button at the left (it brings out the panel) and
+    Share at the right on notes, 44 pt targets with 18 pt glyphs, muted and tinted while pressed. No back or
+    forward (no room, and the edge swipe is the panel's).
+  - **Drawn only when it changes** *(Built, 2026-10-31, `pad/titlebar.rs`, render-cost.md E2)*: the bar is a view
+    of its own; each frame the page compares what the bar was drawn from (the page and its title, the week's
+    listing, brightness, dots and today, back and forward, the buttons' fades, the sidebar, the shared dot, a
+    failed save or backup, Vim's line, "Today →", touch mode, the appearance) and draws it afresh only if that
+    changed; otherwise GPUI replays its last paint. Typing never draws it again.
   - The day ("Friday, 9 October 2026", or the file name) in the centre, in the small muted size, kept clear of the
     buttons on both sides (cut short with "…" in a window too narrow for it).
   - **On a day page or one of its stems, that day's week instead** *(Built, 2026-10-29, look.md §20)*:

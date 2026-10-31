@@ -23,9 +23,10 @@ it, a listing of the bucket, and a comparison of two of either in plain words (�
   bucket.
 - **The old token keeps working until the end.** It's deleted last, after the iPhone has converged and `pile check`
   shows no differences. Until then, going back is using it again.
-- **Not built yet** (§7): installing the Worker onto an existing bucket, the one-step move of a device from its bucket
-  connection to the server, the iPhone's QR join in the app, and deleting the old tokens. The plan is written for those
-  pieces; the rehearsal did the same steps with the `pile sync server` CLI and the native server.
+- **Built and rehearsed** (§9, §10): installing the Worker onto the bucket as it is, `pile sync server move`
+  (`--rollback`, `--finish`), checked on a copy of the journal (§10 A) and on a real `pile-poc-*` bucket (§10 B).
+  **Rehearsal B found a Worker bug** (the Durable Object panicked on join, fixed since and rerun clean); two of its
+  three unknowns wait for Sahil's consents (§10 B).
 
 ## 0. What's being moved (read on 2026-10-30)
 
@@ -102,37 +103,38 @@ Nothing in the pile or the bucket has changed so far.
 
 ## 3. The change
 
-1. **Install pile's server onto `pile-j0urnal1`** (Settings → Sync → Install pile's server; one Cloudflare consent:
-   `account-settings.read`, `workers-scripts.write`). It uploads the Worker and binds the **existing** bucket; it makes
-   no bucket and changes no lock rule (the three Indefinite rules on `c/`, `o/`, `j/` stay as they are). Written: the
-   setup invite `s/i/<id>.json`. Rehearsed: once the native server started over the bucket, the only new object was
-   that note (§4).
-2. **Move the Mac onto it** (the missing `pile sync server move`, §7). With the key the Mac already holds (no words
-   typed), it checks the server serves the pile that's there (`holds_pile` and `opens_pile` through it) and that it
-   takes writing as a bucket does (`check_store`, which writes and removes a `probe/`), registers as the first device,
-   and replaces the Mac's Keychain connection with the server one, keeping the bucket one beside it for going back.
-   Written: `s/i/<id>.claim.json` (the Mac's claim on the setup invite). Then `pile sync server now`: **sends nothing**.
-   The first time the Mac publishes something new, the server binds its existing manifest prefix to it
-   (`s/b/<device>.json`) and the manifest goes beside its earlier ones under the same `m/<prefix>/`; nothing before it
-   changes (`a_pile_in_a_bucket_moves_onto_a_server_over_that_bucket_in_place`).
-3. **Check, before anything else:** `pile check ~/Projects/journal --out ~/Backups/after-move.json`, then
-   `pile check --compare ~/Backups/journal-2026-10-30.before.json ~/Backups/after-move.json`: **No differences in
-   pages or histories** (expected: the connection line changes). And `pile check --bucket --out
-   ~/Backups/pile-j0urnal1.after-move.json` (through the old token, still working) compared with the before list:
-   *Every object A lists that pile keeps is in B, unchanged*, with only `s/` notes new.
-4. **The iPhone joins**: the Mac shows a QR code (Settings → Devices → Add, or `pile sync server invite iPhone`); the
-   iPhone scans it; both show the same six digits, which you compare; the Mac hands the key over sealed to the
-   iPhone's own key. Written: `s/i/<id>.json`, `.claim.json`, `.confirm.json`. The iPhone then pulls the whole pile
-   (the rehearsal's 2,000-page pile: 72–88 s from a server on the same machine) and, once it publishes, `s/b/<iphone>.json`
-   and its own manifests and chunks.
-5. **Converge and compare:** sync the Mac, then the iPhone, then the Mac. On the Mac, `pile check` compared with the
-   before fingerprint: no differences in pages or histories (the sync state now says what it pulled from the
-   iPhone). The iPhone shows every page; its pages and the Mac's histories it holds are the Mac's byte for byte
-   (rehearsed on the 2,000-page pile, §4, and in the test). A `pile check` on the iPhone needs a build there; until
-   then, the Mac's check shows the iPhone's manifest it pulled (its sync state), and the iPhone's page count is the Mac's.
-6. **Delete the old tokens, last** (the missing step, §7): the Mac's own (`pile · <Mac> · <date> · <id>`, its
-   connection's `minted`) and any token it made for a device that never joined (its `invites`), with one more
-   consent (`account-api-tokens.write`); pile then checks each is refused. Only then does no bucket key exist anywhere.
+All of it is `pile sync server move` (or Settings → Move to pile's server), which prints six steps as it goes
+(`crates/pile-sync/src/moving.rs`, `prepare`), then the checks between steps (§9 has the commands).
+
+1. **The bucket holds this pile, and the Mac's key opens it** (`holds_pile`, `opens_pile` through the bucket
+   connection; reads only).
+2. **pile's server in front of `pile-j0urnal1`.** Left blank at the code prompt, the move signs in to Cloudflare
+   (one consent: `account-settings.read workers-scripts.edit`, nothing of R2) and `Session::install_server_onto`
+   uploads a Worker `pile-<8>` bound to the bucket **as it is**: no bucket made, no lock rule read or changed (the
+   three Indefinite rules on `c/`, `o/`, `j/` stay), nothing in the bucket written by the install. A Worker the move
+   put up is taken back (alone) if any later step fails. With a setup code instead (a server already there), nothing
+   is installed.
+3. **The Mac joins the server** with a new device key and the pile's key it holds (no words typed). Written:
+   `s/i/<id>.json` (the setup invite) and `s/i/<id>.claim.json`.
+4. **Through the server, the same pile**: it's there, the key opens it, writing works (`check_store`), and a probe
+   written through the server shows up in the bucket read straight with the old key, so it is *this* bucket.
+5. **The switch**: the Mac's Keychain item becomes the server connection, with the bucket connection kept beside
+   (`Connection::moving`, never put in a link). The old token keeps working.
+6. **A first sync through the server**, which says what it sent: it must say *sent nothing* (the sync state is named
+   by the key, not the bucket). The first time the Mac publishes something new, the server binds its manifest prefix
+   to it (`s/b/<device>.json`); nothing before changes.
+
+Then, before anything else, the two comparisons of §9 (pages and histories; the bucket list). Then **the iPhone
+joins**: `pile sync server invite iPhone` on the Mac, scan on the iPhone, compare the six digits, the key handed over
+sealed (`s/i/<id>.json`, `.claim.json`, `.confirm.json`); it pulls the whole pile and, once it publishes,
+`s/b/<iphone>.json`. **Converge and compare** (Mac, iPhone, Mac; then `pile check` on the Mac against before).
+
+**Finishing, last** (`pile sync server move --finish`, after a day of use): refused while any device the bucket knows
+hasn't published through the server (its prefix bound in `s/b/`, read straight from the bucket). It lists the
+tokens pile made for the bucket (the Mac's own `pile · <Mac> · <date> · <id>`, those of devices it added, any left by
+an unfinished add), asks, then with one consent (`account-api-tokens.write`) deletes them, the Mac's own last; checks
+Cloudflare lists none; and checks the bucket refuses the old key, waiting up to a minute (`REFUSED_WITHIN`). Keys pile
+didn't make are never touched; a key entered by hand deletes nothing. After it, no bucket key exists on any device.
 
 ## 4. The rehearsal (2026-10-30)
 
@@ -176,22 +178,25 @@ writes and publishes under its existing manifests; an iPhone invited by it gets 
 byte for byte; every object that was in the bucket is unchanged and the new ones are only `s/`, `m/`, `c/`, `o/`;
 the old bucket connection still syncs, and a device reading the bucket straight gets its writing.
 
-One more thing the test found: **a device on the server doesn't see writing that went straight to the bucket until
-something passes through the server** (the server answers listings from what went through it). Harmless in the plan,
-where no device writes straight to the bucket once the Mac has moved, but it shapes going back (§5): never some devices
-on each.
+One more thing the test found: **a device on the server didn't see writing that went straight to the bucket until
+something passed through the server** (the server answered listings from what went through it). Fixed since
+(§7, item 6): the server looks at the bucket's `m/` itself, at most once a minute, when a listing would otherwise
+say "nothing new", so devices on the bucket and on the server at once converge with nothing else changing, a
+server device within a minute plus its next look for news. The test now ends that way.
 
 ## 5. Going back, at each step
 
 | After | If | Do | Restores | Takes |
 |---|---|---|---|---|
 | §2 (any) | anything | nothing to undo: only copies and lists were made | — | — |
-| §3.1 Worker installed | it misbehaves, or you change your mind | delete the Worker (dashboard, or Settings once built); the Mac never stopped syncing with its token | everything: the bucket is as it was plus the setup note in `s/` | minutes |
-| §3.2 Mac moved | the check differs, the first sync sends anything, sync fails | put the bucket connection back (the move keeps it beside; until that's built, `pile sync connect` with the token or Settings → Sync with the same words); quit pile first | the Mac syncing as before; same key, so nothing is sent again | a minute |
-| §3.4 iPhone joined | the iPhone diverges or misbehaves | `pile sync server remove iPhone` on the Mac and delete the app's data on the iPhone; the Mac is untouched. Going back to the bucket from here means the iPhone too, and the iPhone never had a token: either stay on the server (fix forward), or give it one (Add a device) and move both back together | the Mac and the bucket as they were | minutes |
+| move stopped at steps 1–4 | it says STOPPED | nothing: the Mac is still on its bucket, and a Worker the move put up was taken back (`sync_move.rs`, stopped at 2, 3, 4) | — | — |
+| move done (step 5 or 6) | a comparison differs, step 6 sent anything, sync fails | quit pile; `pile sync server move --rollback`: the bucket connection back in place (the server's kept beside), then a sync through it, which sends nothing (rehearsed, §10) | the Mac syncing straight to the bucket with its token, as before | seconds |
+| rolled back | you want to try again | `pile sync server move` again: no code, no consent (step 2 and 3 "not needed") | moved again | seconds |
+| rolled back for good | the Worker should go | delete the Worker `pile-<8>` in the dashboard: nothing of the pile is in it | the bucket as it was, plus the server's notes in `s/` | minutes |
+| iPhone joined | the iPhone diverges or misbehaves | `pile sync server remove iPhone` on the Mac and delete the app's data on the iPhone; the Mac is untouched. Going back to the bucket from here means the iPhone too, which never had a token: stay on the server (fix forward), or give it one (Add a device) and move both back together | the Mac and the bucket as they were | minutes |
 | any | a page or history on the Mac is wrong | quit pile; `mv ~/Projects/journal ~/Projects/journal.wrong`; `ditto ~/Backups/journal-2026-10-30 ~/Projects/journal` (the **same path**: §7, item 7); `pile check` compared with the before fingerprint: no differences | the folder exactly as it was before the move, histories included | seconds |
 | any | the bucket is wrong | compare `pile check --bucket` lists: nothing pile keeps can have gone or changed (the lock, the gateway); the dated copy holds every history this Mac wrote | — | — |
-| §3.6 tokens deleted | you want the bucket connection back | a new token for the Mac (Settings → sign in with Cloudflare, or a key made in the dashboard: Another S3 bucket…), with the same words | the bucket connection | minutes |
+| `--finish` done | you want the bucket connection back | a new token for the Mac (Settings → sign in with Cloudflare, or a key made in the dashboard: Another S3 bucket…), with the same words; `--rollback` no longer applies | the bucket connection | minutes |
 
 ## 6. What can't be undone
 
@@ -230,9 +235,16 @@ For the real move, each of these must exist; the plan above is written for them.
    "finish the move" step that deletes the Mac's own token and every token in its `invites`, then checks each is
    refused, offered only once every device is on the server.
 5. **The kit line** with the server's address (`sync-server.md` §6.3).
-6. **The server and writing straight to the bucket** (UploadWindow): devices on the server miss writing that didn't go
-   through it until something does (the new test shows it). Either the move and going back are always all devices at
-   once (the plan), or the server notices bucket changes it didn't make.
+6. **The server and writing straight to the bucket** (DirectWrites): **built.** A listing of `m/` that would answer
+   304 has the control plane list `m/` and compare names and ETags with what it knows, once `BUCKET_CHECK` (60 s)
+   has passed since its last look (`crates/pile-server/src/control.rs`, `looks`, `LocalControl::look`); any
+   difference moves the generation (that listing answers in full) and rings the other devices (`by: "bucket"`). A
+   new Durable Object instance lists `m/` as it loads. No client change. Cost: at most one R2 listing a pile a
+   minute, only while devices look (in the Durable Object: none of the Worker's CPU). Checked by `specs/server.qnt`
+   (S4 with a device writing straight to the bucket; the design before must fail), its replays, Verus (C1, C2,
+   G7), and the tests (`rules.rs`; `tests/server.rs`,
+   `a_device_on_the_bucket_and_one_on_the_server_converge_with_nothing_else_changing`). Mixing devices on each is
+   no longer a hazard; the plan's all-at-once order still costs nothing.
 7. **A pile at another path** (pile-core / pile-sync; not ServerApp's): (a) sync publishes a page only when its
    history's last `save` names a path inside the pile (`crates/pile-sync/src/lib.rs`, `examine`, `relative`), and
    `save` records hold absolute paths, so a pile moved or restored to another folder publishes nothing of a page until
@@ -244,10 +256,159 @@ For the real move, each of these must exist; the plan above is written for them.
 
 ## 8. Order of the day
 
-1. Quit pile on the Mac. §2, steps 1–5 (ten minutes).
-2. §3.1 install; §3.2 move; §3.3 check: **stop here unless both comparisons say none** (go back, §5).
-3. §3.4 the iPhone; §3.5 converge and compare.
+1. Quit pile on the Mac (and keep it quit until the end of step 3). §2, steps 1–5 (ten minutes).
+2. `pile sync server move`, blank code, one consent. **Stop unless step 6 says "sent nothing"**, then the two
+   comparisons of §9: **stop unless both say no differences** (pages and histories; every object unchanged, only `s/`
+   new). Going back: `--rollback` (§5).
+3. With a pile build that carries the Durable Object fix (§10 B): `pile sync server invite iPhone`, the six digits,
+   converge (Mac, iPhone, Mac), `pile check` on the Mac against before.
 4. A day of ordinary use on both.
 5. `pile check` once more against the before fingerprint (differences now are only the day's writing: segments grown
-   or new, none changed or missing); then §3.6, the tokens.
+   or new, none changed or missing); then `pile sync server move --finish` (one consent); `pile sync server status`
+   shows no "moving" line; `pile sync server kit`, the new kit line on paper.
 6. Keep `~/Backups/journal-2026-10-30` and the four JSON files until you've decided you'll never want them.
+
+## 9. Built (2026-10-31): the commands Sahil runs, and the checks between them
+
+§7 items 1, 2, 4, 5 and 8 are built (`crates/pile-sync/src/moving.rs`; `pile sync server move`; Settings → Move to
+pile's server); item 6 is DirectWrites'; item 7 stays a known limit (the plan restores to the same path, §5).
+
+- **Onto the bucket as it is** (`Session::install_server_onto`, consent `account-settings.read workers-scripts.edit`,
+  nothing of R2): a Worker `pile-<8>` (never the bucket's name) bound to the bucket; no bucket made, no lock read or
+  changed, nothing in the bucket written by the install. A failure removes the Worker alone. Updating reads the
+  bucket the Worker is bound to from its settings (it no longer assumes the Worker's own name).
+- **The move** (`moving::prepare`, then the switch and a first sync): 1 the bucket holds this pile and the key opens
+  it; 2 the server put up (or a setup code / an invite from a device already on it); 3 this device registered with a
+  new device key and the key it has (an invite's handed-over key must be the same); 4 through the server, the pile is
+  there, opens, takes writing (`check_store`), and a probe written through it shows up in the bucket read straight
+  (so it is *this* bucket); 5 the switch: the bucket connection kept beside (`Connection::moving`, never in a link);
+  6 a first sync, which says what it sent. Any failure before 5 leaves the device on its bucket and takes back a
+  Worker the move put up.
+- **Going back / moving again**: `--rollback` puts the bucket connection back and keeps the server's beside;
+  `move` again needs no code.
+- **Finishing** (`--finish`): refused while any device the bucket knows hasn't published through the server (its
+  manifest prefix bound in `s/b/`, read straight from the bucket); lists the keys (the device's own, those of devices
+  it added, any left by an unfinished add), asks, then with one consent (`account-api-tokens.write`) deletes them,
+  its own last, checks Cloudflare lists none, and that the bucket refuses the old key. Keys pile didn't make are
+  never touched; a key entered by hand deletes nothing.
+- **Recovery kit**: a server pile's kit names the server and its bucket and account; `pile sync server recover`
+  gets a fresh setup code from the Worker (`Session::fresh_setup`) and joins with the words. `pile sync connect`
+  takes `file:///…`.
+
+The sequence (pile quit on the Mac throughout; `pile` is the CLI):
+
+```text
+# §2 safety nets, as above: git commit; ditto to ~/Backups/journal-2026-10-30; then
+pile check ~/Projects/journal --out ~/Backups/before.json        # 0 changed / earlier / unreadable / not pushed
+pile check --bucket --out ~/Backups/bucket.before.json
+pile sync kit                                                    # words on paper, if not yet
+pile sync server move            # blank at the code prompt: install onto pile-j0urnal1 (one consent); prints steps 1–6
+                                 # STOP unless step 6 says "sent nothing"
+pile check ~/Projects/journal --out ~/Backups/after-move.json
+pile check --compare ~/Backups/before.json ~/Backups/after-move.json          # must say: no differences in pages or histories
+pile check --bucket --out ~/Backups/bucket.after-move.json                     # through the old key, still kept
+pile check --compare ~/Backups/bucket.before.json ~/Backups/bucket.after-move.json   # every object unchanged; only s/ new
+pile sync server status          # "moving: the bucket pile-j0urnal1 is kept beside…"
+# anything wrong: pile sync server move --rollback   (then pile sync now; the same key, sends nothing)
+pile sync server invite iPhone   # §3.4, compare the six digits; then converge (§3.5) and compare again
+# a day of use; pile check against before.json once more
+pile sync server move --finish   # lists pile · Mac · … and any added device's key; y; one consent; checks they're gone
+pile sync server status          # no "moving" line: no bucket key on this device
+pile sync server kit             # new kit line: the server, its bucket and account
+```
+
+**Tests** (all on stand-ins, no Cloudflare): `crates/pile-sync/tests/moving.rs` (3: the whole move, back and again,
+bucket unchanged but `s/`; a stop at steps 1, 3, 4 (other pile; a copy of the bucket) leaving everything as it was;
+finishing waits for a bucket device until it publishes through the server); `cloudflare::tests` (3: onto binds as
+is and makes/locks nothing, update and fresh setup keep the bucket; a failed onto removes the Worker only; finishing
+deletes only pile's keys, the device's own last); `crates/pile/tests/sync_move.rs` (2: Settings' Move… end to end with
+`pile check` before/after showing no differences, Go back, Move again, Finish deleting only pile's keys; a move
+stopped at steps 2, 3, 4 leaves the Mac on its bucket and takes the Worker back).
+
+**Tests run 2026-10-31:** `cargo test -p pile` all pass (sync_server, sync_move, recovery_kit and the rest); clippy
+for `pile-ios` (`aarch64-apple-ios-sim`) and `pile-server-worker` (`wasm32-unknown-unknown`) clean after one
+needless borrow in `pile-sync/src/lib.rs`.
+
+## 10. Rehearsals (2026-10-31)
+
+Each stand-in device had its own `HOME` (its own writer id; `Library/Keychains` linked to the login keychain) and
+its own Keychain account `pile-rehearsal-*`, forgotten at the end. Every `pile` ran under `sandbox-exec` with
+`(deny file-read* file-write* (subpath "~/Projects/journal"))`: the journal could only be read by the
+one `pile check` of step 0, outside the sandbox. Its bucket and Keychain items were never named.
+
+### A. A copy of the journal, on a folder bucket and the native server
+
+**Placing the copy.** A copy at another path publishes nothing (§7, item 7): its histories' last `save` names
+`~/Projects/journal/…`. The first attempt confirmed it (a first push of the bare copy sent nothing). So the
+copy was made *the journal at its new path* the way pile's own mover does it: one `move` record per page, from the
+journal's path to the copy's, in the Mac writer's history (`DocLog::moved`, a throwaway example, 666 pages). The
+sandbox also made the original unreadable, so no page read as a Finder duplicate. Pages unchanged; each history one
+record longer. The Mac stand-in wrote as the journal's writer `01M57S0CPB7S9GMDHX4VZ7REX7`.
+
+| Step | Result |
+|---|---|
+| 0. `cp -Rp` (4.2 s); original vs copy | 745 files, 787 histories, 1,004 segments: **No differences in pages or histories** |
+| Placing | 666 moves recorded; compare: 666 histories grown, pages unchanged |
+| "Today": `pile sync connect` (`file://` folder, new key), `pile sync now` | sent 1,539 chunks in 34.7 s; bucket 2,141 objects; again: sent 0 |
+| Before | `pile check`: 666 the same, 0 earlier / changed / unreadable, 0 not in last push; `--bucket`: 2,141 objects |
+| `pile-server --folder <bucket>`, `pile sync server move` with its setup code | 1/6 done; 2/6 not needed; 3/6 done; 4/6 "the same pile, and what it writes lands in the bucket"; 5/6 kept beside; **6/6 "sent nothing"**; 0.5 s |
+| Compare before / after | **No differences in pages or histories** (connection lines only); bucket: **every object unchanged**, 2 new under `s/i/` |
+| iPhone stand-in: `invite` / `join` | both showed `716 089`; joined in 0.4 s; first pull 27.2 s, made 661 pages; Mac, iPhone, Mac: sent 0 each |
+| Compare Mac / iPhone | all 661 pages byte-identical and every Mac history of them present on the iPhone; the differences are what sync doesn't carry: 78 images and `.gitignore` (no asset sync), **5 empty (0-byte) day pages** not made on the iPhone, 102 Mac histories of pages no longer in the folder and 19 from before log v2 (moved under the writer when each page next opens), 105 snapshot objects of those |
+| Compare Mac before / Mac converged | **No differences in pages or histories** |
+| `--rollback`, `pile sync now`, `move` again | back: sent 0; move again: 2/6 and 3/6 not needed, 6/6 sent nothing; compare: no differences; bucket: every object unchanged (+1 `m/`, +1 `s/b/`, +8 `s/i/`) |
+| `--finish` | "the key was entered by hand: … deletes nothing"; finished, 0 deleted; `status` has no "moving" line; Mac and iPhone sync, sent 0 |
+
+The finish step's Cloudflare side (deleting minted keys, own last, checking them refused) can't be pointed at a stand-in
+from the CLI; it's covered by `cloudflare::tests` and `sync_move.rs` against the fake API, and by B on the real one.
+
+### B. A scratch pile on a real `pile-poc-*` bucket and Worker
+
+The 2,000-page pile `check::tests::two_thousand_pages` makes (`PILE_CHECK_PILE=…`), on the bucket `deploy -- bucket`
+made (`pile-poc-ioqkpugg`), connected by hand (`pile sync connect`, the account id, keys derived from the POC token).
+
+| Step | Result |
+|---|---|
+| First push straight to R2 | sent 4,000 chunks in 456 s; bucket 6,002 objects; again: sent 0 |
+| `deploy -- onto pile-poc-ioqkpugg` | Worker up in 9–14 s (wasm 1.39 MB, 390 KB gzipped), nothing written in the bucket |
+| `pile sync server move` with its setup code | 1/6–5/6 done (2/6 not needed), **6/6 "sent nothing"**; 17.7 s |
+| Compare before / after; bucket lists | **No differences in pages or histories**; **every object unchanged**, 2 new under `s/i/` |
+| iPhone stand-in invite / join, first try | **failed 3/3**: the Durable Object panicked (`range end index 2 out of range for slice of length 0`) right after `POST /v1/join`, then "blockConcurrencyWhile() waited for too long … reset"; the Mac's invite ended "the device list didn't answer". Cause (DirectWrites): two DO requests storing nonces at once (`keep_nonces`, committed code); the join was the first request to overlap another (the Mac polling the invite). Fixed: `Inner::keep` runs one at a time; regression test `pile-server-worker/tests/workerd.rs` (Miniflare, 64 concurrent requests) |
+| After the fix: Worker taken back, `onto` again, Mac reconnected with its words, moved again | 6/6 sent nothing (22.6 s); compare: no differences; bucket: every object unchanged, 2 new `s/i/`. The new Worker read the old one's device list from `s/` (3 devices listed) |
+| invite / join | both showed `275 150`; joined in 8 s; **first pull 686 s** for 2,000 pages; Mac, iPhone, Mac: sent 0 |
+| Compare Mac / iPhone; Mac before / converged | **No differences in pages or histories**, both |
+| `--rollback`, `pile sync now` | back, sent 0 |
+
+**The three unknowns:**
+
+- *Reading a Worker's settings finds its bucket*: **confirmed.** `GET …/workers/scripts/pile-poc-5oxzhp3h/settings`
+  lists the binding `BUCKET` → `pile-poc-ioqkpugg` (the call `bound_bucket` makes for update and fresh setup).
+- *Binding a bucket needs no R2 permission*, and *a deleted token is refused within a minute*: **not yet measured.**
+  The POC token can't mint or delete tokens (`/user/tokens*` answers 9109) and has R2 permission, and it won't be
+  given more (it's on the main account). Both run through pile's own OAuth client, in three consents Sahil gives:
+  `~/pile-rehearsal/b/rehearse-token.sh onto` (mint `pile-poc-rehearsal-<time>` for the bucket alone with
+  `Session::rekey`, `crates/pile/examples/rehearse_mint.rs`; then `pile sync server move`, blank code, the app's own
+  `install_server_onto` with `account-settings.read workers-scripts.edit` only, naming the Worker `pile-poc-<8>`
+  since the bucket is a POC one), the iPhone stand-in joining, then `rehearse-token.sh finish` (`--finish`, the
+  bucket probed every 2 s with the deleted key). Results go here.
+
+### What's still risky for the real move
+
+1. **The Worker's invite/join**: broke in B, fixed, passed once after; the iPhone step needs the fix deployed (the
+   install uploads the bundle pile carries: build it after the fix) and should be rehearsed once more after any
+   change to `doorbell.rs`.
+2. **The two unmeasured unknowns** above. If the install's consent can't bind the bucket, the move stops at step 2 and
+   takes the Worker back; nothing else changes. If the bucket keeps taking a deleted token past a minute, `--finish`
+   says so (`still_taken`); the token is gone from Cloudflare either way.
+3. **A first pull through the Worker is slow**: 2,000 pages in 686 s, against 72–88 s from the native server and 27 s
+   for the journal copy's 661 pages from it. The journal's 661 pages should take a few minutes on the iPhone; keep it
+   in front and awake.
+4. **Empty pages don't reach the other device**: the 5 empty day pages in the journal stayed on the Mac. Nothing is
+   lost (they're empty and the Mac keeps them), but the iPhone won't list them.
+5. **What sync doesn't carry**: 78 images and `.gitignore` (no asset sync), histories of pages no longer in the
+   folder, and 19 histories from before log v2 until each page next opens on the Mac. All stay on the Mac and in the
+   dated copy.
+6. **Keychain prompts**: a newly built `pile` asks before reading an item an older build saved. On the day, use one
+   build from §2 to the end, or expect the prompt (Always Allow).
+7. **Item 7** (a pile at another path) is untouched by the move but bites any restore to another folder: restore to
+   the same path.

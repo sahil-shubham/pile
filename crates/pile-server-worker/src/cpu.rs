@@ -197,7 +197,7 @@ pub async fn answer(env: &Env, request: &web_sys::Request, head: Head, body: Bod
     let granted = GRANTED.with(|g| g.borrow().as_deref() == Some(key_b64.as_str()));
     if variant == "auth" || !granted {
         let control = DoControl::of(env)?;
-        if let Err(no) = control.auth(&signed, Op::Any, Fresh::Strict, None, now).await {
+        if let Err(no) = control.auth(&signed, Op::Any, Fresh::Strict, None, None, now).await {
             return Ok(into_response(refusal(&no, now)));
         }
         GRANTED.with(|g| *g.borrow_mut() = Some(key_b64));

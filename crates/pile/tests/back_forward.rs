@@ -133,6 +133,56 @@ impl App<'_> {
         self.cx.run_until_parked();
         asked
     }
+
+    fn sidebar_open(&mut self) -> bool {
+        self.cx.update(|cx| self.pad.read(cx).sidebar().is_some())
+    }
+}
+
+#[gpui_kit::test]
+fn the_sidebar_button_shows_and_hides_the_sidebar_as_the_key_does(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(cx, dir.path());
+    assert!(!app.sidebar_open());
+    app.click("toggle-sidebar");
+    assert!(app.sidebar_open(), "a click shows it");
+    app.click("toggle-sidebar");
+    assert!(!app.sidebar_open(), "again hides it");
+    // ⌘⇧L and the button are one toggle.
+    app.cx.simulate_keystrokes(app.window, "cmd-shift-l");
+    app.settle();
+    assert!(app.sidebar_open());
+    app.click("toggle-sidebar");
+    assert!(!app.sidebar_open());
+    set_now(None);
+}
+
+#[gpui_kit::test]
+fn the_sidebar_button_lights_up_and_settles_like_back(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(cx, dir.path());
+    let full = app
+        .cx
+        .update(|cx| Style::get(cx).palette.faint.opacity(0.22));
+    let page = app
+        .cx
+        .update(|cx| app.pad.read(cx).view_bounds(cx).center());
+    app.pointer(page);
+    assert!(app.still(), "at rest, nothing asks for frames");
+    let over = app.bounds("toggle-sidebar").center();
+    app.pointer(over);
+    app.frames(75);
+    let half = app.tint("toggle-sidebar").expect("on its way");
+    assert!(0. < half.a && half.a < full.a, "{half:?}");
+    assert!(!app.still(), "while it fades, each frame asks for the next");
+    app.frames(100);
+    assert_eq!(app.tint("toggle-sidebar"), Some(full));
+    assert!(app.still(), "done: no more frames");
+    app.pointer(page);
+    app.frames(250);
+    assert_eq!(app.tint("toggle-sidebar"), None, "dim again");
+    assert!(app.still());
+    set_now(None);
 }
 
 #[gpui_kit::test]
@@ -237,8 +287,9 @@ fn a_button_lights_up_under_the_pointer_over_a_moment(cx: &mut TestAppContext) {
     set_now(None);
 }
 
-/// Back sits 10 pt after AppKit's window buttons (three 14 pt circles, 9 pt apart, measured from
-/// AppKit's own), and the week strip keeps as clear of forward at any width it's shown at.
+/// The sidebar button sits 10 pt after AppKit's window buttons (three 14 pt circles, 9 pt apart,
+/// measured from AppKit's own), back 6 pt after it, and the week strip keeps as clear of forward
+/// at any width it's shown at.
 #[gpui_kit::test]
 fn the_week_strip_keeps_clear_of_the_buttons(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -246,10 +297,15 @@ fn the_week_strip_keeps_clear_of_the_buttons(cx: &mut TestAppContext) {
     let buttons_end = app
         .cx
         .update(|cx| f32::from(Style::get(cx).space.window_buttons.x) + 14. * 3. + 9. * 2.);
+    let sidebar = app.bounds("toggle-sidebar");
+    assert!(
+        (f32::from(sidebar.left()) - buttons_end - 10.).abs() < 0.5,
+        "{sidebar:?}, the window buttons ending at {buttons_end}"
+    );
     let back = app.bounds("go-back");
     assert!(
-        (f32::from(back.left()) - buttons_end - 10.).abs() < 0.5,
-        "{back:?}, the window buttons ending at {buttons_end}"
+        (f32::from(back.left() - sidebar.right()) - 6.).abs() < 0.5,
+        "{back:?} 6 pt after {sidebar:?}"
     );
     // Narrower and narrower: while the week shows, 10 pt clear of forward.
     for width in (560..=900).rev().step_by(10) {

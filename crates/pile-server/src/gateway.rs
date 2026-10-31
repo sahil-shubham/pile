@@ -14,7 +14,9 @@
 //!   written or removed since the listing whose `ETag` the device sends (`api::Gen`), and no
 //!   change is pending (begun by the writing request's own `Control::auth`, not yet finished:
 //!   by its end, or once the bucket shows it done), so a device looking for news costs no
-//!   bucket operation when there's none;
+//!   bucket operation when there's none; but for one listing of `m/` a pile a minute at most,
+//!   the control plane's look for writing that went straight to the bucket
+//!   (`control::BUCKET_CHECK`);
 //! - a write or removal under `m/` says the generation after it (`api::MANIFESTS`), so the
 //!   device can bring its own listing up to date instead of listing again;
 //! - a listing never says anything of the server's own notes (`s/`): not their names, not a
@@ -225,6 +227,19 @@ pub fn serve(found: bool, gone: bool) -> (served: bool)
     found && !gone
 }
 
+/// G7: a listing is answered 304 exactly when it's the first page of a prefix under `m/`, the
+/// `ETag` it sent is the generation granted, and no change is pending; so never after a look
+/// at the bucket that moved the generation (`control::looks`), whose grant isn't the one sent.
+pub fn not_modified(manifests: bool, first: bool, current: bool, pending: bool) -> (n: bool)
+    ensures
+        n == (manifests && first && current && !pending),
+{
+    // Injected bug (`--cfg verus_bug_not_modified_while_pending`): 304 with a change pending.
+    #[cfg(verus_bug_not_modified_while_pending)]
+    let pending = false;
+    manifests && first && current && !pending
+}
+
 /// N3: a removal the gateway and the registry both let through is of a manifest directly under
 /// the device's own bound prefix, a probe, or a share's file other than its tombstone; never of
 /// the server's notes, never of a name that isn't pile's, never of one written once.
@@ -406,7 +421,7 @@ impl<B: Bucket, C: Control> Gateway<B, C> {
         let checked = async {
             let signed = self.signed(head)?;
             no_body(&signed)?;
-            self.control.auth(&signed, Op::Any, Fresh::Strict, None, now).await
+            self.control.auth(&signed, Op::Any, Fresh::Strict, None, None, now).await
         };
         checked.await.map_err(|r| refusal(&r, now))
     }
@@ -449,7 +464,7 @@ impl<B: Bucket, C: Control> Gateway<B, C> {
             Route::Get(name) => {
                 no_body(&signed)?;
                 read_op(&name).map_err(|d| denied(d, &name))?;
-                self.control.auth(&signed, Op::Any, Fresh::Strict, None, now).await?;
+                self.control.auth(&signed, Op::Any, Fresh::Strict, None, None, now).await?;
                 match self.bucket.get(&name).await.map_err(unavailable)? {
                     Some(object) => Ok(Response {
                         status: 200,
@@ -488,7 +503,7 @@ impl<B: Bucket, C: Control> Gateway<B, C> {
                 let fresh = if write_once_window(&name) { Fresh::WriteOnce { len } } else { Fresh::Strict };
                 let manifest = matches!(op, Op::WriteManifest(_));
                 let begin = manifest.then_some((name.as_str(), Change::Write));
-                let grant = self.control.auth(&signed, op, fresh, begin, now).await?;
+                let grant = self.control.auth(&signed, op, fresh, begin, None, now).await?;
                 if replace {
                     self.bucket.delete(&name).await.map_err(unavailable)?;
                 }
@@ -496,7 +511,11 @@ impl<B: Bucket, C: Control> Gateway<B, C> {
                 // Whatever the bucket said, the pending change is finished (a generation moved
                 // for nothing costs one listing); only a write rings.
                 let generation = if manifest {
-                    self.control.manifests_changed(grant.device, &name, matches!(put, Ok(Put::Written { .. })), now).await
+                    let written = match &put {
+                        Ok(Put::Written { etag }) => Some(etag.as_str()),
+                        _ => None,
+                    };
+                    self.control.manifests_changed(grant.device, &name, written, now).await
                 } else {
                     None
                 };
@@ -519,12 +538,12 @@ impl<B: Bucket, C: Control> Gateway<B, C> {
                 let op = delete_op(&name).map_err(|d| denied(d, &name))?;
                 let manifest = matches!(op, Op::RemoveManifest(_));
                 let begin = manifest.then_some((name.as_str(), Change::Removal));
-                let grant = self.control.auth(&signed, op, Fresh::Strict, begin, now).await?;
+                let grant = self.control.auth(&signed, op, Fresh::Strict, begin, None, now).await?;
                 let deleted = self.bucket.delete(&name).await;
                 let mut response = empty(204, now);
                 if manifest {
                     // Nobody needs to pull for an old manifest gone; listings must still know.
-                    let generation = self.control.manifests_changed(grant.device, &name, false, now).await;
+                    let generation = self.control.manifests_changed(grant.device, &name, None, now).await;
                     if let (Ok(()), Some(generation)) = (&deleted, generation) {
                         response.headers.push((api::MANIFESTS, generation.to_string()));
                     }
@@ -538,7 +557,7 @@ impl<B: Bucket, C: Control> Gateway<B, C> {
                 if !matches!(names::kind(&gone), Some(Kind::Share { file: ShareFile::Gone, .. })) {
                     return Err(bad_name());
                 }
-                self.control.auth(&signed, Op::Any, Fresh::Strict, None, now).await?;
+                self.control.auth(&signed, Op::Any, Fresh::Strict, None, None, now).await?;
                 // The tombstone first: from the moment it's there, nothing of the share is
                 // served, whatever lands later; it's never removed.
                 let empty_body = B::Body::from_bytes(Vec::new());
@@ -561,13 +580,13 @@ impl<B: Bucket, C: Control> Gateway<B, C> {
                 if !names::valid_prefix(&prefix) || after.as_deref().is_some_and(|a| !names::valid(a)) {
                     return Err(bad_name());
                 }
-                let grant = self.control.auth(&signed, Op::Any, Fresh::Strict, None, now).await?;
                 let manifests = prefix.starts_with("m/");
-                if manifests
-                    && after.is_none()
-                    && !grant.pending
-                    && head.header("If-None-Match").and_then(Gen::parse) == Some(grant.generation)
-                {
+                let sent = head.header("If-None-Match").and_then(Gen::parse);
+                // A first page under `m/` with an ETag: the control plane may look at the
+                // bucket first, for writing that didn't pass through the server.
+                let look = sent.filter(|_| manifests && after.is_none());
+                let grant = self.control.auth(&signed, Op::Any, Fresh::Strict, None, look, now).await?;
+                if not_modified(manifests, after.is_none(), sent == Some(grant.generation), grant.pending) {
                     let mut response = empty(304, now);
                     response.headers.push(("ETag", format!("\"{}\"", grant.generation)));
                     return Ok(response);

@@ -179,11 +179,16 @@ pub async fn get_note<B: Bucket>(bucket: &B, name: &str) -> io::Result<Option<Ve
 
 /// Every name under `prefix`, all pages.
 pub async fn list_all<B: Bucket>(bucket: &B, prefix: &str) -> io::Result<Vec<String>> {
+    Ok(list_tagged(bucket, prefix).await?.into_iter().map(|(name, _)| name).collect())
+}
+
+/// Every name under `prefix` with its ETag, all pages.
+pub async fn list_tagged<B: Bucket>(bucket: &B, prefix: &str) -> io::Result<Vec<(String, String)>> {
     let mut out = Vec::new();
     let mut after: Option<String> = None;
     loop {
         let page = bucket.list(prefix, after.as_deref(), 1000).await?;
-        out.extend(page.names.into_iter().map(|(name, _)| name));
+        out.extend(page.names);
         match page.next {
             Some(next) => after = Some(next),
             None => return Ok(out),

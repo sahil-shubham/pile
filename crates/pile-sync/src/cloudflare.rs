@@ -54,6 +54,10 @@ pub const SCOPES: [&str; 3] = [
 /// account and the bucket are the connection's.
 pub const DEVICE_SCOPES: [&str; 2] = ["account-api-tokens.write", "workers-r2.write"];
 
+/// What finishing a move onto pile's server asks for (`crate::moving`): deleting the bucket's
+/// tokens pile made, nothing else.
+pub const TOKEN_SCOPES: [&str; 1] = ["account-api-tokens.write"];
+
 /// The port the browser comes back to: one, fixed, as Cloudflare matches a client's redirect
 /// exactly. Unassigned at IANA (47101–47556, checked 2026-10-25), not Wrangler's 8976, and
 /// below macOS's ephemeral ports (49152–65535), so no outgoing connection holds it.
@@ -299,6 +303,12 @@ impl SignIn {
     /// Asking to add or remove a device (`DEVICE_SCOPES`), as `start` does.
     pub fn consent(cloudflare: &Cloudflare) -> Result<(SignIn, String), Failure> {
         SignIn::asking(cloudflare, &DEVICE_SCOPES)
+    }
+
+    /// Asking to delete the bucket's old tokens as a move onto pile's server finishes
+    /// (`TOKEN_SCOPES`), as `start` does.
+    pub fn tokens(cloudflare: &Cloudflare) -> Result<(SignIn, String), Failure> {
+        SignIn::asking(cloudflare, &TOKEN_SCOPES)
     }
 
     fn asking(
@@ -836,6 +846,11 @@ impl Session {
 
     /// The ids of the account's tokens named `name`.
     fn tokens_named(&self, account: &str, name: &str) -> Result<Vec<String>, Failure> {
+        Ok(self.tokens(account)?.into_iter().filter(|(_, n)| n == name).map(|(id, _)| id).collect())
+    }
+
+    /// The account's tokens: (id, name).
+    pub fn tokens(&self, account: &str) -> Result<Vec<(String, String)>, Failure> {
         let mut out = Vec::new();
         for page in 1.. {
             let body = self.call(
@@ -844,12 +859,9 @@ impl Session {
                 None,
             )?;
             let result = body["result"].as_array().cloned().unwrap_or_default();
-            out.extend(
-                result
-                    .iter()
-                    .filter(|t| t["name"].as_str() == Some(name))
-                    .filter_map(|t| t["id"].as_str().map(str::to_owned)),
-            );
+            out.extend(result.iter().filter_map(|t| {
+                Some((t["id"].as_str()?.to_owned(), t["name"].as_str().unwrap_or_default().to_owned()))
+            }));
             let total = body["result_info"]["total_pages"].as_u64().unwrap_or(1);
             if result.is_empty() || page >= total {
                 break;
@@ -977,6 +989,24 @@ impl Session {
             return Ok(());
         }
         Err(api_error(status, &body).into())
+    }
+
+    /// A key to `bucket` alone, named `name`, in place of `bucket`'s own in `connection` (same
+    /// pile's key), once it works: what `make` mints, without making, checking or locking the
+    /// bucket. For rehearsing a move on a scratch bucket (`crates/pile/examples/rehearse_mint.rs`);
+    /// finishing the move deletes it as it would a device's. Taken back if it doesn't work.
+    pub fn rekey(&self, account: &str, connection: &Connection, name: &str) -> Result<Connection, Failure> {
+        let (id, secret) = self.new_token(account, &connection.bucket, name)?;
+        let rekeyed = Connection {
+            key_id: id.clone(),
+            secret,
+            minted: Some(Minted { account: account.to_owned(), name: name.to_owned() }),
+            ..connection.clone()
+        };
+        if let Err(failure) = self.usable(&rekeyed, "m/") {
+            return Err(self.take_back(account, &id, name, failure));
+        }
+        Ok(rekeyed)
     }
 
     /// Takes back what `make` did (best effort; each step is tried): the bucket's lock rules
@@ -1482,4 +1512,4 @@ fn reply(stream: &mut TcpStream, status: u16, text: &str) {
 mod tests;
 mod worker;
 
-pub use worker::{Installed, READY_WITHIN, SERVER_SCOPES, ServerUndo, UPDATE_SCOPES, worker_of};
+pub use worker::{Installed, ONTO_SCOPES, READY_WITHIN, SERVER_SCOPES, ServerUndo, UPDATE_SCOPES, worker_of};

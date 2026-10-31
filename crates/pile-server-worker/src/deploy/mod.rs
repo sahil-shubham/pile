@@ -1,7 +1,7 @@
 //! Putting the Worker on Cloudflare for the proof of concept, and taking it away again
-//! (`docs/research/sync-server.md` §5.1, §9 phase 0): `deploy`, `undo`, `cleanup`, `status`.
-//! Every call goes through `guard::Guarded`, which refuses anything not named `pile-poc-*`;
-//! read its module doc first.
+//! (`docs/research/sync-server.md` §5.1, §9 phase 0): `deploy`, `bucket`, `onto`, `undo`,
+//! `cleanup`, `status`. Every call goes through `guard::Guarded`, which refuses anything not
+//! named `pile-poc-*`; read its module doc first.
 //!
 //! A deploy makes, each step taken back if a later one fails:
 //!
@@ -19,10 +19,17 @@
 //! 6. its workers.dev route, on (the script's own flag);
 //! 7. then it waits for `GET <url>/v1/hello` to answer.
 //!
+//! For rehearsing a move onto pile's server (`docs/research/migration.md`): `bucket` makes step
+//! 3 alone (a bare `pile-poc-*` bucket, for a scratch pile to sync straight to first), and
+//! `deploy_onto` puts a Worker of a fresh name in front of a `pile-poc-*` bucket that's there
+//! and holds a pile, as the app does onto a person's bucket: no bucket made, nothing in it
+//! written, no lock set; taken back, the Worker goes and the bucket stays.
+//!
 //! `undo` removes a name's script (its Durable Object namespace goes with it), checks the
 //! namespace is gone, turns the bucket's lock rules off, removes its objects and the bucket,
-//! and says what it couldn't. `cleanup` does that for every `pile-poc-*` script and bucket the
-//! account has, and nothing else.
+//! and says what it couldn't (a Worker put onto another's bucket has no bucket of its name:
+//! none is removed). `cleanup` does that for every `pile-poc-*` script and bucket the account
+//! has, and nothing else.
 
 pub mod bundle;
 pub mod guard;
@@ -160,12 +167,16 @@ impl Account {
 /// What the last deploy made: names only.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Record {
-    /// The script's and the bucket's.
+    /// The script's, and the bucket's unless `onto` names another.
     pub name: String,
     pub url: String,
     pub phase0: bool,
     /// Unix seconds.
     pub made: i64,
+    /// The bucket that was there which the Worker was put in front of (`deploy_onto`), never
+    /// made or removed by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onto: Option<String>,
 }
 
 impl Record {
@@ -249,9 +260,9 @@ pub fn deploy(account: &Account, phase0: bool, build: impl FnOnce() -> Result<Bu
     let subdomain = account.subdomain().map_err(before)?.ok_or(Stopped::NoSubdomain)?;
     let name = fresh_name(account).map_err(before)?;
     let url = account.url(&name, &subdomain);
-    Record { name: name.clone(), url: url.clone(), phase0, made: unix_now() }.write(account).map_err(Stopped::Before)?;
+    Record { name: name.clone(), url: url.clone(), phase0, made: unix_now(), onto: None }.write(account).map_err(Stopped::Before)?;
     let mut made = Made::default();
-    match make(account, &name, &url, phase0, build, &mut made) {
+    match make(account, &name, &url, None, phase0, build, &mut made) {
         Ok((setup, bundle)) => Ok(Deployed {
             name,
             url,
@@ -268,6 +279,63 @@ pub fn deploy(account: &Account, phase0: bool, build: impl FnOnce() -> Result<Bu
     }
 }
 
+/// A bare `pile-poc-*` bucket, nothing in front of it, for a scratch pile to sync straight to
+/// first, as a pile does before it moves onto pile's server (`deploy_onto`). Recorded as the
+/// last deploy, so `undo` with no name takes it back.
+pub fn bucket(account: &Account) -> Result<String, Stopped> {
+    let name = fresh_name(account).map_err(|e| Stopped::Before(e.to_string()))?;
+    Record { name: name.clone(), url: String::new(), phase0: false, made: unix_now(), onto: None }.write(account).map_err(Stopped::Before)?;
+    if let Err(e) = account.guarded.call(&Action::CreateBucket(&name)) {
+        return Err(Stopped::Undone { failure: format!("making the bucket: {e}"), undone: take_back(account, &name, false, true) });
+    }
+    Ok(name)
+}
+
+/// Puts a new Worker, of a fresh `pile-poc-*` name, in front of the `pile-poc-*` bucket `onto`,
+/// which is there and holds a pile: what the app does onto a person's bucket
+/// (`pile_sync::cloudflare::Session::install_server_onto`). No bucket is made, nothing in it is
+/// written by this, and no lock is set. On a failure, and on `undo <the Worker's name>`, the
+/// Worker goes and the bucket stays.
+pub fn deploy_onto(account: &Account, onto: &str, build: impl FnOnce() -> Result<Bundle, String>) -> Result<Deployed, Stopped> {
+    let started = Instant::now();
+    let before = |e: Failure| Stopped::Before(e.to_string());
+    if !is_poc(onto) {
+        return Err(Stopped::Before(format!("{onto:?} isn't one of this tool's buckets ({PREFIX}*)")));
+    }
+    account.guarded.call(&Action::ReadBucket(onto)).map_err(|e| Stopped::Before(format!("the bucket {onto}: {e}")))?;
+    let held = account.guarded.call(&Action::ListObjects { bucket: onto, prefix: Some("m/"), cursor: None }).map_err(before)?;
+    if held.result().as_array().is_none_or(|listed| listed.is_empty()) {
+        return Err(Stopped::Before(format!("the bucket {onto} holds no pile (no manifests under m/)")));
+    }
+    let subdomain = account.subdomain().map_err(before)?.ok_or(Stopped::NoSubdomain)?;
+    let name = loop {
+        let name = fresh_name(account).map_err(before)?;
+        if name != onto {
+            break name;
+        }
+    };
+    let url = account.url(&name, &subdomain);
+    Record { name: name.clone(), url: url.clone(), phase0: false, made: unix_now(), onto: Some(onto.to_owned()) }
+        .write(account)
+        .map_err(Stopped::Before)?;
+    let mut made = Made::default();
+    match make(account, &name, &url, Some(onto), false, build, &mut made) {
+        Ok((setup, bundle)) => Ok(Deployed {
+            name,
+            url,
+            setup,
+            wasm_size: bundle.wasm_size,
+            wasm_gzip_size: bundle.wasm_gzip_size,
+            took: started.elapsed(),
+        }),
+        Err(failure) if !made.script => {
+            let _ = std::fs::remove_file(&account.record);
+            Err(Stopped::Before(failure))
+        }
+        Err(failure) => Err(Stopped::Undone { failure, undone: take_back(account, &name, true, false) }),
+    }
+}
+
 /// What a deploy has made so far (or may have: a call whose answer was lost counts).
 #[derive(Default)]
 struct Made {
@@ -279,18 +347,22 @@ fn make(
     account: &Account,
     name: &str,
     url: &str,
+    onto: Option<&str>,
     phase0: bool,
     build: impl FnOnce() -> Result<Bundle, String>,
     made: &mut Made,
 ) -> Result<(Invite, Bundle), String> {
     let call = |action: &Action| account.guarded.call(action).map_err(|e| e.to_string());
-    // Counted as made before the answer: one that went through though its answer didn't is
-    // taken back too.
-    made.bucket = true;
-    if let Err(e) = account.guarded.call(&Action::CreateBucket(name)) {
-        made.bucket = false;
-        return Err(format!("making the bucket: {e}"));
+    if onto.is_none() {
+        // Counted as made before the answer: one that went through though its answer didn't
+        // is taken back too.
+        made.bucket = true;
+        if let Err(e) = account.guarded.call(&Action::CreateBucket(name)) {
+            made.bucket = false;
+            return Err(format!("making the bucket: {e}"));
+        }
     }
+    let bucket = onto.unwrap_or(name);
     let bundle = build()?;
     // Never uploaded over a script that's there: the name was free when it was picked, but one
     // may have been made by then (another run, the dashboard), and it isn't this deploy's.
@@ -315,7 +387,7 @@ fn make(
         main_module: "shim.js".into(),
         compatibility_date: COMPATIBILITY_DATE.into(),
         bindings: vec![
-            Binding::R2 { name: "BUCKET".into(), bucket: name.into() },
+            Binding::R2 { name: "BUCKET".into(), bucket: bucket.into() },
             Binding::DurableObject { name: "DOORBELL".into(), class: "Doorbell".into() },
             // A secret, so the dashboard doesn't show it: only the verifier, but it's what a
             // setup code is checked against for its hour.

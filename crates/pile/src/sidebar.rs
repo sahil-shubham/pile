@@ -19,6 +19,7 @@ use pile_core::PileDir;
 use pile_markdown::Text;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
+use crate::icon::{Icon, icon};
 use crate::style::Style;
 use crate::touch;
 
@@ -114,6 +115,45 @@ const SETTLED: Duration = Duration::from_secs(2);
 struct FileRow {
     item: Item,
     depth: usize,
+    /// What the row says: the name, with a trailing `/` for a folder, or a nested stem's part
+    /// of its name (`.work` under `2026-10-29.md`). Made when the tree is built, not per frame.
+    label: SharedString,
+    mark: Mark,
+}
+
+/// What a Files row shows in its disclosure gutter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mark {
+    /// A page: nothing.
+    None,
+    /// A folder, or a day page with stems, closed or open.
+    Closed,
+    Open,
+    /// A file that isn't a page.
+    Image,
+    File,
+}
+
+impl Mark {
+    fn opens(self) -> bool {
+        matches!(self, Mark::Closed | Mark::Open)
+    }
+}
+
+/// The pages a stem nests under, nearest first: `days/2026-10-29.work.md` and then
+/// `days/2026-10-29.md` for `days/2026-10-29.work.agenda.md`; nothing for any other file.
+fn day_pages(path: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    let dir = path.parent();
+    let mut rest = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| crate::pad::week::note_of(n).is_some_and(|(_, page)| !page))
+        .map(|n| &n[..n.len() - ".md".len()]);
+    std::iter::from_fn(move || {
+        let (head, _) = rest?.rsplit_once('.')?;
+        rest = Some(head);
+        Some(dir?.join(format!("{head}.md")))
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -197,8 +237,14 @@ impl Sidebar {
         // Listings may be stale (a new day page, a file saved elsewhere): list again what's
         // shown, after an edit only folders changed since.
         let recheck = path.is_some() && self.current == path;
+        // Open day pages (with stems) are in `expanded` too, but have no listing of their own.
         let shown: Vec<PathBuf> = std::iter::once(self.root.clone())
-            .chain(self.expanded.iter().cloned())
+            .chain(
+                self.expanded
+                    .iter()
+                    .filter(|p| self.listed.contains_key(*p))
+                    .cloned(),
+            )
             .collect();
         let mut files = false;
         for dir in shown {
@@ -216,6 +262,20 @@ impl Sidebar {
                         self.list(&dir, false);
                         files = true;
                     }
+                }
+            }
+        }
+        // A stem's day page (and a stem's stem's stem) opens so its row is visible.
+        if let Some(path) = &path
+            && let Some(dir) = path.parent()
+        {
+            for page in day_pages(path) {
+                let listed = self
+                    .listed
+                    .get(dir)
+                    .is_some_and(|l| l.items.iter().any(|i| i.path == page));
+                if listed && self.expanded.insert(page) {
+                    files = true;
                 }
             }
         }
@@ -267,17 +327,16 @@ impl Sidebar {
     }
 
     /// Visible rows of the active view as shown, for tests: Files rows are
-    /// `"  ".repeat(depth) + name` with a trailing `/` for folders; Outline rows are
-    /// `"  ".repeat(level - 1) + heading text`.
+    /// `"  ".repeat(depth) + label`, the label being the name with a trailing `/` for folders,
+    /// and a day's stem nested under its page by its part of the name (`  .work` under
+    /// `2026-10-29.md`, `    .agenda` under that); Outline rows are
+    /// `"  ".repeat(level - 1) + heading text`. The gutter's icons are `row_marks`.
     pub fn rows(&self) -> Vec<String> {
         match self.view {
             View::Files => self
                 .files
                 .iter()
-                .map(|r| {
-                    let slash = if r.item.is_dir { "/" } else { "" };
-                    format!("{}{}{slash}", "  ".repeat(r.depth), r.item.name)
-                })
+                .map(|r| format!("{}{}", "  ".repeat(r.depth), r.label))
                 .collect(),
             View::Outline => self
                 .headings
@@ -293,6 +352,22 @@ impl Sidebar {
                 })
                 .collect(),
         }
+    }
+
+    /// What each Files row shows in its disclosure gutter, for tests: `"closed"` or `"open"` for
+    /// a folder or a day page with stems, `"image"` or `"file"` for a file that isn't a page,
+    /// `None` for a page.
+    pub fn row_marks(&self) -> Vec<Option<&'static str>> {
+        self.files
+            .iter()
+            .map(|r| match r.mark {
+                Mark::None => None,
+                Mark::Closed => Some("closed"),
+                Mark::Open => Some("open"),
+                Mark::Image => Some("image"),
+                Mark::File => Some("file"),
+            })
+            .collect()
     }
 
     /// Index of the highlighted row in the active view.
@@ -378,26 +453,107 @@ impl Sidebar {
     }
 
     /// Recomputes the visible tree, keeping the selection on the same entry (or the nearest
-    /// shown folder above it, if its folder was closed).
+    /// shown day page or folder above it, if its page or folder was closed).
     fn rebuild(&mut self) {
         let selected = self.files.get(self.file_sel).map(|r| r.item.path.clone());
         let mut rows = Vec::new();
         self.push_rows(&self.root, 0, &mut rows);
         self.files = rows;
         self.file_sel = selected
-            .and_then(|p| p.ancestors().find_map(|a| self.row_of(a)))
+            .and_then(|p| {
+                self.row_of(&p)
+                    .or_else(|| day_pages(&p).find_map(|page| self.row_of(&page)))
+                    .or_else(|| p.ancestors().find_map(|a| self.row_of(a)))
+            })
             .unwrap_or(0)
             .min(self.files.len().saturating_sub(1));
     }
 
+    /// `dir`'s rows, and its open folders' and day pages', depth first. A day's stems
+    /// (`2026-10-29.work.md`) nest under its page (`2026-10-29.md`), a stem's own stems under
+    /// it, in the order the week view gives them (`week::order`). A stem whose page isn't there
+    /// (yet: a stem can be made before its day's page) stays a row of its own, by its full name,
+    /// where the folder lists it, so it's never hidden.
     fn push_rows(&self, dir: &Path, depth: usize, rows: &mut Vec<FileRow>) {
-        for item in self.listed.get(dir).into_iter().flat_map(|l| &l.items) {
-            rows.push(FileRow {
-                item: item.clone(),
-                depth,
-            });
-            if item.is_dir && self.expanded.contains(&item.path) {
-                self.push_rows(&item.path, depth + 1, rows);
+        let Some(listing) = self.listed.get(dir) else {
+            return;
+        };
+        let items = &listing.items;
+        // Built when the tree is, never per frame: which item each stem nests under.
+        let by_name: HashMap<&str, usize> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| !i.is_dir && crate::pad::week::note_of(&i.name).is_some())
+            .map(|(ix, i)| (i.name.as_ref(), ix))
+            .collect();
+        let mut stems: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut nested = vec![false; items.len()];
+        if !by_name.is_empty() {
+            for (ix, item) in items.iter().enumerate().filter(|(_, i)| !i.is_dir) {
+                let parent = day_pages(&item.path).find_map(|page| {
+                    page.file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(|n| by_name.get(n).copied())
+                });
+                if let Some(parent) = parent {
+                    stems.entry(parent).or_default().push(ix);
+                    nested[ix] = true;
+                }
+            }
+            for children in stems.values_mut() {
+                children.sort_by(|&a, &b| crate::pad::week::order(&items[a].name, &items[b].name));
+            }
+        }
+        for ix in (0..items.len()).filter(|&ix| !nested[ix]) {
+            self.push_item(items, &stems, ix, depth, None, rows);
+        }
+    }
+
+    /// `items[ix]`'s row and, if it's open, its folder's or stems' rows. `page`: the name (sans
+    /// `.md`) of the page it's a stem of.
+    fn push_item(
+        &self,
+        items: &[Item],
+        stems: &HashMap<usize, Vec<usize>>,
+        ix: usize,
+        depth: usize,
+        page: Option<&str>,
+        rows: &mut Vec<FileRow>,
+    ) {
+        let item = &items[ix];
+        let children = stems.get(&ix);
+        let open = self.expanded.contains(&item.path);
+        let mark = if item.is_dir || children.is_some() {
+            if open { Mark::Open } else { Mark::Closed }
+        } else if crate::pad::is_markdown(&item.path) {
+            Mark::None
+        } else if crate::images::is_image(&item.path) {
+            Mark::Image
+        } else {
+            Mark::File
+        };
+        let label = match page {
+            _ if item.is_dir => format!("{}/", item.name).into(),
+            Some(page) => {
+                SharedString::from(item.name[page.len()..item.name.len() - ".md".len()].to_owned())
+            }
+            None => item.name.clone(),
+        };
+        rows.push(FileRow {
+            item: item.clone(),
+            depth,
+            label,
+            mark,
+        });
+        if !open {
+            return;
+        }
+        if item.is_dir {
+            self.push_rows(&item.path, depth + 1, rows);
+        } else if let Some(children) = children {
+            let name = &item.name[..item.name.len() - ".md".len()];
+            for &child in children {
+                self.push_item(items, stems, child, depth + 1, Some(name), rows);
             }
         }
     }
@@ -406,16 +562,29 @@ impl Sidebar {
         self.files.iter().position(|r| r.item.path == path)
     }
 
-    fn set_expanded(&mut self, dir: PathBuf, open: bool, cx: &mut Context<Self>) {
+    /// Opens or closes the folder or day page `path` (`is_dir`: a folder, listed as it opens).
+    fn set_expanded(&mut self, path: PathBuf, is_dir: bool, open: bool, cx: &mut Context<Self>) {
         if open {
-            self.list(&dir, false);
-            self.expanded.insert(dir);
+            if is_dir {
+                self.list(&path, false);
+            }
+            self.expanded.insert(path);
         } else {
-            self.expanded.remove(&dir);
+            self.expanded.remove(&path);
         }
         self.rebuild();
         self.reveal_selected();
         cx.notify();
+    }
+
+    /// Opens or closes row `ix` from its disclosure chevron: the file isn't opened and the
+    /// selection stays where it is (on the row, if a closed page or folder hid it).
+    fn toggle(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(row) = self.files.get(ix).filter(|r| r.mark.opens()) else {
+            return;
+        };
+        let open = row.mark == Mark::Closed;
+        self.set_expanded(row.item.path.clone(), row.item.is_dir, open, cx);
     }
 
     fn select_prev(&mut self, _: &SelectPrev, _: &mut Window, cx: &mut Context<Self>) {
@@ -434,10 +603,10 @@ impl Sidebar {
         else {
             return;
         };
-        if !row.item.is_dir {
+        if !row.mark.opens() {
             return;
         }
-        if self.expanded.contains(&row.item.path) {
+        if row.mark == Mark::Open {
             let has_child = self
                 .files
                 .get(self.file_sel + 1)
@@ -446,7 +615,7 @@ impl Sidebar {
                 self.select(self.file_sel + 1, cx);
             }
         } else {
-            self.set_expanded(row.item.path.clone(), true, cx);
+            self.set_expanded(row.item.path.clone(), row.item.is_dir, true, cx);
         }
     }
 
@@ -458,8 +627,8 @@ impl Sidebar {
         else {
             return;
         };
-        if row.item.is_dir && self.expanded.contains(&row.item.path) {
-            self.set_expanded(row.item.path.clone(), false, cx);
+        if row.mark == Mark::Open {
+            self.set_expanded(row.item.path.clone(), row.item.is_dir, false, cx);
         } else if row.depth > 0 {
             let depth = row.depth;
             if let Some(parent) = self.files[..self.file_sel]
@@ -480,7 +649,7 @@ impl Sidebar {
                 let path = row.item.path.clone();
                 if row.item.is_dir {
                     let open = !self.expanded.contains(&path);
-                    self.set_expanded(path, open, cx);
+                    self.set_expanded(path, true, open, cx);
                 } else {
                     cx.emit(SidebarEvent::Open(path));
                 }
@@ -593,27 +762,65 @@ impl Render for Sidebar {
                 .when(selected, |d| d.bg(tint))
         };
         let list = match self.view {
-            View::Files => div().id("files").track_scroll(&self.files_scroll).children(
-                self.files.iter().enumerate().map(|(ix, r)| {
-                    let current = self.current.as_ref() == Some(&r.item.path);
-                    row(ix, r.depth, ix == self.file_sel)
-                        .debug_selector(|| format!("sidebar {}", r.item.name))
-                        .text_color(if current { p.ink } else { p.muted })
-                        .when(current, |d| d.font_weight(FontWeight::MEDIUM))
-                        .child(crate::private::shown(
-                            &if r.item.is_dir {
-                                format!("{}/", r.item.name)
-                            } else {
-                                r.item.name.to_string()
-                            },
-                            cx,
-                        ))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.select(ix, cx);
-                            this.confirm(&Confirm, window, cx);
-                        }))
-                }),
-            ),
+            View::Files => {
+                // The disclosure gutter: the same width on every row, so names line up; a page
+                // leaves it empty (as padding, no element).
+                let glyph = if touch { px(14.) } else { px(12.) };
+                let gutter = glyph + px(4.);
+                div().id("files").track_scroll(&self.files_scroll).children(
+                    self.files.iter().enumerate().map(|(ix, r)| {
+                        let current = self.current.as_ref() == Some(&r.item.path);
+                        let mark = match r.mark {
+                            Mark::None => None,
+                            Mark::Closed => Some(Icon::Forward),
+                            Mark::Open => Some(Icon::Open),
+                            Mark::Image => Some(Icon::Image),
+                            Mark::File => Some(Icon::File),
+                        };
+                        row(ix, r.depth, ix == self.file_sel)
+                            .debug_selector(|| format!("sidebar {}", r.item.name))
+                            .flex()
+                            .items_center()
+                            .text_color(if current { p.ink } else { p.muted })
+                            .when(current, |d| d.font_weight(FontWeight::MEDIUM))
+                            .when(mark.is_none(), |d| {
+                                d.pl(style.space.chrome + indent * r.depth as f32 + gutter)
+                            })
+                            .when_some(mark, |d, mark| {
+                                let glyph = icon(mark, glyph, p.faint);
+                                d.child(
+                                    div()
+                                        .id(("disclosure", ix))
+                                        .debug_selector(|| {
+                                            format!("sidebar disclosure {}", r.item.name)
+                                        })
+                                        .flex_none()
+                                        .w(gutter)
+                                        .when(touch, |g| g.h_full())
+                                        .flex()
+                                        .items_center()
+                                        .child(glyph)
+                                        .when(r.mark.opens(), |g| {
+                                            g.on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle(ix, cx);
+                                            }))
+                                        }),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(crate::private::shown(&r.label, cx)),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select(ix, cx);
+                                this.confirm(&Confirm, window, cx);
+                            }))
+                    }),
+                )
+            }
             View::Outline if self.headings.is_empty() => div()
                 .id("outline")
                 .track_scroll(&self.outline_scroll)

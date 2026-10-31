@@ -144,13 +144,15 @@ impl DoControl {
 impl Control for DoControl {
     /// Answered once the object has stored the nonce it kept, and the change `begin` makes as
     /// pending: one it doesn't hear the end of is finished on its own once the bucket shows it
-    /// done, so no listing is taken as current meanwhile.
+    /// done, so no listing is taken as current meanwhile. A `look` at the bucket's `m/`, when
+    /// due, is the object's own listing, inside this one call.
     async fn auth(
         &self,
         signed: &Signed,
         op: Op<'_>,
         fresh: Fresh,
         begin: Option<(&str, Change)>,
+        look: Option<Gen>,
         now: i64,
     ) -> std::result::Result<Grant, Refused> {
         let auth = wire::Auth {
@@ -161,6 +163,7 @@ impl Control for DoControl {
                 Fresh::Strict => None,
             },
             begin: begin.map(|(name, change)| wire::Begin { name: name.to_owned(), change }),
+            look: look.map(|g| g.to_string()),
             now,
         };
         let (_, body) = self.ask("/auth", &auth).await?;
@@ -173,8 +176,8 @@ impl Control for DoControl {
 
     /// The generation after a manifest written or removed; `None` if the object didn't say
     /// (the change stays pending there until the bucket shows it done).
-    async fn manifests_changed(&self, by: DeviceId, name: &str, ring: bool, now: i64) -> Option<Gen> {
-        let changed = wire::Changed { by: by.to_string(), name: name.to_owned(), ring, now };
+    async fn manifests_changed(&self, by: DeviceId, name: &str, written: Option<&str>, now: i64) -> Option<Gen> {
+        let changed = wire::Changed { by: by.to_string(), name: name.to_owned(), written: written.map(str::to_owned), now };
         let (_, body) = self.ask("/manifests", &changed).await.ok()?;
         let text: String = serde_json::from_slice(&body).ok()?;
         Gen::parse(&text)

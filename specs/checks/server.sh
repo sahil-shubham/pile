@@ -49,7 +49,8 @@ must_fail "server S3 confidentialityNeither Confidential" 600 -- \
 must_fail "server S3 confidentialitySecretToServer Confidential" 600 -- \
   verify server.qnt --main confidentialitySecretToServer --backend tlc --invariant ServerNeverHoldsKey
 
-# S4 (G5): every manifest change is eventually listed by every device that keeps listing.
+# S4 (G5): every manifest in the bucket, written through the server or straight to the bucket,
+# is eventually listed by every device that keeps listing.
 must_pass "server S4 manifestsBuilt EveryChangeSeen (TLC, fairness)" 1800 -- \
   verify server.qnt --main manifestsBuilt --backend tlc --temporal EveryChangeSeen
 must_pass "server S4 manifestsBuilt DoneChangesFinish (TLC, fairness)" 1800 -- \
@@ -58,8 +59,16 @@ must_pass "server S4 manifestsBuilt NotStuck (TLC, every state)" 900 -- \
   verify server.qnt --main manifestsBuilt --backend tlc --invariant NotStuck
 must_pass "server S4 manifestsBuilt NotStuck (Apalache, 6 steps)" 1200 -- \
   verify server.qnt --main manifestsBuilt --max-steps 6 --invariant NotStuck
+must_pass "server S4 manifestsBuiltTwoReaders NotStuck (Apalache, 10 steps)" 1800 -- \
+  verify server.qnt --main manifestsBuiltTwoReaders --max-steps 10 --invariant NotStuck
+must_pass "server S4 manifestsBuiltTwoReaders NotStuck (simulator, 100,000 runs of 40 steps)" 1800 -- \
+  run server.qnt --main manifestsBuiltTwoReaders --max-steps 40 --max-samples 100000 --seed 32 --invariant NotStuck
 must_fail "server S4 manifestsBuilt FairnessNotVacuous (not vacuous)" 900 -- \
   verify server.qnt --main manifestsBuilt --backend tlc --temporal FairnessNotVacuous
+must_fail "server S4 manifestsNoLook EveryChangeSeen" 1800 -- \
+  verify server.qnt --main manifestsNoLook --backend tlc --temporal EveryChangeSeen
+must_fail "server S4 manifestsListingTeaches EveryChangeSeen" 1800 -- \
+  verify server.qnt --main manifestsListingTeaches --backend tlc --temporal EveryChangeSeen
 must_fail "server S4 manifestsBeforeFix EveryChangeSeen" 1800 -- \
   verify server.qnt --main manifestsBeforeFix --backend tlc --temporal EveryChangeSeen
 must_fail "server S4 manifestsGraceOnTime EveryChangeSeen" 1800 -- \
@@ -118,6 +127,8 @@ counterexample server invites-blind-claim 23 -- server.qnt --main invitesBlindCl
 counterexample server invites-stale-claim 26 -- server.qnt --main invitesBuilt --max-steps 16 --max-samples 1000000 --invariant NoStaleClaim
 counterexample server confidentiality-neither 24 -- server.qnt --main confidentialityNeither --max-steps 8 --max-samples 100000 --invariant ServerNeverHoldsKey
 counterexample server manifests-before-fix 25 -- server.qnt --main manifestsBeforeFix --step stepReplay --max-steps 20 --max-samples 100000 --invariant NotStuck
+counterexample server manifests-no-look 30 -- server.qnt --main manifestsNoLook --step stepReplay --max-steps 20 --max-samples 100000 --invariant NotStuck
+counterexample server manifests-listing-teaches 31 -- server.qnt --main manifestsListingTeaches --step stepReplay --max-steps 20 --max-samples 1000000 --invariant NotStuck
 counterexample server uploads-wake-floor 27 -- server.qnt --main uploadsWakeFloor --max-steps 20 --max-samples 1000000 --invariant FreshNeverRefused
 counterexample server uploads-large-grace 28 -- server.qnt --main uploadsLargeGrace --max-steps 16 --max-samples 1000000 --invariant DeletedStaysDeleted
 counterexample server shares-no-tombstone 29 -- server.qnt --main sharesNoTombstone --max-steps 12 --max-samples 100000 --invariant GoneNeverServed

@@ -112,6 +112,13 @@ There are no shipped figures for 8 MiB and 32 MiB puts. On the slow uplink those
 or timed out (§5), not cut for CPU. Their cost is `put-sha`'s (§3.2) plus one object call. The 32 MiB get has
 no analytics row.
 
+A listing of `m/` that would answer 304 may, once a minute at most, have the Durable Object list `m/` itself and
+compare it with what it knows (writing that went straight to the bucket, `control::BUCKET_CHECK`, 2026-10-31). That
+runs inside the one `/auth` call the listing already makes, in the object (its own 30 s budget), so the Worker's
+part is what it was, with one optional field more in the `/auth` JSON (§3.1: ~4 µs a round trip). When the look
+finds a change, the listing answers in full: the `GET /v1/list` row's cost, measured above. Not measured on
+Cloudflare: the object's CPU for a listing of `m/` (a pile's manifests: a few per device).
+
 ### 3.4 Reading the body (what the shipped Worker avoids)
 
 | Way | 1 KiB | 1 MiB | 8 MiB | 32 MiB | ≈ per MiB |

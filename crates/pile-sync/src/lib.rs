@@ -37,6 +37,7 @@ pub mod cloudflare;
 pub mod connection;
 pub mod devices;
 pub mod crypto;
+pub mod moving;
 pub mod phrase;
 pub mod server;
 pub mod server_bundle;
@@ -344,6 +345,12 @@ pub fn state_tag(keys: &Keys) -> String {
     keys.name("sync state")[..16].to_owned()
 }
 
+/// Where the device `writer` publishes its manifests: `m/<keyed hash>/`, the prefix pile's
+/// server binds to the device that first writes under it (`s/b/<device>.json`).
+pub fn manifest_prefix(keys: &Keys, writer: &str) -> String {
+    format!("m/{}/", keys.name(&format!("w/{writer}")))
+}
+
 /// What one of the sync states in a pile's `.pile/sync/` says, for `pile check`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct StateSummary {
@@ -526,7 +533,7 @@ impl<'a> Sync<'a> {
     }
 
     fn manifest_prefix(&self, writer: &str) -> String {
-        format!("m/{}/", self.keys.name(&format!("w/{writer}")))
+        manifest_prefix(self.keys, writer)
     }
 
     /// The format this device writes: the newest it writes that every device seen reads.

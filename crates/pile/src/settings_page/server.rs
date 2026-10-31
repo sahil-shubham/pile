@@ -287,6 +287,8 @@ impl SettingsPage {
                     let mut connection = Connection::on_server(store.server(), &key, &pile_sync::Keys::generate()?);
                     if let Some(server) = &mut connection.server {
                         server.worker = Some(installed.name.clone());
+                        server.bucket = Some(installed.bucket.clone());
+                        server.account = Some(account.clone());
                     }
                     Ok::<_, std::io::Error>(connection)
                 })();
@@ -313,8 +315,8 @@ impl SettingsPage {
                             Note::Problem(format!("{error} pile's server was taken back.").into())
                         }
                         Ok(()) => Note::Done(match installed.locked {
-                            Ok(()) => format!("pile's server is up at {host}, and this Mac syncs through it. Its history is locked: nothing pile wrote there can be removed or replaced.").into(),
-                            Err(why) => format!("pile's server is up at {host}, and this Mac syncs through it. Cloudflare didn't lock its history ({why}).").into(),
+                            Some(Err(why)) => format!("pile's server is up at {host}, and this Mac syncs through it. Cloudflare didn't lock its history ({why}).").into(),
+                            _ => format!("pile's server is up at {host}, and this Mac syncs through it. Its history is locked: nothing pile wrote there can be removed or replaced.").into(),
                         }),
                     }
                 }

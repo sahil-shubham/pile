@@ -14,7 +14,7 @@ const BRIGHTEN: Duration = Duration::from_millis(150);
 const DIM: Duration = Duration::from_millis(200);
 
 /// A control's brightness on its way from `from` to `to` (0 dim, 1 full), since `at`.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Fade {
     from: f32,
     to: f32,

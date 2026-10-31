@@ -7,6 +7,7 @@ pub mod check;
 pub mod history;
 pub mod context_menu;
 pub mod highlight;
+pub mod icon;
 pub mod images;
 pub mod links;
 pub mod markdown;
@@ -89,8 +90,8 @@ actions!(
         RenameNote,
         /// File → Move to Trash: the page shown, into the Trash.
         MoveToTrash,
-        /// File → Share…: the note shown as a public web page, in the share sheet (`share`). Not on a
-        /// day page.
+        /// ⌘⇧S, File → Share…, the title bar's Share button: the note shown as a public web page,
+        /// in Share's popover (`share_sheet`). Not on a day page.
         ShareNote,
         /// ⌘⇧H (Vim: Space h): the page shown as it was at any moment; restore any of them.
         ShowHistory,
@@ -189,6 +190,9 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("escape", share_sheet::CloseShareSheet, Some(share_sheet::CONTEXT)),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-shift-l", ToggleSidebar, None),
+        // Free in every keymap (gpui-base, pile-editor, the viewer, Vim, which takes no ⌘ keys);
+        // pile has no Save As for it to mean.
+        KeyBinding::new("cmd-shift-s", ShareNote, None),
         KeyBinding::new("ctrl-cmd-1", ShowFiles, None),
         KeyBinding::new("ctrl-cmd-2", ShowOutline, None),
         KeyBinding::new("ctrl-cmd-3", ShowThreads, None),
@@ -264,7 +268,7 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &ShareNote, cx| share_note(cx));
 }
 
-/// File → Share…: the share sheet for the note in the window in front (`Pad::share_note`).
+/// File → Share…: Share's popover for the note in the window in front (`Pad::share_note`).
 /// App-wide rather than on each pad's root, which would register it again every frame.
 fn share_note(cx: &mut App) {
     // The window in front, as `toggle_writing_mode` finds it.

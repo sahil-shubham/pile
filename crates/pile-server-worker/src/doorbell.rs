@@ -9,7 +9,9 @@
 //! its own key, `registry/<note>` (a Durable Object's value is at most 128 KiB, which a pile's
 //! invites could outgrow, and a new note then writes one row, not them all), and the manifest
 //! changes begun and not finished (`pending`). Every request is answered only once the copy
-//! holds what it changed, and fails if it can't be stored.
+//! holds what it changed, and fails if it can't be stored. A new instance also lists `m/` once,
+//! to know the manifests it compares the bucket with when a listing has it look for writing that
+//! went straight there (`pile_server::control::BUCKET_CHECK`); that's in memory only.
 //!
 //! **The nonces.** Every nonce the registry keeps (a strict request's: not a write-once write's,
 //! `pile_server::registry::Fresh`) is stored before its request is answered, under
@@ -89,6 +91,11 @@ struct Inner {
     stored_floor: Cell<Option<i64>>,
     /// Nonces kept and not yet stored (a store that failed is tried again).
     unsaved: RefCell<Vec<Entry>>,
+    /// Held through each `keep`: the copy's bookkeeping above is read before the storage's
+    /// awaits and written after them, so two requests storing at once would each count the
+    /// other's work as their own (the second taking nonces off `unsaved` the first had
+    /// already taken: a panic, on Cloudflare at the first join, 2026-10-31).
+    keeping: futures::lock::Mutex<()>,
 }
 
 fn state_of(state: &State) -> State {
@@ -249,8 +256,10 @@ impl Inner {
     /// none it has that the registry doesn't: a copy of a note the bucket never took), and the
     /// pending changes as they are. Every request waits for this before it's answered, and
     /// fails if it can't be done: an answer the copy doesn't back would be forgotten by the
-    /// next instance.
+    /// next instance. One at a time (`keeping`): requests the object answers side by side meet
+    /// here.
     async fn keep(&self, control: &Control) -> std::result::Result<(), String> {
+        let _one = self.keeping.lock().await;
         let storage = self.state.storage();
         let failed = |e: worker::Error| format!("the device list's copy wasn't stored: {e}");
         let notes = control.notes().await;
@@ -313,6 +322,7 @@ impl DurableObject for Doorbell {
             stored_nonces: RefCell::new(BTreeMap::new()),
             stored_floor: Cell::new(None),
             unsaved: RefCell::new(Vec::new()),
+            keeping: futures::lock::Mutex::new(()),
         });
         // Loaded before any request is let in. A load that fails (the bucket didn't answer)
         // isn't the object's end: the first request tries again, and fails if it can't.

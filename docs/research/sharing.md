@@ -1,7 +1,7 @@
 # Sharing a note as a public link
 
 Decided with Sahil, 2026-10-30. Built in `crates/pile-share` (rendering, images, the files of a share, publishing)
-and `crates/pile/src/share.rs` + `share_sheet.rs` (File → Share…, the share sheet, Settings → Shared). The server
+and `crates/pile/src/share.rs` + `share_sheet.rs` (Share's popover, Settings → Shared). The server
 side (names, routes, headers) is `crates/pile-server`'s, agreed with it (§9). Earlier thinking: `sync-offering.md`
 §4, `PLAN-roadmap.md:171-173`.
 
@@ -166,12 +166,13 @@ time: they're written in plain text precisely so anyone with the link can read t
 
 ### The words
 
-The sheet opens with: **"Anyone with the link can read this page, Cloudflare included. It stays as it is until you
-share it again; Unshare deletes it."** Then: "Only this note is shared unless you tick others. Links to notes you
-don't share show as plain text." — "Let search engines list it" (off: "the page asks them not to. Anyone with the
-link can still read it.") — "Pictures it shows go with it, without their file names or where they were taken.
-Frontmatter, history and threads stay here." — "Published to …". Unshare asks once: "Delete this page? Its link
-stops working, for good." Settings → Shared: "Notes you shared as web pages. Anyone with a link can read its page,
+Share is a small popover under the title bar's Share button (⌘⇧S, File → Share…; a compact sheet on the phone),
+redone 2026-10-31 to say less. Not shared: **"Anyone with the link can read it."** and Share; quietly under them
+"Also share:" with the notes it links to (unticked) and "Let search engines list it" (off: the page asks them
+not to). Shared: the link with Copy link, then "Update · Unshare…", and "Changed since shared" when the note was
+saved after its last share. Unshare asks once: "Delete the page for good?" What a share carries and leaves out
+(pictures without their names or places; frontmatter, history and threads stay here) is in this document, not
+the popover. Settings → Shared: "Notes you shared as web pages. Anyone with a link can read its page,
 Cloudflare included; Unshare deletes it."
 
 ## 9. Settings → Shared, and the server
@@ -202,8 +203,8 @@ The client side is `ServerStore::{share_put, unshare, public_url}` (`crates/pile
 - **Encrypted links**: the page encrypted with a key in the URL's `#` part (never sent to the server), decrypted by
   a small script in the page. Breaks "no JavaScript" and link previews; an option per share, not the default.
 - **A custom domain** for the server (`share.example.com`), then pages move with an Update.
-- **Day pages**, if ever, as an explicit choice in the sheet; and the phone's Share… (the iPhone has no File menu;
-  the sheet itself works there, full width).
+- **Day pages**, if ever, as an explicit choice in the popover. (The phone's Share is the title bar's button since
+  2026-10-31, the popover as a compact sheet from the bottom.)
 - **Math** typeset (MathML from the TeX, no script), a **preview image** for link previews, a **"report this page"**
   link if pages are ever hosted for others (`sync-offering.md` §4.3).
 

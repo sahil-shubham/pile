@@ -1,4 +1,4 @@
-//! Sharing a note as a public web page (`docs/research/sharing.md`): File → Share… opens the share sheet
+//! Sharing a note as a public web page (`docs/research/sharing.md`): Share (⌘⇧S, the title bar, File → Share…) opens its popover
 //! (`share_sheet`), which renders the note with `pile_share` and publishes it; Settings lists what's shared.
 //!
 //! - **What's shared**: the note as it is on screen, rendered on this device; the notes it links to only when
@@ -32,7 +32,7 @@ use crate::style::Style;
 pub const REGISTRY: &str = "shares.json";
 
 /// Said wherever sharing starts: what a share is, plainly.
-pub const PUBLIC_LINE: &str = "Anyone with the link can read this page, Cloudflare included. It stays as it is until you share it again; Unshare deletes it.";
+pub const PUBLIC_LINE: &str = "Anyone with the link can read it.";
 
 /// Why a day page isn't offered.
 pub const DAY_LINE: &str =
@@ -187,7 +187,7 @@ pub fn title_of(note: &Path) -> String {
         .map_or_else(|| "Note".to_owned(), |s| s.to_string_lossy().into_owned())
 }
 
-/// A note `note` links to, as the share sheet offers it.
+/// A note `note` links to, as Share's popover offers it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Linked {
     pub path: PathBuf,
@@ -530,8 +530,10 @@ pub fn current_place(cx: &App) -> (PileDir, Place) {
     (pile, place)
 }
 
-/// Lists shares again (Settings, after a share or an unshare).
+/// Lists shares again (Settings, after a share or an unshare), and every window's Share button
+/// reads again whether its note is shared.
 pub fn refresh(cx: &mut App) {
+    shares_changed(cx);
     if cx.try_global::<SharedList>().is_some_and(|l| l.loading) {
         return;
     }
@@ -544,10 +546,19 @@ pub fn refresh(cx: &mut App) {
             let list = cx.default_global::<SharedList>();
             list.listed = Some(listed);
             list.loading = false;
+            // Listing forgets shares the place no longer holds.
+            shares_changed(cx);
             cx.refresh_windows();
         });
     })
     .detach();
+}
+
+/// Every window's Share button reads again whether its note is shared (its dot).
+fn shares_changed(cx: &mut App) {
+    for w in crate::windows::pads(cx) {
+        w.pad.update(cx, |pad, cx| pad.read_shared(cx));
+    }
 }
 
 fn unshare_listed(id: ShareId, cx: &mut App) {
