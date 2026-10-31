@@ -155,9 +155,12 @@ pub fn trash(path: &Path, bin: &Path) -> io::Result<PathBuf> {
         .and_then(|e| e.to_str())
         .map_or(String::new(), |e| format!(".{e}"));
     let to = (1..)
-        .map(|n| match n {
-            1 => bin.join(format!("{name}{extension}")),
-            n => bin.join(format!("{name} {n}{extension}")),
+        .map(|n| {
+            let count = if n == 1 { String::new() } else { format!(" {n}") };
+            // A name near the 255-byte limit loses the end of its stem to make room.
+            let room = 255usize.saturating_sub(count.len() + extension.len());
+            let stem = pile_core::save::truncate_bytes(name, room);
+            bin.join(format!("{stem}{count}{extension}"))
         })
         .find(|p| std::fs::symlink_metadata(p).is_err())
         .expect("some name is free");

@@ -3,8 +3,8 @@
 Status: **Decided 2026-10-18; Sync 0–3 and 5 built the same day** (`crates/pile-merge`: the reference, the harness and
 the engine; log v2 and taking in other writers' edits in `pile-core` and the page; `crates/pile-sync`: carrying them
 through an encrypted bucket; results under *Order*). Sync 5 went before Sync 4, to test with real devices on R2 sooner;
-Sync 4 (edits from outside pile) was built 2026-10-27, but its file watcher. Left: review marks (open question 1), Sync 6
-(the iPhone on R2, once connected). Child
+Sync 4 (edits from outside pile) was built 2026-10-27, but its file watcher; Sync 7 (pictures and every other file)
+2026-10-31. Left: review marks (open question 1), Sync 6 (the iPhone on R2, once connected). Child
 of `PLAN-roadmap.md` (buckets 1 and 8). It changes
 the edit log (`PLAN-v0-edit-log.md`: per-writer logs, parents on every edit, deletes carrying their text) and replaces
 the planned "external changes while open"
@@ -212,6 +212,87 @@ merged with the typing, as other devices' writing is:
 - Connecting Cloudflare (pile's own OAuth client, the buckets, scoped tokens) is in `PLAN-roadmap.md`.
 - Deleting old data is a separate, deliberate step that records what it removed; never part of the everyday path.
 
+## Files: images and everything else in the pile
+
+*Decided 2026-10-31 (Sync 7).* Everything in the pile that isn't a page travels too: `assets/`, PDFs, any other file.
+"In the pile" is what pile's file list shows (`pile_core::files::walk_all`: hidden entries, `.pile/` included, build
+folders and what `.gitignore` leaves out stay where they are); a page is a Markdown file and goes as its history, as
+before. Thread notes (`threads/*.md`) are pages and already travel; where a thread sits on its page and its card's
+state (`.pile/threads/`) stay on the device (*Not now*).
+
+**What a file is in the bucket.**
+- **Parts.** A file's bytes cut into 4 MiB parts (the last shorter). Each part is sealed on the device (XChaCha20-Poly1305,
+  the part's logical name `f/<BLAKE3 of the part>` bound in) and written once at `o/<keyed hash of that name>`. The
+  name is a keyed hash, so the same picture in two piles has two unrelated names (the server can't tell that two piles
+  hold the same bytes, nor which of a pile's objects are pictures and which are page snapshots); inside one pile the
+  same part is stored once. 4 MiB is what a slow phone uplink sends well inside a minute (`research/server-cpu.md`
+  §7 item 4), and what a broken upload costs to send again.
+- **A record per path**, in the device's manifest (`files`: path → its latest record there; sealed with the rest).
+  A record says the version: `s` (this device's count of file versions), `t` (when it was saved here), `v` (what it
+  came after: for each device, the number of its record at this path this device's copy held), and either the
+  content (`h` BLAKE3 of the whole file, `n` its size, `m` its modification time, `p` its parts in order, each
+  `[BLAKE3, length]`) or `gone`, with the content it removed. The device that wrote it is the manifest's.
+- **A delete** is a record (`gone`) carrying what it removed, so the bytes stay named. **A rename** is a delete at
+  the old path and a record at the new one with the same parts: nothing goes up again.
+- Nothing about a file is outside sealed bytes: the bucket sees parts of 4 MiB or less and manifests.
+
+**How devices learn of files**: in the manifests they already read. A record is part of its device's manifest, a
+delta carries the records that changed since its base, and a sync that finds nothing new costs what it cost before
+(one listing; a 304 through pile's server). No new prefix, no second listing. Older builds read past `files` and
+carry pages as before; they don't get files.
+
+**What a path holds** (the same answer on every device that has the same records): its records from every device;
+one *supersedes* another when it came after it (its `v` reaches that record's `s`, or it's a later one of the same
+device's). The records nobody's supersedes are the path's *heads*. Heads with the same content count once.
+- One content: that's the file. Only deletes: there's no file.
+- A delete and an edit made without seeing it: **the edit wins**, as with pages; the file stays.
+- **Two devices changed the same file without seeing each other's** (two contents): both are kept. The one saved
+  later (`t`, then the device id) keeps the path; each other goes beside it as `name (from iPhone).ext`, the device's
+  name from its manifest. The device that finds the conflict records it: the aside copy as a file of its own, and the
+  path as the later content after both. Two devices that find it at once record the same things, which count once.
+  No bytes are dropped by any of it: every version is a file somewhere, or named by a record whose parts are locked in
+  the bucket.
+- A device writes another's version over its copy only if the copy is still what it last read or wrote there (its
+  size, time and inode; a hash when they differ). A change made here since goes up first and meets the other as a
+  conflict. The `v` of a new version is what this device's copy held, never merely what it had heard of, so a
+  version it never had can't be superseded by a change made here.
+
+**Large files.** Read 4 MiB at a time, never whole; up to eight parts in flight (across files); every part's bucket
+name noted on this device once it's there (`.pile/sync/<writer>.<key>.parts`), so an interrupted upload resumes at
+the parts still missing and a part already there is never sent again. A file's record goes into a manifest only
+after all its parts are in the bucket. A file that changes while it's being read is left for the next sync.
+Downloads fetch parts in parallel, check each against its BLAKE3 and the whole file against `h`, write beside the
+file and rename into place; one cut off resumes from the parts already written. Through pile's Worker a part costs
+what a history chunk costs, about 3 ms of CPU: its body streams from the request into R2 and back, never into wasm
+(`research/server-cpu.md` §3.2, §8).
+
+**What each device keeps.** The Mac (and any device but the iPhone) keeps every file: a pull brings them. **The iPhone
+fetches a file when a page shows it** (fetch on view) and keeps what it fetched up to **500 MB**, the least recently
+shown going first; what it saved itself is never let go. Until a file is here a page shows a placeholder ("Getting
+this image from your other devices…"), then the image. **Offline**, images fetched before show; the others say the
+image is on your other devices and shows once this iPhone is online. A file let go is still the iPhone's to know of:
+letting go is never taken for a delete. (Judged against "everything on every device": Sahil's journal is 16.5 MB, but
+a pile of photos would fill a phone that only ever shows a few; and against "nothing until asked" on the Mac: the Mac
+is where the agent, Finder and other apps reach files, and where backups are made.)
+
+**The bucket lock.** Parts are written once under `o/`, which pile's lock already covers for good (`pile-objects`,
+set at sign-in) and which pile's server takes only as write-once (Verus G4, N5: never removed nor written over). So
+every existing bucket guards its files from the first one, and nothing asks for consent again. Records live in
+manifests, unlocked as before; the bytes they name are locked.
+
+**Space.** R2's free tier is 10 GB-month per account. Settings → Sync shows what the bucket holds ("Using 412 MB of
+the 10 GB Cloudflare gives free", pictures and files counted in), from a listing with sizes (`Store::usage`). A
+deleted or replaced file's parts stay in the bucket (they're locked), so they count; the line says so once the
+bucket passes 8 GB.
+
+**Restore.** A device recovering with its words is a device joining a bucket: its pull takes every device's records,
+and the files come back with the pages (all of them on the Mac, as they're shown on the iPhone). A deleted file's
+content is in its delete record, its parts in the bucket.
+
+**Order inside a sync**: the push looks for files that changed (a stat each, a hash only when a stat differs), sends
+their parts, then the manifest with their records; the pull reads the others' records, works out every path's heads,
+records any conflict it found for the next push, and writes, moves aside or removes files here.
+
 ## Dependability: how we know it's right
 
 **Properties** (each a test):
@@ -286,6 +367,7 @@ tripwire.
 | **Sync 4** *(built 2026-10-27, but the file watcher)* | Edits from outside pile: detection, swap save, capture | The overwrite bug is gone; flow tests with another writer changing the file mid-typing |
 | **Sync 5** *(built 2026-10-18; the Cloudflare connection 2026-10-25, waiting on the OAuth client)* | Transport: a folder carrier first, then R2 with encryption and the Cloudflare connection | Two piles on one Mac converge through a folder, then through R2 |
 | **Sync 6** | The iPhone | Write offline on both, reconnect, same text |
+| **Sync 7** *(built 2026-10-31)* | Files: pictures and everything else that isn't a page (*Files*, above) | A phone shows the Mac's pictures; conflicts keep both; deletes and renames converge; a new device gets every file |
 
 **Sync 0, as built** (2026-10-18):
 - `crates/pile-merge/src/reference.rs`: the slow reference (per byte, YjsMod), with every input check the engine
@@ -580,8 +662,8 @@ tripwire.
   empty bucket (`Connection::take_bucket`) and a second key can't end up writing into a pile's bucket;
   `pile sync connect` asks for the words too. Signing in normally to a pile's bucket is still refused, and now
   points to Recover.
-  The recovery screen and the kit say what comes back (notes and their history) and what doesn't yet (images,
-  other files, threads; snapshots to a folder carry those). Tests: `phrase.rs` (BIP39's 256-bit vectors, random
+  The recovery screen and the kit say what comes back: notes and their history, and (since sync carries files,
+  2026-10-31) pictures and other files too. Tests: `phrase.rs` (BIP39's 256-bit vectors, random
   keys round-trip, prefixes, capitals, numbering, a wrong count, a misspelling, a swap), `tests/recovery.rs`
   (every device lost, the words bring every page back byte for byte, a second recovered device sees both
   writers, the lost Mac listed with its own key and removable; another key's words open nothing and change
@@ -595,10 +677,9 @@ tripwire.
   on disk and the lost Mac listed to remove; another pile's words recovering nothing and leaving no key).
   Later, opt-in: the key also in iCloud Keychain, once the Mac app has a provisioning profile
   (`recovery-kit.md` §3.3).
-- Not yet: images and other files in the pile; deleting a page on
-  one device (the others keep it); thread places (`.pile/threads`); two devices that both had the same plain file
-  before syncing, with different text, get both texts in it; a busy first sync opening a page you open at that
-  moment says it's busy.
+- Not yet: deleting a page on one device (the others keep it); thread places (`.pile/threads`); two devices that both
+  had the same plain file before syncing, with different text, get both texts in it; a busy first sync opening a page
+  you open at that moment says it's busy. (Pictures and other files: Sync 7, below.)
 
 **Sync 5, hardened** (2026-10-19, after `docs/reviews/review2-sync.md`):
 - **Threat model.** The bucket, and whatever carries it (R2, a synced folder, the network), isn't trusted: it sees
@@ -717,6 +798,73 @@ tripwire.
   typed kept, every history on every device byte for byte, rollbacks reported, the clone stopped),
   `tests/traffic.rs`, `tests/formats.rs`; `pile_core::{format, dirty, log}` units; `crates/pile/tests/sync.rs` (kept
   running until the last sync), `crates/pile/tests/open.rs` (a newer page read-only).
+
+**Sync 7, as built** (2026-10-31; the design: *Files*, above):
+- `crates/pile-sync/src/files.rs`: records (`Record`, `Content`) in each manifest's `files` (deltas carry the ones that
+  changed: `State::files_since_base`), checked as they're read (`validate`: a path inside the pile, never a page nor
+  hidden; numbers that make sense; every part 4 MiB but the last, adding up to the file); what a path holds
+  (`decide`) and the copy beside (`aside`). This device's view of every path, the other devices' records and the
+  conflicts it recorded are in `.pile/sync/<writer>.<key>.files.json` (`Index`), changed only under its lock file and
+  written only when it changes; parts known to be in the bucket in `<writer>.<key>.parts`.
+- Push (`push_files`, before the manifest): the pile walked as the file list walks it, a stat per file, a hash only
+  when it differs; parts not in the bucket (nor named by any record) sent eight at a time, each read again and checked
+  against its hash as it goes (a file changed meanwhile waits); the records go in the manifest, and what the copies
+  hold is noted only once the manifest is out (`files_pushed`), so a push that fails finds the same changes next time.
+  A file here that no record names (its record never got out, or the sync state was lost) goes again; one whose
+  content is what its path holds already is taken as it is.
+- Pull (`settle_files`, every pull, after the pages): the records read with the manifests (a device whose records
+  this device hasn't taken since that manifest is read in full once: `files_taken`), conflicts recorded for the next
+  push, then the files: brought in batches of 32 files or 64 MB (parts `READS`-wide, written in place into
+  `.pile/sync/partial/<hash>`, kept when cut off), or copied from a file here with the same bytes (a rename, the
+  copy beside), put in place by a swap that's checked (`place`), removals last. `Sync::keep(Keep::OnView { cap })`:
+  only what this device saved itself comes down; the rest is noted as elsewhere. `files::{elsewhere, elsewhere_all,
+  fetch, shown}` for the iPhone's pages.
+- No new kind of name: parts are `o/` objects, so the server's rules, its proofs (G4, N5) and pile's lock cover them
+  unchanged. Listings carry each object's size (`api::Listed::size`; an older server's answer reads as 0) and
+  `pile_sync::usage` sums them for Settings.
+- The apps (`crates/pile/src/images.rs`, `sync.rs`, `settings_page.rs`; `pile-editor`'s `ImageInfo::{Fetching,
+  Offline}`): a reference to a file that's elsewhere shows "Getting this image from your devices…", is fetched once
+  off the UI thread, and shows; it can't be fetched: "On another device. Shows once online.", tried again after the
+  next sync. The iPhone keeps `Keep::OnView { cap: 500 MB }`, the Mac everything; an open page asks for its images
+  again after a sync that changed files. Settings → Sync: "Using 16.6 MB of the 10 GB Cloudflare gives free".
+  The recovery screen and kit say pictures and other files come back.
+- Tests (`crates/pile-sync/tests/files.rs`): a Mac's picture and a two-part PDF reach the phone byte for byte, with
+  their time, the bucket holding no name or bytes of them, both quiet after; the same picture at two places goes up
+  and comes down once; three devices: a rename sends no part and is a copy on the others, a change and a delete
+  land on all three; two devices changing one file apart keep both (`a (from Mac).png` beside the later), a third
+  joining gets exactly that, and deleting the copy beside deletes it everywhere; an edit wins over a delete made
+  without seeing it; a change here since the last look is never written over (it meets the other as a conflict);
+  the phone fetches on view, offline says so, lets go of the least recently shown past its cap, never of what it
+  saved, and letting go deletes nothing anywhere; an upload cut after three of six parts sends only the other three,
+  a download cut after two fetches only four more; the bucket's space grows by a picture's size and not again for
+  the same bytes; a 20 MiB file through pile's own server over a 4 MB/s link (a throttling proxy). `tests/recovery.rs`:
+  every device lost, the words bring back the pictures and the PDF with the pages. Unit tests of `decide`, `aside`
+  and `validate`. `crates/pile/tests/synced_images.rs` through the window (fetching, offline, a Mac's open page
+  showing a picture a sync brought). Found by them: a pull's note of a path it already held removed the file (fixed
+  before it shipped).
+- **Checked by a model** (`specs/sync_files.qnt`, its own file: inside `sync.qnt` the checker's input passed what Node
+  can hold; `specs/README.md`, "Files"): two and three devices, an iPhone among them, saving, deleting, renaming,
+  pushes cut between parts and manifest or losing their answer, pulls, fetches and letting go. `NoBytesLost`,
+  `EvictionNeverDeletes` (safety), `EveryVersionArrives`, `DeletesConverge` (temporal, TLC under fairness) pass;
+  last-writer-wins, `v` from what a device had heard of, delete wins, a device's own version wins, letting go taken
+  as a delete and a record published before its parts each fail as they must. Replayed through the real code
+  (`crates/pile-specs/tests/sync_files.rs`): every device's files and index, the newest manifests and the bucket's
+  parts agree with the model after every step. It found one bug: a delete made after a push whose answer was lost
+  carried the content from before that push, so the version the push published was named by nothing
+  (`a_delete_after_a_lost_answer_carries_what_was_published`; fixed: the delete carries this device's newest record's
+  content).
+- **Measured** (`tests/files_measure.rs`, 77 pictures of 10 KB to 900 KB, 16.5 MB, each on a day page; debug build;
+  2026-10-31):
+
+  | Through | Mac pushes | A new Mac pulls (every file) | A new iPhone pulls (on view) | One picture shown | Idle sync |
+  |---|---|---|---|---|---|
+  | pile's server, natively (loopback) | 2.1 s, 158 requests, 16.6 MB up | 4.3 s, 159 requests, 16.6 MB down | 2.5 s, 83 requests, 112 KB | 28 ms, 1 request | 56 ms, 4 requests |
+  | a `pile-poc-h07xajd0` Worker from India (taken back after: nothing left) | 56 s, 158 requests, 16.6 MB up | 29 s, 159 requests, 16.6 MB down | 11.4 s, 83 requests, 112 KB | 0.54 s, 1 request | 2.5 s, 4 requests |
+
+  Requests: one write per part (77 pictures, one part each) and the pages' chunks; the bucket holds 16.6 MB
+  (`usage`), 0.7% over the pictures (sealing, manifests, history). Through the Worker the push is the uplink's
+  (about 2.4 Mbit/s here); each part's CPU on the Worker is a chunk's (`research/server-cpu.md` §3.2: 1.3–2.7 ms
+  streamed into R2, plus one object call), not measured again from the analytics here.
 
 ## Open questions
 

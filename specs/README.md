@@ -360,6 +360,64 @@ its pages, what it took, push and pull answers, and no edit, page name or writer
 or bytes. Traces: `sync-replay*` (faults and a copy), `sync-format*` and `sync-format-delta` (A padded with a page
 written over 40 days so its changes go as deltas, as the model's).
 
+### Files: sync_files.qnt (G4, G5, G8)
+
+Images and every other file that isn't a page (`crates/pile-sync/src/files.rs`, `docs/PLAN-sync.md` "Files"), in a
+file of its own: Quint hands Apalache every module of a file for each `verify`, and with this module in `sync.qnt`
+that came to 516 MB, past what Node can make a string of (366 MB without), so every sync check broke. Two Macs and
+the iPhone (`Keep::OnView`: its pull brings only what it saved itself, a fetch brings a shown file and lets the other
+fetched ones go) save, remove and rename files (a rename is a remove and a save, the time kept); a push looks for
+files that changed (Same, Adopted, Saved, Removed, as `push_files` does), sends their parts write-once, then the
+manifest; a pull takes the others' records, works out every path's heads (`v` per path, the same content once, an
+edit over a delete, the later `(t, writer)` keeping the path and the others beside it as `name (from D)`), records
+the conflicts it found for its next push and brings, moves aside or removes files, never over a file changed here
+since it last read or wrote it. The carrier drops a part or a manifest, or delivers it and loses the answer; a pull's
+manifests or parts don't come. Versions are ghosts: what each one came after is what its copy held as the bytes moved,
+not what the design's `v` says, so a design that says more than it held is caught.
+
+| Claim | Guarantee | Says |
+|---|---|---|
+| `EveryVersionArrives` (temporal) | G5 | Every version a device saved is eventually on every device that keeps syncing, at its path or as a copy beside it, unless a version made after it superseded it; on the iPhone, known there with its parts in the bucket (it comes when shown) |
+| `NoBytesLost` | G5 | Every version is at all times a file on some device or named by a record in a newest manifest whose parts are in the bucket, unless a version with content replaced it, or its own device did before it got out |
+| `DeletesConverge` (temporal) | G4 | Once writing stops, the devices agree on which paths exist and what they hold (the iPhone: what it knows of each, and what it has is that) |
+| `EvictionNeverDeletes` | G8 | Letting go of a fetched file never publishes a delete |
+| `AtRest` | G4, G5 | Where no device's sync would change anything, every version has arrived and the devices agree (the temporal claims' end state, for the simulator on three devices) |
+
+Checks (`specs/checks/sync.sh`, named `sync Files …`; `scripts/check-specs.sh 'sync F'` runs them with the Formats
+ones, `'sync/files'` their traces; times measured 2026-11-01, M4, alongside other runs):
+
+| Check | Must | Time | States / runs |
+|---|---|---|---|
+| syncFilesPhone (Mac and iPhone, one path, 2 saves, 1 fault) Safety; EveryVersionArrives; DeletesConverge (TLC) | pass | 17 s; 39 s; 40 s | 38,697 distinct |
+| syncFilesMacs (two Macs, one path, 3 saves, 1 fault) Safety; EveryVersionArrives; DeletesConverge (TLC) | pass | 189 s; 621 s; 571 s | 649,853 distinct |
+| syncFilesModel (two Macs and the iPhone, two paths, 4 saves, 2 faults) Safety; AtRest (simulator) | pass | 9 s; 31 s | 4,000 runs × 30 steps each |
+| Witnesses: a conflict copy is made, a delete lands, the iPhone lets a file go (simulator) | fail | 2–3 s | |
+| lastWriterWins EveryVersionArrives (the later time keeps the path, no copy beside) | fail | 16 s | 2,789 distinct |
+| heardOf EveryVersionArrives (`v` from what was heard of at the path, not what the copy held) | fail | 17 s | 3,557 distinct |
+| deleteWins EveryVersionArrives (a delete beats an edit made without seeing it) | fail | 41 s | 41,857 distinct |
+| ownWins DeletesConverge (each device keeps its own content in a conflict: the finders' records never agree) | fail | 17 s | 3,061 distinct |
+| evictIsDelete EvictionNeverDeletes (letting go leaves the index saying the file is here) | fail | 14 s | 9,022 distinct |
+| recordBeforeParts NoBytesLost (the manifest before the parts; the upload cut off, the file removed) | fail | 12 s | 583 distinct |
+
+Without collapsing identical contents, two finders of one conflict record copies of copies, but a bounded model
+settles with the devices agreeing, so it can't fail `DeletesConverge`; `ownWins` is the seeded bug that does.
+
+Found and fixed (2026-11-01, `crates/pile-sync/tests/files.rs` `a_delete_after_a_lost_answer_carries_what_was_published`,
+fails before the fix): a push whose manifest landed but whose answer was lost leaves the index noting the older
+content; a delete before the next push carried that older content, so the version deleted (published, its parts
+locked) was named by no newest manifest (`NoBytesLost`, simulator, two Macs).
+
+Replay (`crates/pile-specs/src/sync_files.rs`, `tests/sync_files.rs`): real devices in temporary piles over a
+`FolderStore`, `Sync::new(..).keep(..)` (the iPhone `OnView`), faults through a `Store` wrapper on `o/` and `m/`,
+`files::fetch` with a cap of 0 (let go) or none. After every step: each device's files (bytes and modification time),
+its files index (what it holds of every path: content, `v`, here or not, fetched; the conflicts it recorded; the
+others' records it took), each device's newest manifest's records (number, `t`, `v`, content, delete), the parts in
+the bucket, push and pull answers, and no file name, file byte or writer id in the bucket's names or bytes. Then every
+device syncs until nothing changes, and every version is on every device and they agree. Traces: `files*` (random,
+faults), `files-conflict`, `files-let-go`, `files-delete-lands` (the witnesses, followed step by step); and each
+failing design's counterexample (`files-last-writer-wins`, `-heard-of`, `-delete-wins`, `-own-wins`,
+`-evict-is-delete`, `-record-before-parts`), the real code taking every step and the broken claim checked on it.
+
 ## Verus: proofs over the code itself
 
 Where a small, pure function decides whether data is kept, found or let in, it's proved with

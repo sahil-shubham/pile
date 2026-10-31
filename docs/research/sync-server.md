@@ -591,7 +591,7 @@ refused.
 | `GET /v1/hello` | Anyone | Protocol versions it speaks, features, build (§4.10) |
 | `PUT /v1/o/<name>` with `If-None-Match: *` | A device | Writes only if nothing is there: **201**, or **412** if taken. Without the header, refused |
 | `GET /v1/o/<name>` | A device | The object, or 404 |
-| `GET /v1/list?prefix=…&after=…` | A device | Names and ETags, sorted, 1,000 a page (as `Store::list_tagged`, `store.rs:20-24`) |
+| `GET /v1/list?prefix=…&after=…` | A device | Names, ETags and sizes as the bucket lists them, sorted, 1,000 a page (as `Store::list_tagged` and `Store::list_sized`); an older server leaves `size` out, read as 0 |
 | `DELETE /v1/o/<name>` | A device | Only its own manifests and the connection probe (table below) |
 | `POST /v1/invites` | A device | Makes a one-time invite (§4.4) |
 | `POST /v1/join`, `GET /v1/join/<id>` | Whoever holds the invite | Joins, then fetches the sealed key |

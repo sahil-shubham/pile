@@ -62,12 +62,14 @@ cargo build -p pile-ios --target "$triple" "${cargo_profile[@]}"
 lib=$PWD/target/$triple/$profile/libpile_ios.a
 
 xcodegen generate --quiet --spec crates/pile-ios/ios/project.yml
+# The build's CFBundleVersion is the commit, as on the Mac (bundle.sh): Send Feedback's diagnostics say it.
+build_version=$(git rev-parse --short HEAD 2>/dev/null || echo dev)
 xcode() {
   local action=$1
   shift
   xcodebuild -quiet -project crates/pile-ios/ios/pile.xcodeproj -scheme pile -configuration "$configuration" \
     -sdk "$sdk" -derivedDataPath target/ios/build -allowProvisioningUpdates -allowProvisioningDeviceRegistration \
-    PILE_RUST_LIB="$lib" "$@" "$action"
+    PILE_RUST_LIB="$lib" CURRENT_PROJECT_VERSION="$build_version" "$@" "$action"
 }
 build() { xcode build "$@"; }
 app=target/ios/build/Build/Products/$configuration-$sdk/pile.app

@@ -6034,6 +6034,7 @@ dependencies = [
  "pile-agent",
  "pile-core",
  "pile-editor",
+ "pile-import",
  "pile-markdown",
  "pile-protocol",
  "pile-server",
@@ -6111,6 +6112,16 @@ dependencies = [
  "serde_json",
  "smallvec",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "pile-import"
+version = "0.0.1"
+dependencies = [
+ "jiff",
+ "pile-core",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -6247,6 +6258,7 @@ dependencies = [
 name = "pile-specs"
 version = "0.0.1"
 dependencies = [
+ "blake3",
  "futures",
  "itf",
  "jiff",

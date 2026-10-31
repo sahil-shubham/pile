@@ -14,7 +14,7 @@ use std::io;
 
 use js_sys::futures::JsFuture;
 use js_sys::{Object, Reflect, Uint8Array};
-use pile_server::{Object as Stored, Page, Put, PutError};
+use pile_server::{Listed, Object as Stored, Page, Put, PutError};
 use wasm_bindgen::{JsCast, JsValue};
 use worker::Env;
 use worker_sys::{R2Bucket, R2Object, R2ObjectBody, R2Objects};
@@ -171,13 +171,16 @@ impl pile_server::Bucket for R2 {
         }
         let promise = self.bucket.list(options.into()).map_err(js_error)?;
         let listed: R2Objects = JsFuture::from(promise).await.map_err(js_error)?.unchecked_into();
+        // R2's listing says each object's size; no body is read for it.
         let names = listed
             .objects()
             .map_err(js_error)?
             .iter()
-            .map(|o| Ok((o.key().map_err(js_error)?, o.etag().map_err(js_error)?)))
+            .map(|o| {
+                Ok(Listed { name: o.key().map_err(js_error)?, etag: o.etag().map_err(js_error)?, size: o.size().map_err(js_error)? as u64 })
+            })
             .collect::<io::Result<Vec<_>>>()?;
-        let next = if listed.truncated().map_err(js_error)? { names.last().map(|(n, _)| n.clone()) } else { None };
+        let next = if listed.truncated().map_err(js_error)? { names.last().map(|l| l.name.clone()) } else { None };
         Ok(Page { names, next })
     }
 

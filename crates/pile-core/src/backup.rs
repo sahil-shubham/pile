@@ -646,7 +646,7 @@ fn write_once(dest: &Path, bytes: &[u8], full: bool) -> io::Result<bool> {
     let dir = dest
         .parent()
         .ok_or_else(|| invalid(format!("{}: no folder", dest.display())))?;
-    let name = dest.file_name().unwrap_or_default().to_string_lossy();
+    let name = crate::save::temp_stem(dest.file_name().unwrap_or_default());
     let tmp = dir.join(format!(
         ".{name}.{}-{}.tmp",
         std::process::id(),

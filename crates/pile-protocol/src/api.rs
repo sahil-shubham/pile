@@ -153,7 +153,8 @@ impl Code {
     }
 }
 
-/// One page of a listing, sorted, at most 1,000 names; `next` is the `after` for the next page.
+/// One page of a listing, sorted, at most 1,000 names, each with its ETag and size; `next` is the
+/// `after` for the next page.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 pub struct ListPage {
     pub names: Vec<Listed>,
@@ -165,6 +166,10 @@ pub struct Listed {
     pub name: String,
     /// What tells this object from another written in its place later.
     pub etag: String,
+    /// Its length in bytes, as the bucket lists it (no body is read for it). A server from before
+    /// sizes were listed leaves it out, which reads as 0.
+    #[serde(default)]
+    pub size: u64,
 }
 
 /// An invite, as the inviting device gives it to the server.
@@ -343,5 +348,15 @@ mod tests {
         let g = Gen::parse("\"ff.7\"").unwrap();
         assert_eq!((g.epoch, g.count, g.next().to_string()), (255, 7, "ff.8".into()));
         assert_eq!(Gen::parse("7"), None);
+    }
+
+    #[test]
+    fn a_listing_says_sizes_and_one_from_an_older_server_reads_as_size_zero() {
+        let listed = Listed { name: "c/x".into(), etag: "e".into(), size: 4194321 };
+        let json = serde_json::to_string(&listed).unwrap();
+        assert_eq!(json, r#"{"name":"c/x","etag":"e","size":4194321}"#);
+        assert_eq!(serde_json::from_str::<Listed>(&json).unwrap(), listed);
+        let older: ListPage = serde_json::from_str(r#"{"names":[{"name":"c/x","etag":"e"}],"next":null}"#).unwrap();
+        assert_eq!(older.names, [Listed { size: 0, ..listed }]);
     }
 }

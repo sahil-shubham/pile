@@ -17,6 +17,8 @@ pile-editor = { path = "../pile-editor" }
 pile-markdown = { path = "../pile-markdown" }
 # A note as a public web page (File → Share…, `share`).
 pile-share = { path = "../pile-share" }
+# An Obsidian vault copied into a pile (File → Import from Obsidian…, `pile import obsidian`).
+pile-import = { path = "../pile-import" }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 gpui-kit.workspace = true
@@ -41,9 +43,9 @@ getrandom = "0.2"
 # pure-Rust regex engine (what `default-fancy` measured), without themes, HTML or grammar loading from files.
 syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "regex-fancy"] }
 
-# "Swipe between pages" in System Settings, as `NSEvent` reports it (`pad/swipe.rs`). Already built for GPUI's Mac
-# platform.
-[target.'cfg(target_os = "macos")'.dependencies]
+# "Swipe between pages" in System Settings, as `NSEvent` reports it (`pad/swipe.rs`); Send Feedback's email, share
+# sheet, screenshot and system facts (`feedback/platform.rs`). Already built for GPUI's Mac and iPhone platforms.
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 objc2 = "0.6"
 
 [dev-dependencies]

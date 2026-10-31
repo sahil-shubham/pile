@@ -16,7 +16,7 @@ use rusty_s3::{Bucket as S3Bucket, Credentials, S3Action, UrlStyle};
 use sha2::{Digest, Sha256};
 
 use crate::Body;
-use pile_server::{Bucket, Object, Page, Put, PutError};
+use pile_server::{Bucket, Listed, Object, Page, Put, PutError};
 
 const SIGNED_FOR: Duration = Duration::from_secs(120);
 
@@ -170,8 +170,9 @@ impl Bucket for S3 {
                 return Err(failed("listing", status));
             }
             let page = ListObjectsV2::parse_response(&text).map_err(|e| io::Error::other(format!("listing: {e}")))?;
-            let names: Vec<(String, String)> = page.contents.into_iter().map(|o| (o.key, unquoted(&o.etag))).collect();
-            let next = page.next_continuation_token.and(names.last().map(|(n, _)| n.clone()));
+            let names: Vec<Listed> =
+                page.contents.into_iter().map(|o| Listed { etag: unquoted(&o.etag), name: o.key, size: o.size }).collect();
+            let next = page.next_continuation_token.and(names.last().map(|l| l.name.clone()));
             Ok(Page { names, next })
         })
         .await

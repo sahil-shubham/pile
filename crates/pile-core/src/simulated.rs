@@ -745,6 +745,50 @@ fn a_file_holding_an_earlier_state_of_its_history_is_recovered_forward() {
     );
 }
 
+/// A note whose name is near the 255-byte limit (a long web clipping's) saves, and a temp file a
+/// save of it left when the power went is found and cleared on opening.
+#[test]
+fn a_long_named_notes_leftover_temp_is_cleared_on_opening() {
+    use crate::disk::EntryOps;
+    let sim = Sim::new();
+    let pile = PileDir::new(sim.root().join("pile"), W);
+    pile.ensure().unwrap();
+    let path = pile.root().join(format!("{}.md", "é".repeat(124)));
+    sim.put(&path, b"a\n");
+    sim.settle();
+    let t = at(0, 1);
+    let (mut doc, _) = Doc::open(path.clone(), &pile, &t).unwrap();
+    let end = doc.text().len();
+    doc.apply(vec![(end, end, "b\n".to_owned()).into()], Src::Key, &t, &t)
+        .unwrap();
+    doc.save(&t).unwrap();
+    assert_eq!(sim.file(&path).unwrap(), b"a\nb\n");
+    let end = doc.text().len();
+    doc.apply(vec![(end, end, "c\n".to_owned()).into()], Src::Key, &t, &t)
+        .unwrap();
+    sim.cut_when(|step| {
+        matches!(step.op, Op::Swap | Op::Rename) && step.path.to_string_lossy().ends_with(".pile-tmp")
+    });
+    assert!(doc.save(&t).is_err());
+    drop(doc);
+    let image = sim.image(|_, _| Survive::Kept);
+    sim.reboot(&image);
+    let temps = || -> Vec<String> {
+        crate::disk::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|entry| EntryOps::file_name(&entry).to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".pile-tmp"))
+            .collect()
+    };
+    assert_eq!(temps().len(), 1, "the cut save left its temp");
+    assert_eq!(crate::save::temps(&path).len(), 1, "and it's known as one");
+
+    let (doc, _) = Doc::open(path.clone(), &pile, &at(0, 2)).unwrap();
+    assert_eq!(doc.text(), "a\nb\nc\n");
+    assert!(temps().is_empty(), "pile's own temp is gone");
+}
+
 // ---- G7: other apps --------------------------------------------------------------------------
 
 /// How another app writes the file.

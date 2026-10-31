@@ -64,8 +64,9 @@ impl std::fmt::Debug for ServerStore {
     }
 }
 
-/// A listing whole: the manifests' generation it was taken at (for `m/`), and the names.
-type Listing = (Option<Gen>, Vec<(String, String)>);
+/// A listing whole: the manifests' generation it was taken at (for `m/`), and the names, each
+/// with its ETag and size.
+type Listing = (Option<Gen>, Vec<api::Listed>);
 
 /// An answer, read whole.
 struct Reply {
@@ -378,7 +379,7 @@ impl ServerStore {
         ServerStore::join(invite, key, Duration::ZERO, |_| {}).map(|(store, _)| store)
     }
 
-    /// Every name under `prefix`, with its ETag, page by page.
+    /// Every name under `prefix`, with its ETag and size, page by page.
     fn list_pages(&self, prefix: &str, if_none_match: Option<&Gen>) -> io::Result<Option<Listing>> {
         let mut names = Vec::new();
         let mut after: Option<String> = None;
@@ -398,7 +399,7 @@ impl ServerStore {
                 generation = reply.etag.as_deref().and_then(Gen::parse);
             }
             let page: api::ListPage = self.json(reply, "listing")?;
-            names.extend(page.names.into_iter().map(|l| (l.name, l.etag)));
+            names.extend(page.names);
             match page.next {
                 Some(next) => after = Some(next),
                 None => return Ok(Some((generation, names))),
@@ -412,7 +413,7 @@ impl ServerStore {
         match self.list_pages("m/", kept.as_ref().map(|(g, _)| g))? {
             None => Ok(kept.expect("304 only to a listing sent with its generation").1),
             Some((generation, names)) => {
-                let names: BTreeMap<String, String> = names.into_iter().collect();
+                let names: BTreeMap<String, String> = names.into_iter().map(|l| (l.name, l.etag)).collect();
                 *self.inner.manifests.lock().unwrap() = generation.map(|g| (g, names.clone()));
                 Ok(names)
             }
@@ -511,7 +512,13 @@ impl Store for ServerStore {
                 .collect());
         }
         let (_, names) = self.list_pages(prefix, None)?.expect("no condition, no 304");
-        Ok(names.into_iter().map(|(n, e)| (n, Some(e))).collect())
+        Ok(names.into_iter().map(|l| (l.name, Some(l.etag))).collect())
+    }
+
+    /// From the listing's sizes; a server from before they were listed says 0 for each.
+    fn list_sized(&self, prefix: &str) -> io::Result<Vec<(String, u64)>> {
+        let (_, names) = self.list_pages(prefix, None)?.expect("no condition, no 304");
+        Ok(names.into_iter().map(|l| (l.name, l.size)).collect())
     }
 
     fn delete(&self, name: &str) -> io::Result<()> {

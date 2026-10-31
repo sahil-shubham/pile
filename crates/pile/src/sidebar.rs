@@ -119,7 +119,13 @@ struct FileRow {
     /// of its name (`.work` under `2026-10-29.md`). Made when the tree is built, not per frame.
     label: SharedString,
     mark: Mark,
+    /// A quiet word after the name: what the pile's `agent/` folder is for (`AGENT_NOTE`).
+    note: Option<&'static str>,
 }
+
+/// What the sidebar says after `agent/`: the folder the agent keeps its skills in, and the notes
+/// it writes when you tell it something about pile.
+pub const AGENT_NOTE: &str = "the agent's skills and notes";
 
 /// What a Files row shows in its disclosure gutter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -354,6 +360,11 @@ impl Sidebar {
         }
     }
 
+    /// The quiet word after each Files row's name, if it has one (`AGENT_NOTE`).
+    pub fn row_notes(&self) -> Vec<Option<&'static str>> {
+        self.files.iter().map(|r| r.note).collect()
+    }
+
     /// What each Files row shows in its disclosure gutter, for tests: `"closed"` or `"open"` for
     /// a folder or a day page with stems, `"image"` or `"file"` for a file that isn't a page,
     /// `None` for a page.
@@ -539,11 +550,16 @@ impl Sidebar {
             }
             None => item.name.clone(),
         };
+        // The pile's own `agent/` says what it is, as it's the one folder pile makes that a
+        // newcomer didn't ask for (`docs/research/onboarding.md` §1.2 row 5).
+        let note = (depth == 0 && item.is_dir && item.path == self.pile.root().join("agent"))
+            .then_some(AGENT_NOTE);
         rows.push(FileRow {
             item: item.clone(),
             depth,
             label,
             mark,
+            note,
         });
         if !open {
             return;
@@ -812,8 +828,17 @@ impl Render for Sidebar {
                                 div()
                                     .min_w_0()
                                     .truncate()
+                                    .when(r.note.is_some(), |d| d.flex_none())
                                     .child(crate::private::shown(&r.label, cx)),
                             )
+                            .children(r.note.map(|note| {
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .ml(px(8.))
+                                    .text_color(p.faint)
+                                    .child(note)
+                            }))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.select(ix, cx);
                                 this.confirm(&Confirm, window, cx);

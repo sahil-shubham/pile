@@ -3,7 +3,9 @@
 //! kept and the model flagged when no zero-retention provider runs it, the flag following what's
 //! typed; a key is reported kept only once the keychain has it, and a relaunch reads it back; on
 //! a phone it's a sheet over the page. Sync goes through a folder standing in for the bucket, and
-//! the connection and key are kept in memory (never the Keychain).
+//! the connection and key are kept in memory (never the Keychain). Someone new reads what
+//! Cloudflare and R2 are before signing in, and where the agent's key is made, both links, and
+//! where the pages are.
 
 use std::cell::Cell;
 use std::fs;
@@ -11,7 +13,8 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext};
+use gpui_kit::test::TestWindowExt;
+use gpui_kit::{AnyWindowHandle, AppContext, Entity, Modifiers, TestAppContext, VisualTestContext};
 use pile::agent::MemoryCredentials;
 use pile::settings::Settings;
 use pile::settings_page::SettingsPage;
@@ -157,6 +160,16 @@ fn joining_with_a_link_brings_the_other_devices_pages(cx: &mut TestAppContext) {
         shown.contains("Sync now") && shown.contains("Synced just now"),
         "{shown}"
     );
+    // What the bucket holds, measured after the sync: a folder isn't Cloudflare's.
+    let held = pile_sync::usage(&FolderStore::new(bucket.path())).unwrap();
+    assert!(held.bytes > 0);
+    assert_eq!(
+        cx.update(|cx| pile::sync::usage(cx)),
+        Some(held),
+        "measured once synced"
+    );
+    let using = shown.lines().find(|l| l.starts_with("Using ")).expect(&shown);
+    assert!(!using.contains("Cloudflare"), "{using}");
     assert_eq!(
         cx.update(|cx| pile::sync::link(cx)).as_deref(),
         Some(link.as_str()),
@@ -221,6 +234,44 @@ fn the_agents_model_and_key_are_kept_and_a_model_without_zero_retention_flagged(
     assert!(text_of(cx, window).contains("Saved."));
     let field = cx.update(settings_page_key_field);
     assert_eq!(field, "", "the field doesn't keep the key");
+}
+
+/// `docs/research/onboarding.md` §1.2 rows 6-8 and §7.2: before signing in, someone new to
+/// Cloudflare reads what it is, that it's free and what R2 is, with a link; the agent's setup,
+/// left with Esc, is here for later, where its key is made a link and the question asked before
+/// said to wait; and the pages' folder is named.
+#[gpui_kit::test]
+fn settings_says_what_cloudflare_is_and_links_to_where_keys_are_made(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let pile = PileDir::new(dir.path().canonicalize().unwrap().join("Pile"), MAC);
+    pile.ensure().unwrap();
+    let (main, _) = launch(cx, &pile, false);
+    cx.simulate_keystrokes(main, "cmd-,");
+    cx.run_until_parked();
+    let (window, _) = settings(cx);
+    let text = text_of(cx, window);
+    let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("{s:?} in {text}"));
+    assert!(at("Sign in with Cloudflare") < at("New to Cloudflare?"));
+    for said in ["a free account is enough", "R2, Cloudflare's file storage", "free up to 10 GB", "asks for a card"] {
+        at(said);
+    }
+    at("Threads need an OpenRouter key, from openrouter.ai/keys.");
+    at("A question asked before waits in its note: ⌘↩ there sends it.");
+    at(&format!("Pages\nMarkdown files in a folder of your own.\n{}", pile.root().display()));
+
+    let click = |cx: &mut TestAppContext, selector: &'static str| {
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        let mut visual = VisualTestContext::from_window(window, cx);
+        let link = visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is drawn"));
+        visual.simulate_click(link.center(), Modifiers::none());
+        cx.run_until_parked();
+        cx.opened_url()
+    };
+    assert_eq!(click(cx, "cf-free").as_deref(), Some("https://developers.cloudflare.com/r2/pricing/"));
+    assert_eq!(click(cx, "agent-keys").as_deref(), Some(pile::agent::KEYS_URL));
 }
 
 #[gpui_kit::test]

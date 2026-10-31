@@ -32,14 +32,17 @@
 //! The bucket isn't trusted: everything is sealed on the device (`crypto`), and what comes back
 //! is checked before it's used. The devices holding the key are: any of them could write as
 //! another (`docs/PLAN-sync.md`, "Threat model"). Names in the bucket: `c/<keyed hash>` chunks,
-//! `o/<keyed hash>` objects, `m/<keyed hash of the writer>/<seq>` manifests (each device lists
-//! the others'; it keeps its own last ten and the full ones they build on), `j/<keyed hash>`
-//! join claims (`connection`).
+//! `o/<keyed hash>` objects (snapshots, and the parts of files: `files`), `m/<keyed hash of the
+//! writer>/<seq>` manifests (each device lists the others'; it keeps its own last ten and the full
+//! ones they build on), `j/<keyed hash>` join claims (`connection`).
+//! - **Files** (`files`): everything in the pile that isn't a page goes as sealed parts, and its
+//!   records in the manifest; a pull brings, moves aside or removes files to match.
 
 pub mod cloudflare;
 pub mod connection;
 pub mod devices;
 pub mod crypto;
+pub mod files;
 pub mod moving;
 pub mod phrase;
 pub mod server;
@@ -66,7 +69,7 @@ use serde::{Deserialize, Serialize};
 
 pub use connection::{Capability, CheckFailed, check_store, holds_pile, opens_pile};
 pub use crypto::Keys;
-pub use store::{FolderStore, S3Store, Store};
+pub use store::{FolderStore, S3Store, Store, Usage, usage};
 
 /// The sync formats a build reads and writes (`pile_core::format`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +141,10 @@ struct Manifest {
     docs: BTreeMap<String, DocEntry>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     gone: BTreeSet<String>,
+    /// Path → this device's latest record of the file there (`files`): all of them in a full
+    /// manifest, those changed since the base in a delta. Older builds read past it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    files: BTreeMap<String, files::Record>,
 }
 
 impl Manifest {
@@ -152,6 +159,7 @@ impl Manifest {
             base: None,
             docs: BTreeMap::new(),
             gone: BTreeSet::new(),
+            files: BTreeMap::new(),
         }
     }
 
@@ -163,6 +171,8 @@ impl Manifest {
         let mut full = self.header();
         full.docs = base.docs;
         full.docs.extend(self.docs);
+        full.files = base.files;
+        full.files.extend(self.files);
         full
     }
 }
@@ -221,6 +231,9 @@ struct State {
     /// Documents whose entries changed or went since then: the next delta's.
     #[serde(default)]
     since_base: BTreeSet<String>,
+    /// Files whose records changed since then: the next delta's.
+    #[serde(default)]
+    files_since_base: BTreeSet<String>,
     /// This device's manifests → the full one each builds on (itself, for a full one), so
     /// pruning keeps what the kept ones need.
     #[serde(default)]
@@ -295,6 +308,7 @@ struct Found {
     view: Manifest,
     base: Base,
     since_base: BTreeSet<String>,
+    files_since_base: BTreeSet<String>,
 }
 
 /// One document's growth, read and checked, before it goes up.
@@ -392,6 +406,11 @@ pub struct Report {
     pub moved: Vec<PathBuf>,
     /// What couldn't be done, page by page; the rest went on.
     pub problems: Vec<String>,
+    /// Files brought, moved aside or removed here with what other devices did (`files`).
+    pub files: Vec<PathBuf>,
+    /// Parts of files this device sent and brought.
+    pub parts_sent: usize,
+    pub parts_got: usize,
 }
 
 /// The part of a sync state's name that says which connection key it's for (`Sync::state_path`):
@@ -514,6 +533,8 @@ pub struct Sync<'a> {
     formats: Formats,
     /// Told of each page open here that gained writing, as it does (`on_open`).
     on_open: Option<&'a (dyn Fn(&Path) + std::marker::Sync)>,
+    /// What this device keeps of other devices' files.
+    keep: files::Keep,
 }
 
 /// Own manifests kept in the bucket: a device that finds the newest damaged takes an older one.
@@ -553,6 +574,7 @@ impl<'a> Sync<'a> {
             name: name.to_owned(),
             formats: Formats::BUILD,
             on_open: None,
+            keep: files::Keep::Everything,
         }
     }
 
@@ -567,6 +589,13 @@ impl<'a> Sync<'a> {
     /// later for today's page).
     pub fn on_open(mut self, tell: &'a (dyn Fn(&Path) + std::marker::Sync)) -> Self {
         self.on_open = Some(tell);
+        self
+    }
+
+    /// What this device keeps of the files other devices have (`files::Keep`; every one unless
+    /// told).
+    pub fn keep(mut self, keep: files::Keep) -> Self {
+        self.keep = keep;
         self
     }
 
@@ -719,8 +748,11 @@ impl<'a> Sync<'a> {
                 walk_all = true;
                 state.base = None;
                 state.since_base.clear();
+                state.files_since_base.clear();
                 let mut fresh = self.fresh();
                 fresh.seq = m.seq;
+                // Its files' records go again too; their parts are locked where chunks are.
+                fresh.files = m.files;
                 (fresh, true)
             }
             // No record of what was published, or the bucket has newer from this writer than
@@ -734,11 +766,13 @@ impl<'a> Sync<'a> {
                         save = true;
                         state.base = Some(found.base);
                         state.since_base = found.since_base;
+                        state.files_since_base = found.files_since_base;
                         (found.view, true)
                     }
                     None => {
                         state.base = None;
                         state.since_base.clear();
+                        state.files_since_base.clear();
                         (self.fresh(), true)
                     }
                 }
@@ -801,6 +835,11 @@ impl<'a> Sync<'a> {
                 })
             });
         }
+
+        // Files that changed here: their parts go up now, their records with the manifest.
+        let (files_changed, files_pushed) = self.push_files(&mut view, report)?;
+        publish |= !files_changed.is_empty();
+        state.files_since_base.extend(files_changed);
 
         // Growth that's only bookkeeping waits for writing to go with, or a few minutes
         // (§3.7 item 3): a device taking in another's writing doesn't answer each time.
@@ -903,12 +942,18 @@ impl<'a> Sync<'a> {
             let prunable = prunable(&own, view.seq, &mut state.own);
             state.published = Some(view);
             self.save_state(&state)?;
+            if let Some(view) = &state.published {
+                self.files_pushed(view, files_pushed)?;
+            }
             self.prune(&prunable, report);
             return Ok(held);
         }
         state.published = Some(view);
         if save {
             self.save_state(&state)?;
+        }
+        if let Some(view) = &state.published {
+            self.files_pushed(view, files_pushed)?;
         }
         Ok(held)
     }
@@ -923,6 +968,7 @@ impl<'a> Sync<'a> {
             base: None,
             docs: BTreeMap::new(),
             gone: BTreeSet::new(),
+            files: BTreeMap::new(),
         }
     }
 
@@ -953,6 +999,11 @@ impl<'a> Sync<'a> {
                     }
                 }
             }
+            for path in &state.files_since_base {
+                if let Some(record) = view.files.get(path) {
+                    delta.files.insert(path.clone(), record.clone());
+                }
+            }
             let json = serde_json::to_vec(&delta).map_err(io::Error::other)?;
             if json.len() * DELTA_SHARE <= base.size {
                 return Ok((json, base));
@@ -960,6 +1011,7 @@ impl<'a> Sync<'a> {
         }
         let json = serde_json::to_vec(view).map_err(io::Error::other)?;
         state.since_base.clear();
+        state.files_since_base.clear();
         let size = json.len();
         Ok((
             json,
@@ -1389,6 +1441,7 @@ impl<'a> Sync<'a> {
                     view: manifest,
                     base,
                     since_base: BTreeSet::new(),
+                    files_since_base: BTreeSet::new(),
                 }));
             };
             match self.load_base(prefix, base_seq) {
@@ -1399,6 +1452,7 @@ impl<'a> Sync<'a> {
                         .chain(&manifest.gone)
                         .cloned()
                         .collect();
+                    let files_since_base = manifest.files.keys().cloned().collect();
                     let f = base.f;
                     return Ok(Some(Found {
                         view: manifest.on(base),
@@ -1410,6 +1464,7 @@ impl<'a> Sync<'a> {
                             f,
                         },
                         since_base,
+                        files_since_base,
                     }));
                 }
                 Ok(Got::Newer(_)) => {
@@ -1548,6 +1603,7 @@ impl<'a> Sync<'a> {
                 return Err("a snapshot id isn't one");
             }
         }
+        files::validate(&m.writer, &m.files)?;
         Ok(())
     }
 
@@ -1566,12 +1622,19 @@ impl<'a> Sync<'a> {
     pub fn pull(&self, now: &Zoned, report: &mut Report) -> io::Result<()> {
         let mut state = self.load_state();
         let mut save = false;
-        let pulled = self.pull_manifests(&mut state, &mut save, now, report);
+        let mut taken = Vec::new();
+        let pulled = self.pull_manifests(&mut state, &mut save, &mut taken, now, report);
         // What came is kept track of even if the bucket stopped answering part way.
         if save {
             self.save_state(&state)?;
         }
+        // Files: what every path holds, from the records known now, brought or noted here (and
+        // tried again each pull, so one that couldn't be brought comes later).
+        let empty = BTreeMap::new();
+        let own = state.published.as_ref().map_or(&empty, |m| &m.files);
+        let settled = self.settle_files(own, taken, report);
         pulled?;
+        settled?;
         // The format this pile's history is written in follows what every device reads, never
         // below the newest in what it has published.
         let published = state.published.as_ref().map_or(format::FIRST, history_format);
@@ -1585,6 +1648,7 @@ impl<'a> Sync<'a> {
         &self,
         state: &mut State,
         save: &mut bool,
+        taken: &mut Vec<files::TakenFiles>,
         now: &Zoned,
         report: &mut Report,
     ) -> io::Result<()> {
@@ -1615,7 +1679,9 @@ impl<'a> Sync<'a> {
             }
             known.insert(prefix, writer.clone());
         }
-        // Each device's manifest to take, read and checked, before anything of them is taken.
+        // What this device took of each device's file records: read again if it isn't what was
+        // taken of the device (a build from before files, or a lost index).
+        let files_taken = self.files_taken();
         let mut taking = Vec::new();
         for (prefix, mut names) in listed {
             names.sort();
@@ -1642,6 +1708,20 @@ impl<'a> Sync<'a> {
                 if !self.copies_intact(writer, state.received.get(writer))? {
                     before.whole = false;
                     before.base_whole = false;
+                }
+                match files_taken.get(writer) {
+                    Some(&(seq, base)) => {
+                        if base != before.base {
+                            before.base_whole = false;
+                        }
+                        if seq != before.seq {
+                            before.whole = false;
+                        }
+                    }
+                    None => {
+                        before.whole = false;
+                        before.base_whole = false;
+                    }
                 }
                 // The base taken whole, something else written in its place since: read again.
                 // (One gone from the bucket is no matter here: what it said is.)
@@ -1714,11 +1794,22 @@ impl<'a> Sync<'a> {
             let (tag, base_tag) = (tag_of(manifest.seq), tag_of(base_seq));
             let (writer, name, seq, reads, f) =
                 (manifest.writer.clone(), manifest.name.clone(), manifest.seq, manifest.reads, manifest.f);
-            let (docs, from_base) = match (manifest.base, base) {
-                (None, _) => (manifest.docs, true),
-                (Some(_), None) => (manifest.docs, false),
-                (Some(_), Some(base)) => (manifest.on(base).docs, true),
+            let (docs, files, from_base) = match (manifest.base, base) {
+                (None, _) => (manifest.docs, manifest.files, true),
+                (Some(_), None) => (manifest.docs, manifest.files, false),
+                (Some(_), Some(base)) => {
+                    let full = manifest.on(base);
+                    (full.docs, full.files, true)
+                }
             };
+            taken.push(files::TakenFiles {
+                writer: writer.clone(),
+                name: name.clone(),
+                seq,
+                base: base_seq,
+                files,
+                whole: from_base,
+            });
             taking.push(Taking {
                 writer,
                 name,

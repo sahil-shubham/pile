@@ -6,7 +6,7 @@
 //! | Name | Holds | A device may |
 //! |---|---|---|
 //! | `c/<32 hex>` | a history chunk | write once, read |
-//! | `o/<32 hex>` | a snapshot | write once, read |
+//! | `o/<32 hex>` | a snapshot, or a part of a file (a picture, a PDF: `pile_sync::files`) | write once, read |
 //! | `j/<32 hex>` | a note of a join or removal, from before the server | write once, read |
 //! | `m/<32 hex>/<digits>` | a device's manifests, under its own prefix | write once and remove under its own prefix; read all |
 //! | `probe/<32 hex>` | the connection check | write once, read, remove |

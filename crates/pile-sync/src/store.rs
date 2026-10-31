@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusty_s3::actions::ListObjectsV2;
+use rusty_s3::actions::list_objects_v2::ListObjectsContent;
 use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
 
 pub trait Store: Send + Sync {
@@ -22,8 +23,34 @@ pub trait Store: Send + Sync {
     fn list_tagged(&self, prefix: &str) -> io::Result<Vec<(String, Option<String>)>> {
         Ok(self.list(prefix)?.into_iter().map(|n| (n, None)).collect())
     }
+    /// `list`, each name with its object's size in bytes, as the listing says it (no object is
+    /// read). A store that can't say answers `Unsupported`.
+    fn list_sized(&self, prefix: &str) -> io::Result<Vec<(String, u64)>> {
+        let _ = prefix;
+        Err(io::Error::new(io::ErrorKind::Unsupported, "this bucket doesn't list sizes"))
+    }
     /// Removes `name` (only ever a device's own superseded manifests, and a connection's probe).
     fn delete(&self, name: &str) -> io::Result<()>;
+}
+
+/// How much of the bucket the pile takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub bytes: u64,
+    pub objects: u64,
+}
+
+/// What the bucket holds, from one listing of all of it: every object but a connection check's
+/// (`probe/`), which is removed as soon as it's read back.
+pub fn usage(store: &dyn Store) -> io::Result<Usage> {
+    let mut usage = Usage::default();
+    for (name, size) in store.list_sized("")? {
+        if !name.starts_with("probe/") {
+            usage.bytes += size;
+            usage.objects += 1;
+        }
+    }
+    Ok(usage)
 }
 
 /// A folder as the bucket: for tests, and for carrying a pile through any synced folder.
@@ -49,36 +76,15 @@ impl FolderStore {
         }
         Ok(self.root.join(name))
     }
-}
 
-impl Store for FolderStore {
-    fn put_new(&self, name: &str, bytes: &[u8]) -> io::Result<bool> {
-        Ok(pile_core::save::write_new(&self.path(name)?, bytes)?.is_some())
-    }
-
-    fn get(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
-        match std::fs::read(self.path(name)?) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
-    fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
-        Ok(self
-            .list_tagged(prefix)?
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect())
-    }
-
-    fn list_tagged(&self, prefix: &str) -> io::Result<Vec<(String, Option<String>)>> {
-        use std::os::unix::fs::MetadataExt;
+    /// Every file whose name starts with `prefix`, sorted, with its metadata; hidden ones left
+    /// out.
+    fn listed(&self, prefix: &str) -> io::Result<Vec<(String, std::fs::Metadata)>> {
         fn walk(
             dir: &Path,
             rel: &str,
             prefix: &str,
-            out: &mut Vec<(String, Option<String>)>,
+            out: &mut Vec<(String, std::fs::Metadata)>,
         ) -> io::Result<()> {
             let entries = match std::fs::read_dir(dir) {
                 Ok(entries) => entries,
@@ -99,23 +105,49 @@ impl Store for FolderStore {
                 if entry.file_type()?.is_dir() {
                     walk(&entry.path(), &rel, prefix, out)?;
                 } else if rel.starts_with(prefix) {
-                    let meta = entry.metadata()?;
-                    let tag = format!(
-                        "{}-{}-{}.{}",
-                        meta.ino(),
-                        meta.len(),
-                        meta.mtime(),
-                        meta.mtime_nsec()
-                    );
-                    out.push((rel, Some(tag)));
+                    out.push((rel, entry.metadata()?));
                 }
             }
             Ok(())
         }
         let mut out = Vec::new();
         walk(&self.root, "", prefix, &mut out)?;
-        out.sort();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(out)
+    }
+}
+
+impl Store for FolderStore {
+    fn put_new(&self, name: &str, bytes: &[u8]) -> io::Result<bool> {
+        Ok(pile_core::save::write_new(&self.path(name)?, bytes)?.is_some())
+    }
+
+    fn get(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
+        match std::fs::read(self.path(name)?) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
+        Ok(self.listed(prefix)?.into_iter().map(|(name, _)| name).collect())
+    }
+
+    fn list_tagged(&self, prefix: &str) -> io::Result<Vec<(String, Option<String>)>> {
+        use std::os::unix::fs::MetadataExt;
+        Ok(self
+            .listed(prefix)?
+            .into_iter()
+            .map(|(name, meta)| {
+                let tag = format!("{}-{}-{}.{}", meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec());
+                (name, Some(tag))
+            })
+            .collect())
+    }
+
+    fn list_sized(&self, prefix: &str) -> io::Result<Vec<(String, u64)>> {
+        Ok(self.listed(prefix)?.into_iter().map(|(name, meta)| (name, meta.len())).collect())
     }
 
     fn delete(&self, name: &str) -> io::Result<()> {
@@ -167,6 +199,38 @@ impl S3Store {
             .object_url(name)
             .map(String::from)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{name}: {e}")))
+    }
+
+    /// Every object whose name starts with `prefix`, all pages, sorted by name.
+    fn listed(&self, prefix: &str) -> io::Result<Vec<ListObjectsContent>> {
+        let mut out = Vec::new();
+        let mut token: Option<String> = None;
+        loop {
+            let mut action = self.bucket.list_objects_v2(Some(&self.credentials));
+            action.with_prefix(prefix);
+            if let Some(token) = &token {
+                action.with_continuation_token(token);
+            }
+            let url = action.sign(SIGNED_FOR);
+            let response = self.http.get(url.as_str()).call().map_err(unreachable)?;
+            let status = response.status().as_u16();
+            let text = response
+                .into_body()
+                .read_to_string()
+                .map_err(|e| io::Error::other(format!("listing: {e}")))?;
+            if status != 200 {
+                return Err(failed("listing", status, &text));
+            }
+            let page = ListObjectsV2::parse_response(&text)
+                .map_err(|e| io::Error::other(format!("listing: {e}")))?;
+            out.extend(page.contents);
+            match page.next_continuation_token {
+                Some(next) => token = Some(next),
+                None => break,
+            }
+        }
+        out.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(out)
     }
 }
 
@@ -275,46 +339,20 @@ impl Store for S3Store {
     }
 
     fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
-        Ok(self
-            .list_tagged(prefix)?
-            .into_iter()
-            .map(|(name, _)| name)
-            .collect())
+        Ok(self.listed(prefix)?.into_iter().map(|o| o.key).collect())
     }
 
     fn list_tagged(&self, prefix: &str) -> io::Result<Vec<(String, Option<String>)>> {
-        let mut out = Vec::new();
-        let mut token: Option<String> = None;
-        loop {
-            let mut action = self.bucket.list_objects_v2(Some(&self.credentials));
-            action.with_prefix(prefix);
-            if let Some(token) = &token {
-                action.with_continuation_token(token);
-            }
-            let url = action.sign(SIGNED_FOR);
-            let response = self.http.get(url.as_str()).call().map_err(unreachable)?;
-            let status = response.status().as_u16();
-            let text = response
-                .into_body()
-                .read_to_string()
-                .map_err(|e| io::Error::other(format!("listing: {e}")))?;
-            if status != 200 {
-                return Err(failed("listing", status, &text));
-            }
-            let page = ListObjectsV2::parse_response(&text)
-                .map_err(|e| io::Error::other(format!("listing: {e}")))?;
-            out.extend(
-                page.contents
-                    .into_iter()
-                    .map(|o| (o.key, (!o.etag.is_empty()).then_some(o.etag))),
-            );
-            match page.next_continuation_token {
-                Some(next) => token = Some(next),
-                None => break,
-            }
-        }
-        out.sort();
-        Ok(out)
+        Ok(self
+            .listed(prefix)?
+            .into_iter()
+            .map(|o| (o.key, (!o.etag.is_empty()).then_some(o.etag)))
+            .collect())
+    }
+
+    /// ListObjectsV2's `Size`.
+    fn list_sized(&self, prefix: &str) -> io::Result<Vec<(String, u64)>> {
+        Ok(self.listed(prefix)?.into_iter().map(|o| (o.key, o.size)).collect())
     }
 
     fn delete(&self, name: &str) -> io::Result<()> {
@@ -331,5 +369,29 @@ impl Store for S3Store {
                 &response.into_body().read_to_string().unwrap_or_default(),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const H: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn usage_counts_every_object_but_a_probe_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FolderStore::new(dir.path());
+        assert_eq!(usage(&store).unwrap(), Usage::default());
+        let large = vec![7u8; (4 << 20) + 17];
+        assert!(store.put_new(&format!("o/{H}"), &large).unwrap());
+        assert!(store.put_new(&format!("c/{H}"), b"chunk").unwrap());
+        assert!(store.put_new(&format!("m/{H}/1"), b"manifest").unwrap());
+        // A connection's check, between its write and its removal.
+        assert!(store.put_new(&format!("probe/{H}"), b"probe").unwrap());
+        assert_eq!(
+            usage(&store).unwrap(),
+            Usage { bytes: large.len() as u64 + 5 + 8, objects: 3 }
+        );
     }
 }

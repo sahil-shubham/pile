@@ -411,6 +411,7 @@ impl Pad {
         if self.embedded {
             return;
         }
+        crate::welcome::used(crate::welcome::Key::Ask, cx);
         if let Some(id) = self.thread_at(cx) {
             return self.open_card(&id, window, cx);
         }

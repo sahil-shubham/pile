@@ -1,0 +1,17 @@
+[package]
+name = "pile-import"
+description = "Bringing other apps' notes into a pile: an Obsidian vault copied in, its daily notes made pile's days, the vault left as it was"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# Writing the copy (`save::write_new`, never over a file) and starting each page's history (`Doc::open`).
+pile-core.workspace = true
+jiff = "0.2.38"
+# The vault's settings (`.obsidian/*.json`).
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = { version = "3.27.0", default-features = false }

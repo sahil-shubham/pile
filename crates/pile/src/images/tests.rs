@@ -706,3 +706,153 @@ fn the_stamp_changes_when_the_file_is_written_again() {
     std::fs::copy(fixture("screenshot-144.png"), &path).unwrap();
     assert_ne!(stamp(), rewritten);
 }
+
+/// The bucket two devices share: its folder, and how to reach it with the pile's keys.
+fn shared(bucket: &Path) -> pile_sync::connection::Connection {
+    pile_sync::connection::Connection {
+        endpoint: format!("file://{}", bucket.display()),
+        key: "05".repeat(32),
+        ..Default::default()
+    }
+}
+
+/// A Mac that knows the phone has `assets/fern.png` and doesn't have it itself: the phone synced
+/// it, and the Mac synced keeping only what it shows.
+fn fern_on_the_phone() -> (tempfile::TempDir, pile_core::PileDir, pile_sync::connection::Connection) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let connection = shared(&root.join("bucket"));
+    std::fs::create_dir_all(root.join("bucket")).unwrap();
+    let (store, keys) = (connection.store().unwrap(), connection.keys().unwrap());
+    let phone = pile_core::PileDir::new(root.join("Phone"), "01J9ZK3Q6V8M2T4N7R1B5C0D9F");
+    phone.ensure().unwrap();
+    std::fs::create_dir_all(phone.root().join("assets")).unwrap();
+    std::fs::copy(fixture("screenshot-144.png"), phone.root().join("assets/fern.png")).unwrap();
+    let now = pile_core::time::now();
+    pile_sync::Sync::new(&phone, store.as_ref(), &keys, "iPhone").run(&now).unwrap();
+    let mac = pile_core::PileDir::new(root.join("Mac"), "01J9ZK3Q6V8M2T4N7R1B5C0D9E");
+    mac.ensure().unwrap();
+    pile_sync::Sync::new(&mac, store.as_ref(), &keys, "Mac")
+        .keep(pile_sync::files::Keep::OnView { cap: pile_sync::files::PHONE_CAP })
+        .run(&now)
+        .unwrap();
+    assert!(!mac.root().join("assets/fern.png").exists(), "kept only what it shows");
+    (dir, mac, connection)
+}
+
+/// The bucket as `connection` reaches it, but every read waits while `held` and fails while
+/// `failing`.
+struct Unsteady {
+    inner: Box<dyn pile_sync::Store>,
+    held: Arc<(Mutex<bool>, Condvar)>,
+    failing: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl pile_sync::Store for Unsteady {
+    fn put_new(&self, name: &str, bytes: &[u8]) -> io::Result<bool> {
+        self.inner.put_new(name, bytes)
+    }
+    fn get(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
+        let (lock, released) = &*self.held;
+        let _held = released
+            .wait_while(lock.lock().unwrap(), |held| *held)
+            .unwrap();
+        if self.failing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(io::Error::other("offline"));
+        }
+        self.inner.get(name)
+    }
+    fn list(&self, prefix: &str) -> io::Result<Vec<String>> {
+        self.inner.list(prefix)
+    }
+    fn delete(&self, name: &str) -> io::Result<()> {
+        self.inner.delete(name)
+    }
+}
+
+struct Fetching {
+    source: Source,
+    fetcher: Arc<Fetcher>,
+    held: Arc<(Mutex<bool>, Condvar)>,
+    failing: Arc<std::sync::atomic::AtomicBool>,
+    ended: std::sync::mpsc::Receiver<()>,
+}
+
+impl Fetching {
+    fn new(mac: &pile_core::PileDir, connection: pile_sync::connection::Connection, note_dir: PathBuf) -> Fetching {
+        let held = Arc::new((Mutex::new(false), Condvar::new()));
+        let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tell, ended) = std::sync::mpsc::channel();
+        let tell = Mutex::new(tell);
+        let (h, f) = (held.clone(), failing.clone());
+        let fetcher = Arc::new(Fetcher::new(
+            mac.clone(),
+            Box::new(move || {
+                let inner = connection.store()?;
+                let store: Box<dyn pile_sync::Store> = Box::new(Unsteady { inner, held: h.clone(), failing: f.clone() });
+                Ok((store, connection.keys()?))
+            }),
+            pile_sync::files::Keep::Everything,
+            Box::new(move || tell.lock().unwrap().send(()).unwrap()),
+        ));
+        let slot = FetcherSlot::default();
+        *slot.lock().unwrap() = Some(fetcher.clone());
+        let source = Source::new(note_dir, mac.root().to_path_buf()).with_fetcher(slot);
+        Fetching { source, fetcher, held, failing, ended }
+    }
+
+    fn hold(&self, held: bool) {
+        *self.held.0.lock().unwrap() = held;
+        self.held.1.notify_all();
+    }
+
+    fn ended(&self) {
+        self.ended.recv_timeout(Duration::from_secs(20)).expect("the fetch ended");
+    }
+}
+
+#[test]
+fn an_image_on_another_device_is_fetched_once_and_then_shows() {
+    let (_dir, mac, connection) = fern_on_the_phone();
+    let days = mac.root().join("days");
+    let fetching = Fetching::new(&mac, connection, days.clone());
+    fetching.hold(true);
+    let reference = "![](../assets/fern.png)";
+    assert_eq!(fetching.source.info(reference), ImageInfo::Fetching);
+    assert_eq!(fetching.source.info(reference), ImageInfo::Fetching, "asked again while it comes");
+    assert_eq!(fetching.source.info("![[fern.png]]"), ImageInfo::Fetching, "by name too");
+    fetching.hold(false);
+    fetching.ended();
+    assert!(
+        fetching.ended.recv_timeout(Duration::from_millis(300)).is_err(),
+        "one fetch for the file, however often it was asked"
+    );
+    assert!(matches!(fetching.source.info(reference), ImageInfo::Size(_)));
+    assert_eq!(
+        std::fs::read(mac.root().join("assets/fern.png")).unwrap(),
+        std::fs::read(fixture("screenshot-144.png")).unwrap()
+    );
+    assert_eq!(
+        fetching.source.info("![](../assets/nowhere.png)"),
+        ImageInfo::Missing("../assets/nowhere.png".into()),
+        "a file no device has is missing"
+    );
+}
+
+#[test]
+fn an_image_that_cant_be_fetched_says_its_elsewhere_until_a_sync_lets_it_try_again() {
+    let (_dir, mac, connection) = fern_on_the_phone();
+    let fetching = Fetching::new(&mac, connection, mac.root().to_path_buf());
+    fetching.failing.store(true, std::sync::atomic::Ordering::SeqCst);
+    let reference = "![](assets/fern.png)";
+    assert_eq!(fetching.source.info(reference), ImageInfo::Fetching);
+    fetching.ended();
+    assert_eq!(fetching.source.info(reference), ImageInfo::Offline);
+    assert_eq!(fetching.source.info(reference), ImageInfo::Offline, "not tried again on every ask");
+
+    fetching.failing.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(fetching.fetcher.retry(), "a sync lets it try again");
+    assert_eq!(fetching.source.info(reference), ImageInfo::Fetching);
+    fetching.ended();
+    assert!(matches!(fetching.source.info(reference), ImageInfo::Size(_)));
+}

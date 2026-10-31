@@ -45,6 +45,20 @@ pub struct EditorSettings {
     /// The same for typewriter mode.
     #[serde(default)]
     pub typewriter_explained: bool,
+    /// The same for private mode (`private`).
+    #[serde(default)]
+    pub private_explained: bool,
+    /// Whether the line's age ("You, just now") has been explained, the first time it showed.
+    #[serde(default)]
+    pub line_age_explained: bool,
+    /// Whether anything has been written in this pile since the welcome existed: once it has, the
+    /// welcome on a new pile's first page never comes back (`welcome`).
+    #[serde(default)]
+    pub welcomed: bool,
+    /// The keys the empty-day hint names that have been used, by name (`welcome::Key`): the hint
+    /// stops once each has been.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hint_keys_used: Vec<String>,
     /// Where images show (View → Image Previews): in the page, under their lines, or only under
     /// the caret's line while it's on one. Settings written before it existed read as in the page.
     #[serde(default)]
@@ -82,6 +96,10 @@ impl Default for EditorSettings {
             typewriter: false,
             focus_explained: false,
             typewriter_explained: false,
+            private_explained: false,
+            line_age_explained: false,
+            welcomed: false,
+            hint_keys_used: Vec::new(),
             image_previews: ImagePreviews::InPage,
         }
     }

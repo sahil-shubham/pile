@@ -153,6 +153,10 @@ pub struct State {
     /// Waiting to hear how the next sync to start goes: how many chunks it sent, or what
     /// stopped it (`sync_reporting`).
     reports: Vec<futures::channel::oneshot::Sender<Result<usize, String>>>,
+    /// Told when a fetch of a file another device has ends (`images::Fetcher`).
+    fetched: futures::channel::mpsc::UnboundedSender<()>,
+    /// What the bucket holds, as last measured (`measure_usage`).
+    usage: Option<pile_sync::Usage>,
 }
 
 /// Asks the system to keep the app running for a while; what it returns says it's done.
@@ -200,10 +204,11 @@ pub fn init_with(name: Option<String>, secrets: Arc<dyn Secrets>, run: Arc<Run>,
         eprintln!("pile sync: {error}");
         None
     });
+    let (fetched, mut fetches) = futures::channel::mpsc::unbounded::<()>();
     cx.set_global(State {
         secrets,
         run,
-        connection,
+        connection: connection.clone(),
         connected: 0,
         name: name.unwrap_or_else(connection::device_name),
         running: false,
@@ -214,7 +219,17 @@ pub fn init_with(name: Option<String>, secrets: Arc<dyn Secrets>, run: Arc<Run>,
         keep_running: None,
         kept: None,
         reports: Vec::new(),
+        fetched,
+        usage: None,
     });
+    install_fetcher(connection, cx);
+    // A file fetched for a page shows on every page that wants it.
+    cx.spawn(async move |cx| {
+        while futures::StreamExt::next(&mut fetches).await.is_some() {
+            cx.update(images_changed);
+        }
+    })
+    .detach();
     // Every window says when it becomes active or stops being active.
     cx.observe_new::<gpui_kit::base::Root>(|_, window, cx| {
         if let Some(window) = window {
@@ -880,13 +895,153 @@ pub fn disconnect(cx: &mut App) -> Result<(), String> {
 
 fn keep(connection: Option<Connection>, cx: &mut App) {
     let state = cx.global_mut::<State>();
-    state.connection = connection;
+    state.connection = connection.clone();
     state.connected += 1;
     state.last = None;
+    state.usage = None;
+    install_fetcher(connection, cx);
     // In front: what syncs follows the connection (a server's doorbell, or the 30 seconds).
-    if state.front {
+    if cx.global::<State>().front {
         let timer = timer(cx);
         cx.global_mut::<State>().timer = Some(timer);
+    }
+}
+
+/// What this device keeps of the files other devices have: the iPhone what it showed, up to
+/// `PHONE_CAP`; the rest everything.
+#[cfg(target_os = "ios")]
+pub const KEEP: pile_sync::files::Keep = pile_sync::files::Keep::OnView {
+    cap: pile_sync::files::PHONE_CAP,
+};
+#[cfg(not(target_os = "ios"))]
+pub const KEEP: pile_sync::files::Keep = pile_sync::files::Keep::Everything;
+
+/// Lets pages bring images other devices have here through `connection` (none: they can't).
+fn install_fetcher(connection: Option<Connection>, cx: &mut App) {
+    match connection {
+        Some(connection) => fetch_through(Box::new(move || Ok((connection.store()?, connection.keys()?))), cx),
+        None => *fetcher_slot(cx).lock().unwrap_or_else(PoisonError::into_inner) = None,
+    }
+}
+
+/// Lets pages bring images other devices have here through the store and keys `open` gives (the
+/// connection's; tests stand in their own), keeping what this device keeps (`KEEP`). Each fetch
+/// that ends has every open page ask about its images again.
+pub fn fetch_through(open: Box<crate::images::Open>, cx: &mut App) {
+    let tell = cx.global::<State>().fetched.clone();
+    let fetcher = crate::images::Fetcher::new(
+        windows::pile(cx),
+        open,
+        KEEP,
+        Box::new(move || {
+            // Fails only once nothing listens: pile is quitting.
+            tell.unbounded_send(()).ok();
+        }),
+    );
+    *fetcher_slot(cx).lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(fetcher));
+}
+
+/// The slot pages' image sources find the fetcher in (`images::Source::with_fetcher`): one per
+/// app, there before sync starts, empty while this device doesn't sync.
+#[derive(Default)]
+struct Fetchers(crate::images::FetcherSlot);
+impl Global for Fetchers {}
+
+pub fn fetcher_slot(cx: &mut App) -> crate::images::FetcherSlot {
+    cx.default_global::<Fetchers>().0.clone()
+}
+
+/// Every open page asks about its images again.
+fn images_changed(cx: &mut App) {
+    for pad in windows::pads(cx) {
+        pad.update(cx, |pad, _, cx| pad.images_changed(cx));
+    }
+}
+
+/// What the bucket holds, as last measured; `None` until then, or when this device doesn't sync.
+pub fn usage(cx: &App) -> Option<pile_sync::Usage> {
+    cx.try_global::<State>()?.usage
+}
+
+/// Measures what the bucket holds (`pile_sync::usage`) off the UI thread; Settings, which shows
+/// it, asks when it opens, and every sync asks after it.
+pub fn measure_usage(cx: &mut App) -> Task<()> {
+    let Some(state) = cx.try_global::<State>() else {
+        return Task::ready(());
+    };
+    let Some(connection) = state.connection.clone() else {
+        return Task::ready(());
+    };
+    let connected = state.connected;
+    cx.spawn(async move |cx| {
+        let usage = cx
+            .background_spawn(async move { pile_sync::usage(connection.store()?.as_ref()) })
+            .await;
+        cx.update(|cx| match usage {
+            Ok(usage) => {
+                let state = cx.global_mut::<State>();
+                if state.connected == connected {
+                    state.usage = Some(usage);
+                    cx.refresh_windows();
+                }
+            }
+            Err(error) => eprintln!("pile sync: couldn't measure the bucket: {error}"),
+        });
+    })
+}
+
+/// Whether `connection`'s bucket is Cloudflare's (R2), whose free tier the usage line names: an
+/// R2 endpoint, or a server that's a Worker on Cloudflare.
+pub fn on_cloudflare(connection: &Connection) -> bool {
+    let host = |url: &str| {
+        let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+        rest.split(['/', ':']).next().unwrap_or("").to_ascii_lowercase()
+    };
+    match &connection.server {
+        Some(server) => {
+            server.account.is_some() || server.bucket.is_some() || host(&server.url).ends_with(".workers.dev")
+        }
+        None => host(&connection.endpoint).ends_with(".r2.cloudflarestorage.com"),
+    }
+}
+
+/// Cloudflare's free storage on R2, and where the usage line starts saying replaced files count.
+const R2_FREE: u64 = 10_000_000_000;
+const R2_NEARLY: u64 = 8_000_000_000;
+
+/// What Settings says the bucket holds: how much, against Cloudflare's free 10 GB on R2, and past
+/// 8 GB there, that what's deleted or replaced still takes its space (objects are locked).
+pub fn usage_lines(usage: &pile_sync::Usage, cloudflare: bool) -> Vec<String> {
+    let used = amount(usage.bytes);
+    if !cloudflare {
+        return vec![format!("Using {used}")];
+    }
+    let mut lines = vec![format!("Using {used} of the {} Cloudflare gives free", amount(R2_FREE))];
+    if usage.bytes > R2_NEARLY {
+        lines.push(
+            "Files you delete or replace keep their space for a while: everything in the bucket is locked so it can't be lost."
+                .into(),
+        );
+    }
+    lines
+}
+
+/// Bytes in decimal units, as Finder and Cloudflare count them: "412 MB", "1.2 GB".
+fn amount(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if bytes < 1000 {
+        return format!("{bytes} bytes");
+    }
+    let mut value = bytes as f64 / 1000.0;
+    let mut unit = 0;
+    while value >= 999.5 && unit < UNITS.len() - 1 {
+        value /= 1000.0;
+        unit += 1;
+    }
+    if value < 9.95 && value.fract() >= 0.05 {
+        format!("{value:.1} {}", UNITS[unit])
+    } else {
+        format!("{value:.0} {}", UNITS[unit])
     }
 }
 
@@ -937,11 +1092,13 @@ pub fn sync_now(cx: &mut App) {
             for report in reports {
                 report.send(result.as_ref().map(|r| r.sent).map_err(|e| e.to_string())).ok();
             }
+            let mut arrived = false;
             let last = match result {
                 Ok(report) => {
                     for problem in &report.problems {
                         eprintln!("pile sync: {problem}");
                     }
+                    arrived = !report.files.is_empty();
                     Ok(Synced {
                         at: now(),
                         problems: report.problems,
@@ -952,6 +1109,18 @@ pub fn sync_now(cx: &mut App) {
                     Err(error.to_string())
                 }
             };
+            // Images that came, and those a fetch couldn't get before, show on the open pages.
+            // Keeping only what it shows, a sync may have learned of images other devices have
+            // that a page couldn't find: it asks again, and fetches them.
+            let fetcher = fetcher_slot(cx).lock().unwrap_or_else(PoisonError::into_inner).clone();
+            let retried = fetcher.is_some_and(|f| f.retry());
+            let learned = matches!(KEEP, pile_sync::files::Keep::OnView { .. }) && last.is_ok();
+            if arrived || retried || learned {
+                images_changed(cx);
+            }
+            if last.is_ok() {
+                measure_usage(cx).detach();
+            }
             let state = cx.global_mut::<State>();
             state.running = false;
             if state.connected == connected {
@@ -969,7 +1138,10 @@ pub fn sync_now(cx: &mut App) {
 fn run(pile: &PileDir, connection: &Connection, name: &str, open: &Opened) -> io::Result<pile_sync::Report> {
     let store = connection.store()?;
     let keys = connection.keys()?;
-    Sync::new(pile, store.as_ref(), &keys, name).on_open(open).run(&now())
+    Sync::new(pile, store.as_ref(), &keys, name)
+        .on_open(open)
+        .keep(KEEP)
+        .run(&now())
 }
 
 /// A link another device wrote into this one's folder (`scripts/ios.sh device --sync`): the file
@@ -1386,4 +1558,41 @@ pub(crate) fn ask_secret_or_blank(prompt: &str) -> Result<String, String> {
         println!();
     }
     answer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn usage(bytes: u64) -> pile_sync::Usage {
+        pile_sync::Usage { bytes, objects: 1 }
+    }
+
+    #[test]
+    fn settings_says_what_the_bucket_holds_against_cloudflares_free_ten_gb() {
+        assert_eq!(usage_lines(&usage(412_300_000), false), ["Using 412 MB"]);
+        assert_eq!(
+            usage_lines(&usage(412_300_000), true),
+            ["Using 412 MB of the 10 GB Cloudflare gives free"]
+        );
+        assert_eq!(usage_lines(&usage(1_240_000_000), true)[0], "Using 1.2 GB of the 10 GB Cloudflare gives free");
+        let nearly = usage_lines(&usage(8_400_000_000), true);
+        assert_eq!(nearly[0], "Using 8.4 GB of the 10 GB Cloudflare gives free");
+        assert!(nearly[1].contains("delete or replace"), "{nearly:?}");
+        assert_eq!(usage_lines(&usage(8_400_000_000), false).len(), 1, "only Cloudflare's tier is named");
+        assert_eq!(usage_lines(&usage(0), false), ["Using 0 bytes"]);
+    }
+
+    #[test]
+    fn cloudflare_is_an_r2_endpoint_or_a_worker() {
+        let r2 = Connection { endpoint: "https://acct.r2.cloudflarestorage.com".into(), ..Connection::default() };
+        let b2 = Connection { endpoint: "https://s3.us-west-004.backblazeb2.com".into(), ..Connection::default() };
+        let folder = Connection { endpoint: "file:///tmp/bucket".into(), ..Connection::default() };
+        assert!(on_cloudflare(&r2));
+        assert!(!on_cloudflare(&b2));
+        assert!(!on_cloudflare(&folder));
+        let key = pile_protocol::device::DeviceKey::from_seed(&[7; 32]);
+        assert!(on_cloudflare(&Connection::on_server("https://pile-k3f9.someone.workers.dev", &key, &[5; 32])));
+        assert!(!on_cloudflare(&Connection::on_server("https://pile.example.net", &key, &[5; 32])));
+    }
 }

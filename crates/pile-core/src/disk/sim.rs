@@ -706,7 +706,8 @@ impl Sim {
         0x5157_0000 + self.0.id
     }
 
-    /// `path`'s components under the root.
+    /// `path`'s components under the root. A name over 255 bytes is refused, as real file
+    /// systems (APFS, ext4) do.
     fn rel(&self, path: &Path) -> io::Result<Vec<OsString>> {
         let rest = path
             .strip_prefix(&self.0.root)
@@ -714,6 +715,9 @@ impl Sim {
         let mut rel = Vec::new();
         for component in rest.components() {
             match component {
+                Component::Normal(name) if name.len() > 255 => {
+                    return Err(error(libc::ENAMETOOLONG));
+                }
                 Component::Normal(name) => rel.push(name.to_owned()),
                 Component::CurDir => {}
                 Component::ParentDir => {

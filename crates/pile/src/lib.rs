@@ -6,8 +6,10 @@ pub mod code_highlight;
 pub mod check;
 pub mod history;
 pub mod context_menu;
+pub mod feedback;
 pub mod highlight;
 pub mod icon;
+pub mod import_flow;
 pub mod images;
 pub mod links;
 pub mod markdown;
@@ -30,6 +32,7 @@ pub mod sync_server;
 pub mod thread;
 pub mod touch;
 pub mod vim_config;
+pub mod welcome;
 pub mod windows;
 
 use gpui_kit::base::input as editor;
@@ -181,6 +184,15 @@ pub fn init(cx: &mut App) {
             shortcuts::CloseShortcuts,
             Some(shortcuts::CONTEXT),
         ),
+        KeyBinding::new("escape", import_flow::CloseImport, Some(import_flow::CONTEXT)),
+        // Send Feedback: Esc closes it from anywhere in it; Enter in its box starts a new line.
+        KeyBinding::new("escape", feedback::CloseFeedback, Some(feedback::CONTEXT)),
+        KeyBinding::new("escape", feedback::CloseFeedback, Some("Feedback > Input")),
+        KeyBinding::new(
+            "enter",
+            editor::Enter { secondary: false, shift: false },
+            Some("Feedback > Input"),
+        ),
         // The agent's setup, the same way: Esc from either field, back to the question.
         KeyBinding::new("escape", agent::CloseSetup, Some(agent::CONTEXT)),
         KeyBinding::new("escape", agent::CloseSetup, Some("AgentSetup > Input")),
@@ -253,12 +265,14 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &ToggleVim, cx| toggle_vim(cx));
     cx.on_action(|_: &ChooseBackupFolder, cx| backup::choose_folder(cx));
     cx.on_action(|_: &BackUpNow, cx| backup::back_up_now(cx));
+    cx.on_action(|_: &import_flow::ImportFromObsidian, cx| import_flow::open(cx));
     cx.on_action(|_: &settings_page::OpenSettings, cx| settings_page::open(cx));
     // The page's text size is the app's, not a window's: these work in any window.
     cx.on_action(|_: &TextBigger, cx| resize_text(Some(true), cx));
     cx.on_action(|_: &TextSmaller, cx| resize_text(Some(false), cx));
     cx.on_action(|_: &TextActualSize, cx| resize_text(None, cx));
     cx.on_action(|_: &ShowShortcuts, cx| shortcuts::open(cx));
+    cx.on_action(|_: &feedback::SendFeedback, cx| feedback::open(cx));
     cx.on_action(|_: &TogglePrivate, cx| private::toggle(cx));
     cx.on_action(|_: &ToggleSourceMode, cx| toggle_source_mode(cx));
     cx.on_action(|_: &ToggleLineNumbers, cx| toggle_line_numbers(cx));
@@ -430,17 +444,7 @@ fn toggle_writing_mode(mode: WritingMode, cx: &mut App) {
                 "Typewriter Mode: the line you write on stays in the middle. F9 turns it off."
             }
         };
-        // The window in front; its pad directly, as a key's action runs inside its window.
-        let active = cx.active_window();
-        let pads = windows::pads(cx);
-        let front = pads
-            .iter()
-            .find(|w| Some(w.window) == active)
-            .or_else(|| pads.first());
-        if let Some(w) = front {
-            w.pad
-                .update(cx, |pad, cx| pad.say(text, pad::Lasts::Briefly, cx));
-        }
+        welcome::say_in_front(text, cx);
     }
 }
 
@@ -506,6 +510,8 @@ pub fn menus(
             MenuItem::action("Open…", OpenFile),
             MenuItem::action("Rename…", RenameNote),
             MenuItem::action("Share…", ShareNote),
+            MenuItem::separator(),
+            MenuItem::action("Import from Obsidian…", import_flow::ImportFromObsidian),
             MenuItem::separator(),
             MenuItem::action("Move to Trash", MoveToTrash),
             MenuItem::separator(),
@@ -574,7 +580,11 @@ pub fn menus(
             ])),
             MenuItem::action("Private Mode", TogglePrivate).checked(private),
         ]),
-        Menu::new("Help").items([MenuItem::action("Keyboard Shortcuts", ShowShortcuts)]),
+        Menu::new("Help").items([
+            MenuItem::action("Keyboard Shortcuts", ShowShortcuts),
+            MenuItem::separator(),
+            MenuItem::action("Send Feedback…", feedback::SendFeedback),
+        ]),
     ]
 }
 

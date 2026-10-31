@@ -227,6 +227,7 @@ pub fn init(pile: PileDir, cx: &mut App) {
     });
     crate::style::set_text_size(settings.editor.text_size, cx);
     crate::agent::init(&pile, cx);
+    crate::welcome::init(&pile, &settings, cx);
     cx.set_global(Windows {
         pile,
         open: Vec::new(),

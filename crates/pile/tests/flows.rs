@@ -1084,7 +1084,10 @@ fn png(w: u32, h: u32, red: u8) -> Vec<u8> {
 impl App<'_> {
     /// Every image the page lays out: where it leads, and whether it's drawn.
     fn images(&mut self) -> Vec<(pile::images::Target, bool)> {
-        self.cx.update(|cx| self.pad.read(cx).images_shown(cx))
+        self.cx.update(|cx| {
+            let shown = self.pad.read(cx).images_shown(cx);
+            shown.into_iter().map(|(t, s)| (t, s == pile_editor::figure::Shows::Image)).collect()
+        })
     }
 }
 

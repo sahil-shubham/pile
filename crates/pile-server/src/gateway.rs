@@ -662,12 +662,7 @@ impl<B: Bucket, C: Control> Gateway<B, C> {
         let mut after = after.map(|a| if a.starts_with(SERVER) { PAST_SERVER.to_owned() } else { a });
         loop {
             let page = self.bucket.list(prefix, after.as_deref(), PAGE).await?;
-            let names: Vec<api::Listed> = page
-                .names
-                .into_iter()
-                .filter(|(n, _)| !n.starts_with(SERVER))
-                .map(|(name, etag)| api::Listed { name, etag })
-                .collect();
+            let names: Vec<api::Listed> = page.names.into_iter().filter(|l| !l.name.starts_with(SERVER)).collect();
             let next = match page.next {
                 // The page ends inside `s/`: from its last name of anyone else's, or, if it had
                 // none, past `s/` at once.

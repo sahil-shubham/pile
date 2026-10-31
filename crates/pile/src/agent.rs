@@ -35,6 +35,11 @@ const KEYCHAIN_USER: &str = "api-key";
 pub const DEFAULT_MODEL: &str = "anthropic/claude-sonnet-4.5";
 /// Where OpenRouter makes keys; the setup links to it.
 pub const KEYS_URL: &str = "https://openrouter.ai/keys";
+/// What the setup says of the question and of later: Esc leaves it, the question kept, and
+/// Settings is where to connect another time.
+pub const SETUP_LATER: &str = "Your question stays in the note. Not now? Esc, and connect later in pile → Settings… → Agent; then ⌘↩ sends it.";
+/// The same on the phone, whose Settings is at the foot of the panel.
+const SETUP_LATER_PHONE: &str = "Your question stays in the note. Not now? Connect later in Settings, at the foot of the panel.";
 
 gpui_kit::actions!(
     pile,
@@ -618,7 +623,7 @@ impl Render for Setup {
                     .pb_2()
                     .text_size(small)
                     .text_color(p.muted)
-                    .child("Your question stays in the note: once connected, ⌘↩ sends it."),
+                    .child(if crate::touch::enabled(cx) { SETUP_LATER_PHONE } else { SETUP_LATER }),
             )
             .child(label("Key"))
             .child(field(&self.key))
@@ -635,7 +640,7 @@ impl Render for Setup {
                     .pt_2()
                     .text_size(small)
                     .text_color(p.muted)
-                    .child("↩ to connect · ⇥ next field · Esc back to the question"),
+                    .child("↩ to connect · ⇥ next field · Esc not now"),
             )
     }
 }

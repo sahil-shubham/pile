@@ -234,7 +234,8 @@ gives the words for the key already in use. Nothing in the bucket changes.
 
 Your notes and their history: every page that synced. **Not** images, other files or threads, which sync doesn't
 carry yet (`PLAN-sync.md:529-533`). Folder snapshots carry those and need no key (`backup.rs`). The recovery screen
-and the kit both say so. When sync starts carrying files, that sentence goes.
+and the kit both say so. When sync starts carrying files, that sentence goes. **Done (2026-10-31):** sync carries files
+(`PLAN-sync.md` "Files"); the screen and the kit now say pictures and other files come back too.
 
 ### 4.6 What the kit can't do
 
@@ -339,7 +340,7 @@ but can't read them", `settings_page.rs` `SYNC_LINE_MAC`). Words in **bold** are
 >
 > **To get your pile back:** install pile. In Settings → Sync, choose Recover with your recovery words…, type the
 > words, sign in with the Cloudflare account above, and pick the bucket above. pile brings back your notes and their
-> history. (Pictures and other files come back from your snapshots folder, if you kept one.)
+> history, and your pictures and other files.
 >
 > **Keep it safe.** Print it, or write the words by hand. Keep it with your passport or important papers, and give a
 > copy to someone you trust. Don't keep it only on your computer, don't photograph it, and don't write your

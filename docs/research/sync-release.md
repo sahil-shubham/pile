@@ -545,6 +545,23 @@ No pile crash reports exist on this Mac (`~/Library/Logs/DiagnosticReports`).
 | Sentry or similar | A third party gets stack traces, which can hold note text | No: "no telemetry" (`PLAN-roadmap.md:57`) |
 | Own endpoint (a Worker on `pile.quest`), opt-in per report | Sahil's infrastructure | When other people use pile |
 
+**Built 2026-10-31: Send Feedback** (Help → Send Feedback… on the Mac, Settings → Send Feedback… on the iPhone;
+`crates/pile/src/feedback.rs`). One entry for problems and ideas alike. A box to write in, and two things to add,
+both off until ticked: a screenshot of the window you were in (the Mac: `CGWindowListCreateImage` on pile's own
+window, no Screen Recording permission), and diagnostics, shown in full before anything goes and attached exactly as
+shown (`diagnostics.txt`): pile's version and commit (the bundle's `CFBundleVersion`, which `bundle.sh` and now
+`ios.sh` set to it), the system and device model, the newest parser faults in `.pile/faults/` (their message and
+page; the page text a fault keeps is only counted), the newest crash reports for pile in
+`~/Library/Logs/DiagnosticReports` cut to the crashed thread, and the last 200 lines of pile's own log. That log is
+new: pile only ever wrote to stderr, which goes nowhere when the app starts from Finder, so `feedback::keep_log` sends
+it to `~/Library/Logs/pile/pile.log` (1 MB, then `pile.old.log`) when no terminal shows it; panics land there too,
+on the iPhone as well. In everything sent, quoted parts of a line become `…` (a panic quotes the string it sliced),
+the home folder `~`, and note and folder names ‹a note› unless "Include note names" is ticked. Sending writes a new
+email to Sahil in your own mail app (`NSSharingService`'s Compose Email, files attached), to send or not; without a
+mail app that takes it, the files go to a folder in Downloads and the address is copied. The iPhone hands them to
+the share sheet and copies the address; it has no screenshot option, as Settings covers the page (the phone's own
+screenshot can be added in Mail). pile sends nothing itself.
+
 ### 5.8 Sync format versions across devices (built 2026-10-26: format 1)
 
 Before: nothing versioned the format: the manifest had no version, log records are a tagged enum, only the envelope

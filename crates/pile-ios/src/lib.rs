@@ -72,7 +72,15 @@ pub unsafe extern "C" fn pile_ios_open_url(url: *const std::ffi::c_char) {
 pub extern "C" fn pile_ios_register() {
     let main_at = SystemTime::now();
     mark("uikit");
-    std::panic::set_hook(Box::new(|info| nslog(&format!("pile panicked: {info}"))));
+    // What pile writes to stderr, a panic's message too, goes to its log for Settings → Send
+    // Feedback… (a measured launch keeps its stderr); panics go to the device log as well.
+    if !pile::perf::bench_mode() {
+        pile::feedback::keep_log();
+    }
+    std::panic::set_hook(Box::new(|info| {
+        eprintln!("pile panicked: {info}");
+        nslog(&format!("pile panicked: {info}"))
+    }));
     let _ = log::set_logger(&NsLog).map(|()| log::set_max_level(log::LevelFilter::Info));
     if std::env::var_os("PILE_BENCH_MERGE").is_some() {
         bench_merge();

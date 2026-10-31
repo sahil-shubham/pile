@@ -402,6 +402,8 @@ pub struct Source {
     /// The images under the root by name, listed when a reference first needs them and again
     /// when one is missing and the list is older than `NAMES_FRESH`.
     names: Mutex<Option<(Arc<Names>, Instant)>>,
+    /// Brings images the pile's other devices have here, while this device syncs.
+    fetcher: FetcherSlot,
 }
 
 impl Source {
@@ -410,7 +412,17 @@ impl Source {
             note_dir,
             root,
             names: Mutex::new(None),
+            fetcher: FetcherSlot::default(),
         }
+    }
+
+    /// Asks `fetcher`'s fetcher, whichever is in it at the time, for references that lead nowhere here.
+    pub fn with_fetcher(self, fetcher: FetcherSlot) -> Source {
+        Source { fetcher, ..self }
+    }
+
+    fn fetcher(&self) -> Option<Arc<Fetcher>> {
+        self.fetcher.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// An image pile just stored, so a reference to it is found by name before the next listing.
@@ -445,6 +457,51 @@ impl Source {
         *names = Some((listed, Instant::now()));
         found
     }
+
+    /// What a reference that leads nowhere here shows when the pile's other devices have its file
+    /// (`pile_sync::files`): it's being brought here, or they can't be reached. `None` when this
+    /// device doesn't sync, or no device has it.
+    fn away(&self, r: &Ref) -> Option<ImageInfo> {
+        let fetcher = self.fetcher()?;
+        let raw = r.target.trim();
+        let mut targets = vec![raw];
+        if let Some((path, _)) = raw.split_once('#') {
+            targets.push(path);
+        }
+        let mut everywhere = None;
+        for target in targets.into_iter().filter(|t| !t.is_empty()) {
+            let decoded = crate::links::percent_decode(target);
+            let path = Path::new(decoded.strip_prefix("file://").unwrap_or(&decoded));
+            let candidates = if path.is_absolute() {
+                vec![path.to_path_buf()]
+            } else if r.wiki {
+                vec![self.root.join(path), self.note_dir.join(path)]
+            } else {
+                vec![self.note_dir.join(path), self.root.join(path)]
+            };
+            for candidate in candidates {
+                if let Some(rel) = fetcher.rel(&crate::links::normalize(&candidate))
+                    && let Some(info) = fetcher.ask(&rel)
+                {
+                    return Some(info);
+                }
+            }
+            // By name, as `find` does for files here (Obsidian's `![[x.png]]`).
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let all = everywhere.get_or_insert_with(|| fetcher.everywhere());
+            let found = all.iter().find(|rel: &&String| {
+                rel.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(name))
+            });
+            if let Some(rel) = found.cloned()
+                && let Some(info) = fetcher.ask(&rel)
+            {
+                return Some(info);
+            }
+        }
+        None
+    }
 }
 
 impl ImageSource for Source {
@@ -454,7 +511,9 @@ impl ImageSource for Source {
         };
         match self.resolve(&embed.r) {
             Target::Remote(url) => ImageInfo::Remote(url.into()),
-            Target::Missing(target) => ImageInfo::Missing(target.into()),
+            Target::Missing(target) => self
+                .away(&embed.r)
+                .unwrap_or_else(|| ImageInfo::Missing(target.into())),
             Target::File(path) => match header(&path) {
                 Ok(size) => ImageInfo::Size(ImageSize {
                     width: embed.width,
@@ -475,9 +534,138 @@ impl ImageSource for Source {
     ) -> Result<Arc<RenderImage>, SharedString> {
         let embed = Embed::parse(reference).ok_or("not an image")?;
         match self.resolve(&embed.r) {
-            Target::File(path) => decode_to(&path, max, private).map_err(SharedString::from),
+            Target::File(path) => {
+                if let Some(fetcher) = self.fetcher() {
+                    fetcher.shown(&path);
+                }
+                decode_to(&path, max, private).map_err(SharedString::from)
+            }
             Target::Remote(url) => Err(format!("on the web, not loaded: {url}").into()),
             Target::Missing(target) => Err(format!("not found: {target}").into()),
+        }
+    }
+}
+
+/// The pile's store and keys, opened when a fetch first needs them.
+pub type Open = dyn Fn() -> io::Result<(Box<dyn pile_sync::Store>, pile_sync::Keys)> + Send + Sync;
+
+/// The store and keys, once opened.
+type Opened = Arc<(Box<dyn pile_sync::Store>, pile_sync::Keys)>;
+
+/// Brings files the pile's other devices have here when a page shows them (`pile_sync::files`),
+/// one fetch per file at a time, each on a thread of its own. `sync` installs one while this
+/// device is connected, in the slot its pages' sources share ([`FetcherSlot`]).
+pub struct Fetcher {
+    pile: pile_core::PileDir,
+    open: Box<Open>,
+    /// Fetched files are kept under this (`pile_sync::files::fetch`).
+    cap: u64,
+    /// Whether which fetched file was shown last matters (`Keep::OnView`): it goes last.
+    on_view: bool,
+    /// Told when a fetch ends, from its thread: pages ask about their images again.
+    done: Box<dyn Fn() + Send + Sync>,
+    opened: Mutex<Option<Opened>>,
+    fetches: Mutex<Fetches>,
+}
+
+#[derive(Default)]
+struct Fetches {
+    running: std::collections::HashSet<String>,
+    /// Couldn't be fetched; asked again after the next sync ([`Fetcher::retry`]).
+    failed: std::collections::HashSet<String>,
+}
+
+/// Where an app's [`Fetcher`] is, shared by its pages' sources; empty while it doesn't sync.
+pub type FetcherSlot = Arc<Mutex<Option<Arc<Fetcher>>>>;
+
+impl Fetcher {
+    pub fn new(
+        pile: pile_core::PileDir,
+        open: Box<Open>,
+        keep: pile_sync::files::Keep,
+        done: Box<dyn Fn() + Send + Sync>,
+    ) -> Fetcher {
+        let (cap, on_view) = match keep {
+            pile_sync::files::Keep::Everything => (u64::MAX, false),
+            pile_sync::files::Keep::OnView { cap } => (cap, true),
+        };
+        Fetcher {
+            pile,
+            open,
+            cap,
+            on_view,
+            done,
+            opened: Mutex::new(None),
+            fetches: Mutex::default(),
+        }
+    }
+
+    /// Files that couldn't be fetched are tried again when next asked about; `true` if there
+    /// were any.
+    pub fn retry(&self) -> bool {
+        let mut fetches = self.fetches.lock().unwrap_or_else(PoisonError::into_inner);
+        !std::mem::take(&mut fetches.failed).is_empty()
+    }
+
+    fn store(&self) -> io::Result<Opened> {
+        let mut opened = self.opened.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(both) = opened.as_ref() {
+            return Ok(both.clone());
+        }
+        let both = Arc::new((self.open)()?);
+        *opened = Some(both.clone());
+        Ok(both)
+    }
+
+    /// `path` relative to the pile, `/`-separated, if it's in it.
+    fn rel(&self, path: &Path) -> Option<String> {
+        let rel = path.strip_prefix(self.pile.root()).ok()?;
+        let parts: Option<Vec<&str>> = rel.components().map(|c| c.as_os_str().to_str()).collect();
+        Some(parts?.join("/")).filter(|r| !r.is_empty())
+    }
+
+    fn everywhere(&self) -> Vec<String> {
+        match self.store() {
+            Ok(both) => pile_sync::files::elsewhere_all(&self.pile, &both.1),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// What `rel` shows if another device has it: a fetch is started unless one is running or
+    /// it failed since the last sync.
+    fn ask(self: &Arc<Self>, rel: &str) -> Option<ImageInfo> {
+        let both = self.store().ok()?;
+        pile_sync::files::elsewhere(&self.pile, &both.1, rel)?;
+        let mut fetches = self.fetches.lock().unwrap_or_else(PoisonError::into_inner);
+        if fetches.failed.contains(rel) {
+            return Some(ImageInfo::Offline);
+        }
+        if fetches.running.insert(rel.to_owned()) {
+            let (this, rel) = (self.clone(), rel.to_owned());
+            std::thread::spawn(move || {
+                let (store, keys) = (&both.0, &both.1);
+                let fetched = pile_sync::files::fetch(&this.pile, store.as_ref(), keys, &rel, this.cap);
+                let mut fetches = this.fetches.lock().unwrap_or_else(PoisonError::into_inner);
+                fetches.running.remove(&rel);
+                if let Err(error) = fetched {
+                    eprintln!("pile: couldn't get {rel} from the other devices: {error}");
+                    fetches.failed.insert(rel);
+                }
+                drop(fetches);
+                (this.done)();
+            });
+        }
+        Some(ImageInfo::Fetching)
+    }
+
+    /// Notes that the file at `path` is being shown, where which was shown last decides what's
+    /// let go first.
+    fn shown(&self, path: &Path) {
+        if !self.on_view {
+            return;
+        }
+        if let (Some(rel), Ok(both)) = (self.rel(path), self.store()) {
+            pile_sync::files::shown(&self.pile, &both.1, &rel);
         }
     }
 }

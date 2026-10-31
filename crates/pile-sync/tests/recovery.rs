@@ -14,11 +14,11 @@ use pile_sync::connection::{Connection, Minted};
 use pile_sync::devices::{self, Key};
 use pile_sync::{FolderStore, Keys, Store, holds_pile, opens_pile, phrase};
 
-/// The pages of a pile, by path, as they are on disk (pile's own state aside).
+/// Everything in a pile, by path, as it is on disk (pile's own state aside): pages, pictures
+/// and other files.
 fn pages(root: &Path) -> BTreeMap<String, Vec<u8>> {
     files(root)
         .into_iter()
-        .filter(|f| f.extension().is_some_and(|e| e == "md"))
         .map(|f| {
             let rel = f.strip_prefix(root).unwrap().to_string_lossy().into_owned();
             (rel, fs::read(&f).unwrap())
@@ -50,7 +50,8 @@ fn every_device_lost_the_words_bring_the_pile_back() {
     let master = Keys::generate().unwrap();
     let words = phrase::words(&master).join(" ");
 
-    // The Mac: a day page, a nested note, and an older page edited; then synced, and lost.
+    // The Mac: a day page, a nested note, an older page edited, a picture and a PDF; then
+    // synced, and lost.
     let mac_connection = minted(bucket.path(), "mac-token", "Mac", &master);
     let lost = {
         let mac = Device::new(MAC, "Mac");
@@ -61,12 +62,15 @@ fn every_device_lost_the_words_bring_the_pile_back() {
         doc.close(&now()).unwrap();
         mac.write("garden/beds/tomatoes.md", |_| "stake them in May\n".into());
         mac.write("older.md", |_| "first thought\n".into());
+        fs::create_dir_all(mac.path("assets")).unwrap();
+        fs::write(mac.path("assets/river.png"), (0..200_000u32).map(|i| (i * 7 % 251) as u8).collect::<Vec<_>>()).unwrap();
+        fs::write(mac.path("garden/plan.pdf"), b"%PDF-1.7 beds by the wall".repeat(1000)).unwrap();
         mac.sync(&store, &mac_connection.keys().unwrap());
         mac.write("older.md", |body| format!("{body}second thought\n"));
         mac.sync(&store, &mac_connection.keys().unwrap());
         pages(mac.pile.root())
     };
-    assert_eq!(lost.len(), 3, "{:?}", lost.keys());
+    assert_eq!(lost.len(), 5, "{:?}", lost.keys());
 
     // Words for another key fit together but open nothing: nothing is synced or written.
     let other = phrase::key(&phrase::words(&Keys::generate().unwrap()).join(" ")).unwrap();
@@ -75,7 +79,7 @@ fn every_device_lost_the_words_bring_the_pile_back() {
     assert!(!opens_pile(&store, &Keys::new(&other)).unwrap());
     assert_eq!(store.list("").unwrap(), objects, "the bucket is as it was");
 
-    // A new Mac, from the words alone: the same pages, byte for byte.
+    // A new Mac, from the words alone: the same pages, pictures and files, byte for byte.
     let key = phrase::key(&words).unwrap();
     assert_eq!(key, master);
     assert!(opens_pile(&store, &Keys::new(&key)).unwrap());

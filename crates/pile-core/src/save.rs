@@ -135,12 +135,41 @@ fn mode_of(path: &Path) -> u32 {
 }
 
 /// A temp file beside `name` in `dir` that no other write uses: this process's id and a count
-/// make it unique, so two writes of the same file never share one. It ends in `suffix`.
+/// make it unique, so two writes of the same file never share one. It ends in `suffix`, and its
+/// name fits the 255-byte limit however long `name` is (`temp_stem`).
 fn temp_path(dir: &Path, name: &OsStr, suffix: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    dir.join(format!(".{}.{pid}-{n}{suffix}", name.to_string_lossy()))
+    dir.join(format!(".{}.{pid}-{n}{suffix}", temp_stem(name)))
+}
+
+/// The longest file name `temp_stem` leaves as it is.
+const STEM_WHOLE: usize = 100;
+
+/// How `temp_path` names the file `name` in its temp files: `name` itself when it's short, else
+/// its first bytes (cut on a character boundary) then `~` and 16 hex digits of its hash, so the
+/// temp's name stays well under 255 bytes and is still the same for the same `name`.
+pub(crate) fn temp_stem(name: &OsStr) -> String {
+    let name = name.to_string_lossy();
+    if name.len() <= STEM_WHOLE {
+        return name.into_owned();
+    }
+    let hash = blake3::hash(name.as_bytes());
+    format!(
+        "{}~{}",
+        truncate_bytes(&name, STEM_WHOLE - 20),
+        &hash.to_hex()[..16]
+    )
+}
+
+/// `s`, cut to at most `max` bytes on a character boundary.
+pub fn truncate_bytes(s: &str, max: usize) -> &str {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// Writes `bytes` to `path` atomically. Keeps the existing file's permissions. Creates the parent
@@ -263,7 +292,7 @@ pub fn remove_temp(tmp: &Path, path: &Path) {
 }
 
 /// Where text that was in `path` is kept beside it, under a name no cleaning removes
-/// (`.<name>.<process>-<count>.pile-kept`).
+/// (`.<name>.<process>-<count>.pile-kept`, `name` shortened as `temp_stem` does).
 fn kept_path(path: &Path) -> Option<PathBuf> {
     let (dir, name) = (path.parent()?, path.file_name()?);
     Some(temp_path(dir, name, KEPT))
@@ -285,7 +314,8 @@ pub fn keep_temp(tmp: &Path, path: &Path) -> io::Result<PathBuf> {
 
 /// Temp files saves of `path` left beside it (a crash mid-save, a removal that failed, a swap
 /// that couldn't be undone and then couldn't be kept): only names `temp_path` gives,
-/// `.<name>.<process>-<count>.pile-tmp`. Each holds pile's text, or what another app wrote to
+/// `.<name>.<process>-<count>.pile-tmp`, `name` shortened as `temp_stem` does. Each holds pile's
+/// text, or what another app wrote to
 /// `path`: the caller tells which (`Doc::open`), then removes it (`remove_temp`) or keeps it
 /// (`keep_temp`).
 pub fn temps(path: &Path) -> Vec<PathBuf> {
@@ -295,7 +325,7 @@ pub fn temps(path: &Path) -> Vec<PathBuf> {
     let Ok(entries) = disk::read_dir(dir) else {
         return Vec::new();
     };
-    let prefix = format!(".{}.", name.to_string_lossy());
+    let prefix = format!(".{}.", temp_stem(name));
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     entries
         .flatten()
@@ -440,5 +470,29 @@ mod tests {
             .collect();
         found.sort();
         assert_eq!(found, left);
+    }
+
+    #[test]
+    fn temps_of_a_long_name_fit_and_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!("{}.md", "é".repeat(124));
+        let path = dir.path().join(&name);
+        let other = dir.path().join(format!("{}.md", "é".repeat(125)));
+        for (suffix, path) in [(TEMP, &path), (KEPT, &path), (NEW, &path), (TEMP, &other)] {
+            let tmp = temp_path(dir.path(), path.file_name().unwrap(), suffix);
+            let tmp_name = tmp.file_name().unwrap().to_str().unwrap().to_owned();
+            assert!(tmp_name.len() < 140 && tmp_name.ends_with(suffix), "{tmp_name}");
+            fs::write(&tmp, b"left").unwrap();
+        }
+        assert_eq!(temps(&path).len(), 1, "only its own .pile-tmp, not the other name's");
+        assert_eq!(temps(&other).len(), 1);
+        assert_eq!(write_atomic(&path, b"saved").unwrap().len, 5);
+    }
+
+    #[test]
+    fn truncating_keeps_whole_characters() {
+        assert_eq!(truncate_bytes("aé", 2), "a");
+        assert_eq!(truncate_bytes("aé", 3), "aé");
+        assert_eq!(truncate_bytes("ab", 9), "ab");
     }
 }

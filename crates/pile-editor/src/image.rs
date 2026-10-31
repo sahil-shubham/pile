@@ -38,6 +38,10 @@ pub enum ImageInfo {
     Remote(SharedString),
     /// A file that isn't an image the host can read: why.
     Unreadable(SharedString),
+    /// Not here but on the user's other devices, and being brought here now.
+    Fetching,
+    /// Not here but on the user's other devices, and they can't be reached now; asked again when images change.
+    Offline,
 }
 
 impl ImageInfo {
@@ -48,6 +52,8 @@ impl ImageInfo {
             ImageInfo::Missing(target) => Some(format!("Image not found: {target}").into()),
             ImageInfo::Remote(url) => Some(format!("Image on the web, not loaded: {url}").into()),
             ImageInfo::Unreadable(why) => Some(format!("Can't show this image: {why}").into()),
+            ImageInfo::Fetching => Some("Getting this image from your devices…".into()),
+            ImageInfo::Offline => Some("On another device. Shows once online.".into()),
         }
     }
 }

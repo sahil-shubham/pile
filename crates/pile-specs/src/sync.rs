@@ -353,13 +353,14 @@ impl Device {
         out
     }
 
+    /// The sync state (`<writer>.<key>.json`; not the files index beside it, `….files.json`).
     fn state(&self) -> Option<serde_json::Value> {
         let dir = self.pile.private().join("sync");
         let file = fs::read_dir(dir)
             .ok()?
             .flatten()
             .map(|e| e.path())
-            .find(|p| p.extension().is_some_and(|e| e == "json"))?;
+            .find(|p| p.extension().is_some_and(|e| e == "json") && !p.to_string_lossy().ends_with(".files.json"))?;
         serde_json::from_slice(&fs::read(file).ok()?).ok()
     }
 }

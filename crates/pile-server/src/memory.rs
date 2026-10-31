@@ -5,7 +5,7 @@ use std::io;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{Bucket, Object, Page, Put, PutError};
+use crate::{Bucket, Listed, Object, Page, Put, PutError};
 
 #[derive(Default)]
 pub struct Memory {
@@ -71,15 +71,15 @@ impl Bucket for Memory {
             Some(after) if after >= prefix => Excluded(after),
             _ => Included(prefix),
         };
-        let mut names: Vec<(String, String)> = objects
+        let mut names: Vec<Listed> = objects
             .range::<str, _>((start, Unbounded))
             .take_while(|(n, _)| n.starts_with(prefix))
-            .map(|(n, (_, etag))| (n.clone(), etag.clone()))
+            .map(|(n, (bytes, etag))| Listed { name: n.clone(), etag: etag.clone(), size: bytes.len() as u64 })
             .take(limit + 1)
             .collect();
         let next = if names.len() > limit {
             names.truncate(limit);
-            names.last().map(|(n, _)| n.clone())
+            names.last().map(|l| l.name.clone())
         } else {
             None
         };

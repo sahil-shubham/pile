@@ -192,7 +192,7 @@ li {{ display: flex; gap: .5rem; align-items: baseline; }}
 <p>They are the key to your notes. The words alone can't reach your bucket, and your Cloudflare login alone can't read your notes. With both, you can get everything back on a new device. Keep your Cloudflare login working, including its two-step backup codes.</p>
 
 <h2>To get your pile back</h2>
-<p>{recover} (Pictures, other files and threads don't travel through sync yet: if you kept snapshots in a folder, they're there.)</p>
+<p>{recover} Your pictures and other files come back too.</p>
 
 <div class="keep">
 <h2>Keep it safe</h2>
@@ -241,6 +241,8 @@ mod tests {
         for there in ["pile-k3f9abcd", "0123456789abcdef0123456789abcdef", "27 Oct 2026"] {
             assert!(html.contains(there), "{there}");
         }
+        assert!(html.contains("Your pictures and other files come back too."));
+        assert!(!html.contains("snapshots"), "files travel through sync now");
         for secret in [
             connection.key_id.as_str(),
             connection.secret.as_str(),

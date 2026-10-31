@@ -130,6 +130,24 @@ fn file(root: &Path, rel: &str) -> PathBuf {
     root.join(rel)
 }
 
+/// `docs/research/onboarding.md` §1.2 row 5: the first view of a new pile's files showed
+/// `agent/`, which pile made and nothing explained. That folder says what it's for; a folder of
+/// the same name elsewhere doesn't.
+#[gpui_kit::test]
+fn the_piles_agent_folder_says_what_its_for(cx: &mut TestAppContext) {
+    let (_dir, pile) = pile();
+    std::fs::create_dir_all(pile.root().join("notes/agent")).unwrap();
+    let mut bar = launch(cx, &pile);
+    assert_eq!(bar.rows(), ["agent/", "days/", "notes/", "readme.md"]);
+    let notes = |bar: &mut Bar| bar.cx.update(|cx| bar.sidebar.read(cx).row_notes());
+    assert_eq!(notes(&mut bar), [Some(pile::sidebar::AGENT_NOTE), None, None, None]);
+    bar.click("sidebar disclosure notes");
+    let rows = bar.rows();
+    let nested = rows.iter().position(|r| r == "  agent/").expect("notes/agent/ is listed");
+    assert_eq!(notes(&mut bar)[nested], None);
+    assert_eq!(notes(&mut bar)[0], Some(pile::sidebar::AGENT_NOTE));
+}
+
 #[gpui_kit::test]
 fn files_lists_folders_first_and_days_newest_first(cx: &mut TestAppContext) {
     let (_dir, pile) = pile();

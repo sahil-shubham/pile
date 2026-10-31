@@ -136,9 +136,15 @@ fn segment(device: &Device, writer: &str) -> PathBuf {
     found.into_iter().next().unwrap()
 }
 
-/// What a device remembers between syncs (one connection: one file).
+/// What a device remembers between syncs (one connection: one file), its files' index aside.
 fn state_file(device: &Device) -> PathBuf {
-    let mut found = files(&device.pile.private().join("sync"));
+    let mut found: Vec<PathBuf> = files(&device.pile.private().join("sync"))
+        .into_iter()
+        .filter(|f| {
+            let name = f.file_name().unwrap().to_string_lossy();
+            name.ends_with(".json") && !name.ends_with(".files.json")
+        })
+        .collect();
     assert_eq!(found.len(), 1, "{found:?}");
     found.pop().unwrap()
 }

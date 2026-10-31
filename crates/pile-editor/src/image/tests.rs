@@ -51,6 +51,9 @@ fn an_image_whose_size_isnt_known_takes_a_16_by_9_frame_and_one_that_cant_show_s
         Some("Image on the web, not loaded: https://a.b/c.png")
     );
     assert!(ImageInfo::Unreadable("bad header".into()).placeholder().unwrap().contains("bad header"));
+    // Short enough for the phone's one line.
+    assert_eq!(ImageInfo::Fetching.placeholder().as_deref(), Some("Getting this image from your devices…"));
+    assert_eq!(ImageInfo::Offline.placeholder().as_deref(), Some("On another device. Shows once online."));
     assert_eq!(ImageInfo::Size(natural(1, 1, 72.)).placeholder(), None);
 }
 

@@ -26,6 +26,7 @@ pub mod registry;
 use std::io;
 
 use pile_protocol::api::Event;
+pub use pile_protocol::api::Listed;
 use pile_protocol::device::DeviceId;
 
 pub use control::{Control, LocalControl};
@@ -81,10 +82,11 @@ impl From<io::Error> for PutError {
     }
 }
 
-/// One page of names, sorted, with their ETags; `next` is where the next page starts after.
+/// One page of names, sorted, each with its ETag and size as the bucket lists them; `next` is
+/// where the next page starts after.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Page {
-    pub names: Vec<(String, String)>,
+    pub names: Vec<Listed>,
     pub next: Option<String>,
 }
 
@@ -188,7 +190,7 @@ pub async fn list_tagged<B: Bucket>(bucket: &B, prefix: &str) -> io::Result<Vec<
     let mut after: Option<String> = None;
     loop {
         let page = bucket.list(prefix, after.as_deref(), 1000).await?;
-        out.extend(page.names);
+        out.extend(page.names.into_iter().map(|l| (l.name, l.etag)));
         match page.next {
             Some(next) => after = Some(next),
             None => return Ok(out),

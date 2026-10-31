@@ -73,6 +73,23 @@ fn a_pile_travels_between_two_devices_through_the_server_and_its_bucket_reads_as
     }
 }
 
+/// The space a pile takes, from the server's listing alone: what devices wrote, a large object
+/// too, and none of the server's own notes.
+#[test]
+fn usage_through_the_server_is_what_devices_wrote() {
+    let pile = Pile::new();
+    let h = "0123456789abcdef0123456789abcdef";
+    let large = vec![7u8; (4 << 20) + 17];
+    assert!(pile.first.put_new(&format!("o/{h}"), &large).unwrap());
+    assert!(pile.first.put_new(&format!("c/{h}"), b"chunk").unwrap());
+    let before = pile.counts();
+    assert_eq!(
+        pile_sync::usage(&pile.first).unwrap(),
+        pile_sync::Usage { bytes: large.len() as u64 + 5, objects: 2 }
+    );
+    assert_eq!(pile.counts().bucket_gets, before.bucket_gets, "no object is read for it");
+}
+
 #[test]
 fn three_devices_write_and_agree_through_the_server() {
     let pile = Pile::new();

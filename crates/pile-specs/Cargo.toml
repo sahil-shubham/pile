@@ -11,6 +11,7 @@ publish = false
 # traces checked in under fixtures/; scripts/check-specs.sh generates fresh ones into target/
 # and points PILE_SPECS_TRACES at them.
 [dependencies]
+blake3 = "1.8.7"
 futures = { version = "0.3", default-features = false, features = ["std", "executor"] }
 itf = "0.4"
 jiff = "0.2.38"

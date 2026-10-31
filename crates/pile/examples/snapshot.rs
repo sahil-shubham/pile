@@ -16,7 +16,8 @@
 //! before the screenshot, for what changes under it (the week strip, the back and forward
 //! buttons); `PILE_SNAPSHOT_POINTER_MS=75` takes the picture that long after (default 400, past
 //! any fade). `PILE_SNAPSHOT_SHARE=1` opens File → Share… on the note shown (`tick`: its first linked
-//! note ticked; `publish`: ticked and shared, the address printed).
+//! note it links to; `publish`: ticked and shared, the address printed). `PILE_SNAPSHOT_IDLE=1` stands
+//! still past the page's idle time before the picture, so the caret's line shows its age.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -408,6 +409,75 @@ fn main() {
             title => list.update(cx, |list, cx| list.show_section(title, cx)),
         });
     }
+    // PILE_SNAPSHOT_FEEDBACK=<state>: Help → Send Feedback… (on the phone, Settings → Send
+    // Feedback…) as it opens (`1`); written in, with the screenshot ticked on the Mac (`filled`);
+    // diagnostics ticked too (`diagnostics`), read from a made-up log, fault and crash report in
+    // the scratch folder, never this device's; and note names (`names`).
+    if let Ok(state) = std::env::var("PILE_SNAPSHOT_FEEDBACK") {
+        // A home of its own, outside the pile, as `~/Library/Logs` is.
+        let home = tempfile::tempdir().unwrap();
+        let sources = feedback_sources(home.path(), &pile);
+        let (window, view) = if phone {
+            cx.update_window(handle, |_, window, cx| pad.update(cx, |pad, cx| pad.open_settings(window, cx)))
+                .unwrap();
+            let page = cx.update(|cx| pad.read(cx).settings_page()).unwrap();
+            cx.update_window(handle, |_, window, cx| {
+                page.update(cx, |page, cx| page.open_feedback_with(sources, window, cx))
+            })
+            .unwrap();
+            (handle, cx.update(|cx| page.read(cx).feedback().cloned()).unwrap())
+        } else {
+            // The screenshot is of the page's window, as it was when Send Feedback opened.
+            cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+            let shot = cx.capture_screenshot(handle).unwrap();
+            let mut png = Vec::new();
+            shot.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+            let camera: pile::feedback::Camera = Box::new(move || Some(png.clone()));
+            // As the app opens it, or `PILE_SNAPSHOT_HEIGHT` tall, to see all of it.
+            let (window, view) = match tall {
+                Some(height) => {
+                    let pile = pile.clone();
+                    let (window, view) = cx
+                        .update(|cx| {
+                            gpui_kit::open_window(options(560., height, "Send Feedback", cx), cx, |window, cx| {
+                                cx.new(|cx| pile::feedback::Feedback::new(pile, sources, Some(camera), window, cx))
+                            })
+                        })
+                        .unwrap();
+                    (window, view)
+                }
+                None => {
+                    cx.update(|cx| pile::feedback::open_with(sources, Some(camera), cx));
+                    cx.update(|cx| pile::feedback::window(cx)).unwrap()
+                }
+            };
+            tall_window = Some(window);
+            (window, view)
+        };
+        if state != "1" {
+            cx.update_window(window, |_, window, cx| {
+                view.update(cx, |view, cx| {
+                    view.message().update(cx, |message, cx| message.set_value(FEEDBACK_MESSAGE, window, cx));
+                    view.set_screenshot(true, cx);
+                    view.set_diagnostics(matches!(state.as_str(), "diagnostics" | "names"), cx);
+                    view.set_names(state == "names", cx);
+                })
+            })
+            .unwrap();
+        }
+        // Reading the diagnostics and decoding the screenshot happen off the main thread.
+        for _ in 0..300 {
+            cx.run_until_parked();
+            let read = cx.update(|cx| {
+                let view = view.read(cx);
+                !view.includes().diagnostics || view.diagnostics_shown().is_some()
+            });
+            if read {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
     for _ in 0..12 {
         cx.advance_clock(std::time::Duration::from_millis(100));
         cx.run_until_parked();
@@ -543,6 +613,15 @@ fn main() {
             .unwrap();
         cx.run_until_parked();
     }
+    if std::env::var_os("PILE_SNAPSHOT_IDLE").is_some() {
+        for _ in 0..3 {
+            cx.advance_clock(std::time::Duration::from_millis(600));
+            cx.run_until_parked();
+            cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+            cx.run_until_parked();
+        }
+    }
     if let Some((x, y)) = std::env::var("PILE_SNAPSHOT_POINTER").ok().and_then(|s| {
         let (x, y) = s.split_once(',')?;
         Some((x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?))
@@ -612,4 +691,65 @@ fn server_pile(
     }
     let mac = pile_sync::connection::Connection::on_server(store.server(), &key, &master);
     (running, mac, if newer { made(2) } else { running_bundle })
+}
+
+const FEEDBACK_MESSAGE: &str = "The sidebar didn't show today's page after I renamed it. It came back \
+     when I restarted pile.";
+
+/// Where `PILE_SNAPSHOT_FEEDBACK`'s diagnostics come from: a log, a parser fault and a crash
+/// report made up in `home`'s `Library/Logs` and the scratch `pile`, which gets a note to be
+/// named in them.
+fn feedback_sources(home: &std::path::Path, pile: &PileDir) -> pile::feedback::Sources {
+    let note = pile.root().join("Garden plans.md");
+    std::fs::write(&note, "- [ ] tomatoes by the fence\n").unwrap();
+    let faults = pile.private().join("faults");
+    std::fs::create_dir_all(&faults).unwrap();
+    std::fs::write(
+        faults.join("01J9ZK3Q6V8M2T4N7R1B5C0D9E-20261031T091512.204Z-0.md"),
+        format!(
+            "# Parser fault\n\nPage: {}\n\nparser panicked\n\n````text\n- [ ] tomatoes by the fence\n````\n",
+            note.display()
+        ),
+    )
+    .unwrap();
+    let crashes = home.join("Library/Logs/DiagnosticReports");
+    std::fs::create_dir_all(&crashes).unwrap();
+    std::fs::write(
+        crashes.join("pile-2026-10-30-181204.ips"),
+        concat!(
+            r#"{"app_name":"pile","timestamp":"2026-10-30 18:12:04.00 +0530","app_version":"0.0.1","build_version":"3d7287e"}"#,
+            "\n",
+            r#"{"exception":{"type":"EXC_CRASH","signal":"SIGABRT"},"termination":{"indicator":"Abort trap: 6"},"faultingThread":0,"#,
+            r#""threads":[{"frames":[{"imageIndex":1,"imageOffset":38500,"symbol":"__pthread_kill","symbolLocation":8},"#,
+            r#"{"imageIndex":0,"imageOffset":4096,"symbol":"pile::sidebar::Sidebar::render","symbolLocation":212}]}],"#,
+            r#""usedImages":[{"name":"pile","uuid":"5E3C8765-1E40-3749-B57E-F0582CA8A70B","base":4294967296},{"name":"libsystem_kernel.dylib"}]}"#,
+        ),
+    )
+    .unwrap();
+    let log = home.join("Library/Logs/pile/pile.log");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(
+        &log,
+        format!(
+            "--- pile 0.0.1 started 2026-10-31T09:12:04Z ---\n\
+             pile sync: couldn't reach the bucket: operation timed out\n\
+             pile: couldn't save {}: No space left on device\n\
+             --- pile 0.0.1 started 2026-10-31T11:40:19Z ---\n\
+             thread 'main' panicked at crates/pile/src/sidebar.rs:412:31:\n\
+             byte index 7 is not a char boundary; it is inside 'é' (bytes 6..8) of `Café list`\n",
+            note.display()
+        ),
+    )
+    .unwrap();
+    pile::feedback::Sources {
+        system: pile::feedback::System {
+            version: "0.0.1".into(),
+            commit: Some("fac957b".into()),
+            os: "macOS Version 27.0.1 (Build 26A434)".into(),
+            device: "Mac16,12".into(),
+        },
+        log: Some(log),
+        crash_reports: Some(crashes),
+        home: Some(home.to_path_buf()),
+    }
 }

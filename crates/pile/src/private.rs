@@ -30,7 +30,8 @@ pub fn is_on(cx: &App) -> bool {
         .is_some_and(|mode| mode.0.is_some())
 }
 
-/// Turns the mode on with a new key, or off; every window redraws.
+/// Turns the mode on with a new key, or off; every window redraws. The first time it turns on in a
+/// pile, the window in front says what it does (`welcome::explain_private`), as Focus Mode does.
 pub fn toggle(cx: &mut App) {
     let key = if is_on(cx) {
         None
@@ -50,6 +51,11 @@ pub fn toggle(cx: &mut App) {
     crate::set_menus(cx);
     crate::windows::retitle(cx);
     cx.refresh_windows();
+    if is_on(cx)
+        && let Some(text) = crate::welcome::explain_private(cx)
+    {
+        crate::welcome::say_in_front(text, cx);
+    }
 }
 
 /// `text` as it's shown: made up while the mode is on.

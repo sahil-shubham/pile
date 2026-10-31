@@ -12,6 +12,7 @@ fn main() {
         Some("history") => std::process::exit(pile::history::run(&args[1..])),
         Some("check") => std::process::exit(pile::check::run(&args[1..])),
         Some("sync") => std::process::exit(pile::sync::cli(&args[1..])),
+        Some("import") => std::process::exit(pile::import_flow::cli(&args[1..])),
         Some(command @ ("snapshots" | "backup" | "restore")) => {
             std::process::exit(pile::snapshots_cli::run(command, &args[1..]))
         }
@@ -43,6 +44,12 @@ fn main() {
     if pile::perf::bench_mode() && std::env::var_os("PILE_DIR").is_none() {
         eprintln!("pile: PILE_BENCH types into today's page; point PILE_DIR at a scratch folder");
         std::process::exit(2);
+    }
+
+    // What pile writes to stderr, kept for Help → Send Feedback… when no terminal shows it (a
+    // measured launch keeps its stderr).
+    if !pile::perf::bench_mode() {
+        pile::feedback::keep_log();
     }
 
     if pile::perf::bench_mode() {

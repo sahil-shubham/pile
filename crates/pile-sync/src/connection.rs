@@ -1633,8 +1633,8 @@ mod tests {
                 match r.method.as_str() {
                     "GET" if r.target.contains("list-type=2") => {
                         let contents: String = objects
-                            .keys()
-                            .map(|k| format!("<Contents><Key>{k}</Key><LastModified>2026-10-25T00:00:00Z</LastModified><ETag>\"x\"</ETag><Size>1</Size></Contents>"))
+                            .iter()
+                            .map(|(k, v)| format!("<Contents><Key>{k}</Key><LastModified>2026-10-25T00:00:00Z</LastModified><ETag>\"x\"</ETag><Size>{}</Size></Contents>", v.len()))
                             .collect();
                         Reply::new(
                             200,
@@ -1734,6 +1734,24 @@ mod tests {
             assert_eq!(capability, Capability::Delete);
             assert!(text.contains("allowed to delete"), "{text}");
             assert_eq!(objects.lock().unwrap().len(), 1, "left behind, and said so");
+        }
+
+        #[test]
+        fn usage_is_what_the_listing_says_of_each_object() {
+            let (s3, _) = fake_s3(Quirks::default());
+            let store = store(&s3.url, "us-west-004");
+            let h = "0123456789abcdef0123456789abcdef";
+            let large = vec![7u8; (4 << 20) + 17];
+            assert!(store.put_new(&format!("o/{h}"), &large).unwrap());
+            assert!(store.put_new(&format!("c/{h}"), b"chunk").unwrap());
+            assert!(store.put_new(&format!("probe/{h}"), b"probe").unwrap());
+            let requests = s3.requests().len();
+            assert_eq!(
+                crate::usage(&store).unwrap(),
+                crate::Usage { bytes: large.len() as u64 + 5, objects: 2 }
+            );
+            let read: Vec<String> = s3.requests()[requests..].iter().map(|r| r.method.clone()).collect();
+            assert_eq!(read, ["GET"], "one listing, no object read");
         }
 
         #[test]

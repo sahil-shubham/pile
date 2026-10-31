@@ -1381,6 +1381,28 @@ mod tests {
     }
 
     #[test]
+    fn a_note_with_a_name_near_the_limit_saves() {
+        let (_dir, pile, _) = setup();
+        let name = format!("{}.md", "é".repeat(124));
+        assert_eq!(name.len(), 251);
+        let path = pile.root().join(&name);
+        std::fs::write(&path, "Clipped.\n").unwrap();
+        let now = at("2026-10-08T09:14:03[Asia/Kolkata]");
+        let (mut doc, _) = Doc::open(path.clone(), &pile, &now).unwrap();
+        let end = doc.text().len();
+        doc.apply(vec![(end, end, "Typed.\n".to_owned()).into()], Src::Key, &now, &now)
+            .unwrap();
+        doc.save(&now).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().ends_with("Clipped.\nTyped.\n"));
+        let left: Vec<_> = std::fs::read_dir(pile.root())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("pile-tmp"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
     fn first_keystroke_creates_the_page_with_frontmatter() {
         let (_dir, pile, day) = setup();
         let now = at("2026-10-08T09:14:03[Asia/Kolkata]");

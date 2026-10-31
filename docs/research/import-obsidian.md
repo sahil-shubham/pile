@@ -7,6 +7,13 @@ launching it). `[INFERENCE]` marks what I reasoned but didn't check. Sahil's vau
 only for its settings files, file names and counts made with regexes; no note was opened by hand and nothing in it
 or in `~/Projects/journal` was changed.
 
+**Status, 2026-10-31: v1 is built** (`crates/pile-import`; File → Import from Obsidian… in `crates/pile/src/import_flow.rs`;
+`pile import obsidian <vault> [<pile>] [--dry-run] [--leave-out FOLDER] [--lookalikes-as-notes]`). As recommended
+in §9, with these choices: notes that look like days in a nearby format (§4.3) become days by default, with a switch
+to keep them notes; Journals-plugin frontmatter (§4.1 item 2), weekly/monthly counts and other locales are not read;
+pile has no day template, so the daily template comes in as a note and the summary says so. The reading fixes of
+§9 item 6 are not part of it.
+
 > Importing from tools like Obsidian matters more than exporting out of pile. (Sahil, 2026-10-27)
 
 ## 0. The short version

@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 use crate::Body;
-use pile_server::{Bucket, Object, Page, Put, PutError};
+use pile_server::{Bucket, Listed, Object, Page, Put, PutError};
 
 pub struct Folder {
     root: PathBuf,
@@ -126,15 +126,15 @@ impl Bucket for Folder {
         tokio::task::spawn_blocking(move || {
             let mut all = Vec::new();
             walk(&root, "", &prefix, &mut all)?;
-            all.sort();
-            let mut names: Vec<(String, String)> = all
+            all.sort_by(|a, b| a.name.cmp(&b.name));
+            let mut names: Vec<Listed> = all
                 .into_iter()
-                .filter(|(n, _)| after.as_ref().is_none_or(|a| n > a))
+                .filter(|l| after.as_ref().is_none_or(|a| &l.name > a))
                 .take(limit + 1)
                 .collect();
             let next = (names.len() > limit).then(|| {
                 names.truncate(limit);
-                names.last().map(|(n, _)| n.clone())
+                names.last().map(|l| l.name.clone())
             });
             Ok(Page { names, next: next.flatten() })
         })
@@ -152,7 +152,7 @@ impl Bucket for Folder {
 
 /// Every file under `dir` whose name (from the root) starts with `prefix`, skipping hidden
 /// ones; only folders that could hold such names are entered.
-fn walk(dir: &Path, rel: &str, prefix: &str, out: &mut Vec<(String, String)>) -> io::Result<()> {
+fn walk(dir: &Path, rel: &str, prefix: &str, out: &mut Vec<Listed>) -> io::Result<()> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -172,7 +172,8 @@ fn walk(dir: &Path, rel: &str, prefix: &str, out: &mut Vec<(String, String)>) ->
                 walk(&entry.path(), &rel, prefix, out)?;
             }
         } else if kind.is_file() && rel.starts_with(prefix) {
-            out.push((rel, etag(&entry.metadata()?)));
+            let meta = entry.metadata()?;
+            out.push(Listed { name: rel, etag: etag(&meta), size: meta.len() });
         }
     }
     Ok(())

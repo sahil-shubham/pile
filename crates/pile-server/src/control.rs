@@ -411,7 +411,7 @@ impl<B: Bucket, L: Bell> LocalControl<B, L> {
 /// `name`'s ETag if the bucket has it: a listing of one name from it.
 async fn found<B: Bucket>(bucket: &B, name: &str) -> io::Result<Option<String>> {
     let page = bucket.list(name, None, 1).await?;
-    Ok(page.names.into_iter().next().filter(|(n, _)| n == name).map(|(_, etag)| etag))
+    Ok(page.names.into_iter().next().filter(|l| l.name == name).map(|l| l.etag))
 }
 
 /// Whether the bucket holds a manifest later than `name` under its prefix (`m/<writer>/`, the
@@ -421,7 +421,7 @@ async fn superseded<B: Bucket>(bucket: &B, name: &str) -> io::Result<bool> {
         return Ok(false);
     };
     let page = bucket.list(prefix, Some(name), 1).await?;
-    Ok(page.names.first().is_some_and(|(n, _)| n.as_str() > name))
+    Ok(page.names.first().is_some_and(|l| l.name.as_str() > name))
 }
 
 impl<B: Bucket, L: Bell> Control for LocalControl<B, L> {

@@ -11,3 +11,4 @@ pub mod front;
 pub mod itf;
 pub mod server;
 pub mod sync;
+pub mod sync_files;

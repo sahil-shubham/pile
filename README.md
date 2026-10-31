@@ -7,6 +7,17 @@ itself, every change goes through a write-ahead edit log first. Select a passage
 answer streams into a thread beside the page. The agent can read your pile but not change it; the one thing it
 writes is `agent/feedback.md`, when you tell it something about pile itself.
 
+The first time, pile makes its folder, `~/Pile` (or the one `PILE_DIR` names), without asking, and today's page opens
+with a welcome under its first line: what pile is, where the pages are (Show in Finder), the keys to get around, a
+Vim keys switch and, once the pile syncs, its recovery kit. It goes at the first key and never comes back once
+anything has been written. After that an empty day page shows a quiet hint (where it's saved, ⌘P, ⌘⇧L, ⌘L) until
+each key it names has been used once. Settings → Pages shows the folder. Private Mode and the line's age ("You,
+just now" after the caret's line when you pause) each say what they are the first time they show, and the sidebar
+says what `agent/` is for.
+
+Something wrong, or an idea? Help → Send Feedback… (Settings → Send Feedback… on the iPhone) writes Sahil an email
+from your own mail; diagnostics are optional and shown in full first.
+
 Native macOS app in Rust on [GPUI](https://www.gpui.rs) via [gpui-kit](https://gpui-kit.com) (base layer only).
 
 ## Build and run
@@ -45,7 +56,9 @@ wasm crates too), and debug builds keep only line tables for pile's code and no 
 removes build files unused for a week and keeps `target/` under 30 GB (needs `cargo install cargo-sweep`).
 
 Settings: ⌘, on the Mac, Settings at the bottom of the panel on the iPhone. Sync & backup (`docs/PLAN-sync.md`):
-every device writes offline and their writing merges. On the Mac, Sign in with Cloudflare makes the bucket and this
+every device writes offline and their writing merges. Signing in needs a Cloudflare account, which is free: your
+notes go to R2, Cloudflare's storage, in your own account, free up to 10 GB, though turning R2 on asks for a card
+(Settings says so beside the button). On the Mac, Sign in with Cloudflare makes the bucket and this
 Mac's key; then Add a device… under Devices makes the other device a key of its own (Cloudflare asks in the browser
 each time) and copies its link, which you paste into Settings there (Join from another device), once; Remove
 deletes a device's key. Or make an R2 bucket and token in the dashboard and enter them under "Another S3 bucket…";
@@ -54,11 +67,12 @@ device; the bucket, token and key live in each device's Keychain. pile syncs eve
 and when you switch to or away from it. Snapshots to a folder are a row in the same section (pile → Back Up Now
 makes one at once). Settings → Editor → See the keys opens Help → Keyboard Shortcuts at what pile's Vim does.
 
-The first ⌘↩ in a thread asks for an OpenRouter key (made at openrouter.ai/keys; OpenRouter is prepaid) and a
-model; requests only go to providers that keep nothing. The key goes to the keychain, one for all your piles (a
-scratch pile named by `PILE_DIR` keeps its own, so trying pile never replaces yours). Esc leaves the setup, the
-question kept. A server on this Mac, such as Ollama (`http://localhost:11434/v1`) or LM Studio
-(`http://localhost:1234/v1`), needs no key but isn't in the setup or Settings yet: put its `base_url` and `model`
+The first ⌘↩ in a thread asks for an OpenRouter key (made at openrouter.ai/keys, a link in the setup; OpenRouter is
+prepaid) and a model; requests only go to providers that keep nothing. The key goes to the keychain, one for all your
+piles (a scratch pile named by `PILE_DIR` keeps its own, so trying pile never replaces yours). Esc leaves the setup
+and the question stays in its note: connect later in Settings → Agent, then ⌘↩ in the note sends it. The setup and
+Settings offer OpenRouter only; there's no model on this Mac in either. A server you run yourself, such as Ollama
+(`http://localhost:11434/v1`) or LM Studio (`http://localhost:1234/v1`), needs no key: put its `base_url` and `model`
 under `agent` in `.pile/settings.json`. pile can't tell where such a server sends your words (a proxy on this Mac
 forwards them to the cloud). ⌘↩ sends, ⌘. stops, Esc goes back to the page.
 
@@ -73,7 +87,8 @@ sets it, as in Safari), ⌥⌘[ / ⌥⌘] step through days. ⌘-click or ⌥↩
 new window. A file
 is shown in one window at a time: opening it again brings that window forward.
 
-The menu bar has every command with its key, and Help → Keyboard Shortcuts lists them all, read from the keymap.
+Most commands are in the menu bar with their keys, and Help → Keyboard Shortcuts lists those and the page's own
+(continuing and nesting lists); the formatting keys (⌘B, ⌘I, ⌘K for a link, ⌘1–⌘6 for headings) aren't in a menu yet.
 Right-click opens pile's own menu for where you clicked: a link's commands, Cut / Copy / Paste, highlighting in five
 colours (a row of dots; `==text==` for yellow, Obsidian's `<mark style>` for the rest), Ask About Selection and Page
 History.

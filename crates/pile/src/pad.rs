@@ -40,7 +40,7 @@ use pile_markdown::{
 };
 use pile_markdown::search::SearchQuery;
 use pile_vim::{self as vim, Mode, Vim};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::mpsc;
 
@@ -64,6 +64,7 @@ mod link_menu;
 mod picker;
 mod peek;
 mod thread;
+mod intro;
 mod fade;
 mod reveal;
 mod nav;
@@ -315,6 +316,17 @@ pub struct Pad {
     /// The title bar, a view of its own drawn only when what it shows changes (`titlebar`).
     titlebar: Entity<titlebar::TitleBar>,
     title_shows: titlebar::Shows,
+    /// What today's empty page shows under its first line, until the first change (`intro`).
+    intro: Option<crate::welcome::Intro>,
+    /// Nothing has been written in this pile yet: writing here ends the welcome (`intro`).
+    welcome_due: bool,
+    /// The line's age has been explained in this pile (`intro::explain_age`); until it has, its
+    /// label says what it is.
+    age_explained: bool,
+    /// The longer label was drawn, in the pause `age_said_at` (`stirs`): the next pause shows the
+    /// short one, the age explained.
+    age_said: Rc<Cell<bool>>,
+    age_said_at: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -378,6 +390,9 @@ impl Pad {
                         version,
                     } => {
                         this.changed(changes, *origin, *version, cx);
+                        if this.intro.is_some() || this.welcome_due {
+                            this.intro_changed(!origin.remote, cx);
+                        }
                         // Text from elsewhere isn't typing: it opens no `[[` list, and takes no
                         // notice away.
                         if !origin.remote {
@@ -688,6 +703,11 @@ impl Pad {
             context_menu: None,
             image_source: None,
             image_viewer: None,
+            intro: None,
+            welcome_due: crate::welcome::welcome_due(cx),
+            age_explained: false,
+            age_said: Rc::default(),
+            age_said_at: 0,
             _subscriptions: subscriptions,
         };
         this.load(shown, window, cx);
@@ -1258,6 +1278,7 @@ impl Pad {
             Some(text) => self.say(text, Lasts::WithPage, cx),
             None => self.notice = None,
         }
+        self.set_intro(start == text.len() && !readonly, cx);
         let text = Text::from(text);
         let clamp = |at: usize| text.floor_char_boundary(at.min(text.len()));
         let selection = Selection::range(clamp(caret.start), clamp(caret.end));
@@ -1512,6 +1533,7 @@ impl Pad {
             }
         };
         if !self.sidebar_open {
+            crate::welcome::used(crate::welcome::Key::Sidebar, cx);
             if touch::enabled(cx) {
                 self.slide_panel_out(cx);
             } else {
@@ -1592,6 +1614,9 @@ impl Pad {
     /// The picker: files (⌘P, Vim `Space Space`), text (⌘⇧F, Vim `Space /`) or a new note (⌘N,
     /// Vim `Space n`).
     fn quick_open(&mut self, mode: quick_open::Mode, window: &mut Window, cx: &mut Context<Self>) {
+        if mode == quick_open::Mode::Files {
+            crate::welcome::used(crate::welcome::Key::Open, cx);
+        }
         let current = self.path();
         let mut recent: Vec<PathBuf> = Vec::new();
         for shown in self.back.iter().rev().chain(self.forward.iter()) {
@@ -1836,9 +1861,9 @@ impl Pad {
         Some((end, change.label(Timestamp::now()).into()))
     }
 
-    /// Every image the page lays out now: where its reference leads, and whether its size is
-    /// known (so it's drawn rather than a note about it).
-    pub fn images_shown(&self, cx: &App) -> Vec<(images::Target, bool)> {
+    /// Every image the page lays out now: where its reference leads, and what its place shows
+    /// (the image, a frame while its size isn't known, or a note about it).
+    pub fn images_shown(&self, cx: &App) -> Vec<(images::Target, pile_editor::figure::Shows)> {
         let Some((_, source)) = &self.image_source else {
             return Vec::new();
         };
@@ -1848,7 +1873,7 @@ impl Pad {
             .into_iter()
             .filter_map(|(_, reference, shows)| {
                 let embed = images::Embed::parse(&reference)?;
-                Some((source.resolve(&embed.r), shows == pile_editor::figure::Shows::Image))
+                Some((source.resolve(&embed.r), shows))
             })
             .collect()
     }
@@ -1860,7 +1885,9 @@ impl Pad {
         if self.image_source.as_ref().is_some_and(|(dir, _)| *dir == note_dir) {
             return;
         }
-        let source = Arc::new(images::Source::new(note_dir.clone(), self.root.clone()));
+        let source = images::Source::new(note_dir.clone(), self.root.clone())
+            .with_fetcher(crate::sync::fetcher_slot(cx));
+        let source = Arc::new(source);
         self.image_source = Some((note_dir, source.clone()));
         self.editor
             .update(cx, |editor, cx| editor.set_image_source(Some(source), cx));
@@ -2239,6 +2266,12 @@ impl Pad {
         .detach();
         self.settings = Some(page);
         cx.notify();
+    }
+
+    /// Files may have arrived (a sync, a fetch from another device): images that couldn't be
+    /// shown are asked about again.
+    pub fn images_changed(&mut self, cx: &mut Context<Self>) {
+        self.editor.update(cx, |editor, cx| editor.images_changed(cx));
     }
 
     /// Takes in what your other devices wrote on this page (`PLAN-sync.md` Sync 3), and what
@@ -3128,23 +3161,27 @@ fn image_extension(format: gpui_kit::ImageFormat) -> &'static str {
 
 /// Draws `label` after the end of the line ending at byte `end`, in the editor's layout of this
 /// frame (the editor paints first), so it follows scrolling and wrapping. Left out when the line
-/// isn't on screen or the label wouldn't fit beside it.
+/// isn't on screen or the label wouldn't fit beside it. With `said`, the longer label that says
+/// what it is goes there instead if it fits, and the flag records that it was drawn.
 fn paint_line_age(
     editor: Entity<MarkdownEditor>,
     end: usize,
     label: SharedString,
+    said: Option<(SharedString, Rc<Cell<bool>>)>,
     style: &Style,
 ) -> impl IntoElement {
     let gap = style.type_.body_size * 1.5;
     let size = style.type_.small_size;
-    let run = TextRun {
-        len: label.len(),
+    let run = |len: usize| TextRun {
+        len,
         font: font(style.type_.body_family.clone()),
         color: style.palette.faint,
         background_color: None,
         underline: None,
         strikethrough: None,
     };
+    let short = run(label.len());
+    let said = said.map(|(long, drawn)| (run(long.len()), long, drawn));
     canvas(
         |_, _, _| (),
         move |page, _, window, cx| {
@@ -3156,8 +3193,16 @@ fn paint_line_age(
             if !in_view(at, view) {
                 return;
             }
-            let line = window.text_system().shape_line(label, size, &[run], None);
             let origin = point(at.right() + gap, at.top());
+            if let Some((run, long, drawn)) = said {
+                let line = window.text_system().shape_line(long, size, &[run], None);
+                if origin.x + line.width <= page.right() {
+                    let _ = line.paint(origin, at.size.height, TextAlign::Left, None, window, cx);
+                    drawn.set(true);
+                    return;
+                }
+            }
+            let line = window.text_system().shape_line(label, size, &[short], None);
             if origin.x + line.width > page.right() {
                 return;
             }
@@ -3323,6 +3368,12 @@ impl Render for Pad {
         let reveal = self.sidebar_reveal(window, cx);
         let column = self.column(width, cx);
         let line_age = self.line_age(window, cx);
+        let explain = line_age.is_some() && !self.age_explained && self.explain_age(cx);
+        let intro = if self.intro.is_some() {
+            self.render_intro(column.editor, cx)
+        } else {
+            None
+        };
         let touch_menu = self.render_touch_menu(cx);
         let thread_card = self.render_thread_card(column.editor, window, cx);
         let peek = self.render_peek(column.editor, window, cx);
@@ -3507,11 +3558,17 @@ impl Render for Pad {
                                         .ml(column.margin)
                                         .w(column.editor)
                                         .h_full()
-                                        .child(self.editor.clone()),
+                                        .child(self.editor.clone())
+                                        .when_some(intro, |column, intro| {
+                                            column.relative().child(intro)
+                                        }),
                                 )
                                 .children(line_age.map(|(end, label)| {
                                     let end = end + self.body_start(cx);
-                                    paint_line_age(self.editor.clone(), end, label, &style)
+                                    let said = explain.then(|| {
+                                        (intro::explained_age(&label), self.age_said.clone())
+                                    });
+                                    paint_line_age(self.editor.clone(), end, label, said, &style)
                                 }))
                                 .children(touch_menu)
                                 .children(link_menu)

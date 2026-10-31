@@ -437,6 +437,8 @@ pub struct SettingsPage {
     /// Change was chosen: the model and key fields show.
     agent_open: bool,
     agent_note: Option<Note>,
+    /// Send Feedback… on the phone: in the sheet's place while it's open.
+    feedback: Option<Entity<crate::feedback::Feedback>>,
     _observe: Vec<Subscription>,
 }
 
@@ -567,6 +569,7 @@ impl SettingsPage {
             key: field(Self::key_placeholder(cx), String::new(), true, window, cx),
             agent_open: false,
             agent_note: None,
+            feedback: None,
             _observe: observe,
         };
         // A field's hint shows while it's focused.
@@ -1479,6 +1482,7 @@ impl SettingsPage {
     /// Lists the devices on the bucket again (off the UI thread); none while not connected.
     fn list_devices(&mut self, cx: &mut Context<Self>) {
         self.listed_for = sync::status(cx).place;
+        sync::measure_usage(cx).detach();
         if self.listed_for.is_none() {
             self.devices = None;
             return;
@@ -2091,6 +2095,10 @@ impl Render for SettingsPage {
         let style = Style::get(cx).clone();
         let p = style.palette;
         let phone = touch::enabled(cx);
+        // Send Feedback… on the phone has the sheet until its Done.
+        if let Some(feedback) = self.feedback.clone() {
+            return div().id("settings").size_full().child(feedback);
+        }
 
         let mut sections: Vec<AnyElement> = vec![
             self.sync_section(&style, window, cx),
@@ -2099,6 +2107,10 @@ impl Render for SettingsPage {
         ];
         if !phone {
             sections.push(self.editor_section(&style, cx));
+            sections.push(self.pages_section(&style));
+        }
+        if phone {
+            sections.push(self.feedback_section(&style, cx));
         }
 
         let header = div()
@@ -2166,6 +2178,50 @@ impl Render for SettingsPage {
                             .children(sections),
                     ),
             )
+    }
+}
+
+/// On the phone, which has no Help menu, Send Feedback is the last thing in Settings.
+const FEEDBACK_LINE: &str = "Something wrong, or an idea? Write to Sahil, who makes pile.";
+
+impl SettingsPage {
+    fn feedback_section(&self, style: &Style, cx: &mut Context<Self>) -> AnyElement {
+        section(style, "Feedback", FEEDBACK_LINE)
+            .child(buttons().child(
+                secondary("settings-feedback", "Send Feedback…", style).on_click(cx.listener(
+                    |this, _: &ClickEvent, window, cx| this.open_feedback(window, cx),
+                )),
+            ))
+            .into_any_element()
+    }
+
+    /// Send Feedback in the sheet's place, until its Done brings Settings back.
+    pub fn open_feedback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_feedback_with(crate::feedback::sources(), window, cx);
+    }
+
+    /// Send Feedback reading `sources`.
+    pub fn open_feedback_with(
+        &mut self,
+        sources: crate::feedback::Sources,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pile = self.pile.clone();
+        let view = cx.new(|cx| crate::feedback::Feedback::new(pile, sources, None, window, cx));
+        cx.subscribe_in(&view, window, |this, _, _: &crate::feedback::FeedbackEvent, window, cx| {
+            this.feedback = None;
+            this.focus.focus(window, cx);
+            cx.notify();
+        })
+        .detach();
+        self.feedback = Some(view);
+        cx.notify();
+    }
+
+    /// Send Feedback, while it has the sheet.
+    pub fn feedback(&self) -> Option<&Entity<crate::feedback::Feedback>> {
+        self.feedback.as_ref()
     }
 }
 
@@ -2255,7 +2311,7 @@ fn file_url(path: &std::path::Path) -> String {
 /// with Remove (a bucket pile made with Cloudflare).
 fn recovered_note(bucket: &str, devices: bool) -> String {
     let mut note = format!(
-        "Recovered. Your notes are coming back from {bucket}; a big pile takes a few minutes. Pictures, other files and threads don't travel through sync yet: if you kept snapshots in a folder, they're there."
+        "Recovered. Your notes, pictures and other files are coming back from {bucket}; a big pile takes a few minutes."
     );
     if devices {
         note.push_str(" Your old devices are listed under Devices: remove any you no longer have, so their keys stop working.");
@@ -2386,10 +2442,16 @@ fn note_line(note: Option<&Note>) -> Option<(SharedString, bool)> {
     })
 }
 
-/// `path` with the home folder as `~`.
-fn tilde(path: &std::path::Path) -> String {
+/// `path` with the home folder as `~`, whether `path` was reached through the home folder's
+/// name or resolved (`PileDir::from_env` resolves the pile's).
+pub(crate) fn tilde(path: &std::path::Path) -> String {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    match home.as_deref().and_then(|home| path.strip_prefix(home).ok()) {
+    let resolved = home.as_deref().and_then(|home| home.canonicalize().ok());
+    match [home, resolved]
+        .iter()
+        .flatten()
+        .find_map(|home| path.strip_prefix(home).ok())
+    {
         Some(rest) => format!("~/{}", rest.display()),
         None => path.display().to_string(),
     }
@@ -2445,6 +2507,11 @@ const ADD_ASKS: [&str; 2] = [
 ];
 const ASKS_AFTER: &str = "Pile keeps none of these permissions after you're signed in.";
 const CLOUDFLARE_TITLE: &str = "Sign in with Cloudflare";
+/// For someone who has never used Cloudflare: what it is, that it's free, what R2 is (prices:
+/// `docs/research/sync-offering.md` §2.1; Cloudflare asks for a card to turn R2 on).
+const CLOUDFLARE_NEW: &str = "New to Cloudflare? It runs servers for much of the web, and a free account is enough: pile keeps your notes in R2, Cloudflare's file storage, in your own account. R2 is free up to 10 GB, years of writing, but turning it on asks for a card.";
+const CLOUDFLARE_FREE_LINK: &str = "R2's free tier";
+const CLOUDFLARE_FREE_URL: &str = "https://developers.cloudflare.com/r2/pricing/";
 const JOIN_TITLE: &str = "Join from another device";
 const JOIN_ABOUT: &str =
     "On a device that syncs: Settings → Sync & backup → Add a device… (or Copy link). Paste its link here.";
@@ -2462,7 +2529,7 @@ const RECOVER_LINK: &str = "Recover with your recovery words…";
 const RECOVER_LEAD: &str = "Lost every device?";
 const RECOVER_TITLE: &str = "Recover your pile";
 const RECOVER_ABOUT: &str = "For when the devices that synced this pile are gone. Type the 24 words from your recovery kit, in order. The first four letters of each word are enough.";
-const RECOVER_BRINGS: &str = "This brings back your notes and their history. Pictures, other files and threads don't travel through sync yet: if you kept snapshots in a folder, they're there.";
+const RECOVER_BRINGS: &str = "This brings back your notes and their history, and your pictures and other files.";
 const WORDS_NAME: &str = "Recovery words";
 const WORDS_PLACEHOLDER: &str = "legal winner thank …";
 const WORDS_FINE_MAC: &str = "Now sign in with the Cloudflare account that holds your bucket. Your kit names it.";
@@ -2481,7 +2548,11 @@ const SAVE_KIT: &str = "Save Recovery Kit…";
 const LISTING: &str = "Listing the devices…";
 const SNAPSHOTS_TITLE: &str = "Snapshots to a folder";
 const AGENT_LINE: &str = "Only providers that keep nothing. Key in your Keychain.";
-const KEY_PROMPT: &str = "Threads need an OpenRouter key, from openrouter.ai/keys.";
+const KEY_PROMPT_LEAD: &str = "Threads need an OpenRouter key, from ";
+const KEY_PROMPT_LINK: &str = "openrouter.ai/keys";
+const KEY_PROMPT_WAITS: &str = "A question asked before waits in its note: ⌘↩ there sends it.";
+const PAGES_TITLE: &str = "Pages";
+const PAGES_LINE: &str = "Markdown files in a folder of your own.";
 const EDITOR_LINE: &str = "How the page takes keys.";
 const VIM_ABOUT: &str = "Normal, Insert and Visual modes.";
 
@@ -2598,6 +2669,9 @@ impl SettingsPage {
                 }
                 out.push(line);
                 out.push(button.into());
+                if let Some(usage) = sync::usage(cx) {
+                    out.extend(sync::usage_lines(&usage, sync::on_cloudflare(&connection)));
+                }
                 note(Part::Connected, &mut out);
                 if connection.server.is_some() {
                     self.server_text(&mut out);
@@ -2704,6 +2778,7 @@ impl SettingsPage {
                 Signing::Idle => match self.way {
                     Way::Choose if !phone => {
                         out.push(CLOUDFLARE_TITLE.into());
+                        out.push(format!("{CLOUDFLARE_NEW} {CLOUDFLARE_FREE_LINK}"));
                         out.push(ASKS_LINK.into());
                         if self.show_asks {
                             push_asks(&mut out, self.sign_in_asks(cx));
@@ -2787,7 +2862,7 @@ impl SettingsPage {
         out.push(agent_about(cx));
         if self.agent_fields_shown(cx) {
             if needs_key(cx) {
-                out.push(KEY_PROMPT.into());
+                out.push(format!("{KEY_PROMPT_LEAD}{KEY_PROMPT_LINK}. {KEY_PROMPT_WAITS}"));
             }
             out.push("Model".into());
             out.extend(verdict_line(self.model.read(cx).value().trim(), cx).map(|v| v.0));
@@ -2810,6 +2885,9 @@ impl SettingsPage {
                 EDITOR_LINE.into(),
                 "Vim keys".into(),
                 format!("{VIM_ABOUT} See the keys"),
+                PAGES_TITLE.into(),
+                PAGES_LINE.into(),
+                format!("{} — Show in Finder", tilde(self.pile.root())),
             ]);
         }
         out.join("\n")
@@ -2973,6 +3051,16 @@ impl SettingsPage {
                             |this, _: &ClickEvent, window, cx| this.sign_in(window, cx),
                         )),
                     ))
+                    .child(
+                        div()
+                            .text_color(p.muted)
+                            .child(CLOUDFLARE_NEW)
+                            .child(
+                                text_button("cf-free", CLOUDFLARE_FREE_LINK, p.accent, style)
+                                    .debug_selector(|| "cf-free".to_owned())
+                                    .on_click(|_: &ClickEvent, _, cx| cx.open_url(CLOUDFLARE_FREE_URL)),
+                            ),
+                    )
                     .child(
                         quiet(style).child(
                             text_button("cf-asks", ASKS_LINK, p.muted, style).on_click(
@@ -3297,8 +3385,10 @@ impl SettingsPage {
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.ask_disconnect(cx))),
             )
         };
+        let usage = sync::usage(cx).map(|usage| sync::usage_lines(&usage, sync::on_cloudflare(connection)));
         section
             .child(group(style, vec![place.into_any_element()]))
+            .children(usage.into_iter().flatten().map(|line| fact(style, line, p.muted)))
             .children(note(self.note_at(Part::Connected), style))
             .when(connection.server.is_some(), |s| s.child(self.server_rows(style, cx)))
             .children(self.move_part(connection, style, window, cx))
@@ -3607,7 +3697,21 @@ impl SettingsPage {
                 );
             }
             section = section
-                .when(needs, |s| s.child(div().child(KEY_PROMPT)))
+                .when(needs, |s| {
+                    s.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .child(KEY_PROMPT_LEAD)
+                            .child(
+                                text_button("agent-keys", KEY_PROMPT_LINK, p.accent, style)
+                                    .debug_selector(|| "agent-keys".to_owned())
+                                    .on_click(|_: &ClickEvent, _, cx| cx.open_url(agent::KEYS_URL)),
+                            )
+                            .child(".")
+                            .child(div().w_full().text_color(p.muted).child(KEY_PROMPT_WAITS)),
+                    )
+                })
                 .child(group(style, rows))
                 .child(actions);
         } else {
@@ -3660,6 +3764,26 @@ impl SettingsPage {
             .child(group(
                 style,
                 vec![row_item(style, label, None, Some(switch.into_any_element())).into_any_element()],
+            ))
+            .into_any_element()
+    }
+
+    /// Where the pages are: the pile's folder, chosen at the first launch (`welcome`), and Show
+    /// in Finder.
+    fn pages_section(&self, style: &Style) -> AnyElement {
+        let root = self.pile.root().to_path_buf();
+        let finder = secondary("pages-finder", "Show in Finder", style)
+            .on_click(move |_: &ClickEvent, _, cx| cx.reveal_path(&root));
+        section(style, PAGES_TITLE, PAGES_LINE)
+            .child(group(
+                style,
+                vec![row_item(
+                    style,
+                    div().child(tilde(self.pile.root())),
+                    None,
+                    Some(finder.into_any_element()),
+                )
+                .into_any_element()],
             ))
             .into_any_element()
     }

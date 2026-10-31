@@ -435,6 +435,42 @@ Release prerequisites, not onboarding, that decide who can try pile at all: a si
 7. **AI novice runs**: worth building (§6.2), and where they run (a second macOS user, a VM, headless only)?
 8. **The setup card coming back** (§1.2 row 7): known, or new?
 
+## 8. After the fixes: the first run walked again (2026-10-31)
+
+Built from the working tree on 2026-10-31 and walked headless with `crates/pile/examples/snapshot.rs` (the doc's
+§1.1 scratch recipe: `HOME=/tmp/fr-walk/home`, `PILE_DIR=$HOME/Pile`, `PILE_SYNC_ACCOUNT=fr-walk-scratch`, a phone
+pile beside it with `PILE_SNAPSHOT_PHONE=1`), one process per step on the same pile; nothing headful, no keychain
+writes, no sign-in. Every image below is *headless*. The script was `/tmp/fr-walk/walk.sh` (since deleted).
+
+**Decisions taken** (principle 7, opinionated defaults with no walls):
+
+- **First launch with no pile chosen**: pile makes `~/Pile` without asking (`PileDir::from_env`, unchanged) and
+  *says so*: the welcome names the folder with Show in Finder, the empty-day hint names `~/Pile/days`, and Settings
+  has a Pages section with the folder and Show in Finder. A question before the first word would be a wall;
+  choosing another folder in the app (Journal Folder…) is still open (`PLAN-roadmap.md` "Also open").
+- **The welcome is drawn, not a file** (§7.3 question 2): it sits under the first line of today's empty page in a
+  new pile (no file with anything in it outside hidden folders), goes at the first key, and once anything has been
+  written in the pile (`editor.welcomed` in `.pile/settings.json`) it never comes back, even on an emptied page.
+  Nothing is written into the pile for it. Measured launches (`PILE_BENCH`) never show it.
+- **No model on this Mac in the setup**: the README stops promising one (§7.2 item 2, the "fix the README" branch).
+
+| # | Step | What it shows now | Image |
+|---|---|---|---|
+| 1 | First launch, empty pile | `~/Pile` holds `agent/`, `days/`, `.pile/`. Under the caret: "Welcome to pile", three lines (what pile is; every page a Markdown file in `~/Pile`, Show in Finder; no Save, every moment kept), "This is today's page…", ⌘P / ⌘⇧L (and the sidebar button) / ⌘L / ⌘⇧H read from the keymap, a Vim keys switch, "Notes in Obsidian? Import a vault…" (Import's action, offered only when it's registered), and once the pile syncs a line to its recovery kit in Settings | [light](onboarding/after-01-welcome.png), [dark](onboarding/after-01-welcome-dark.png) |
+| 1p | The same on the phone | Gestures instead of keys (swipe in from the left edge; pull the page down), the folder as "pile's folder in the Files app"; no Vim or import | [light](onboarding/after-01-welcome-phone.png), [dark](onboarding/after-01-welcome-phone-dark.png) |
+| 2 | The first key | The welcome is gone; `welcomed: true` kept | — |
+| 3 | A pause | The line's age says what it is the first pause it shows: "You, just now — when this line last changed, and who changed it"; from the next pause in that session only the age (kept as `line_age_explained`). A pause and a quit before any other pause shows it again next launch | [image](onboarding/after-03-line-age.png) |
+| 4 | The next day, today empty | Two quiet lines: "Today's page, saved as you write, in ~/Pile/days." and "⌘P another page · ⌘⇧L the sidebar · ⌘L ask about a line"; each key drops out once used, the hint goes with the last (`hint_keys_used`). Phone: "swipe in from the left for your pages · pull down to find one" | [light](onboarding/after-05-empty-day.png), [dark](onboarding/after-05-empty-day-dark.png), [phone](onboarding/after-05-empty-day-phone.png) |
+| 5 | ⌘⇧L | Files lists "agent/  the agent's skills and notes" (only the pile's own `agent/`); the hint has dropped ⌘⇧L | [image](onboarding/after-06-sidebar.png) |
+| 6 | ⌃⌘P | The first time in a pile, a notice: "Private Mode: every word on screen is made up, for showing pile or a screenshot. Your files keep the real words. ⌃⌘P turns it off." (tested in `first_run.rs`; the headless snapshot's window isn't one pile registered, so its image shows no notice) | — |
+| 7 | ⌘L, a question, ⌘↩ with no agent | The setup card: openrouter.ai/keys a link, "Your question stays in the note. Not now? Esc, and connect later in pile → Settings… → Agent; then ⌘↩ sends it.", "Esc not now". Esc leaves it (fixed 2026-10-26, `threads.rs`) | [image](onboarding/after-09-ask-setup.png) |
+| 8 | Settings, not syncing | Under Sign in with Cloudflare: "New to Cloudflare? It runs servers for much of the web, and a free account is enough: pile keeps your notes in R2, Cloudflare's file storage, in your own account. R2 is free up to 10 GB, years of writing, but turning it on asks for a card." with a link to [R2's pricing](https://developers.cloudflare.com/r2/pricing/) (card requirement: [Cloudflare community](https://community.cloudflare.com/t/why-using-r2-free-tier-involves-giving-card-info/945179), checked 2026-10-31). Agent: openrouter.ai/keys a link and "A question asked before waits in its note: ⌘↩ there sends it." Pages: the folder, Show in Finder | [light](onboarding/after-10-settings.png), [dark](onboarding/after-10-settings-dark.png) |
+
+Already fixed before this pass, checked against the code: ⌘F (the find bar, Edit → Find); the setup card closing with
+Esc and staying closed, its question kept, its key page a link (2026-10-26). Still open from §7.2: the Format menu
+(⌘B, ⌘1–6, ⌘K aren't in a menu; the README now says so instead of "lists them all"), F8/F9 needing Fn on Apple
+keyboards, the raw writer id in Settings, choosing the pile's folder in the app, and §6.4's sessions with people.
+
 ## Sources
 
 Repo (at `57522d5`): `README.md`; `docs/PLAN-roadmap.md`, `PLAN-v0-core-flows.md`, `PLAN-v0-ask.md`,
