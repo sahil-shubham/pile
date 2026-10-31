@@ -56,6 +56,10 @@ The test for anything new: is it a piece, or one person's behaviour? Pieces go i
 5. **Calm and fast.** Measured from day one (`SPIKES.md`); the parser never crashes the editor (`PLAN-editor.md` D23).
 6. **Local and private.** No account, no telemetry; model requests go only to zero-retention endpoints or to a model
    on your machine.
+7. **Opinionated defaults, no walls** (Sahil, 2026-10-31: after years of trying journaling setups). pile chooses for
+   you (the day page as the spine, what's offered first, what's quiet), but what you deliberately ask for works:
+   a default steers, a refusal is only for what would lose or leak something you didn't choose. "Day pages aren't
+   shared" was a wall, and is gone.
 
 ### Why the core first (unchanged from rev 4)
 
