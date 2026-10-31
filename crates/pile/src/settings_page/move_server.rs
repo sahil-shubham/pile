@@ -63,7 +63,7 @@ const BACK_ABOUT: &str = "This device syncs straight to the bucket again. pile's
 const FINISH_AFTER: &str = "Nothing else in your Cloudflare account is touched. After this, going back to the bucket takes a new key.";
 const ONTO_ASKS: [&str; 2] = [
     "See your account names (Account Settings Read), to find this bucket's account.",
-    "Edit Workers (Workers Editor), to install pile's server in your account, in front of this bucket.",
+    "Manage Workers (Workers Admin), to create pile's server in your account, in front of this bucket, and remove it again if the move stops. Only pile's server is made; nothing else is changed.",
 ];
 const TOKEN_ASKS: [&str; 1] = ["Edit account API tokens (Account API Tokens Edit), to delete the bucket's old keys listed above, and only those."];
 

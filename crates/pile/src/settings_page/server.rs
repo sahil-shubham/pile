@@ -71,11 +71,11 @@ pub(super) enum Add {
 pub(super) const SERVER_ASKS: [&str; 3] = [
     "See your account names (Account Settings Read), so you can pick one.",
     "Manage R2 storage (Workers R2 Storage Write), to make a storage bucket for your notes and protect its history from being deleted.",
-    "Edit Workers (Workers Editor), to install pile's server in your account and update it.",
+    "Manage Workers (Workers Admin), to create pile's server in your account, and remove it again if setting up stops. Only pile's server is made; nothing else is changed.",
 ];
 pub(super) const UPDATE_ASKS: [&str; 2] = [
     "See your account names (Account Settings Read), to find pile's server.",
-    "Edit Workers (Workers Editor), to install pile's server in your account and update it.",
+    "Edit Workers (Workers Editor), to update pile's server in your account.",
 ];
 pub(super) const SERVER_HINT: &str = "pile makes a bucket and puts its server in front of it, on your account. Your notes are encrypted before they leave this Mac; the server never has the key.";
 const SHOW_CODE: &str = "Scan this with the other device's camera, or paste the text below into Settings there (Join from another device). It works once, for ten minutes.";

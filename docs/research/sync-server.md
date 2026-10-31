@@ -303,7 +303,7 @@ wrangler, no Node.
   1,367,522 (385,974 gzipped), JS 70,072. The iPhone app doesn't carry it: the phone can't sign in with
   Cloudflare (no loopback redirect), so it never installs or updates the server.
 - **Setup** (`pile_sync::cloudflare::worker`, Settings → Sign in with Cloudflare, a new pile, a build carrying the
-  bundle): one consent, `account-settings.read workers-r2.write workers-scripts.edit`; the account's workers.dev
+  bundle): one consent, `account-settings.read workers-r2.write workers-scripts.admin`; the account's workers.dev
   subdomain read (none: stops, nothing made); bucket and Worker `pile-<8>`; the upload binds `BUCKET`, `DOORBELL`
   (migration `v1`), `PILE_BUILD`, `PILE_BUNDLE` (the bundle's SHA-256, said back in `hello.bundle`) and
   `PILE_SETUP` (secret_text, the setup code's verifier, an hour); workers.dev on; waits until `hello` names this
@@ -324,10 +324,20 @@ wrangler, no Node.
   the app) takes `scene:openURLContexts:` and launch URLs to `pile_ios_open_url`; Info.plist registers the
   `pile` scheme. No vendor patch. The Camera opening a `pile:j1.` code opens Settings and joins (not yet tried
   on a device).
-- **OAuth client.** The dashboard's "Workers · Edit" is `workers-scripts.edit` ("Workers Editor") in Cloudflare's
-  scope catalog (`GET /oauth/scopes`, 2026-10-30); `workers-scripts.write` exists there too but the client picker
-  doesn't offer it. pile's client accepts `workers-scripts.edit`: authorization requests for both consents reach
-  the login page (a `state` shorter than 8 characters is refused before anything is checked).
+- **OAuth client.** Corrected 2026-10-31, after Sahil's consent run met HTTP 403 on the Worker upload: Cloudflare's
+  Workers roles (developers.cloudflare.com/workers/authorization/workers) say Editor (`workers-scripts.edit`,
+  "Workers Editor") "can read, update, deploy … existing Workers … Cannot create or delete Workers", and "Creating
+  a new Worker requires product-level Admin". So making the Worker (setup, a move onto a bucket) and taking it back
+  (`DELETE …/workers/scripts/{name}`, which accepts only Workers Scripts Write or Admin) ask Workers Admin,
+  `workers-scripts.admin`; Update and a fresh setup code (over a Worker that's there) keep Editor. Both ids are in
+  the catalog (`GET /client/v4/oauth/scopes`), as is `workers-scripts.write` ("Workers Scripts Write"). Probed
+  2026-10-31 (client `304b1bf1…`, a `state` of 8+ characters: shorter is refused before anything is checked):
+  `account-settings.read workers-scripts.edit` reaches the login page; `workers-scripts.admin` and
+  `workers-scripts.write` come back `invalid_scope` ("The OAuth 2.0 Client is not allowed to request scope"). The
+  client needs **Workers Admin** ticked in its registration, beside Account Settings Read, Workers R2 Storage Write,
+  Account API Tokens Write and Workers Editor. Every call and the permissions Cloudflare's API reference accepts for
+  it are in `crates/pile-sync/src/cloudflare/tests.rs` (`accepted`), whose stand-in refuses a call the consent's
+  scopes don't cover.
 - **Tests.** `crates/pile/tests/sync_server.rs` (stand-in Cloudflare running `pile-server-native` as the
   Worker): set up on Mac A, add B by its code with the six digits compared, both sync, remove B and B is
   refused; update after one consent; a build without the bundle; a bad code. Snapshots: the `server…` states
@@ -738,11 +748,11 @@ scopes instead of today's (`cloudflare.rs:46-50`):
 |---|---|---|
 | `account-settings.read` | Pick the account | Same |
 | `workers-r2.write` | Make the bucket, set its lock | Same |
-| `workers-scripts.edit` | Upload the Worker, its Durable Object, turn on its `workers.dev` address | **New** |
+| `workers-scripts.admin` | Create the Worker (its Durable Object, its `workers.dev` address) and take it back; Editor (`workers-scripts.edit`) only updates one that's there | **New** |
 | `account-api-tokens.write` | — | **Gone**: no token is minted for anyone |
 
 The scope ids are in Cloudflare's own CLI's catalog ([`scopes.ts`](https://github.com/cloudflare/workers-sdk/blob/main/packages/workers-auth/src/cf/scopes.ts));
-pile's OAuth client must list `workers-scripts.edit` in its registration (`sync-release.md` §2.5).
+pile's OAuth client must list `workers-scripts.admin` and `workers-scripts.edit` in its registration (`sync-release.md` §2.5).
 
 Then, in order, each undone if a later one fails (as `Session::undo` does today):
 1. Make the bucket `pile-<8 letters>` and its lock (as today).
@@ -822,8 +832,8 @@ flowchart TD
 
 - **Nothing is re-uploaded.** The sync state file is named by a hash of the encryption key, not the endpoint
   (`lib.rs:380-381`), so switching from R2's S3 endpoint to the server keeps every device's place.
-- **The consent** for the move asks `account-settings.read`, `workers-scripts.edit` and, this once,
-  `account-api-tokens.write` to delete the two old tokens (`pile · <device> · <date> · <id>`, found by name as
+- **The consent** for the move asks `account-settings.read` and `workers-scripts.admin` (a new Worker; Editor can't
+  create one); the finish asks `account-api-tokens.write` alone, to delete the two old tokens (`pile · <device> · <date> · <id>`, found by name as
   *Remove* does today, `PLAN-sync.md:493`). If the iPhone hasn't moved before the consent's token expires, the Mac
   asks again to finish; or you delete them in the dashboard and pile checks they no longer work.
 - **The lock** on `c/`, `o/`, `j/` stays as it is. `s/`, `i/` and `p/` are new and unlocked (invites expire, inbox
@@ -839,7 +849,8 @@ Today: words → sign in with Cloudflare → pick the bucket → a new token (`P
    with the owner key derived from the words. No Cloudflare sign-in, and it works on the iPhone too, which today has to
    go through a dashboard token (`recovery-kit.md` §4.4).
 3. **If it doesn't** (deleted, account changes): sign in with Cloudflare (`account-settings.read`,
-   `workers-scripts.edit`), pick the bucket, the words must open the pile (`opens_pile`, as today), and pile
+   `workers-scripts.edit` for a fresh setup code on a Worker that's there; `workers-scripts.admin` to put a new one
+   up), pick the bucket, the words must open the pile (`opens_pile`, as today), and pile
    **re-deploys the server**, which finds its list in `s/`. So yes: recovery re-deploys the server, only when it's gone
    or older than the app.
 

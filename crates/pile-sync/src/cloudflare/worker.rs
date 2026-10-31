@@ -37,17 +37,23 @@ use serde_json::{Value, json};
 use super::{Failure, Session, SignIn, Undo, new_bucket_name, no_r2, random_name};
 use crate::server_bundle::ServerBundle;
 
-/// What setting up pile's server asks for: the accounts (to pick one, and its workers.dev
-/// subdomain), R2 (the bucket and its lock), and Worker scripts (uploading pile's server).
-pub const SERVER_SCOPES: [&str; 3] = ["account-settings.read", "workers-r2.write", "workers-scripts.edit"];
+/// What setting up pile's server asks for: the accounts (to pick one), R2 (the bucket and its
+/// lock), and Workers Admin. Cloudflare's Workers roles
+/// (developers.cloudflare.com/workers/authorization/workers): Editor ("Workers Editor",
+/// `workers-scripts.edit`) "can read, update, deploy … existing Workers … Cannot create or
+/// delete Workers"; "Creating a new Worker requires product-level Admin" (`workers-scripts.admin`),
+/// which also takes a Worker back (`DELETE …/workers/scripts/{name}` accepts Workers Scripts
+/// Write or Admin only). Asked once, revoked as soon as the server is up.
+pub const SERVER_SCOPES: [&str; 3] = ["account-settings.read", "workers-r2.write", "workers-scripts.admin"];
 
-/// What updating pile's server asks for: the accounts (to find the Worker's) and Worker scripts.
+/// What updating pile's server asks for: the accounts (to find the Worker's) and Workers Editor,
+/// which uploads over a Worker that's there and reads its settings (its bucket).
 pub const UPDATE_SCOPES: [&str; 2] = ["account-settings.read", "workers-scripts.edit"];
 
-/// What putting pile's server onto a bucket that's there asks for: the accounts and Worker
-/// scripts, nothing of R2 (no bucket is made or locked; Cloudflare binds a bucket to a Worker
-/// on the Worker's permission alone).
-pub const ONTO_SCOPES: [&str; 2] = UPDATE_SCOPES;
+/// What putting pile's server onto a bucket that's there asks for: the accounts and Workers
+/// Admin (a new Worker, as for `SERVER_SCOPES`), nothing of R2: no bucket is made or locked, and
+/// "you do not need separate permissions on the bound resources to deploy the Worker".
+pub const ONTO_SCOPES: [&str; 2] = ["account-settings.read", "workers-scripts.admin"];
 
 /// How long a setup code lasts: the device that made it uses it at once.
 pub const SETUP_LIFETIME: i64 = 3600;
@@ -139,7 +145,7 @@ impl Session {
         match self.send("GET", &format!("/accounts/{account}/workers/subdomain"), None)? {
             (200, body) => Ok(body["result"]["subdomain"].as_str().filter(|s| !s.is_empty()).map(str::to_owned)),
             (404, _) => Ok(None),
-            (status, body) => Err(super::api_error(status, &body).into()),
+            (status, body) => Err(super::api_error("GET", &format!("/accounts/{account}/workers/subdomain"), status, &body).into()),
         }
     }
 
@@ -254,13 +260,13 @@ impl Session {
             .header("Authorization", &format!("Bearer {}", self.token))
             .content_type(&content_type)
             .send(&body[..])
-            .map_err(|e| Failure::Network(e.to_string()))?;
+            .map_err(|e| Failure::Network(format!("{e}, asking PUT /accounts/{account}/workers/scripts/{name}")))?;
         let status = response.status().as_u16();
         let said: Value = response.into_body().read_to_string().ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
         if (200..300).contains(&status) && said["success"].as_bool() != Some(false) {
             Ok(())
         } else {
-            Err(super::api_error(status, &said).into())
+            Err(super::api_error("PUT", &format!("/accounts/{account}/workers/scripts/{name}"), status, &said).into())
         }
     }
 

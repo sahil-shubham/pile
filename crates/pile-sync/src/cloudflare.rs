@@ -211,7 +211,8 @@ impl std::fmt::Display for Failure {
                         "workers-r2.write" => "make R2 buckets",
                         "account-api-tokens.write" =>
                             "make the bucket's key (an account API token)",
-                        "workers-scripts.edit" => "put up pile's server (a Worker)",
+                        "workers-scripts.edit" => "update pile's server (a Worker)",
+                        "workers-scripts.admin" => "create pile's server (a Worker)",
                         other => other,
                     })
                     .collect::<Vec<_>>()
@@ -988,7 +989,7 @@ impl Session {
         {
             return Ok(());
         }
-        Err(api_error(status, &body).into())
+        Err(api_error("DELETE", &format!("/accounts/{account}/tokens/{token}"), status, &body).into())
     }
 
     /// A key to `bucket` alone, named `name`, in place of `bucket`'s own in `connection` (same
@@ -1165,7 +1166,7 @@ impl Session {
         if (200..300).contains(&status) && body["success"].as_bool() != Some(false) {
             return Ok(body);
         }
-        Err(api_error(status, &body).into())
+        Err(api_error(method, path, status, &body).into())
     }
 
     /// One API call's status and body, whatever it said; an error only if no answer came.
@@ -1188,7 +1189,7 @@ impl Session {
                 .content_type("application/json")
                 .send(body.unwrap_or(Value::Null).to_string()),
         };
-        let response = sent.map_err(|e| Failure::Network(e.to_string()))?;
+        let response = sent.map_err(|e| Failure::Network(format!("{e}, asking {method} {}", path.split('?').next().unwrap_or(path))))?;
         let status = response.status().as_u16();
         let body: Value = response
             .into_body()
@@ -1255,8 +1256,8 @@ pub fn prepare_recovery(device: &str, date: &str) -> Result<Unfinished, Failure>
     })
 }
 
-/// What Cloudflare said, from a refusal's body.
-fn api_error(status: u16, body: &Value) -> ApiError {
+/// What Cloudflare said to `method path`, from a refusal's body.
+fn api_error(method: &str, path: &str, status: u16, body: &Value) -> ApiError {
     let errors: Vec<(i64, String)> = body["errors"]
         .as_array()
         .into_iter()
@@ -1268,11 +1269,15 @@ fn api_error(status: u16, body: &Value) -> ApiError {
             )
         })
         .collect();
-    ApiError { status, errors }
+    // The query aside: it says nothing of what was refused, and can be long.
+    let call = format!("{method} {}", path.split('?').next().unwrap_or(path));
+    ApiError { call, status, errors }
 }
 
-/// An API call Cloudflare refused.
+/// An API call Cloudflare refused: which (its method and path, as pile asked it), and what it
+/// said, so a refusal always says which call it was.
 struct ApiError {
+    call: String,
     status: u16,
     errors: Vec<(i64, String)>,
 }
@@ -1289,7 +1294,7 @@ impl From<ApiError> for Failure {
         } else {
             format!("HTTP {}: {}", e.status, said.join("; "))
         };
-        Failure::Api(said)
+        Failure::Api(format!("{said}, to {}", e.call))
     }
 }
 

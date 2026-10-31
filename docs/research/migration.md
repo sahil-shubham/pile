@@ -109,7 +109,8 @@ All of it is `pile sync server move` (or Settings → Move to pile's server), wh
 1. **The bucket holds this pile, and the Mac's key opens it** (`holds_pile`, `opens_pile` through the bucket
    connection; reads only).
 2. **pile's server in front of `pile-j0urnal1`.** Left blank at the code prompt, the move signs in to Cloudflare
-   (one consent: `account-settings.read workers-scripts.edit`, nothing of R2) and `Session::install_server_onto`
+   (one consent: `account-settings.read workers-scripts.admin`, nothing of R2; Workers Editor can't create a Worker,
+   so the client must have Workers Admin ticked, sync-server.md "OAuth client") and `Session::install_server_onto`
    uploads a Worker `pile-<8>` bound to the bucket **as it is**: no bucket made, no lock rule read or changed (the
    three Indefinite rules on `c/`, `o/`, `j/` stay), nothing in the bucket written by the install. A Worker the move
    put up is taken back (alone) if any later step fails. With a setup code instead (a server already there), nothing
@@ -273,7 +274,7 @@ For the real move, each of these must exist; the plan above is written for them.
 §7 items 1, 2, 4, 5 and 8 are built (`crates/pile-sync/src/moving.rs`; `pile sync server move`; Settings → Move to
 pile's server); item 6 is DirectWrites'; item 7 stays a known limit (the plan restores to the same path, §5).
 
-- **Onto the bucket as it is** (`Session::install_server_onto`, consent `account-settings.read workers-scripts.edit`,
+- **Onto the bucket as it is** (`Session::install_server_onto`, consent `account-settings.read workers-scripts.admin`,
   nothing of R2): a Worker `pile-<8>` (never the bucket's name) bound to the bucket; no bucket made, no lock read or
   changed, nothing in the bucket written by the install. A failure removes the Worker alone. Updating reads the
   bucket the Worker is bound to from its settings (it no longer assumes the Worker's own name).
@@ -391,6 +392,16 @@ made (`pile-poc-ioqkpugg`), connected by hand (`pile sync connect`, the account 
   `install_server_onto` with `account-settings.read workers-scripts.edit` only, naming the Worker `pile-poc-<8>`
   since the bucket is a POC one), the iPhone stand-in joining, then `rehearse-token.sh finish` (`--finish`, the
   bucket probed every 2 s with the deleted key). Results go here.
+- **Run 2026-10-31, consent 2 refused.** The bucket token minted fine (`account-api-tokens.write workers-r2.write`);
+  the install's consent (`account-settings.read workers-scripts.edit`) got through the subdomain read and the script
+  list, then HTTP 403 "No access to the specified resource. (0)" on the upload (`PUT …/workers/scripts/{name}`),
+  and on taking it back (`DELETE`). Cause, from Cloudflare's roles page: Editor "Cannot create or delete Workers";
+  creating one needs Workers Admin, and the delete accepts only Scripts Write or Admin. Fixed: setup and a move onto
+  a bucket ask `workers-scripts.admin` (`SERVER_SCOPES`, `ONTO_SCOPES`); update keeps Editor; every Cloudflare
+  refusal now names its method and path; a stand-in that refuses what the consent doesn't cover guards it
+  (`cloudflare::tests`, `each_consent_covers_every_call…`, `workers_editor_alone_is_refused…`). Waiting on Sahil to
+  tick **Workers Admin** on the OAuth client (its probe answers `invalid_scope` for `workers-scripts.admin` until
+  then), then the retry.
 
 ### What's still risky for the real move
 

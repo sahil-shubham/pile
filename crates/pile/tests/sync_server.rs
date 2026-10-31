@@ -22,7 +22,7 @@ use serde_json::Value;
 const MAC: &str = "01J9ZK3Q6V8M2T4N7R1B5C0D9E";
 const LAPTOP: &str = "01J9ZK3Q6V8M2T4N7R1B5C0DAA";
 const ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
-const SCOPES: &str = "account-settings.read workers-r2.write workers-scripts.edit";
+const SCOPES: &str = "account-settings.read workers-r2.write workers-scripts.admin";
 
 /// A bundle as pile.app would carry one: a made-up Worker, since the stand-in runs the native
 /// server in its place. `n` makes another (a newer build).
@@ -129,7 +129,7 @@ fn stand_in() -> StandIn {
             let ok = |result: &str| format!(r#"{{"success":true,"errors":[],"result":{result}}}"#);
             let account = format!("/client/v4/accounts/{ACCOUNT}");
             let body = match (method.as_str(), path.as_str()) {
-                ("POST", "/oauth2/token") => format!(r#"{{"access_token":"oauth-token","token_type":"bearer","scope":"{SCOPES}"}}"#),
+                ("POST", "/oauth2/token") => format!(r#"{{"access_token":"oauth-token","token_type":"bearer","scope":"{SCOPES} workers-scripts.edit"}}"#),
                 ("POST", "/oauth2/revoke") => "{}".into(),
                 ("GET", "/client/v4/accounts") => ok(&format!(r#"[{{"id":"{ACCOUNT}","name":"Someone's account"}}]"#)),
                 ("GET", p) if p == format!("{account}/workers/subdomain") => ok(r#"{"subdomain":"someone"}"#),
@@ -270,7 +270,7 @@ fn set_up(cx: &mut TestAppContext, mac: &Device, cloudflare: &StandIn) {
     let opened = cx.opened_url().expect("Cloudflare's page, in the browser");
     assert_eq!(scopes_asked(&opened), SCOPES, "one consent: the accounts, R2, and Worker scripts");
     let text = shown(cx, &mac.page);
-    assert!(text.contains("Edit Workers (Workers Editor), to install pile's server in your account and update it."), "{text}");
+    assert!(text.contains("Manage Workers (Workers Admin), to create pile's server in your account"), "{text}");
     browser_allows(&opened);
     cx.run_until_parked();
     let text = shown(cx, &mac.page);

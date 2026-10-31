@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 const MAC: &str = "01J9ZK3Q6V8M2T4N7R1B5C0D9E";
 const ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
 const BUCKET: &str = "pile-k3f9abcd";
-const GRANTED: &str = "account-settings.read workers-r2.write workers-scripts.edit account-api-tokens.write";
+const GRANTED: &str = "account-settings.read workers-r2.write workers-scripts.admin account-api-tokens.write";
 const MAC_TOKEN: (&str, &str) = ("token-mac", "pile · Mac · 2026-10-20 · ab12");
 const PHONE_TOKEN: (&str, &str) = ("token-phone", "pile · iPhone · 2026-10-21 · cd34");
 const OTHER_TOKEN: (&str, &str) = ("token-other", "Someone's token for their website");
@@ -354,9 +354,9 @@ fn check(pile: &PileDir) -> pile::check::Fingerprint {
 fn move_in_settings(cx: &mut TestAppContext, mac: &Mac, ends: &str) -> String {
     on_page(cx, mac, |page, _, cx| page.start_move(cx));
     let opened = cx.opened_url().expect("Cloudflare's page, in the browser");
-    assert_eq!(scopes_asked(&opened), "account-settings.read workers-scripts.edit", "nothing of R2, nothing of tokens");
+    assert_eq!(scopes_asked(&opened), "account-settings.read workers-scripts.admin", "nothing of R2, nothing of tokens");
     let text = shown(cx, mac);
-    assert!(text.contains("Edit Workers (Workers Editor), to install pile's server in your account, in front of this bucket."), "{text}");
+    assert!(text.contains("Manage Workers (Workers Admin), to create pile's server in your account, in front of this bucket"), "{text}");
     browser_allows(&opened);
     until_shown(cx, mac, ends)
 }

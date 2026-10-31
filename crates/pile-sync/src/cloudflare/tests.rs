@@ -42,6 +42,63 @@ struct Fake {
     scripts: Scripts,
     /// Uploading a script is refused.
     upload_fails: bool,
+    /// Each API call is refused (HTTP 403, as Cloudflare says it) unless the scopes granted
+    /// (`granted`) include one of the permissions Cloudflare's API reference accepts for it
+    /// (`accepted`).
+    enforce: bool,
+}
+
+/// The OAuth scope ids (`GET /client/v4/oauth/scopes`) whose permissions Cloudflare's API
+/// reference lists as "Accepted Permissions (at least one required)" for `method path`, read
+/// 2026-10-31 at developers.cloudflare.com/api: Workers Scripts Write `workers-scripts.write`,
+/// Workers Scripts Read `workers-scripts.read`, Workers Admin `workers-scripts.admin`, Workers
+/// Editor `workers-scripts.edit`, Workers Content Read-Only `workers-scripts.content_read`,
+/// Workers Metadata Read-Only `workers-scripts.metadata_read`, Workers R2 Storage Write/Read
+/// `workers-r2.write`/`.read`, Account API Tokens Write `account-api-tokens.write`. Creating a
+/// Worker (an upload to a name the account doesn't have) takes Admin or Scripts Write: "Editor
+/// … Cannot create or delete Workers" (developers.cloudflare.com/workers/authorization/workers).
+/// `None`: a call pile makes whose page lists none (the accounts; a bucket's lock, taken as R2
+/// Write).
+fn accepted(method: &str, path: &str, script_exists: impl Fn(&str) -> bool) -> &'static [&'static str] {
+    const READ_SCRIPTS: &[&str] = &[
+        "workers-scripts.write",
+        "workers-scripts.read",
+        "workers-scripts.admin",
+        "workers-scripts.edit",
+        "workers-scripts.content_read",
+        "workers-scripts.metadata_read",
+    ];
+    const EDIT_SCRIPT: &[&str] = &["workers-scripts.write", "workers-scripts.admin", "workers-scripts.edit"];
+    const MAKE_OR_DELETE_SCRIPT: &[&str] = &["workers-scripts.write", "workers-scripts.admin"];
+    let path = path.split('?').next().unwrap_or(path);
+    let scripts = format!("/accounts/{ACCOUNT}/workers/scripts");
+    let script = path.strip_prefix(&format!("{scripts}/")).map(|rest| rest.split('/').next().unwrap_or(rest));
+    match (method, path) {
+        ("GET", "/accounts") => &["account-settings.read"],
+        // Its page lists Workers Scripts Write or Read; Sahil's run (2026-10-31) got through it
+        // with Workers Editor, which takes in Content Read-Only, what Scripts Read became.
+        ("GET", p) if p.ends_with("/workers/subdomain") => READ_SCRIPTS,
+        ("GET", p) if p == scripts => READ_SCRIPTS,
+        ("GET", p) if p.ends_with("/settings") => READ_SCRIPTS,
+        ("PUT", _) if script.is_some_and(|s| !script_exists(s)) => MAKE_OR_DELETE_SCRIPT,
+        ("PUT", _) | ("POST", _) if script.is_some() => EDIT_SCRIPT,
+        ("DELETE", _) if script.is_some() => MAKE_OR_DELETE_SCRIPT,
+        ("GET", p) if p.contains("/r2/buckets") && !p.ends_with("/lock") => &["workers-r2.write", "workers-r2.read"],
+        (_, p) if p.contains("/r2/buckets") => &["workers-r2.write"],
+        (_, p) if p.contains("/tokens") => &["account-api-tokens.write"],
+        _ => &[],
+    }
+}
+
+/// A scope and what its role takes in: Admin includes Editor, which includes Content
+/// Read-Only, which includes Metadata Read-Only.
+fn implied(scope: &str) -> Vec<&str> {
+    match scope {
+        "workers-scripts.admin" => vec![scope, "workers-scripts.edit", "workers-scripts.content_read", "workers-scripts.metadata_read"],
+        "workers-scripts.edit" => vec![scope, "workers-scripts.content_read", "workers-scripts.metadata_read"],
+        "workers-scripts.content_read" => vec![scope, "workers-scripts.metadata_read"],
+        other => vec![other],
+    }
 }
 
 /// The stand-in account's Worker scripts: (name, the last upload's body as text).
@@ -190,6 +247,13 @@ fn api(fake: &Fake, lock: &Mutex<Value>, r: &Request, path: &str) -> Reply {
         fake.accounts.clone()
     };
     let buckets = format!("/accounts/{ACCOUNT}/r2/buckets");
+    if fake.enforce {
+        let granted: Vec<&str> = fake.granted.unwrap_or_default().split_whitespace().flat_map(implied).collect();
+        let needs = accepted(r.method.as_str(), path, |name| fake.scripts.names().iter().any(|s| s == name));
+        if !needs.is_empty() && !needs.iter().any(|n| granted.contains(n)) {
+            return refused(403, 0, "No access to the specified resource.");
+        }
+    }
     match (r.method.as_str(), path) {
         ("GET", p) if p.starts_with("/accounts?") => ok(json!(
             accounts
@@ -1837,4 +1901,80 @@ fn finishing_a_move_deletes_only_the_keys_pile_made_for_the_bucket_this_device_s
     assert!(moving::finish(Some(&session), &moved, &waiting, &mut |_| {}).is_err());
     let (stubborn, _) = signed_in_over(Fake { no_delete: true, ..Fake::default() }, bucket.path());
     assert!(moving::finish(Some(&stubborn), &moved, &finishing, &mut |_| {}).is_err());
+}
+
+// ---- What each consent lets pile do, as Cloudflare checks it ---------------------------------
+
+/// Signed in through `ask` (one of `SignIn`'s consents), Cloudflare granting what was asked,
+/// and refusing every call those scopes don't cover (`Fake::enforce`).
+fn consented_to(
+    fake: Fake,
+    granted: &'static str,
+    asked: &[&str],
+    ask: fn(&Cloudflare) -> Result<(SignIn, String), Failure>,
+) -> (Session, Server) {
+    assert_eq!(granted, asked.join(" "), "granted as asked");
+    let (cloudflare, server) = stand_in(Fake { granted: Some(granted), enforce: true, ..fake });
+    let (sign_in, url) = ask(&cloudflare).unwrap();
+    browser(&url, |state| format!("code=the-code&state={}", encode(state)));
+    let session = sign_in.finish(&AtomicBool::new(false), Duration::from_secs(10)).unwrap();
+    (session, server)
+}
+
+#[test]
+fn each_consent_covers_every_call_its_flow_makes_as_cloudflare_checks_permissions() {
+    let (bundle, worker, _dir) = worker_standing_in();
+    let at = || Fake { worker: Some(worker.url().to_owned()), ..Fake::default() };
+
+    // Setting up a new pile: the bucket, its lock, a new Worker.
+    let (session, _) = consented_to(at(), "account-settings.read workers-r2.write workers-scripts.admin", &SERVER_SCOPES, SignIn::server);
+    let installed = session.install_server(ACCOUNT, &bundle).unwrap();
+    assert_eq!(installed.locked, Some(Ok(())), "the lock too");
+
+    // Onto a bucket that's there: a new Worker, and taking it back.
+    let fake = at();
+    let scripts = fake.scripts.clone();
+    let (session, _) = consented_to(fake, "account-settings.read workers-scripts.admin", &ONTO_SCOPES, SignIn::onto);
+    let installed = session.install_server_onto(ACCOUNT, "pile-j0urnal1", &bundle).unwrap();
+    session.take_back_server(&installed.undo);
+    assert!(scripts.names().is_empty(), "taken back");
+
+    // Updating, and a new setup code: over a Worker that's there, Editor is enough.
+    let fake = at();
+    let scripts = fake.scripts.clone();
+    scripts.0.lock().unwrap().push(("pile-abcd1234".into(), r#"{"bindings":[{"name":"BUCKET","type":"r2_bucket","bucket_name":"pile-j0urnal1"}]}"#.into()));
+    let (session, _) = consented_to(fake, "account-settings.read workers-scripts.edit", &UPDATE_SCOPES, SignIn::update);
+    session.update_server("pile-abcd1234", worker.url(), &bundle).unwrap();
+    session.fresh_setup("pile-abcd1234", worker.url(), &bundle).unwrap();
+
+    // Finishing a move: the bucket's old keys.
+    let bucket = tempfile::tempdir().unwrap();
+    let fake = Fake::default();
+    let tokens = fake.tokens.clone();
+    let (mac, _) = tokens.make("pile · Mac · 2026-10-25 · ab12");
+    let (session, _) = consented_to(fake, "account-api-tokens.write", &TOKEN_SCOPES, SignIn::tokens);
+    let on_bucket = Connection { key_id: mac.clone(), ..minted_mac(bucket.path()) };
+    let moved = crate::moving::onto(on_bucket, crate::connection::Server::new("http://127.0.0.1:1", &pile_protocol::device::DeviceKey::generate().unwrap()));
+    let finishing = crate::moving::Finishing {
+        account: Some(ACCOUNT.into()),
+        tokens: vec![crate::moving::OldToken { id: mac, name: "pile · Mac · 2026-10-25 · ab12".into(), device: "Mac".into(), own: true }],
+        unfinished: Vec::new(),
+        waiting: Vec::new(),
+    };
+    crate::moving::finish(Some(&session), &moved, &finishing, &mut |_| {}).unwrap();
+    assert!(tokens.ids().is_empty());
+}
+
+/// What Sahil's consent run met (2026-10-31): Workers Editor can't create a Worker, nor take
+/// one back. The refusal names the call it came from.
+#[test]
+fn workers_editor_alone_is_refused_creating_the_server_and_the_refusal_names_the_call() {
+    let (bundle, worker, _dir) = worker_standing_in();
+    let fake = Fake { worker: Some(worker.url().to_owned()), ..Fake::default() };
+    let (session, server) = consented_to(fake, "account-settings.read workers-scripts.edit", &UPDATE_SCOPES, SignIn::update);
+    let failure = session.install_server_onto(ACCOUNT, "pile-j0urnal1", &bundle).unwrap_err().to_string();
+    assert!(failure.contains("HTTP 403: No access to the specified resource. (0)"), "{failure}");
+    assert!(failure.contains(&format!("to PUT /accounts/{ACCOUNT}/workers/scripts/pile-")), "names the call: {failure}");
+    let asked = requests_of(&server);
+    assert!(asked.iter().any(|a| a.starts_with("DELETE") && a.contains("/workers/scripts/")), "taking it back was tried: {asked:?}");
 }
