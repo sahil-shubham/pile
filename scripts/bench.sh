@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Runs pile's benchmarks against bench/budgets.json (tripwires; the baseline lives in docs/SPIKES.md).
 #
-#   scripts/bench.sh                    binary size, edit-log bench, headless frame bench, merge bench
+#   scripts/bench.sh                    binary size, edit-log bench, headless frame bench (its stock
+#                                       section, then one draw per key with the sidebar closed and
+#                                       open: time and instructions per key), merge bench
 #   scripts/bench.sh --launch [N]       also N real launches of pile.app (default 20, +2 warm-ups discarded),
 #                                       opened through Launch Services like a click: each opens a focused
 #                                       window, types into it, idles, and quits. Takes the foreground.

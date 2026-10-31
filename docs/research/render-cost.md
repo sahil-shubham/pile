@@ -4,8 +4,9 @@ Research, 2026-10-31. Measured on the frame bench (`crates/pile/benches/frame.rs
 retired instructions: per-thread counters (`thread_selfcounts`) at every draw phase and window area through a
 temporary patch of gpui-pre 0.3.9, pile and pile-editor (removed), scene fingerprints to tell repeated output from
 changed output, a Time Profiler sampling profile of the `profiling` build, and whole-process counts
-(`/usr/bin/time -l`) of separate experiment binaries, 6 alternating runs each, load under 6. Nothing here is
-committed code: every experiment is reverted. `[INFERENCE]` marks what wasn't measured.
+(`/usr/bin/time -l`) of separate experiment binaries, 6 alternating runs each, load under 6. The experiments were
+reverted; E3, E1, the sidebar's flush work and E4 then shipped, with a permanent one-draw-per-key bench section (§7).
+`[INFERENCE]` marks what wasn't measured.
 
 ## 0. Summary
 
@@ -34,7 +35,7 @@ committed code: every experiment is reverted. `[INFERENCE]` marks what wasn't me
 |---|---|
 | Instructions by phase × area | A copy of gpui-pre 0.3.9 patched in through `[patch.crates-io]` (removed): a thread-local counter charged at each switch between phases (`outside` = input and effects, `pre`, `render` = `Render::render`, `request_layout`, `taffy` = `compute_layout` without measuring, `measure` = taffy's text measure closures, `prepaint`, `paint`, `post` = frame finish, `shape` = line-cache misses into CoreText) and areas (a layout-free wrapper element in `Pad::render`; deferred draws keep the area they were deferred in; measure closures the area they were made in). Each counter read costs ~1,600 instructions; every span is corrected by it. |
 | Repeated vs changed | Every primitive the scene takes is hashed per area (order zeroed) and, in the editor's text pass, per block, absolute and relative to the block's top: an area whose hash equals the last draw's repeated its work; a block is *identical*, *moved* (same pixels, other y) or *changed*. |
-| Production-like frames | `PILE_BENCH_DIRECT=1` (temporary): keys sent with `dispatch_keystroke` as the platform delivers them, no `render_frame`; the app's own effect flush draws once when dirty, as the display link would. |
+| Production-like frames | `PILE_BENCH_DIRECT=1` (temporary): keys sent with `dispatch_keystroke` as the platform delivers them, no `render_frame`; the app's own effect flush draws once when dirty, as the display link would. Now the bench's `direct` section (§7). |
 | Profile | `cargo build --profile profiling` (line tables; the profile exists already), 8 recordings of the direct-mode bench with `xctrace` Time Profiler (`DEVELOPER_DIR=/Applications/Xcode.app/...`), 4,837 main-thread samples; 4 recordings of the stock bench. |
 | Experiments | Separate release bench binaries in one folder, alternated 6 times, whole-process instructions; spread ≤ 0.5 % for every binary. |
 
@@ -170,11 +171,11 @@ unit helper `land()` asserts every landing returns true and would need to assert
 
 | # | Change | Saving | Risk |
 |---|---|---|---|
-| 1 | E3: don't relayout/redraw when a highlight result shows nothing new | −11 % direct bench; an identical frame on 41 % of keys in lists and quotes | low: local to `highlight.rs`, one test |
-| 2 | E1: no ellipsis on the week strip | −7 % of every frame with the strip | low; touches `windows::titlebar`'s signature (3 callers) |
+| 1 | E3: don't relayout/redraw when a highlight result shows nothing new (**shipped**, §7) | −11 % direct bench; an identical frame on 41 % of keys in lists and quotes | low: local to `highlight.rs`, one test |
+| 2 | E1: no ellipsis on the week strip (**shipped**, §7) | −7 % of every frame with the strip | low; touches `windows::titlebar`'s signature (3 callers) |
 | 3 | E2: cache the title bar view, with notify wiring | −35 % of a keystroke frame, −32 % of a scroll frame | medium: every input the bar shows must notify it |
-| 4 | Sidebar: `update_sidebar` notifies only on change, lists folders on disk events not every flush, parses headings only for the Outline view and incrementally; then E4 | −5 M per keystroke with the sidebar open (an extra frame and 2.2 M of listing/parsing), −21–30 % with E4 | medium |
-| 5 | Bench: a direct-dispatch mode (one draw per key, no `refresh()`) next to today's, and the peek rounds' caret walk with `direct` keys or a click | makes cached views measurable; the stock total is half unmeasured harness work | none for the app |
+| 4 | Sidebar: `update_sidebar` notifies only on change, lists folders on disk events not every flush, parses headings only for the Outline view and incrementally; then E4 (**shipped**, §7: folders by modification time, there being no disk events; headings only for the Outline, not incrementally) | −5 M per keystroke with the sidebar open (an extra frame and 2.2 M of listing/parsing), −21–30 % with E4 | medium |
+| 5 | Bench: a direct-dispatch mode (one draw per key, no `refresh()`) next to today's (**shipped**, §7), and the peek rounds' caret walk with `direct` keys or a click (not done: the stock sections stay as they were) | makes cached views measurable; the stock total is half unmeasured harness work | none for the app |
 | 6 | Upstream to gpui-pre: the text measure cache keyed by truncate width too; `LineWrapper` pool by index not by move; `Scene` keeping each primitive once (`paint_operations` holds a second copy); sort keys instead of 100-byte sprites in `Scene::finish` | ~5–15 % of every frame `[INFERENCE from the profile shares]` | needs a vendored gpui-pre or upstream |
 | 7 | Editor: keep `laid` for blocks a transaction didn't touch | ≤ 3 % | medium (indices shift) |
 
@@ -228,3 +229,57 @@ Reductions, not made, savings from symbol sizes (`.text` plus about 13 % in unwi
 | Worker deploy and Cloudflare API behind a feature (Mac-only Settings path) | ~0.1–0.2 MiB |
 | `panic = "abort"` | ~2 MiB of unwind tables, but pile-markdown's `catch_unwind` (D23) needs unwinding: not recommended |
 | Measure the budget on the shipped build, not `--features profiler` | ~0.1 MiB of the reported figure `[INFERENCE]` |
+
+## 7. Shipped (2026-10-31)
+
+In this order, each measured against the build before it: release bench binaries in one folder, 6 alternating runs,
+load under 6 (it stayed 2–4). *Stock* is the stock section's whole-process instructions; the direct columns are the
+new section's instructions per key (all a key costs until the next: its frame, the edit log, highlight results, the
+sidebar), medians; spread ≤ 0.6 % everywhere.
+
+| Step | Stock bench | Direct, sidebar closed | Direct, Outline open | Direct, Files open |
+|---|---:|---:|---:|---:|
+| HEAD + the bench section | 12.320 B | 4.44 M | 13.71 M | 17.30 M |
+| E3: no frame for a highlight result that shows nothing new | 11.102 B, **−9.89 %** | 3.38 M, **−23.9 %** | 11.62 M, −15.3 % | 14.47 M, −16.3 % |
+| E1: the week strip without the ellipsis | 10.369 B, **−6.62 %** | 3.16 M, **−6.5 %** | 11.25 M, −3.2 % | 14.11 M, −2.6 % |
+| Sidebar: listing, outline and redraws only on change | 10.381 B, +0.01 % (noise) | 3.16 M, +0.2 % (noise) | 8.23 M, **−26.9 %** | 9.13 M, **−35.3 %** |
+| E4: the sidebar a cached view | 10.390 B, +0.07 % (noise) | 3.15 M, 0 % | 6.07 M, **−26.3 %** | 5.27 M, **−42.3 %** |
+| **All four** | **−15.7 %** | **−29 %** | **−55.7 %** | **−69.6 %** |
+
+Time to a key's frame (direct p50): 0.19 → 0.18 ms closed, 0.34 → 0.21 ms with the Outline open, 0.44 → 0.21 ms
+with Files open; stock keystroke p50 0.49 → 0.45 ms, scroll p50 0.215 → 0.20 ms. The stock bench can't show E4
+(`render_frame` refreshes, which no cached view survives) nor the sidebar's flushes (it never opens the sidebar).
+
+- **The bench** (`crates/pile/benches/frame.rs`, section `direct`; `cargo bench -p pile --bench frame -- direct`
+  runs it alone, `-- stock` the old one): the stock session sent as the platform sends keys (key down, its text
+  through the input handler, key up), no `render_frame`: the effect flush draws when something changed. Three runs:
+  sidebar closed (the stock page, 900 wide) and open on Outline and on Files (1140 wide, so the page column and
+  where `up` goes stay the same; a heading every six paragraphs, 32, and 60 notes in the folder). It reports p50/p99
+  time to the key's frame and instructions per key (`proc_pid_rusage`, whole process) against new budgets in
+  `bench/budgets.json` (instructions about 10 % over today's, time about twice), so `scripts/bench.sh` prints them
+  with the rest.
+- **E3** as §4 has it: `Highlights::landed` returns whether the block may look different (classes come, or it shows
+  some); otherwise the task sends what waited for that block at once. Tests: `a_keystroke_in_a_list_or_quote_without_code_draws_one_frame`
+  (two notifications before, one after) and `a_result_changes_the_block_only_if_it_or_the_block_has_classes`; `land()`
+  asserts each result was taken.
+- **E1**: `windows::titlebar` takes a `Title`: `Text` (from `&str`/`SharedString`, so Settings and Shortcuts are
+  unchanged) keeps `truncate()`; `Fitted`, the week, is clipped (`overflow_hidden` + `whitespace_nowrap`) without the
+  ellipsis. The strip only shows when it fits (`render_week`), so nothing is ever clipped; `back_forward`
+  (560–900 wide, the strip 10 pt clear of forward) and `week_strip` (labels on the buttons' line) pass unchanged.
+- **Sidebar**: on a flush `update_sidebar` passes the body as a rope slice (no copy). `Sidebar::set_current` lists a
+  folder again only if its modification time changed since it was read (a time under 2 s old isn't trusted, for
+  FAT's granularity; a new document, not an edit, lists everything as before); reads the headings only while the
+  Outline shows (the tab reads them when chosen); and notifies only if a row, the current file, a selection, or the
+  selected row being out of view (so it scrolls back right after the flush, as before) changed. Heading offsets
+  update silently: they aren't shown. Tests in `tests/sidebar.rs`: the outline follows typed headings and jumps to
+  a moved one; the page's file appears after its first save and a file made or removed elsewhere appears or goes
+  (in frames drawn, not just rows); no redraw while writing changes no row, in either view; the page's row comes
+  back into view after scrolling away.
+- **E4**: `Pad::render` puts the sidebar in as `.cached(w(sidebar), h_full)`. Invalidation was simple once the
+  sidebar notifies on every change it shows: everything it draws is its own state, and the rest refreshes the
+  window (focus, private mode, style), or notifies the view itself (its scroll and scrollbar). Its one deferred
+  effect, `scroll_to_item`, is covered by the out-of-view notify above.
+
+What's left with the sidebar open (6.07 M Outline, 5.27 M Files, against 3.15 M closed) `[INFERENCE, not split]`:
+reading the headings with pulldown-cmark on each flush (Outline), `thread_items`, and the wider window's title bar and
+page.

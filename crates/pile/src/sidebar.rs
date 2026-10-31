@@ -1,11 +1,13 @@
 //! The sidebar: the window's folder as a tree (Files) and the current document's headings
 //! (Outline). Driven from the keyboard: ↑↓ move, → opens a folder, ← closes it or goes to the
 //! parent, ↩ opens or jumps, Esc hands focus back. Folders are listed when first opened and again
-//! whenever the current document changes, so new pages show up. In touch mode it fills the panel
-//! it's in (`crate::pad`), with rows and tabs a finger can hit.
+//! whenever the current document or its text changes, if they changed on disk since, so new pages
+//! show up. It redraws only when a row it shows changes. In touch mode it fills the panel it's in
+//! (`crate::pad`), with rows and tabs a finger can hit.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use gpui_kit::base::Scrollbar;
 use gpui_kit::prelude::*;
@@ -14,6 +16,7 @@ use gpui_kit::{
     MouseButton, Render, ScrollHandle, SharedString, Window, actions, div, px,
 };
 use pile_core::PileDir;
+use pile_markdown::Text;
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 use crate::style::Style;
@@ -84,13 +87,27 @@ pub struct ThreadItem {
 }
 
 /// One entry of a listed folder.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Item {
     /// Absolute.
     path: PathBuf,
     name: SharedString,
     is_dir: bool,
 }
+
+/// A folder's entries as last read.
+struct Listing {
+    items: Vec<Item>,
+    /// The folder's modification time just before they were read: entries made, removed or
+    /// renamed in it since change it. `None` (unknown, or too recent to trust, `SETTLED`) reads
+    /// it again next time.
+    stamp: Option<SystemTime>,
+}
+
+/// How old a folder's modification time must be for an unchanged one to mean unchanged entries:
+/// a change within the file system's timestamp granularity of the last read (two seconds on
+/// FAT) could keep the same time.
+const SETTLED: Duration = Duration::from_secs(2);
 
 /// A visible row of the Files tree.
 #[derive(Clone, Debug)]
@@ -112,13 +129,17 @@ pub struct Sidebar {
     pile: PileDir,
     view: View,
     /// Folder listings, by absolute folder path; filled when a folder is first opened.
-    listed: HashMap<PathBuf, Vec<Item>>,
+    listed: HashMap<PathBuf, Listing>,
     expanded: HashSet<PathBuf>,
     /// The tree as shown: `root`'s entries and every open folder's, depth first.
     files: Vec<FileRow>,
     file_sel: usize,
     current: Option<PathBuf>,
+    /// The current document's body, which the outline is read from.
+    body: Text,
+    /// The headings of `body`, once read: only while the Outline shows (`outline`).
     headings: Vec<Heading>,
+    outlined: bool,
     outline_sel: usize,
     threads: Vec<ThreadItem>,
     thread_sel: usize,
@@ -140,7 +161,9 @@ impl Sidebar {
             files: Vec::new(),
             file_sel: 0,
             current: None,
+            body: Text::new(),
             headings: Vec::new(),
+            outlined: true,
             outline_sel: 0,
             threads: Vec::new(),
             thread_sel: 0,
@@ -150,7 +173,7 @@ impl Sidebar {
             threads_scroll: ScrollHandle::new(),
         };
         let root = this.root.clone();
-        this.list(&root);
+        this.list(&root, false);
         this.rebuild();
         this
     }
@@ -161,20 +184,25 @@ impl Sidebar {
 
     pub fn set_view(&mut self, view: View, cx: &mut Context<Self>) {
         self.view = view;
+        self.outline();
         self.reveal_selected();
         cx.notify();
     }
 
-    /// The document now shown in the window (absolute path, or None) and its editor text
-    /// (markdown) for the outline. Highlights it in Files and expands its ancestor folders so
-    /// it's visible.
-    pub fn set_current(&mut self, path: Option<PathBuf>, text: &str, cx: &mut Context<Self>) {
-        // Listings may be stale (a new day page, a file saved elsewhere): list again what's shown.
+    /// The document now shown in the window (absolute path, or None) and its body (markdown) for
+    /// the outline, as it's opened and after edits. Highlights it in Files and expands its
+    /// ancestor folders so it's visible. Redraws only if a row changed.
+    pub fn set_current(&mut self, path: Option<PathBuf>, body: Text, cx: &mut Context<Self>) {
+        let selected = (self.file_sel, self.outline_sel);
+        // Listings may be stale (a new day page, a file saved elsewhere): list again what's
+        // shown, after an edit only folders changed since.
+        let recheck = path.is_some() && self.current == path;
         let shown: Vec<PathBuf> = std::iter::once(self.root.clone())
             .chain(self.expanded.iter().cloned())
             .collect();
+        let mut files = false;
         for dir in shown {
-            self.list(&dir);
+            files |= self.list(&dir, recheck);
         }
         if let Some(path) = &path
             && let Ok(rel) = path.strip_prefix(&self.root)
@@ -183,20 +211,50 @@ impl Sidebar {
             if let Some(parent) = rel.parent() {
                 for part in parent.components() {
                     dir.push(part);
-                    self.list(&dir);
-                    self.expanded.insert(dir.clone());
+                    // An open folder was listed above.
+                    if self.expanded.insert(dir.clone()) {
+                        self.list(&dir, false);
+                        files = true;
+                    }
                 }
             }
         }
+        if files {
+            self.rebuild();
+        }
+        let mut changed = files || self.current != path;
         self.current = path;
-        self.rebuild();
         if let Some(ix) = self.current.as_ref().and_then(|p| self.row_of(p)) {
             self.file_sel = ix;
         }
-        self.headings = headings(text);
-        self.outline_sel = self.outline_sel.min(self.headings.len().saturating_sub(1));
+        self.body = body;
+        self.outlined = false;
+        changed |= self.outline();
+        changed |= (self.file_sel, self.outline_sel) != selected;
+        // Scrolled out of view, the selected row comes back at once, as with any change.
+        changed |= self.selected_out_of_view();
         self.reveal_selected();
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Reads the headings of the body if the Outline shows and they aren't read yet. Returns
+    /// whether its rows changed (where a heading starts isn't shown).
+    fn outline(&mut self) -> bool {
+        if self.view != View::Outline || self.outlined {
+            return false;
+        }
+        self.outlined = true;
+        let headings = headings(&self.body.to_string());
+        let same = headings.len() == self.headings.len()
+            && headings
+                .iter()
+                .zip(&self.headings)
+                .all(|(a, b)| a.level == b.level && a.text == b.text);
+        self.headings = headings;
+        self.outline_sel = self.outline_sel.min(self.headings.len().saturating_sub(1));
+        !same
     }
 
     /// The threads about the page shown, newest first.
@@ -273,8 +331,32 @@ impl Sidebar {
         }
     }
 
-    /// Lists `dir` from disk. In the pile's `days/` folder files go newest first.
-    fn list(&mut self, dir: &Path) {
+    /// Whether bringing the selected row into view (`reveal_selected`) would scroll its list,
+    /// going by where the rows were last drawn (as GPUI's `scroll_to_item` does).
+    fn selected_out_of_view(&self) -> bool {
+        let (scroll, ix) = match self.view {
+            View::Files => (&self.files_scroll, self.file_sel),
+            View::Outline => (&self.outline_scroll, self.outline_sel),
+            View::Threads => (&self.threads_scroll, self.thread_sel),
+        };
+        let Some(row) = scroll.bounds_for_item(ix) else {
+            return false;
+        };
+        let (list, offset) = (scroll.bounds(), scroll.offset().y);
+        if row.size.height > list.size.height {
+            offset != list.top() - row.top()
+        } else {
+            row.top() + offset < list.top() || row.bottom() + offset > list.bottom()
+        }
+    }
+
+    /// Lists `dir` from disk, unless `recheck` and it hasn't changed since it was last listed. In
+    /// the pile's `days/` folder files go newest first. Returns whether its entries changed.
+    fn list(&mut self, dir: &Path, recheck: bool) -> bool {
+        let stamp = std::fs::metadata(dir).and_then(|m| m.modified()).ok();
+        if recheck && stamp.is_some() && self.listed.get(dir).is_some_and(|l| l.stamp == stamp) {
+            return false;
+        }
         let mut items: Vec<Item> = pile_core::files::children(dir)
             .unwrap_or_default()
             .into_iter()
@@ -288,7 +370,11 @@ impl Sidebar {
             let first_file = items.iter().position(|i| !i.is_dir).unwrap_or(items.len());
             items[first_file..].reverse();
         }
-        self.listed.insert(dir.to_path_buf(), items);
+        let stamp = stamp.filter(|t| t.elapsed().is_ok_and(|age| age >= SETTLED));
+        let changed = self.listed.get(dir).is_none_or(|l| l.items != items);
+        self.listed
+            .insert(dir.to_path_buf(), Listing { items, stamp });
+        changed
     }
 
     /// Recomputes the visible tree, keeping the selection on the same entry (or the nearest
@@ -305,7 +391,7 @@ impl Sidebar {
     }
 
     fn push_rows(&self, dir: &Path, depth: usize, rows: &mut Vec<FileRow>) {
-        for item in self.listed.get(dir).into_iter().flatten() {
+        for item in self.listed.get(dir).into_iter().flat_map(|l| &l.items) {
             rows.push(FileRow {
                 item: item.clone(),
                 depth,
@@ -322,7 +408,7 @@ impl Sidebar {
 
     fn set_expanded(&mut self, dir: PathBuf, open: bool, cx: &mut Context<Self>) {
         if open {
-            self.list(&dir);
+            self.list(&dir, false);
             self.expanded.insert(dir);
         } else {
             self.expanded.remove(&dir);

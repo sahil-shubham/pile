@@ -346,17 +346,19 @@ impl Highlights {
     }
 
     /// The result for block `id` with content `key` (block-relative, sorted and disjoint), asked for under
-    /// `generation`. Returns whether it was taken: a result asked of another highlighter, or for another document,
-    /// is dropped.
+    /// `generation`, kept unless it was asked of another highlighter or for another document. Returns whether the
+    /// block may look different for it: a result with no classes for a block showing none (a list or quote without
+    /// code) changes nothing on screen.
     fn landed(&mut self, generation: u64, id: BlockId, key: BlockKey, spans: Spans) -> bool {
         if generation != self.generation {
             return false;
         }
         self.in_flight.remove(&id);
         self.clock += 1;
+        let shows = !spans.is_empty() || self.blocks.get(&id).is_some_and(|shown| !shown.spans.is_empty());
         self.results.insert(key, (spans.into(), self.clock));
         self.trim();
-        true
+        shows
     }
 
     /// Starts over with `highlighter` (or none): nothing shown or known is kept, and results still on their way are
@@ -394,8 +396,8 @@ impl MarkdownEditor {
     }
 
     /// Sends the blocks layout asked for to the highlighter on the background executor, one at a time per block (a
-    /// block edited meanwhile goes again with its latest text when its result is back); each result relays out the
-    /// blocks showing it.
+    /// block edited meanwhile goes again with its latest text when its result is back); a result that changes how a
+    /// block looks relays out the blocks showing it.
     pub(crate) fn request_highlights(&mut self, cx: &mut Context<Self>) {
         let Some(highlighter) = self.highlights.highlighter.clone() else { return };
         let generation = self.highlights.generation;
@@ -415,6 +417,10 @@ impl MarkdownEditor {
                     if ed.highlights.landed(generation, id, key, spans) {
                         ed.view.laid.clear();
                         cx.notify();
+                    } else {
+                        // No frame to draw: what waited for this block's result goes now, as that frame would have
+                        // sent it.
+                        ed.request_highlights(cx);
                     }
                 })
                 .ok();

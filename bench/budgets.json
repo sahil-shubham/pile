@@ -1,5 +1,5 @@
 {
-  "_comment": "Tripwires, not targets: rough ceilings set from the plan's goals before anything was measured, so a large regression fails the run. The measured baseline lives in docs/SPIKES.md; compare against that.",
+  "_comment": "Tripwires, not targets: rough ceilings set from the plan's goals before anything was measured, so a large regression fails the run. The measured baseline lives in docs/SPIKES.md; compare against that. The direct_* keys (frame bench, one draw per key) were set from the measurements of 2026-10-31 (docs/research/render-cost.md §7): instructions per key about 10% over (they repeat to 0.5%), time about twice.",
   "binary_mb": 20,
   "log_record_p99_us": 1000,
   "log_open_5k_edits_ms": 100,
@@ -16,5 +16,11 @@
   "parse_list_150kb_keystroke_p99_us": 2000,
   "parse_full_1mb_p99_ms": 9,
   "paste_1mb_frame_ms": 28,
-  "scroll_frame_p99_ms": 0.5
+  "scroll_frame_p99_ms": 0.5,
+  "direct_keystroke_p99_ms": 0.6,
+  "direct_keystroke_minstr": 3.5,
+  "direct_outline_keystroke_p99_ms": 0.8,
+  "direct_outline_keystroke_minstr": 6.7,
+  "direct_files_keystroke_p99_ms": 0.8,
+  "direct_files_keystroke_minstr": 5.8
 }

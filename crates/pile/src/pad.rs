@@ -1558,10 +1558,12 @@ impl Pad {
 
     fn update_sidebar(&self, cx: &mut Context<Self>) {
         if let Some(sidebar) = self.sidebar.clone().filter(|_| self.sidebar_open) {
-            let (path, text) = (self.path(), self.body(cx));
+            let text = self.editor.read(cx).text();
+            let body = text.slice(self.body_start(cx)..text.len());
             let threads = self.thread_items(cx);
+            let path = self.path();
             sidebar.update(cx, |s, cx| {
-                s.set_current(path, &text, cx);
+                s.set_current(path, body, cx);
                 s.set_threads(threads, cx);
             });
         }
@@ -2777,8 +2779,8 @@ impl Pad {
         };
         let room = window.viewport_size().width - beside * 2.;
         let title = match self.render_week(style, room, window, cx) {
-            Some(week) => week.into_any_element(),
-            None => self.shown_title(cx).into_any_element(),
+            Some(week) => crate::windows::Title::Fitted(week.into_any_element()),
+            None => self.shown_title(cx).into(),
         };
         let nav = self.render_nav(style, window, cx);
         let indicator = self.indicator(style, cx).map(IntoElement::into_any_element);
@@ -3433,7 +3435,15 @@ impl Render for Pad {
                     .flex()
                     .when(touch, |row| row.relative().top(pull))
                     .when_some(self.swipe_shift(), |row, shift| row.relative().left(shift))
-                    .children(self.sidebar().cloned().filter(|_| layout.sidebar))
+                    // Drawn again only when it changes (it redraws itself, `Sidebar`), not with
+                    // every keystroke's frame.
+                    .children(self.sidebar().filter(|_| layout.sidebar).map(|sidebar| {
+                        sidebar.clone().cached(
+                            gpui_kit::StyleRefinement::default()
+                                .w(style.space.sidebar)
+                                .h_full(),
+                        )
+                    }))
                     .children(self.card.as_ref().map(|card| {
                         let says = self.card_says(cx);
                         render_card(card, says, self.file_image(), &style, cx)

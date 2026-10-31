@@ -145,7 +145,7 @@ impl Win {
             .update(|cx| self.pad.read(cx).sidebar().cloned())
             .expect("the sidebar is open");
         self.cx
-            .update(|cx| sidebar.update(cx, |s, cx| s.set_current(Some(path.clone()), "", cx)));
+            .update(|cx| sidebar.update(cx, |s, cx| s.set_current(Some(path.clone()), "".into(), cx)));
         self.cx
             .update_window(self.window, |_, window, cx| {
                 window.focus(&gpui_kit::Focusable::focus_handle(sidebar.read(cx), cx), cx);

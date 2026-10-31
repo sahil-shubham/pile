@@ -1,6 +1,16 @@
 //! Rendering cost of the real pile window on a 25 KB page, measured headlessly with the real
 //! text system: opening to the first frame, then keystroke-to-frame while typing at the end.
 //! Prints JSON lines; exits non-zero if over budget. Layout and paint only: no GPU present.
+//!
+//! Two sections, both run unless named (`cargo bench -p pile --bench frame -- direct`):
+//! - `stock`: every key between frames gpui-kit's `input`/`press` and `render_frame` draw (three
+//!   draws a key, each refreshing the whole window), then the note preview, a 1 MB paste and
+//!   scrolling.
+//! - `direct`: one draw per key, as the app runs: keys sent as the platform sends them, and only
+//!   the frames the app draws itself when something changed. Time to the key's frame, and every
+//!   instruction a key costs until the next (its frame, the edit log, highlight results, the
+//!   sidebar), so work that skips unchanged frames or views shows up. With the sidebar closed and
+//!   open on its Outline and on its Files.
 
 use std::borrow::Cow;
 use std::path::Path;
@@ -9,10 +19,11 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
-    AppContext, AssetSource, HeadlessAppContext, InputEvent as _, Result, SharedString,
-    WindowBounds, px, size,
+    AnyWindowHandle, AppContext, AssetSource, Entity, HeadlessAppContext, InputEvent as _,
+    KeyDownEvent, KeyUpEvent, Keystroke, Result, SharedString, WindowBounds, px, size,
 };
 use pile::pad::Pad;
+use pile::sidebar::View;
 use pile_core::PileDir;
 use pile_core::page::Page;
 use pile_core::pile::day_of;
@@ -27,6 +38,9 @@ impl AssetSource for NoAssets {
         Ok(Vec::new())
     }
 }
+
+const PARA: &str = "Morning pages: what happened, what I'm thinking about, and what to do next. \
+                    Some lines are short.\n- a list item\n- [ ] a task to come back to\n\n";
 
 fn pct(samples: &mut [Duration], p: f64) -> Duration {
     samples.sort();
@@ -51,12 +65,27 @@ fn main() {
             serde_json::json!({"bench": name, "value": (value * 100.0).round() / 100.0, "unit": unit, "budget": budget, "over": over})
         );
     };
+    let sections: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| !a.starts_with('-'))
+        .collect();
+    let runs = |name: &str| sections.is_empty() || sections.iter().any(|s| s == name);
+    if runs("stock") {
+        stock(&mut report);
+    }
+    if runs("direct") {
+        direct(&mut report);
+    }
+    std::process::exit(i32::from(failed));
+}
 
+type Report<'a> = dyn FnMut(&str, f64, &str, &str) + 'a;
+
+fn stock(report: &mut Report) {
     let dir = tempfile::tempdir().unwrap();
     let pile = PileDir::new(dir.path(), "01J9ZK3Q6V8M2T4N7R1B5C0D9E");
     pile.ensure().unwrap();
-    let para = "Morning pages: what happened, what I'm thinking about, and what to do next. \
-                Some lines are short.\n- a list item\n- [ ] a task to come back to\n\n";
+    let para = PARA;
     let mut page = Page::new(ulid_like(), &now());
     page.set_body(para.repeat(25 * 1024 / para.len()));
     std::fs::write(pile.day_page(day_of(&now())), page.text()).unwrap();
@@ -131,21 +160,7 @@ fn main() {
     cx.update(|cx| pad.update(cx, |pad, cx| pad.wait_for_disk(cx)));
     cx.run_until_parked();
     cx.update(|cx| pad.update(cx, |pad, cx| pad.wait_for_disk(cx)));
-    let saved = std::fs::read_to_string(pile.day_page(day_of(&now()))).unwrap();
-    let body = Page::parse(&saved).body().to_owned();
-    assert!(body.starts_with("Top of the page note, added later. Morning pages"));
-    assert!(
-        body.contains(
-            "- cut the browser extension\n- keep the edit log boring today\n\n> A pasted quote"
-        ),
-        "{}",
-        &body[body.len().saturating_sub(400)..]
-    );
-    assert!(
-        body.ends_with("That one is right. Done for now."),
-        "{}",
-        &body[body.len() - 80..]
-    );
+    assert_session(&pile);
     let events = frames.len();
     let p50 = pct(&mut frames, 0.5);
     let p99 = pct(&mut frames, 0.99);
@@ -310,8 +325,215 @@ fn main() {
         "ms",
         "scroll_frame_p99_ms",
     );
+}
 
-    std::process::exit(i32::from(failed));
+/// A fresh pile with today's page holding `body`, its window open `width` wide and 820 high with
+/// the page taking the keys, and the clipboard holding the quote the session pastes.
+fn open(
+    body: String,
+    width: f32,
+) -> (
+    HeadlessAppContext,
+    tempfile::TempDir,
+    PileDir,
+    AnyWindowHandle,
+    Entity<Pad>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let pile = PileDir::new(dir.path(), "01J9ZK3Q6V8M2T4N7R1B5C0D9E");
+    pile.ensure().unwrap();
+    let mut page = Page::new(ulid_like(), &now());
+    page.set_body(body);
+    std::fs::write(pile.day_page(day_of(&now())), page.text()).unwrap();
+    let mut cx = HeadlessAppContext::with_platform(
+        gpui_kit::platform::current_platform(true).text_system(),
+        Arc::new(NoAssets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.update(pile::init);
+    let (handle, pad) = cx
+        .update(|cx| {
+            let mut options = pile::window_options(true, cx);
+            options.window_bounds = Some(WindowBounds::Windowed(gpui_kit::Bounds {
+                origin: Default::default(),
+                size: size(px(width), px(820.)),
+            }));
+            options.show = false;
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| Pad::today(pile.clone(), window, cx))
+            })
+        })
+        .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        pad.update(cx, |pad, cx| pad.focus_page(window, cx));
+    })
+    .unwrap();
+    cx.update(|cx| {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+            "> A pasted quote that runs long enough to wrap onto a second line in the column.\n"
+                .into(),
+        ))
+    });
+    cx.run_until_parked();
+    (cx, dir, pile, handle, pad)
+}
+
+/// The session, one draw per key (see the module's doc), with the sidebar closed and open on
+/// each of its two lists. Open, the window is wider by the sidebar, so the page is the same
+/// (keys like `up` move as they do closed), the page has a heading every six paragraphs (32),
+/// and the pile's folder 60 notes.
+fn direct(report: &mut Report) {
+    for (name, view) in [
+        ("direct", None),
+        ("direct_outline", Some(View::Outline)),
+        ("direct_files", Some(View::Files)),
+    ] {
+        let paras = 25 * 1024 / PARA.len();
+        let body = match view {
+            None => PARA.repeat(paras),
+            Some(_) => (0..paras)
+                .map(|i| match i % 6 {
+                    5 => format!("## Section {}\n\n{PARA}", i / 6 + 1),
+                    _ => PARA.to_owned(),
+                })
+                .collect(),
+        };
+        let width = match view {
+            None => 900.,
+            Some(_) => 900. + 240.,
+        };
+        let (mut cx, _dir, pile, handle, pad) = open(body, width);
+        if let Some(view) = view {
+            for i in 1..=60 {
+                std::fs::write(pile.root().join(format!("Note {i:02}.md")), PARA).unwrap();
+            }
+            let closed = cx.update(|cx| pad.read(cx).column(px(900.), cx).text);
+            cx.update_window(handle, |_, window, cx| {
+                pad.update(cx, |pad, cx| pad.open_sidebar(view, false, window, cx));
+            })
+            .unwrap();
+            cx.run_until_parked();
+            let rows = cx.update(|cx| {
+                let pad = pad.read(cx);
+                assert!(
+                    pad.layout(px(width), cx).sidebar,
+                    "the sidebar shows beside the page"
+                );
+                assert_eq!(pad.column(px(width), cx).text, closed, "the same page");
+                pad.sidebar().unwrap().read(cx).rows().len()
+            });
+            assert!(rows >= 30, "{name}: {rows} rows");
+        }
+        let mut frames = Vec::new();
+        let events = session();
+        let before = instructions();
+        for &event in &events {
+            let start = Instant::now();
+            cx.update_window(handle, |_, window, cx| platform_key(window, event, cx))
+                .unwrap();
+            frames.push(start.elapsed());
+            cx.advance_clock(Duration::from_millis(60));
+            cx.run_until_parked();
+        }
+        let spent = instructions().map(|after| after - before.unwrap());
+        cx.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update(|cx| pad.update(cx, |pad, cx| pad.wait_for_disk(cx)));
+        cx.run_until_parked();
+        cx.update(|cx| pad.update(cx, |pad, cx| pad.wait_for_disk(cx)));
+        assert_session(&pile);
+        let ms = |d: Duration| d.as_secs_f64() * 1e3;
+        report(
+            &format!("{name}_keystroke_p50"),
+            ms(pct(&mut frames, 0.5)),
+            "ms",
+            "",
+        );
+        report(
+            &format!("{name}_keystroke_p99"),
+            ms(pct(&mut frames, 0.99)),
+            "ms",
+            &format!("{name}_keystroke_p99_ms"),
+        );
+        if let Some(spent) = spent {
+            report(
+                &format!("{name}_keystroke_instructions"),
+                spent as f64 / events.len() as f64 / 1e6,
+                "M",
+                &format!("{name}_keystroke_minstr"),
+            );
+        }
+    }
+}
+
+/// `event` as the platform sends it: the key down (its text through the input handler, as the
+/// system's input method gives it), then the key up. No frame: the app draws its own.
+fn platform_key(window: &mut gpui_kit::Window, event: Event, cx: &mut gpui_kit::App) {
+    let key = match event {
+        Event::Char(c) => {
+            let mut key = Keystroke::parse(c).unwrap();
+            key.key_char = Some(c.to_owned());
+            key
+        }
+        Event::Key(k) => Keystroke::parse(k).unwrap(),
+    };
+    // Enter and Tab come as a key down the bindings take; the rest with their text.
+    let key = if matches!(key.key.as_str(), "enter" | "tab") {
+        window.dispatch_event(
+            KeyDownEvent {
+                keystroke: key.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        key
+    } else {
+        let key = key.with_simulated_ime();
+        window.dispatch_keystroke(key.clone(), cx);
+        key
+    };
+    window.dispatch_event(KeyUpEvent { keystroke: key }.to_platform_input(), cx);
+}
+
+/// Instructions this process has retired, all threads.
+fn instructions() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+        // SAFETY: the buffer is a correctly sized rusage_info_v4 for flavor RUSAGE_INFO_V4.
+        let rc = unsafe {
+            libc::proc_pid_rusage(
+                libc::getpid(),
+                libc::RUSAGE_INFO_V4,
+                (&raw mut info).cast::<libc::rusage_info_t>(),
+            )
+        };
+        (rc == 0).then_some(info.ri_instructions)
+    }
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+/// The session must have done what a person would see, or the timings mean nothing.
+fn assert_session(pile: &PileDir) {
+    let saved = std::fs::read_to_string(pile.day_page(day_of(&now()))).unwrap();
+    let body = Page::parse(&saved).body().to_owned();
+    assert!(body.starts_with("Top of the page note, added later. Morning pages"));
+    assert!(
+        body.contains(
+            "- cut the browser extension\n- keep the edit log boring today\n\n> A pasted quote"
+        ),
+        "{}",
+        &body[body.len().saturating_sub(400)..]
+    );
+    assert!(
+        body.ends_with("That one is right. Done for now."),
+        "{}",
+        &body[body.len() - 80..]
+    );
 }
 
 /// A fixed, valid id: benches shouldn't depend on randomness.

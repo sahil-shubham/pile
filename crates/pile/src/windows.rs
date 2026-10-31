@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyWindowHandle, App, Bounds, Entity, EntityId, Global, PathPromptOptions, WeakEntity, Window,
-    WindowBounds, point, px, size,
+    AnyElement, AnyWindowHandle, App, Bounds, Entity, EntityId, Global, PathPromptOptions,
+    SharedString, WeakEntity, Window, WindowBounds, point, px, size,
 };
 use pile_core::PileDir;
 use pile_core::pile::day_of;
@@ -48,14 +48,42 @@ pub fn titlebar_options(title: &str, cx: &App) -> gpui_kit::TitlebarOptions {
     }
 }
 
+/// What a title bar shows in its middle.
+pub enum Title {
+    /// Text, cut short with an ellipsis when the window is too narrow rather than run under the
+    /// buttons.
+    Text(SharedString),
+    /// Something laid out for the room it's given (a day page's week, which gives way to the
+    /// date when it doesn't fit): clipped, never measured for an ellipsis, which would turn off
+    /// the measure cache of every text in it, each frame.
+    Fitted(AnyElement),
+}
+
+impl From<&'static str> for Title {
+    fn from(text: &'static str) -> Title {
+        Title::Text(text.into())
+    }
+}
+
+impl From<SharedString> for Title {
+    fn from(text: SharedString) -> Title {
+        Title::Text(text)
+    }
+}
+
 /// pile's own title bar, the same in every window: the title centred, `trailing` at the right
 /// (a page's failed save), room for the window buttons. Dragging it moves the window;
 /// double-clicking zooms, as the system title bar would.
 pub fn titlebar<E: IntoElement>(
     style: &crate::style::Style,
-    title: impl IntoElement,
+    title: impl Into<Title>,
     trailing: impl IntoIterator<Item = E>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let middle = gpui_kit::div().id("title").min_w_0();
+    let middle = match title.into() {
+        Title::Text(text) => middle.truncate().child(text),
+        Title::Fitted(element) => middle.overflow_hidden().whitespace_nowrap().child(element),
+    };
     gpui_kit::div()
         .id("titlebar")
         .debug_selector(|| "titlebar".to_owned())
@@ -75,8 +103,7 @@ pub fn titlebar<E: IntoElement>(
                 window.start_window_move();
             }
         })
-        // Too narrow a window cuts the title short rather than letting it run under the buttons.
-        .child(gpui_kit::div().id("title").min_w_0().truncate().child(title))
+        .child(middle)
         .child(
             gpui_kit::div()
                 .absolute()

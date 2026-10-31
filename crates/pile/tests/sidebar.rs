@@ -1,13 +1,21 @@
 //! The sidebar, as a person uses it: walk the pile's folders with the arrow keys, open a file,
-//! jump to a heading, Esc back to the page. Through the real bindings in a real window.
+//! jump to a heading, Esc back to the page. Through the real bindings in a real window. And as
+//! the page beside it is written: the outline and the files follow, and nothing else redraws it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{Duration, SystemTime};
 
-use gpui_kit::{AnyWindowHandle, AppContext, Entity, Focusable, TestAppContext};
+use gpui_kit::{
+    AnyWindowHandle, AppContext, Bounds, Entity, Focusable, Pixels, ScrollDelta, ScrollWheelEvent,
+    TestAppContext, VisualTestContext, point, px,
+};
+use pile::pad::Pad;
 use pile::sidebar::{Sidebar, SidebarEvent, View};
 use pile_core::PileDir;
+use pile_core::pile::day_of;
+use pile_core::time::now;
 
 struct Bar<'a> {
     cx: &'a mut TestAppContext,
@@ -175,7 +183,7 @@ fn the_current_document_is_revealed(cx: &mut TestAppContext) {
     let mut bar = launch(cx, &pile);
     let plan = file(pile.root(), "notes/ideas/plan.md");
 
-    bar.update(|s, cx| s.set_current(Some(plan.clone()), "text\n", cx));
+    bar.update(|s, cx| s.set_current(Some(plan.clone()), "text\n".into(), cx));
     assert_eq!(
         bar.rows(),
         [
@@ -201,7 +209,7 @@ fn outline_jumps_to_headings(cx: &mut TestAppContext) {
     let text = "# One\n\nbody\n\n## Two\n\nSetext\n------\n\n### Three\n";
 
     bar.update(|s, cx| {
-        s.set_current(None, text, cx);
+        s.set_current(None, text.into(), cx);
         s.set_view(View::Outline, cx);
     });
     assert_eq!(bar.rows(), ["One", "  Two", "  Setext", "    Three"]);
@@ -220,7 +228,7 @@ fn outline_jumps_to_headings(cx: &mut TestAppContext) {
     assert!(jumps[1].starts_with("Setext\n---"), "{:?}", jumps[1]);
     assert!(jumps[2].starts_with("### Three"), "{:?}", jumps[2]);
 
-    bar.update(|s, cx| s.set_current(None, "no headings here\n", cx));
+    bar.update(|s, cx| s.set_current(None, "no headings here\n".into(), cx));
     assert!(bar.rows().is_empty());
     bar.keys("enter");
     assert_eq!(bar.events().len(), 3);
@@ -234,7 +242,7 @@ fn a_line_over_a_lone_dash_is_no_heading_in_the_outline(cx: &mut TestAppContext)
     let mut bar = launch(cx, &pile);
     let text = "Groceries\n- \n\nNotes\n-\n\n> Quoted\n> - \n\nReal\n--\n\nTitle\n=\n";
     bar.update(|s, cx| {
-        s.set_current(None, text, cx);
+        s.set_current(None, text.into(), cx);
         s.set_view(View::Outline, cx);
     });
     assert_eq!(bar.rows(), ["  Real", "Title"]);
@@ -247,4 +255,242 @@ fn escape_goes_back_to_the_page(cx: &mut TestAppContext) {
 
     bar.keys("escape");
     assert_eq!(bar.events(), [SidebarEvent::Dismiss]);
+}
+
+/// pile's main window on today's page (not made yet), the sidebar open on `view` beside it and
+/// the keys going to the page, with a count of the sidebar's redraws.
+struct Writing<'a> {
+    cx: &'a mut TestAppContext,
+    window: AnyWindowHandle,
+    pad: Entity<Pad>,
+    sidebar: Entity<Sidebar>,
+    redraws: Rc<Cell<usize>>,
+}
+
+fn write_beside<'a>(cx: &'a mut TestAppContext, pile: &PileDir, view: View) -> Writing<'a> {
+    cx.update(pile::init);
+    let main = cx.update(|cx| {
+        pile::windows::init(pile.clone(), cx);
+        pile::windows::open_main(cx)
+    });
+    cx.run_until_parked();
+    cx.update_window(main.window, |_, window, cx| {
+        main.pad
+            .update(cx, |pad, cx| pad.open_sidebar(view, false, window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let sidebar = cx
+        .update(|cx| main.pad.read(cx).sidebar().cloned())
+        .expect("the sidebar is open");
+    let redraws = Rc::new(Cell::new(0));
+    let count = redraws.clone();
+    cx.update(|cx| {
+        cx.observe(&sidebar, move |_, _| count.set(count.get() + 1))
+            .detach()
+    });
+    Writing {
+        cx,
+        window: main.window,
+        pad: main.pad,
+        sidebar,
+        redraws,
+    }
+}
+
+impl Writing<'_> {
+    /// Types `text` into the page, then waits long enough for the edit log to take it.
+    fn type_text(&mut self, text: &str) {
+        self.cx.simulate_input(self.window, text);
+        self.wait(250);
+    }
+
+    fn keys(&mut self, keys: &str) {
+        self.cx.simulate_keystrokes(self.window, keys);
+        self.wait(250);
+    }
+
+    fn wait(&mut self, ms: u64) {
+        self.cx.executor().advance_clock(Duration::from_millis(ms));
+        self.cx.run_until_parked();
+        self.cx
+            .update(|cx| self.pad.update(cx, |pad, cx| pad.wait_for_disk(cx)));
+        self.cx.run_until_parked();
+    }
+
+    fn rows(&mut self) -> Vec<String> {
+        self.cx.update(|cx| self.sidebar.read(cx).rows())
+    }
+
+    fn redraws(&self) -> usize {
+        self.redraws.get()
+    }
+
+    /// Where the last frame drew `selector`.
+    fn drawn(&mut self, selector: &'static str) -> Option<Bounds<Pixels>> {
+        VisualTestContext::from_window(self.window, self.cx).debug_bounds(selector)
+    }
+}
+
+/// Sets `dir`'s modification time an hour back, as a folder nobody has touched lately has.
+fn settle(dir: &Path) {
+    std::fs::File::open(dir)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(3600))
+        .unwrap();
+}
+
+#[gpui_kit::test]
+fn the_outline_follows_the_headings_typed(cx: &mut TestAppContext) {
+    let (_dir, pile) = pile();
+    let mut page = write_beside(cx, &pile, View::Outline);
+    assert!(page.rows().is_empty());
+
+    page.type_text("# Plans");
+    assert_eq!(page.rows(), ["Plans"]);
+    page.keys("enter");
+    page.type_text("What comes first.");
+    page.keys("enter enter");
+    page.type_text("## Later");
+    assert_eq!(page.rows(), ["Plans", "  Later"]);
+    page.keys("backspace backspace");
+    assert_eq!(page.rows(), ["Plans", "  Lat"]);
+
+    // Typed above it, a heading moves (no row changes); the outline jumps to where it is now.
+    let redraws = page.redraws();
+    page.keys("up up");
+    page.type_text("Now ");
+    assert_eq!(page.redraws(), redraws);
+    let sidebar = page.sidebar.clone();
+    page.cx
+        .update_window(page.window, |_, window, cx| {
+            sidebar.read(cx).focus_handle(cx).focus(window, cx)
+        })
+        .unwrap();
+    page.keys("down enter");
+    let pad = page.pad.clone();
+    let (caret, body) = page
+        .cx
+        .update(|cx| (pad.read(cx).caret(cx), pad.read(cx).body(cx)));
+    assert!(body.contains("Now "), "{body:?}");
+    assert_eq!(caret, body.find("## Lat").unwrap(), "{body:?}");
+}
+
+#[gpui_kit::test]
+fn files_follow_the_pages_file_and_files_made_or_removed_elsewhere(cx: &mut TestAppContext) {
+    let (_dir, pile) = pile();
+    // Folders nobody has touched in a while: only a change on disk lists them again.
+    settle(pile.root());
+    settle(&pile.days());
+    let today = pile.day_page(day_of(&now()));
+    let row = format!("  {}", today.file_name().unwrap().to_string_lossy());
+    let mut page = write_beside(cx, &pile, View::Files);
+    assert!(
+        !page.rows().contains(&row),
+        "not made yet: {:?}",
+        page.rows()
+    );
+
+    // Its first save makes it; the next edit's flush shows it.
+    page.type_text("First words");
+    page.wait(1_000);
+    assert!(today.exists());
+    page.type_text(" and more");
+    assert!(page.rows().contains(&row), "{:?}", page.rows());
+
+    // What the frame shows, not just the rows: the sidebar is drawn again when they change.
+    let elsewhere = pile.root().join("elsewhere.md");
+    std::fs::write(&elsewhere, "text\n").unwrap();
+    page.type_text(".");
+    assert!(
+        page.rows().contains(&"elsewhere.md".to_owned()),
+        "{:?}",
+        page.rows()
+    );
+    assert!(page.drawn("sidebar elsewhere.md").is_some());
+    std::fs::remove_file(&elsewhere).unwrap();
+    page.type_text(".");
+    assert!(
+        !page.rows().contains(&"elsewhere.md".to_owned()),
+        "{:?}",
+        page.rows()
+    );
+    assert!(page.drawn("sidebar elsewhere.md").is_none());
+}
+
+/// Scrolled away from the page's row, Files brings it back into view at the next edit's flush.
+#[gpui_kit::test]
+fn the_pages_row_comes_back_into_view_as_the_page_is_written(cx: &mut TestAppContext) {
+    let (_dir, pile) = pile();
+    for i in 1..=80 {
+        std::fs::write(pile.root().join(format!("Note {i:02}.md")), "text\n").unwrap();
+    }
+    let today = pile.day_page(day_of(&now()));
+    std::fs::write(&today, "Today.\n").unwrap();
+    let selector: &'static str =
+        format!("sidebar {}", today.file_name().unwrap().to_string_lossy()).leak();
+    let mut page = write_beside(cx, &pile, View::Files);
+    let first = page.drawn("sidebar agent").expect("drawn");
+    let row = page.drawn(selector).expect("drawn");
+    let window = page.window;
+    VisualTestContext::from_window(window, page.cx).simulate_event(ScrollWheelEvent {
+        position: first.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-3000.))),
+        ..Default::default()
+    });
+    page.wait(50);
+    let scrolled = page.drawn(selector).expect("drawn");
+    assert!(
+        scrolled.top() < first.top() - px(100.),
+        "{row:?} → {scrolled:?}"
+    );
+
+    page.type_text(" More.");
+    let back = page.drawn(selector).expect("drawn");
+    assert!(
+        back.top() >= first.top() - px(0.5),
+        "{back:?}, the list from {first:?}"
+    );
+}
+
+/// The page beside the sidebar written below its headings: nothing the sidebar shows changes,
+/// and it isn't redrawn; a heading typed redraws the outline.
+fn writing_that_changes_no_row(cx: &mut TestAppContext, view: View) {
+    let (_dir, pile) = pile();
+    std::fs::write(
+        pile.day_page(day_of(&now())),
+        "# Plans\n\nWhat comes first.\n\n## Later\n\nUnder it.",
+    )
+    .unwrap();
+    settle(pile.root());
+    settle(&pile.days());
+    let mut page = write_beside(cx, &pile, view);
+    let rows = page.rows();
+    let before = page.redraws();
+    for word in [" More", " words,", " then"] {
+        page.type_text(word);
+    }
+    page.keys("enter");
+    page.type_text("a new line.");
+    page.wait(1_000);
+    assert_eq!(page.rows(), rows, "{view:?}");
+    assert_eq!(page.redraws(), before, "{view:?}: no redraw");
+    page.keys("enter enter");
+    page.type_text("# Last");
+    if view == View::Outline {
+        assert_eq!(page.rows(), ["Plans", "  Later", "Last"]);
+        assert!(page.redraws() > before);
+    } else {
+        assert_eq!(page.redraws(), before, "{view:?}: no redraw");
+    }
+}
+
+#[gpui_kit::test]
+fn writing_that_changes_no_file_row_never_redraws_the_files(cx: &mut TestAppContext) {
+    writing_that_changes_no_row(cx, View::Files);
+}
+
+#[gpui_kit::test]
+fn writing_that_changes_no_heading_never_redraws_the_outline(cx: &mut TestAppContext) {
+    writing_that_changes_no_row(cx, View::Outline);
 }

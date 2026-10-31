@@ -121,14 +121,65 @@ fn block_at(syntax: &Syntax, pos: usize) -> (usize, &TopBlock) {
     (start, block)
 }
 
-/// Runs every queued block through `fake` and lands the results, as the background task does.
+/// Runs every queued block through `fake` and lands the results, as the background task does: each is taken.
 fn land(h: &mut Highlights, fake: &Fake) {
     let cache = h.texts.clone();
     for r in std::mem::take(&mut h.queue) {
         h.in_flight.insert(r.id);
         let spans = highlight_block(fake, &cache, &r.doc, r.start, &r.block);
-        assert!(h.landed(h.generation, r.id, r.key, spans));
+        h.landed(h.generation, r.id, r.key, spans);
+        assert!(!h.in_flight.contains(&r.id) && h.results.contains_key(&r.key), "taken");
     }
+}
+
+/// Sends the one queued block through `fake` and lands its result: whether the block may look different.
+fn land_one(h: &mut Highlights, fake: &Fake) -> bool {
+    let r = h.queue.pop().expect("a block queued");
+    assert!(h.queue.is_empty());
+    h.in_flight.insert(r.id);
+    let spans = highlight_block(fake, &h.texts.clone(), &r.doc, r.start, &r.block);
+    h.landed(h.generation, r.id, r.key, spans)
+}
+
+#[test]
+fn a_result_changes_the_block_only_if_it_or_the_block_has_classes() {
+    let fake = Arc::new(Fake::default());
+    // A list without code goes to the highlighter (it could hold a fence) and comes back as it went.
+    let mut h = Highlights { highlighter: Some(fake.clone()), ..Highlights::default() };
+    let text = Text::from("- one\n- two\n");
+    let syntax = Syntax::parse(&text);
+    let (start, list) = block_at(&syntax, 0);
+    assert_eq!(h.spans_for(&text, start, list), None);
+    assert!(!land_one(&mut h, &fake), "nothing shown, nothing to show");
+    assert_eq!(h.spans_for(&text, start, list), None);
+    assert!(h.queue.is_empty(), "the result is kept");
+
+    // A fence in a list gets its classes, and loses them when its code has none.
+    let mut h = Highlights { highlighter: Some(fake.clone()), ..Highlights::default() };
+    let doc = "- ```\n  let 1\n  ```\n";
+    let text = Text::from(doc);
+    let syntax = Syntax::parse(&text);
+    let (start, list) = block_at(&syntax, 0);
+    h.spans_for(&text, start, list);
+    assert!(land_one(&mut h, &fake), "classes to show");
+    assert!(h.spans_for(&text, start, list).is_some());
+    let at = doc.find("let 1").unwrap();
+    let changes = ChangeSet::of([Edit::replace(at..at + "let 1".len(), "x")], text.len());
+    let next = changes.apply(&text);
+    let next_syntax = syntax.update(&text, &next, &changes);
+    h.map(&syntax, &next_syntax, changes.desc());
+    let (start, list) = block_at(&next_syntax, 0);
+    assert_eq!(h.spans_for(&next, start, list), None, "the old classes, mapped: none left on `x`");
+    // What's shown is mapped from before; with none left the block shows none, as its result will.
+    assert!(!land_one(&mut h, &fake));
+
+    let changes = ChangeSet::of([Edit::insert(at, "let ")], next.len());
+    let third = changes.apply(&next);
+    let third_syntax = next_syntax.update(&next, &third, &changes);
+    h.map(&next_syntax, &third_syntax, changes.desc());
+    let (start, list) = block_at(&third_syntax, 0);
+    h.spans_for(&third, start, list);
+    assert!(land_one(&mut h, &fake), "`let` is a keyword again");
 }
 
 #[test]
@@ -362,6 +413,8 @@ fn the_fence_word_is_the_info_strings_first_word() {
 
 #[cfg(target_os = "macos")]
 mod flows {
+    use std::cell::Cell;
+    use std::rc::Rc;
     use std::time::{Duration, Instant};
 
     use pile_markdown::{Assoc, Selection};
@@ -452,6 +505,27 @@ mod flows {
         let style = h.read(|ed| ed.style.clone());
         let nine = h.text().find("9 a").unwrap();
         assert_eq!(colour_at(&mut h, nine), style.code_classes[CodeClass::Number as usize]);
+    }
+
+    #[test]
+    fn a_keystroke_in_a_list_or_quote_without_code_draws_one_frame() {
+        // Either could hold a fence, so each keystroke sends the block to the highlighter; with no code its result
+        // is empty, and the block looks as it did: no second, identical frame.
+        for doc in ["Text\n\n- one\n- two\n", "Text\n\n> one\n> two\n"] {
+            let (mut h, _) = with_fake(doc);
+            h.select(Selection::cursor(doc.len() - 1));
+            settle(&mut h);
+            let notified = Rc::new(Cell::new(0));
+            let count = notified.clone();
+            let _watch = h.with_window(|ed, _, cx| cx.observe(ed, move |_, _| count.set(count.get() + 1)));
+            draw_after(&mut h, |ed, cx| {
+                ed.type_text("s", cx);
+            });
+            assert_eq!(h.read(|ed| ed.highlights.in_flight.len()), 1, "{doc:?}: the block went to the highlighter");
+            settle(&mut h);
+            assert!(h.text().contains("twos"));
+            assert_eq!(notified.get(), 1, "{doc:?}: the keystroke's frame, and none for its result");
+        }
     }
 
     #[test]
