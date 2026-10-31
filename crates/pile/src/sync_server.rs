@@ -576,7 +576,32 @@ fn finish(store: &ServerStore, key: &DeviceKey, master: &[u8; 32]) -> Result<(),
     if connection::holds_pile(store).map_err(|e| e.to_string())? && !connection::opens_pile(store, &keys).map_err(|e| e.to_string())? {
         return Err("the server holds a pile this key doesn't open: these are another pile's words".into());
     }
+    replace_earlier_self(store, &keys)?;
     Connection::on_server(store.server(), key, master).save(&account()).map_err(|e| e.to_string())
+}
+
+/// This pile's writer joined the server before as another device (its connection forgotten,
+/// the app reinstalled with its writer restored): while that one's on the list, the server
+/// refuses this device's writing (`prefix-held`). Says so plainly and offers to replace it.
+fn replace_earlier_self(store: &ServerStore, keys: &Keys) -> Result<(), String> {
+    let Ok(pile) = pile() else { return Ok(()) };
+    let prefix = pile_sync::manifest_prefix(keys, pile.writer());
+    let Some(earlier) = store.holder_of(&prefix).map_err(|e| e.to_string())? else { return Ok(()) };
+    let name = ServerStore::device_name(keys, &earlier).unwrap_or_else(|| "the first device".into());
+    eprintln!(
+        "This pile already publishes on the server as {name} ({}), an earlier join of this device. While it's there, \
+         the server won't take what you write here.",
+        earlier.id
+    );
+    let answer = ask_or_blank("Replace it (remove the earlier one)? [y/N] ")?;
+    if !answer.trim().eq_ignore_ascii_case("y") {
+        eprintln!("Kept it: this device takes in everyone's writing, but sends nothing until it's removed (`pile sync server remove {}`).", earlier.id);
+        return Ok(());
+    }
+    let id = DeviceId::parse(&earlier.id).ok_or("a malformed device id")?;
+    store.remove(id).map_err(|e| e.to_string())?;
+    eprintln!("Removed {}: this device publishes for this pile from now on.", earlier.id);
+    Ok(())
 }
 
 fn pile() -> Result<PileDir, String> {

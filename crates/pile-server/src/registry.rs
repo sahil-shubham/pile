@@ -123,6 +123,60 @@ pub fn prefix_check<'a>(bound: Option<&str>, op: Op<'a>) -> (p: Prefix<'a>)
     }
 }
 
+/// What a device's first manifest write under a prefix does with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Binding {
+    /// The prefix becomes the device's own.
+    Take,
+    /// Another device that's still active publishes under it.
+    Held,
+}
+
+/// P2: a device binds a prefix exactly when no other active device holds it: a removed
+/// device's binding never stands in the way (it can't write any more), an active one's always
+/// does (never two active devices under one prefix).
+pub open spec fn bind_post(held_by_active: bool, held_by_removed: bool, b: Binding) -> bool {
+    b is Take <==> !held_by_active
+}
+
+/// Whether a device may take the prefix it first writes under.
+pub fn bind_decision(held_by_active: bool, held_by_removed: bool) -> (b: Binding)
+    ensures
+        bind_post(held_by_active, held_by_removed, b),
+{
+    // Injected bug (`--cfg verus_bug_removed_keeps_prefix`): a removed device keeps its prefix,
+    // so its writer can never publish again from a new device.
+    #[cfg(verus_bug_removed_keeps_prefix)]
+    let held_by_active = held_by_active || held_by_removed;
+    // Built: whether a removed device held it doesn't matter.
+    #[cfg(not(verus_bug_removed_keeps_prefix))]
+    let _ = held_by_removed;
+    if held_by_active { Binding::Held } else { Binding::Take }
+}
+
+/// No two active devices are bound to one prefix (devices by index: each one's bound prefix,
+/// and whether it's active).
+pub open spec fn unique_spec(bound: Seq<Option<Seq<u8>>>, active: Seq<bool>) -> bool {
+    forall|j: int, k: int|
+        0 <= j < bound.len() && 0 <= k < bound.len() && j != k && active[j] && active[k] && bound[j] is Some
+            ==> bound[j] != bound[k]
+}
+
+/// N7: a device binding `q` as `bind_decision` lets it (no other active device holds `q`)
+/// keeps the prefixes of active devices unique; so does a removal.
+pub proof fn binding_keeps_prefixes_unique(bound: Seq<Option<Seq<u8>>>, active: Seq<bool>, i: int, q: Seq<u8>)
+    requires
+        bound.len() == active.len(),
+        0 <= i < bound.len(),
+        bound[i] is None,
+        unique_spec(bound, active),
+        forall|j: int| 0 <= j < bound.len() && j != i && active[j] ==> bound[j] != Some(q),
+    ensures
+        unique_spec(bound.update(i, Some(q)), active),
+        forall|r: int| 0 <= r < active.len() ==> unique_spec(bound, active.update(r, false)),
+{
+}
+
 } // verus!
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -447,12 +501,17 @@ impl Registry {
             Prefix::Allowed => {}
             Prefix::NotTheirs => return Err(Refused::new(Code::Forbidden, "these manifests aren't this device's")),
             Prefix::Bind(prefix) => {
-                let held = self
-                    .devices
-                    .iter()
-                    .any(|(other, d)| *other != id && d.removed.is_none() && d.prefix.as_deref() == Some(prefix));
-                if held {
-                    return Err(Refused::new(Code::Forbidden, "another device publishes under this prefix"));
+                let holders = self.devices.iter().filter(|(other, d)| **other != id && d.prefix.as_deref() == Some(prefix));
+                let (active, removed): (Vec<_>, Vec<_>) = holders.partition(|(_, d)| d.removed.is_none());
+                if bind_decision(!active.is_empty(), !removed.is_empty()) == Binding::Held {
+                    let holder = active.first().map_or_else(String::new, |(other, _)| other.to_string());
+                    return Err(Refused::new(
+                        Code::PrefixHeld,
+                        format!(
+                            "device {holder} publishes for this device's writer (the same writer joined again): remove it, if \
+                             it's this device's old self, to publish from here"
+                        ),
+                    ));
                 }
                 let note = note_json(&BindingNote { prefix: prefix.to_owned(), at: now });
                 self.write(bucket, format!("s/b/{id}.json"), note).await?;
@@ -673,6 +732,7 @@ impl Registry {
                     by: d.by.clone(),
                     name: d.name.clone(),
                     removed: d.removed.as_ref().map(|r| api::Removal { at: r.at, by: r.by.clone() }),
+                    prefix: d.prefix.clone(),
                 })
                 .collect(),
         }

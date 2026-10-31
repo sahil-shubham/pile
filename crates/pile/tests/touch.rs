@@ -490,7 +490,7 @@ fn the_top_bars_left_button_opens_the_panel(cx: &mut TestAppContext) {
     assert!(f32::from(button.left()) < 10., "at the left: {button:?}");
     let mut visual = VisualTestContext::from_window(phone.window, phone.cx);
     assert!(visual.debug_bounds("go-back").is_none(), "no back or forward on the phone");
-    assert!(visual.debug_bounds("share-button").is_none(), "no Share on a day page");
+    assert!(visual.debug_bounds("share-button").is_some(), "Share on a day page");
     phone.tap_on("toggle-sidebar");
     assert!(phone.panel_open());
 }

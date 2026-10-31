@@ -16,8 +16,9 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, Bounds, Entity, EntityId, Global, PathPromptOptions,
-    SharedString, WeakEntity, Window, WindowBounds, point, px, size,
+    AnyElement, AnyWindowHandle, App, Bounds, Entity, EntityId, Global, MouseDownEvent,
+    PathPromptOptions, SharedString, WeakEntity, Window, WindowBounds, WindowOptions, point, px,
+    size,
 };
 use pile_core::PileDir;
 use pile_core::pile::day_of;
@@ -38,13 +39,23 @@ pub fn pile(cx: &App) -> PileDir {
     cx.global::<Windows>().pile.clone()
 }
 
-/// The title bar of every pile window on the Mac: no system bar (pile draws its own, `titlebar`),
-/// the window buttons where the page's are.
-pub fn titlebar_options(title: &str, cx: &App) -> gpui_kit::TitlebarOptions {
-    gpui_kit::TitlebarOptions {
-        title: Some(title.to_owned().into()),
-        appears_transparent: true,
-        traffic_light_position: Some(crate::style::Style::get(cx).space.window_buttons),
+/// Every pile window on the Mac, `width` by `height`, centred: no system title bar (pile draws
+/// its own, `titlebar`), the window buttons where the page's are.
+///
+/// The title bar is pile's own to the pointer too (`app_owns_titlebar_drag`): AppKit would
+/// otherwise take every press in the top of the window as one on its title bar, moving the
+/// window and zooming it on a double click, the bar's buttons included. pile's bar moves and
+/// zooms the window itself, from its empty space only.
+pub fn window_options(title: &str, width: f32, height: f32, cx: &App) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::centered(size(px(width), px(height)), cx)),
+        titlebar: Some(gpui_kit::TitlebarOptions {
+            title: Some(title.to_owned().into()),
+            appears_transparent: true,
+            traffic_light_position: Some(crate::style::Style::get(cx).space.window_buttons),
+        }),
+        app_owns_titlebar_drag: true,
+        ..Default::default()
     }
 }
 
@@ -72,8 +83,12 @@ impl From<SharedString> for Title {
 }
 
 /// pile's own title bar, the same in every window: the title centred, `trailing` at the right
-/// (a page's failed save), room for the window buttons. Dragging it moves the window;
-/// double-clicking zooms, as the system title bar would.
+/// (a page's failed save), room for the window buttons. Dragging its empty space moves the
+/// window; double-clicking it does what the system's title bar does (System Settings → Desktop
+/// & Dock, "Double-click a window's title bar to": zoom, fill, minimise or nothing). Its
+/// buttons take their own presses (`stop_propagation`), and a double click counts only if
+/// both presses reached the empty bar: one whose first press was a button's (a button that
+/// went away under it, as "Today →" does) never zooms.
 pub fn titlebar<E: IntoElement>(
     style: &crate::style::Style,
     title: impl Into<Title>,
@@ -96,13 +111,15 @@ pub fn titlebar<E: IntoElement>(
         .justify_center()
         .text_size(style.type_.small_size)
         .text_color(style.palette.muted)
-        .on_mouse_down(gpui_kit::MouseButton::Left, |event, window, _| {
-            if event.click_count == 2 {
-                window.titlebar_double_click();
-            } else {
-                window.start_window_move();
+        // Every press in the bar, before its buttons see it: whether the one before it reached
+        // the empty space is kept for this one, which hasn't yet.
+        .capture_any_mouse_down(|event, _, cx| {
+            if event.button == gpui_kit::MouseButton::Left {
+                let presses = cx.default_global::<Presses>();
+                presses.last_reached = std::mem::take(&mut presses.reached);
             }
         })
+        .on_mouse_down(gpui_kit::MouseButton::Left, press_empty_bar)
         .child(middle)
         .child(
             gpui_kit::div()
@@ -110,6 +127,62 @@ pub fn titlebar<E: IntoElement>(
                 .right(style.space.chrome)
                 .children(trailing),
         )
+}
+
+/// Whether the last press in a title bar, and the one before it, reached its empty space.
+#[derive(Default)]
+struct Presses {
+    reached: bool,
+    last_reached: bool,
+}
+
+impl Global for Presses {}
+
+/// A press on a title bar's empty space: the second of a double click whose first was there
+/// too does what the system says; any other moves the window.
+fn press_empty_bar(event: &MouseDownEvent, window: &mut Window, cx: &mut App) {
+    let presses = cx.default_global::<Presses>();
+    presses.reached = true;
+    let double = event.click_count == 2 && presses.last_reached;
+    if cx.has_global::<TitleBarWatch>() {
+        let watch = cx.global_mut::<TitleBarWatch>();
+        if double {
+            watch.double_clicks += 1;
+        } else {
+            watch.moves += 1;
+        }
+        return;
+    }
+    if double {
+        window.titlebar_double_click();
+    } else {
+        window.start_window_move();
+    }
+}
+
+/// What the title bars' empty space asked of their windows, counted instead of done: the test
+/// platform can neither move a window nor zoom one (`watch_title_bars`).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TitleBarWatch {
+    /// Presses that would have moved the window (the system's drag, which a click ends).
+    pub moves: usize,
+    /// Double clicks that would have done the system's double-click action (zoom).
+    pub double_clicks: usize,
+}
+
+impl Global for TitleBarWatch {}
+
+/// From now on, title bars count what they'd ask of the window instead of asking (tests).
+#[doc(hidden)]
+pub fn watch_title_bars(cx: &mut App) {
+    cx.set_global(TitleBarWatch::default());
+}
+
+/// What the title bars asked for since `watch_title_bars`.
+#[doc(hidden)]
+pub fn title_bar_watch(cx: &App) -> TitleBarWatch {
+    cx.try_global::<TitleBarWatch>().copied().unwrap_or_default()
 }
 
 /// A window and the pile view in it.
@@ -397,6 +470,7 @@ pub fn open_window(root: PathBuf, shown: Option<Shown>, cx: &mut App) -> PadWind
             if let Some(view) = sidebar {
                 let focus = pad.shown().is_none();
                 pad.open_sidebar(view, focus, window, cx);
+                pad.settle_sidebar();
             }
             pad
         })

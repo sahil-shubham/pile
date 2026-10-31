@@ -12,7 +12,7 @@ side (names, routes, headers) is `crates/pile-server`'s, agreed with it (§9). E
 | Public or encrypted | Public pages first. An encrypted link (key after `#`) needs JavaScript in the page; it can come later as an option (§10). |
 | Search engines | Told not to index, by default (`<meta name="robots" content="noindex, nofollow">` and the server's `X-Robots-Tag: noindex`). Opt-in per share: "Let search engines list it". |
 | Link previews | Title and first lines (OpenGraph `og:title`, `og:description`, `twitter:card=summary`). No preview image. |
-| Day pages | Never offered (anything in `days/`, stems included): File → Share… on one says why. Links to them are plain text. |
+| Day pages | Shared like any note, stems too (Sahil, 2026-10-31: the day page is pile's spine, so nearly everything lives on one; refusing them made sharing nearly useless, a wall rather than a default, `PLAN-roadmap.md` principle 7). The popover says plainly what goes: "Anyone with the link can read this whole day." A day page's shared title is its date ("Saturday, 31 October 2026"), a stem's "<name> · <date>". A day's stems are offered under "Also share:" like linked notes, unticked; a stem's link back to its day works only if the day is shared. |
 | Updating | Only when the user shares again (Update). Nothing republishes by itself. |
 | Unsharing | Deletes, for good. The id is dead after; sharing again makes a new link. |
 | Address | The user's own server: `https://<worker>.workers.dev/p/<id>/` now, a custom domain later as an option. Before a server, a folder (§3). |
@@ -136,8 +136,8 @@ resolves it (`images::resolve`: beside the note, from the root, by name) and goe
 | `[[Garden]]`, `[[notes/Garden]]`, `[garden](../notes/Garden.md)` to a shared note | `<a href="../<id>/">` |
 | `[[Garden#Spring beds]]`, `[x](Garden.md#spring-beds)` | `../<id>/#spring-beds` (GitHub's slug; a slug's slug is itself, so both forms meet) |
 | `[[#Spring beds]]`, `[x](#spring-beds)` in the same note | `#spring-beds` if the note has that heading, else plain text |
-| `[[.work]]` (a stem: a note beside a day page) | resolved from the note, as in pile; stems live in `days/`, so never shared: plain text |
-| `[[Oct 01, 2024]]` (Obsidian's day link) | a day page: plain text |
+| `[[.work]]` (a stem: a note beside a day page) | resolved from the note, as in pile; `../<id>/` if the stem is shared, else plain text |
+| `[[Oct 01, 2024]]` (Obsidian's day link) | that day page: `../<id>/` if it's shared, else plain text |
 | `[[Garden#^block]]` | the note's top (a page has no block anchors) |
 | A note not shared, or nothing | Plain text (its label) |
 | `https://…`, `www.…`, an email | A link, with `rel="nofollow noopener noreferrer"` |
@@ -166,11 +166,14 @@ time: they're written in plain text precisely so anyone with the link can read t
 
 ### The words
 
-Share is a small popover under the title bar's Share button (⌘⇧S, File → Share…; a compact sheet on the phone),
-redone 2026-10-31 to say less. Not shared: **"Anyone with the link can read it."** and Share; quietly under them
-"Also share:" with the notes it links to (unticked) and "Let search engines list it" (off: the page asks them
-not to). Shared: the link with Copy link, then "Update · Unshare…", and "Changed since shared" when the note was
-saved after its last share. Unshare asks once: "Delete the page for good?" What a share carries and leaves out
+Share is a popover under the title bar's Share button (⌘⇧S, File → Share…; a compact sheet on the phone), one
+size in every state (layout: `PLAN-v0-core-flows.md`, title bar). Not shared: **"Share this note"** (or **"Share
+this day"**), **"Anyone with the link can read it."** (**"…this whole day."** on a day page), "Also share:" with
+the notes it links to (unticked), "Let search engines list it" (off: the page asks them not to), and Share
+("Sharing…" while it works). Shared: the link with a Copy button ("Copied"), the same options saying what's
+published ("Also shared:"; a change waits for Update), "Shared · 5 min ago" or "Changed since shared" when the
+note was saved or an option changed after its last share, then Update and Unshare…. Unshare asks once, in the
+same place: "Unshare? The link stops working." A failure says "Couldn't share: …" with Try again. What a share carries and leaves out
 (pictures without their names or places; frontmatter, history and threads stay here) is in this document, not
 the popover. Settings → Shared: "Notes you shared as web pages. Anyone with a link can read its page,
 Cloudflare included; Unshare deletes it."
@@ -203,8 +206,6 @@ The client side is `ServerStore::{share_put, unshare, public_url}` (`crates/pile
 - **Encrypted links**: the page encrypted with a key in the URL's `#` part (never sent to the server), decrypted by
   a small script in the page. Breaks "no JavaScript" and link previews; an option per share, not the default.
 - **A custom domain** for the server (`share.example.com`), then pages move with an Update.
-- **Day pages**, if ever, as an explicit choice in the popover. (The phone's Share is the title bar's button since
-  2026-10-31, the popover as a compact sheet from the bottom.)
 - **Math** typeset (MathML from the TeX, no script), a **preview image** for link previews, a **"report this page"**
   link if pages are ever hosted for others (`sync-offering.md` §4.3).
 
@@ -215,6 +216,7 @@ The client side is `ServerStore::{share_put, unshare, public_url}` (`crates/pile
   notes, a whole page), escaping, frontmatter, `noindex`, no script or outside fetch, previews, scans, slugs, ids,
   image metadata and orientation, publishing and unsharing in a folder.
 - `cargo test -p pile share`: sharing in a scratch pile (images, linked notes linking to each other, update keeps
-  the id, unshare deletes, day pages refused and not offered, shares from elsewhere listed), and the colours test.
+  the id, unshare deletes, day pages and stems shared with their dates as titles and stems offered, shares from
+  elsewhere listed), and the colours test.
 - Renders: shared pages in headless Chromium, light and dark, desktop and phone width, and the share sheet
   (`cargo run -p pile --example snapshot` with `PILE_SNAPSHOT_SHARE=1`).

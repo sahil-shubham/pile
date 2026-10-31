@@ -992,24 +992,6 @@ impl Session {
         Err(api_error("DELETE", &format!("/accounts/{account}/tokens/{token}"), status, &body).into())
     }
 
-    /// A key to `bucket` alone, named `name`, in place of `bucket`'s own in `connection` (same
-    /// pile's key), once it works: what `make` mints, without making, checking or locking the
-    /// bucket. For rehearsing a move on a scratch bucket (`crates/pile/examples/rehearse_mint.rs`);
-    /// finishing the move deletes it as it would a device's. Taken back if it doesn't work.
-    pub fn rekey(&self, account: &str, connection: &Connection, name: &str) -> Result<Connection, Failure> {
-        let (id, secret) = self.new_token(account, &connection.bucket, name)?;
-        let rekeyed = Connection {
-            key_id: id.clone(),
-            secret,
-            minted: Some(Minted { account: account.to_owned(), name: name.to_owned() }),
-            ..connection.clone()
-        };
-        if let Err(failure) = self.usable(&rekeyed, "m/") {
-            return Err(self.take_back(account, &id, name, failure));
-        }
-        Ok(rekeyed)
-    }
-
     /// Takes back what `make` did (best effort; each step is tried): the bucket's lock rules
     /// as they were, the token, and a bucket this sign-in made. `LeftBehind`, naming the token,
     /// if it couldn't be removed.

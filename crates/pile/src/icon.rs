@@ -23,10 +23,16 @@ pub enum Icon {
     /// A file in the tree that isn't a page: an image, or anything else.
     Image,
     File,
+    /// Copy link, in Share's popover.
+    Copy,
+    /// Done: the link copied.
+    Check,
+    /// A spinner, turned while something works (`IconElement::turned`).
+    Loader,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 7] = [
+    pub const ALL: [Icon; 10] = [
         Icon::Sidebar,
         Icon::Back,
         Icon::Forward,
@@ -34,6 +40,9 @@ impl Icon {
         Icon::Share,
         Icon::Image,
         Icon::File,
+        Icon::Copy,
+        Icon::Check,
+        Icon::Loader,
     ];
 
     /// The atlas's name for it: GPUI keeps one raster per name and size.
@@ -46,6 +55,9 @@ impl Icon {
             Icon::Share => "icon:share",
             Icon::Image => "icon:image",
             Icon::File => "icon:file",
+            Icon::Copy => "icon:copy",
+            Icon::Check => "icon:check",
+            Icon::Loader => "icon:loader-circle",
         })
     }
 
@@ -58,6 +70,9 @@ impl Icon {
             Icon::Share => include_bytes!("../assets/icons/share.svg"),
             Icon::Image => include_bytes!("../assets/icons/image.svg"),
             Icon::File => include_bytes!("../assets/icons/file.svg"),
+            Icon::Copy => include_bytes!("../assets/icons/copy.svg"),
+            Icon::Check => include_bytes!("../assets/icons/check.svg"),
+            Icon::Loader => include_bytes!("../assets/icons/loader-circle.svg"),
         }
     }
 }
@@ -68,6 +83,7 @@ pub fn icon(icon: Icon, size: Pixels, colour: impl Into<Hsla>) -> IconElement {
         icon,
         size,
         colour: Some(colour.into()),
+        turn: 0.,
     }
 }
 
@@ -78,6 +94,7 @@ pub fn icon_in_text_colour(icon: Icon, size: Pixels) -> IconElement {
         icon,
         size,
         colour: None,
+        turn: 0.,
     }
 }
 
@@ -87,6 +104,16 @@ pub struct IconElement {
     icon: Icon,
     size: Pixels,
     colour: Option<Hsla>,
+    /// How far it's turned about its centre, in turns (0 to 1).
+    turn: f32,
+}
+
+impl IconElement {
+    /// Turned `turn` of a full turn about its centre, clockwise: a spinner's frame.
+    pub fn turned(mut self, turn: f32) -> Self {
+        self.turn = turn;
+        self
+    }
 }
 
 impl IntoElement for IconElement {
@@ -145,13 +172,23 @@ impl Element for IconElement {
         cx: &mut App,
     ) {
         let colour = self.colour.unwrap_or_else(|| window.text_style().color);
+        let matrix = if self.turn == 0. {
+            TransformationMatrix::unit()
+        } else {
+            // About the square's centre, in device pixels, as GPUI's `svg()` turns one.
+            let (scale, centre) = (window.scale_factor(), bounds.center());
+            TransformationMatrix::unit()
+                .translate(centre.scale(scale))
+                .rotate(gpui_kit::radians(self.turn * std::f32::consts::TAU))
+                .translate(centre.scale(-scale))
+        };
         // The bytes are known good (tests below): a failure here could only be the atlas's.
         window
             .paint_svg(
                 bounds,
                 self.icon.key(),
                 Some(self.icon.bytes()),
-                TransformationMatrix::unit(),
+                matrix,
                 colour,
                 cx,
             )

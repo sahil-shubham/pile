@@ -862,8 +862,9 @@ impl Doc {
     /// there's nothing new. The editor applies `Incoming::ops` and then this `Doc` takes
     /// it (`take`), or it's dropped and nothing happened. A change made to the file outside
     /// pile comes first, on its own (`Incoming::outside`); other writers' edits come with the
-    /// next. Fails with `ErrorKind::NotFound` when the file was moved or deleted outside pile
-    /// (`gone`).
+    /// next. A day page open before its first keystroke (no history here yet) takes what other
+    /// devices wrote of it whole (`written_elsewhere`). Fails with `ErrorKind::NotFound` when the
+    /// file was moved or deleted outside pile (`gone`).
     pub fn incoming(&mut self, now: &Zoned) -> io::Result<Option<Incoming>> {
         // Worked out from what the page holds.
         self.catch_up(now)?;
@@ -876,7 +877,7 @@ impl Doc {
             Err(_) => {}
         }
         let Some(log) = &self.log else {
-            return Ok(None);
+            return self.written_elsewhere();
         };
         let doc = log.dir().parent().expect("log/<doc-id>/<writer>");
         if !edits::writer_names(doc)?.iter().any(|w| *w != self.writer) {
@@ -929,6 +930,41 @@ impl Doc {
         }))
     }
 
+    /// `incoming` for a day page open before its first keystroke, so with no history here, that
+    /// other devices wrote (a first sync brought it while the page was open): their merged text,
+    /// which `take` starts this device's history from, as a page made from elsewhere starts
+    /// (`create_from_elsewhere`). `None` for any other page with no history.
+    fn written_elsewhere(&self) -> io::Result<Option<Incoming>> {
+        let Some(date) = self.day.filter(|_| self.new_page) else {
+            return Ok(None);
+        };
+        let id = page::day_id(date).to_string();
+        if !edits::writer_names(&self.private.join("log").join(&id))?.iter().any(|w| *w != self.writer) {
+            return Ok(None);
+        }
+        let history = edits::history(&self.private, &id)?;
+        if history.edits.is_empty() || history.latest.contains_key(&self.writer) {
+            return Ok(None);
+        }
+        let mut merged = pile_merge::Doc::new();
+        merged.merge(&history.edits).map_err(|why| invalid(why.to_string()))?;
+        let base = self.page.text();
+        let next = merged.text().to_owned();
+        let Some(op) = log::diff(&base, &next) else {
+            return Ok(None);
+        };
+        let mut heads: Vec<log::LogId> = merged.heads().iter().map(|id| history.log_id(id)).collect();
+        heads.sort();
+        Ok(Some(Incoming {
+            base,
+            heads,
+            ops: vec![op],
+            next,
+            problems: history.problems,
+            file: None,
+        }))
+    }
+
     /// `take_in`'s second half: records what `incoming` worked out and saves
     /// (`save_unless_changed`, whose outcome it returns). Fails, changing nothing, when the text
     /// has changed since it was worked out (`ErrorKind::InvalidData`); a failed save leaves it
@@ -940,7 +976,7 @@ impl Doc {
     pub fn take(&mut self, incoming: Incoming, now: &Zoned) -> io::Result<Saving> {
         let next_page = self.page_of(&incoming.next);
         let Some(log) = &mut self.log else {
-            return Err(invalid("this page has no history to merge into".into()));
+            return self.start_from(incoming, next_page, now);
         };
         if log.text() != incoming.base {
             return Err(invalid(
@@ -1006,6 +1042,39 @@ impl Doc {
                 }
             }
         }
+        self.unsaved = true;
+        self.save_unless_changed(now)
+    }
+
+    /// `take` of what `written_elsewhere` worked out: this device's history of the day page starts
+    /// from the other devices' version, and the page is written.
+    fn start_from(&mut self, incoming: Incoming, next_page: Page, now: &Zoned) -> io::Result<Saving> {
+        let Some(date) = self.day.filter(|_| self.new_page && incoming.file.is_none()) else {
+            return Err(invalid("this page has no history to merge into".into()));
+        };
+        if self.page.text() != incoming.base {
+            return Err(invalid(
+                "the page changed since the merge was worked out".into(),
+            ));
+        }
+        let id = page::day_id(date).to_string();
+        let log = DocLog::start(
+            &self.private,
+            &self.writer,
+            &id,
+            &self.path,
+            &incoming.next,
+            Some(incoming.heads),
+            now,
+        )?;
+        // History of this writer's own appeared meanwhile: that's what the page continues.
+        if log.text() != incoming.next {
+            return Err(invalid(
+                "the page changed since the merge was worked out".into(),
+            ));
+        }
+        self.log = Some(log);
+        self.page = next_page;
         self.unsaved = true;
         self.save_unless_changed(now)
     }
@@ -2527,5 +2596,35 @@ mod tests {
         assert_eq!(doc.body(), "mine\ntheirs\n");
         assert_eq!(Page::parse(&read(&path)).body(), "mine\ntheirs\n");
         assert_eq!(shown, doc.text());
+    }
+
+    #[test]
+    fn a_day_page_open_before_its_first_keystroke_takes_in_another_devices_writing() {
+        let (_dir, pile, day) = setup();
+        let t = at("2026-10-08T09:00[Asia/Kolkata]");
+        let path = pile.day_page(day);
+        // Open as the app shows today, nothing typed: no file, no history here.
+        let (mut doc, _) = Doc::open_day(&pile, day, &t).unwrap();
+        assert!(doc.incoming(&t).unwrap().is_none(), "nothing elsewhere yet");
+        // A first sync brings another device's writing of the day meanwhile.
+        let start = Page::day(day).text();
+        let mut theirs =
+            DocLog::start(&pile.private(), "01JA0000000000000000000001", &page::day_id(day).to_string(), &path, &start, None, &t).unwrap();
+        theirs.record(&format!("{start}theirs\n"), Src::Key, &t, &t).unwrap();
+        theirs.sync().unwrap();
+        let mut shown = doc.text();
+        let incoming = doc.incoming(&t).unwrap().unwrap();
+        assert!(log::apply(&mut shown, incoming.ops()));
+        assert_eq!(doc.take(incoming, &t).unwrap(), Saving::Wrote);
+        assert_eq!(doc.body(), "theirs\n");
+        assert_eq!(shown, doc.text());
+        assert_eq!(read(&path), doc.text(), "written");
+        assert!(doc.incoming(&t).unwrap().is_none(), "taken");
+        // Typing goes on from their version, and the history holds both.
+        doc.update("theirs\nmine\n", Src::Key, &t, &t).unwrap();
+        doc.close(&t).unwrap();
+        let (doc, _) = Doc::open_day(&pile, day, &t).unwrap();
+        assert_eq!(doc.body(), "theirs\nmine\n");
+        assert_eq!(Page::parse(&read(&path)).body(), "theirs\nmine\n");
     }
 }

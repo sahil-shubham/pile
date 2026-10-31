@@ -1,6 +1,7 @@
-//! File → Share…: on a note it opens the share sheet, which offers the notes the note links to (unticked, never a
-//! day page), shares it (the page and the ticked notes into the pile's share folder, since this pile has no
-//! server), updates it in place, and unshares it, asking once. On a day page it says why not.
+//! File → Share…: on a note, a day page or a stem it opens the share popover, which offers the notes the page
+//! links to (unticked), shares it (the page and the ticked notes into the pile's share folder, since this pile has
+//! no server), updates it in place, and unshares it, asking once in its button row. One size in every state;
+//! while the publisher works, the button says so.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -77,11 +78,6 @@ impl App<'_> {
             .update(|cx| self.pad.read(cx).share_sheet().cloned())
     }
 
-    fn notice(&mut self) -> Option<String> {
-        self.cx
-            .update(|cx| self.pad.read(cx).notice().map(str::to_owned))
-    }
-
     fn on_sheet(&mut self, f: impl FnOnce(&mut ShareSheet, &mut gpui_kit::Context<ShareSheet>)) {
         let sheet = self.sheet().expect("the share sheet");
         self.cx.update(|cx| sheet.update(cx, f));
@@ -136,12 +132,13 @@ fn a_note_is_shared_updated_and_unshared_from_the_sheet(cx: &mut TestAppContext)
 
     app.choose("File", "Share…");
     assert!(!app.read_sheet(ShareSheet::is_shared));
-    // Linked notes offered unticked; the day page not at all.
+    // Linked notes offered unticked, the day page too, by its date.
     assert_eq!(
         app.read_sheet(ShareSheet::offered),
         Some(vec![
             ("Seeds".to_owned(), false, false),
-            ("Compost".to_owned(), false, false)
+            ("Compost".to_owned(), false, false),
+            (pile::share::title_of(&pile, &today), false, false)
         ])
     );
 
@@ -151,7 +148,7 @@ fn a_note_is_shared_updated_and_unshared_from_the_sheet(cx: &mut TestAppContext)
     app.wait(100);
     assert_eq!(
         app.read_sheet(ShareSheet::status).as_deref(),
-        Some("Shared. Link copied. With 1 linked note.")
+        Some("Shared with 1 linked note · link copied")
     );
     let url = app
         .read_sheet(|s| s.url().map(str::to_owned))
@@ -185,7 +182,7 @@ fn a_note_is_shared_updated_and_unshared_from_the_sheet(cx: &mut TestAppContext)
     );
     app.click("share-update");
     app.wait(100);
-    assert_eq!(app.read_sheet(ShareSheet::status).as_deref(), Some("Updated."));
+    assert_eq!(app.read_sheet(ShareSheet::status).as_deref(), Some("Updated"));
     assert_eq!(
         app.read_sheet(|s| s.url().map(str::to_owned)),
         Some(url.clone())
@@ -251,7 +248,7 @@ fn share_is_a_popover_under_its_button(cx: &mut TestAppContext) {
         "{card:?} under {button:?}"
     );
     assert!(card.top() > button.bottom() && card.top() < button.bottom() + gpui_kit::px(10.));
-    assert!(card.size.width < gpui_kit::px(320.), "small: {card:?}");
+    assert_eq!(card.size.width, gpui_kit::px(320.), "a fixed width: {card:?}");
 
     app.cx.simulate_keystrokes(app.window, "escape");
     app.wait(50);
@@ -267,15 +264,45 @@ fn share_is_a_popover_under_its_button(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_day_page_is_never_offered_for_sharing(cx: &mut TestAppContext) {
+fn a_day_page_shares_as_the_whole_day(cx: &mut TestAppContext) {
     let (_dir, pile) = disk();
     let mut app = launch(cx, &pile);
     app.cx.simulate_input(app.window, "a day's line");
     app.wait(50);
     app.choose("File", "Share…");
-    assert!(app.sheet().is_none());
-    assert_eq!(app.notice().as_deref(), Some(pile::share::DAY_LINE));
-    assert!(shares(&pile).is_empty());
+    assert!(app.sheet().is_some(), "File → Share… opens it on a day page");
+    assert_eq!(
+        app.read_sheet(|s| s.line()),
+        pile::share::DAY_PUBLIC_LINE
+    );
+    app.cx.simulate_keystrokes(app.window, "escape");
+    app.wait(50);
+    app.cx.simulate_keystrokes(app.window, "cmd-shift-s");
+    app.wait(50);
+    assert!(app.sheet().is_some(), "and ⌘⇧S");
+}
+
+/// On a day page Share sits right of the week strip, never over it, at any width (the strip
+/// gives way to the date when the window's too narrow for it).
+#[gpui_kit::test]
+fn share_keeps_clear_of_the_week_strip(cx: &mut TestAppContext) {
+    let (_dir, pile) = disk();
+    let mut app = launch(cx, &pile);
+    for width in (560..=1600).step_by(20) {
+        app.visual()
+            .simulate_resize(gpui_kit::size(gpui_kit::px(width as f32), gpui_kit::px(600.)));
+        app.wait(50);
+        let share = app
+            .visual()
+            .debug_bounds("share-button")
+            .unwrap_or_else(|| panic!("Share on a day page {width} wide"));
+        if let Some(week) = app.visual().debug_bounds("week") {
+            assert!(
+                week.right() + gpui_kit::px(8.) <= share.left(),
+                "{week:?} clear of {share:?} in a window {width} wide"
+            );
+        }
+    }
 }
 
 impl App<'_> {
@@ -304,7 +331,7 @@ impl App<'_> {
 }
 
 #[gpui_kit::test]
-fn share_is_in_the_title_bar_on_a_note_and_never_on_a_day(cx: &mut TestAppContext) {
+fn share_is_in_the_title_bar_on_notes_days_and_stems(cx: &mut TestAppContext) {
     let (_dir, pile) = disk();
     let today = day_of(&now());
     std::fs::write(pile.day_page(today), "x\n").unwrap();
@@ -312,9 +339,13 @@ fn share_is_in_the_title_bar_on_a_note_and_never_on_a_day(cx: &mut TestAppContex
     std::fs::write(&stem, "Standup.\n").unwrap();
     let garden = note(&pile, "notes/Garden.md", "Beans.\n");
     let mut app = launch(cx, &pile);
-    assert!(!app.drawn("share-button"), "not on a day page");
+    assert!(app.drawn("share-button"), "on a day page");
     app.show(Shown::File(stem));
-    assert!(!app.drawn("share-button"), "not on a day's stem");
+    assert!(app.drawn("share-button"), "on a day's stem");
+    app.click("share-button");
+    assert_eq!(app.read_sheet(|s| s.line()), pile::share::PUBLIC_LINE);
+    app.cx.simulate_keystrokes(app.window, "escape");
+    app.wait(50);
     app.show(Shown::File(garden));
     assert!(app.drawn("share-button"), "on a note");
     assert!(!app.drawn("shared-dot"), "not shared yet");
@@ -355,4 +386,261 @@ fn the_shared_dot_follows_sharing_and_unsharing(cx: &mut TestAppContext) {
     app.wait(100);
     assert!(!app.shared(), "cleared after unsharing");
     assert!(!app.drawn("shared-dot"));
+}
+
+/// Shares into the pile's folder, failing every write while `down`.
+struct Flaky {
+    folder: pile_share::publish::FolderPublisher,
+    down: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Flaky {
+    fn check(&self) -> std::io::Result<()> {
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            Err(std::io::Error::other("the server is away"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl pile_share::publish::Publisher for Flaky {
+    fn page_url(&self, id: &pile_share::ShareId) -> String {
+        self.folder.page_url(id)
+    }
+    fn put(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+        self.check()?;
+        self.folder.put(name, bytes)
+    }
+    fn get(&self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+        self.folder.get(name)
+    }
+    fn list(&self, prefix: &str) -> std::io::Result<Vec<String>> {
+        self.folder.list(prefix)
+    }
+    fn delete(&self, name: &str) -> std::io::Result<()> {
+        self.folder.delete(name)
+    }
+    fn unshare(&self, id: &pile_share::ShareId) -> std::io::Result<()> {
+        self.check()?;
+        self.folder.unshare(id)
+    }
+}
+
+/// Shares go through a `Flaky` publisher; returns its switch.
+fn flaky(app: &mut App, pile: &PileDir) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let down = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let place = pile::share::Place {
+        publisher: std::sync::Arc::new(Flaky {
+            folder: pile_share::publish::FolderPublisher::new(pile::share::folder(pile)),
+            down: down.clone(),
+        }),
+        name: "folder".into(),
+        label: "a folder".into(),
+    };
+    app.cx.update(|cx| pile::share::use_place(place, cx));
+    down
+}
+
+impl App<'_> {
+    /// Starts `f` on the sheet and draws, without letting the publisher run: the popover as it is while the
+    /// publisher is held.
+    fn start(&mut self, f: impl FnOnce(&mut ShareSheet, &mut gpui_kit::Context<ShareSheet>)) {
+        let sheet = self.sheet().expect("the share sheet");
+        self.cx.update(|cx| sheet.update(cx, f));
+        self.draw();
+    }
+
+    fn draw(&mut self) {
+        self.cx
+            .update_window(self.window, |_, window, cx| {
+                let drawn = window.draw(cx);
+                drawn.clear(cx)
+            })
+            .unwrap();
+    }
+
+    fn card(&mut self) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+        self.draw();
+        self.visual()
+            .debug_bounds("share-sheet-card")
+            .expect("the popover is drawn")
+    }
+
+    fn size_of(&mut self, selector: &'static str) -> gpui_kit::Size<gpui_kit::Pixels> {
+        self.visual()
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is drawn"))
+            .size
+    }
+}
+
+/// Sharing, shared, updating, asking, unsharing, unshared: one size throughout, the work shown in its button
+/// while the publisher has it, "Copied" for a moment, and no "Unshared:" sentence after.
+#[gpui_kit::test]
+fn the_popover_keeps_one_size_through_every_state(cx: &mut TestAppContext) {
+    let (_dir, pile) = disk();
+    note(&pile, "notes/Seeds.md", "Tomatoes.\n");
+    let garden = note(&pile, "notes/Garden.md", "See [[Seeds]].\n");
+    let mut app = launch(cx, &pile);
+    app.show(Shown::File(garden));
+    app.click("share-button");
+    let size = app.card();
+    assert_eq!(app.read_sheet(ShareSheet::title), "Share this note");
+    let share_button = app.size_of("share-share");
+    assert_eq!(app.read_sheet(ShareSheet::status), None, "an empty status line");
+    assert!(app.visual().debug_bounds("share-status").is_some(), "kept all the same");
+
+    // Sharing: the button says so with a spinner, the same size, and nothing moves.
+    app.start(|s, cx| s.share(cx));
+    assert_eq!(
+        app.read_sheet(ShareSheet::working),
+        Some(pile::share_sheet::Work::Sharing)
+    );
+    assert_eq!(app.size_of("share-share"), share_button);
+    assert_eq!(app.card(), size, "sharing");
+    app.wait(50);
+    assert!(app.read_sheet(ShareSheet::is_shared));
+    assert!(app.read_sheet(ShareSheet::copied), "copied as it's shared");
+    assert_eq!(
+        app.read_sheet(ShareSheet::status).as_deref(),
+        Some("Shared · link copied")
+    );
+    assert!(app.visual().debug_bounds("share-link").is_some());
+    assert_eq!(app.card(), size, "shared");
+    // Copy flips back; the note gives way to when it was shared.
+    app.wait(700);
+    assert!(!app.read_sheet(ShareSheet::copied));
+    assert_eq!(
+        app.read_sheet(ShareSheet::status).as_deref(),
+        Some("Shared · just now")
+    );
+    app.click("share-copy");
+    assert!(app.read_sheet(ShareSheet::copied));
+    assert_eq!(app.card(), size, "copied");
+
+    // Updating.
+    let update = app.size_of("share-update");
+    app.start(|s, cx| s.share(cx));
+    assert_eq!(
+        app.read_sheet(ShareSheet::working),
+        Some(pile::share_sheet::Work::Updating)
+    );
+    assert_eq!(app.size_of("share-update"), update);
+    assert_eq!(app.card(), size, "updating");
+    app.wait(50);
+    assert_eq!(app.read_sheet(ShareSheet::status).as_deref(), Some("Updated"));
+
+    // The options stay, saying what's published: a change waits for Update.
+    assert_eq!(
+        app.read_sheet(ShareSheet::offered),
+        Some(vec![("Seeds".to_owned(), false, false)])
+    );
+    app.click("share-index");
+    assert!(app.read_sheet(ShareSheet::changed));
+    assert_eq!(
+        app.read_sheet(ShareSheet::status).as_deref(),
+        Some("Changed since shared")
+    );
+    assert_eq!(app.card(), size, "changed");
+    app.click("share-update");
+    assert!(!app.read_sheet(ShareSheet::changed), "Update takes it");
+    assert!(app.read_sheet(ShareSheet::listed));
+
+    // Unshare asks in the button row; Cancel puts it back.
+    app.click("share-unshare");
+    assert!(app.read_sheet(ShareSheet::confirming));
+    assert_eq!(
+        app.read_sheet(ShareSheet::status).as_deref(),
+        Some(pile::share_sheet::UNSHARE_ASK)
+    );
+    assert_eq!(app.card(), size, "asking");
+    app.click("share-unshare-no");
+    assert!(!app.read_sheet(ShareSheet::confirming));
+    assert!(app.read_sheet(ShareSheet::is_shared));
+
+    // Unsharing, then the not-shared popover straight away.
+    app.click("share-unshare");
+    app.start(|s, cx| s.unshare(cx));
+    assert_eq!(
+        app.read_sheet(ShareSheet::working),
+        Some(pile::share_sheet::Work::Unsharing)
+    );
+    assert!(app.visual().debug_bounds("share-unshare").is_some());
+    assert_eq!(app.card(), size, "unsharing");
+    app.wait(50);
+    assert!(!app.read_sheet(ShareSheet::is_shared));
+    assert_eq!(app.read_sheet(ShareSheet::status).as_deref(), Some("Unshared"));
+    assert!(app.visual().debug_bounds("share-share").is_some());
+    assert_eq!(app.card(), size, "unshared");
+    app.wait(700);
+    assert_eq!(app.read_sheet(ShareSheet::status), None, "only for a moment");
+}
+
+/// A failure says so in the status line, in red, with Try again, and the popover keeps its size.
+#[gpui_kit::test]
+fn a_failed_share_offers_try_again(cx: &mut TestAppContext) {
+    let (_dir, pile) = disk();
+    let garden = note(&pile, "notes/Garden.md", "Beans.\n");
+    let mut app = launch(cx, &pile);
+    let down = flaky(&mut app, &pile);
+    down.store(true, std::sync::atomic::Ordering::SeqCst);
+    app.show(Shown::File(garden));
+    app.click("share-button");
+    let size = app.card();
+    app.click("share-share");
+    let status = app.read_sheet(ShareSheet::status).unwrap_or_default();
+    assert!(status.starts_with("Couldn't share: the server is away"), "{status}");
+    assert!(!app.read_sheet(ShareSheet::is_shared));
+    assert!(app.visual().debug_bounds("share-retry").is_some());
+    assert_eq!(app.card(), size);
+
+    down.store(false, std::sync::atomic::Ordering::SeqCst);
+    app.click("share-retry");
+    assert!(app.read_sheet(ShareSheet::is_shared), "Try again shared it");
+    assert!(app.visual().debug_bounds("share-retry").is_none());
+}
+
+/// ↩ does the main thing, ⇥ / ⇧⇥ move along, ⌘C copies the link, Esc closes.
+#[gpui_kit::test]
+fn the_popover_works_from_the_keyboard(cx: &mut TestAppContext) {
+    use pile::share_sheet::Control;
+    let (_dir, pile) = disk();
+    let garden = note(&pile, "notes/Garden.md", "Beans.\n");
+    let mut app = launch(cx, &pile);
+    app.show(Shown::File(garden));
+    app.cx.simulate_keystrokes(app.window, "cmd-shift-s");
+    app.wait(50);
+    assert_eq!(app.read_sheet(ShareSheet::focused), Control::Share);
+    app.cx.simulate_keystrokes(app.window, "tab");
+    assert_eq!(app.read_sheet(ShareSheet::focused), Control::Index, "round to the start");
+    app.cx.simulate_keystrokes(app.window, "enter");
+    assert!(app.read_sheet(ShareSheet::listed), "↩ ticks what's in focus");
+    app.cx.simulate_keystrokes(app.window, "shift-tab");
+    assert_eq!(app.read_sheet(ShareSheet::focused), Control::Share);
+    app.cx.simulate_keystrokes(app.window, "enter");
+    app.wait(50);
+    assert!(app.read_sheet(ShareSheet::is_shared), "↩ shares");
+    let url = app.read_sheet(|s| s.url().map(str::to_owned)).unwrap();
+
+    app.cx
+        .write_to_clipboard(gpui_kit::ClipboardItem::new_string("x".into()));
+    app.cx.simulate_keystrokes(app.window, "cmd-c");
+    assert_eq!(
+        app.cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+        Some(url.as_str())
+    );
+    assert_eq!(app.read_sheet(ShareSheet::focused), Control::Copy);
+    app.cx.simulate_keystrokes(app.window, "tab tab tab");
+    assert_eq!(app.read_sheet(ShareSheet::focused), Control::Unshare);
+    app.cx.simulate_keystrokes(app.window, "enter");
+    assert!(app.read_sheet(ShareSheet::confirming));
+    assert_eq!(app.read_sheet(ShareSheet::focused), Control::ConfirmUnshare);
+    app.cx.simulate_keystrokes(app.window, "shift-tab enter");
+    assert!(!app.read_sheet(ShareSheet::confirming), "Cancel from the keyboard");
+    assert!(app.read_sheet(ShareSheet::is_shared));
+
+    app.cx.simulate_keystrokes(app.window, "escape");
+    app.wait(50);
+    assert!(app.sheet().is_none());
 }

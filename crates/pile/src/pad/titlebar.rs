@@ -150,7 +150,7 @@ impl Pad {
     /// pile's own title bar (`windows::titlebar`): the sidebar button, back and forward after
     /// the window buttons (`nav`), the title, or on a day page or one of its stems that day's
     /// week when it fits (`week`), and at the right a failed save if there is one, "Today →"
-    /// into a new day (`day`) and Share on a note. The title keeps clear of the buttons on both
+    /// into a new day (`day`) and Share on any page it would share. The title keeps clear of the buttons on both
     /// sides, so it stays centred.
     pub(super) fn render_titlebar(
         &self,

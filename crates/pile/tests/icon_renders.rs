@@ -53,7 +53,11 @@ impl Win {
         let pile = PileDir::new(&root, "01J9ZK3Q6V8M2T4N7R1B5C0D9E");
         pile.ensure().unwrap();
         let today = day_of(&now());
-        std::fs::write(pile.day_page(today), "The morning went to the garden.\n").unwrap();
+        std::fs::write(
+            pile.day_page(today),
+            format!("The morning went to the garden; [[{today}.work]], then [[Reading]].\n"),
+        )
+        .unwrap();
         std::fs::write(pile.days().join(format!("{today}.work.md")), "Standup.\n").unwrap();
         std::fs::create_dir_all(root.join("notes")).unwrap();
         std::fs::write(
@@ -69,19 +73,20 @@ impl Win {
         std::fs::write(root.join("notes/Seed list.md"), "Tomatoes.\n").unwrap();
         std::fs::write(root.join("notes/garden.png"), b"not really a png").unwrap();
         std::fs::write(root.join("notes/receipt.pdf"), b"%PDF").unwrap();
-        // Bio-Hackathon is shared; Reading isn't.
-        pile::share::Registry {
-            shares: vec![pile::share::Entry {
-                note: "notes/Bio-Hackathon.md".into(),
-                id: pile_share::ShareId::from_bytes([7; 16]),
-                title: "Bio-Hackathon".into(),
-                url: "file:///x".into(),
-                place: "folder".into(),
+        // Bio-Hackathon is shared (long ago, so it's changed since); Reading isn't.
+        let bio = root.join("notes/Bio-Hackathon.md");
+        pile::share::share(
+            &pile,
+            &pile::share::place(&pile, None),
+            &pile::share::Request {
+                text: std::fs::read_to_string(&bio).unwrap(),
+                note: bio,
+                also: vec![],
                 index: false,
-                updated: 0,
-            }],
-        }
-        .save(&pile)
+            },
+            None,
+            0,
+        )
         .unwrap();
 
         let mut cx = HeadlessAppContext::with_platform(
@@ -174,6 +179,22 @@ impl Win {
                 .update(|cx| sheet.update(cx, |sheet, cx| sheet.close(cx)));
         }
         self.draw();
+    }
+
+    /// `f` on Share's popover, nothing drawn yet.
+    fn on_sheet(&mut self, f: Act) {
+        let sheet = self
+            .cx
+            .update(|cx| self.pad.read(cx).share_sheet().cloned())
+            .expect("Share's popover");
+        self.cx.update(|cx| sheet.update(cx, f));
+    }
+
+    /// One frame, letting nothing else run: the popover while the publisher still has the work.
+    fn frame(&mut self) {
+        self.cx
+            .update_window(self.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
     }
 
     fn toggle_sidebar(&mut self) {
@@ -287,7 +308,8 @@ fn mac(appearance: Appearance) {
     drawn(&day, width, sidebar, "sidebar");
     drawn(&day, width, back, "back");
     drawn(&day, width, forward, "forward");
-    assert_eq!(marks(&day, width, share).0, 0, "no Share on a day page");
+    drawn(&day, width, share, "share on a day page");
+    day_popover(&mut win);
 
     win.show("notes/Reading.md");
     let note = win.shot("note");
@@ -331,17 +353,91 @@ fn mac(appearance: Appearance) {
     share_popovers(&mut win);
 }
 
-/// Share's popover on a note not shared yet (it links to two notes) and on a shared one.
+/// Share's popover on today's page: "this whole day", its stem and note offered.
+fn day_popover(win: &mut Win) {
+    win.share();
+    let line = win.cx.update(|cx| {
+        win.pad
+            .read(cx)
+            .share_sheet()
+            .map(|s| s.read(cx).line())
+    });
+    assert_eq!(line, Some(pile::share::DAY_PUBLIC_LINE));
+    win.shot("share-day");
+    win.close_share();
+}
+
+/// Share's popover in every state: not shared (it links to two notes), sharing, just shared (Copied), shared,
+/// updating, asking to unshare, unsharing, unshared, changed since shared, and a failure with Try again. (That
+/// it's one size throughout is `tests/share.rs`'s.)
 fn share_popovers(win: &mut Win) {
     win.show("notes/Reading.md");
     win.share();
     assert!(win.cx.update(|cx| win.pad.read(cx).share_sheet().is_some()));
     win.shot("share");
+    let state = |win: &mut Win, name: &str, f: Act, held: bool| {
+        win.on_sheet(f);
+        if held {
+            win.frame();
+            win.shot(name);
+            // Then let the publisher finish before the next state.
+            win.draw();
+        } else {
+            win.draw();
+            win.shot(name);
+        }
+    };
+    state(win, "share-sharing", |s, cx| s.share(cx), true);
+    state(win, "share-copied", |_, _| {}, false);
+    win.cx.advance_clock(Duration::from_secs(4));
+    state(win, "share-shared", |_, _| {}, false);
+    state(win, "share-updating", |s, cx| s.share(cx), true);
+    state(win, "share-confirm", |s, cx| s.unshare(cx), false);
+    state(win, "share-unsharing", |s, cx| s.unshare(cx), true);
+    state(win, "share-unshared", |_, _| {}, false);
     win.close_share();
+
     win.show("notes/Bio-Hackathon.md");
     win.share();
-    win.shot("share-shared");
+    win.shot("share-changed");
     win.close_share();
+
+    let place = pile::share::Place {
+        publisher: Arc::new(Down),
+        name: "folder".into(),
+        label: "a folder".into(),
+    };
+    win.cx.update(|cx| pile::share::use_place(place, cx));
+    win.show("notes/Seed list.md");
+    win.share();
+    state(win, "share-error", |s, cx| s.share(cx), false);
+    win.close_share();
+}
+
+type Act = fn(&mut pile::share_sheet::ShareSheet, &mut gpui_kit::Context<pile::share_sheet::ShareSheet>);
+
+/// A publisher that's away.
+struct Down;
+
+impl pile_share::publish::Publisher for Down {
+    fn page_url(&self, id: &pile_share::ShareId) -> String {
+        format!("https://pile.example/p/{id}/")
+    }
+    fn put(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+        Err(std::io::Error::other("the server is away"))
+    }
+    fn get(&self, _: &str) -> std::io::Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    fn list(&self, _: &str) -> std::io::Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+    fn delete(&self, _: &str) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn unshare(&self, _: &pile_share::ShareId) -> std::io::Result<()> {
+        Err(std::io::Error::other("the server is away"))
+    }
 }
 
 fn phone(appearance: Appearance) {
@@ -363,7 +459,8 @@ fn phone(appearance: Appearance) {
 
     let day = win.shot("day");
     drawn(&day, width, sidebar, "sidebar");
-    assert_eq!(marks(&day, width, share).0, 0, "no Share on a day page");
+    drawn(&day, width, share, "share on a day page");
+    day_popover(&mut win);
 
     win.show("notes/Bio-Hackathon.md");
     let note = win.shot("shared-note");

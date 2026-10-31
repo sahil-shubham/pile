@@ -1168,6 +1168,81 @@ module shares {
   val NothingServed: bool = served == ""
 }
 
+// S7. One writer's devices and its manifest prefix (registry.rs `bind_decision`, `Registry::auth`;
+// pile-sync `ServerStore::holder_of`, `remove`). A writer (one pile on one Mac or phone) joins
+// the server as a device, and may join again as a new device: its connection forgotten and
+// joined again, the app reinstalled with its writer restored, or after it was removed. All of
+// them publish under the writer's one prefix, which the server binds to the first device that
+// writes under it. A device's first manifest binds the prefix unless another active device
+// holds it; then the server refuses it (`prefix-held`), and the device, finding the holder
+// (`holder_of`), may replace it (remove it: the user said yes).
+module prefixes {
+  // Built: a removed device's binding doesn't stand in the way. Before (seeded): it does.
+  const REMOVED_KEEPS: bool
+  // Built: a device binds only when no other active device holds the prefix. Seeded: always.
+  const NO_HELD_CHECK: bool
+  // Built: a refused device finds the holder and may replace it. Before: it can't (the
+  // refusal didn't say who; the device list didn't say which prefix was whose).
+  const REPLACE: bool
+
+  type Device = str
+  pure val DEVICES = Set("D1", "D2", "D3")
+
+  var joined: Set[Device]
+  var removed: Set[Device]
+  var bound: Set[Device]       // bound to the writer's prefix (s/b/<device>.json)
+  var refused: Set[Device]     // told `prefix-held` at its last publish
+
+  def active(d: Device): bool = joined.contains(d) and not(removed.contains(d))
+  def heldFor(d: Device): bool = bound.exists(e => e != d and (not(removed.contains(e)) or REMOVED_KEEPS))
+
+  action init = all { joined' = Set(), removed' = Set(), bound' = Set(), refused' = Set() }
+
+  // The writer joins as a new device (an invite, or the setup code).
+  action join(d: Device): bool = all {
+    not(joined.contains(d)),
+    joined' = joined.union(Set(d)), removed' = removed, bound' = bound, refused' = refused,
+  }
+
+  // `d` publishes a manifest under the writer's prefix (Registry::auth, Op::WriteManifest).
+  action publish(d: Device): bool = all {
+    active(d),
+    val takes = bound.contains(d) or NO_HELD_CHECK or not(heldFor(d))
+    all {
+      bound' = if (takes) bound.union(Set(d)) else bound,
+      refused' = if (takes) refused.exclude(Set(d)) else refused.union(Set(d)),
+    },
+    joined' = joined, removed' = removed,
+  }
+
+  // A device of the pile's removes another (POST /v1/devices/<id>/remove).
+  action remove(d: Device): bool = all {
+    active(d), joined.exists(e => e != d and active(e)),
+    removed' = removed.union(Set(d)), joined' = joined, bound' = bound, refused' = refused,
+  }
+
+  // `d`, refused, finds the active holder of its prefix and replaces it (the user said yes).
+  action replace(d: Device): bool = all {
+    REPLACE, active(d), refused.contains(d),
+    nondet h = bound.filter(e => e != d and active(e)).oneOf()
+    removed' = removed.union(Set(h)),
+    joined' = joined, bound' = bound, refused' = refused,
+  }
+
+  action step = nondet d = DEVICES.oneOf() any { join(d), publish(d), remove(d), replace(d) }
+
+  val vars = (joined, removed, bound, refused)
+
+  // S7 (safety): never two active devices bound to one prefix.
+  val NeverTwoActive: bool = bound.filter(d => active(d)).size() <= 1
+
+  // S7 (liveness): an active device that keeps publishing eventually publishes under its own
+  // writer's prefix (or is removed), once the user agrees to replace an earlier device.
+  temporal ActiveCanPublish = DEVICES.forall(d =>
+    (weakFair(publish(d), vars) and weakFair(replace(d), vars))
+      implies always(active(d) implies eventually(bound.contains(d) or removed.contains(d))))
+}
+
 module registryBuilt {
   import registry(LOAD_FROM_COPY = false, ACK_ON_COPY_FAILURE = false).*
 }
@@ -1256,6 +1331,18 @@ module sharesBuilt {
 }
 module sharesNoTombstone {
   import shares(NO_TOMBSTONE = true, SERVE_ANY = false).*
+}
+module prefixesBuilt {
+  import prefixes(REMOVED_KEEPS = false, NO_HELD_CHECK = false, REPLACE = true).*
+}
+module prefixesNoReplace {
+  import prefixes(REMOVED_KEEPS = false, NO_HELD_CHECK = false, REPLACE = false).*
+}
+module prefixesRemovedKeeps {
+  import prefixes(REMOVED_KEEPS = true, NO_HELD_CHECK = false, REPLACE = true).*
+}
+module prefixesNoHeldCheck {
+  import prefixes(REMOVED_KEEPS = false, NO_HELD_CHECK = true, REPLACE = true).*
 }
 module sharesServeAny {
   import shares(NO_TOMBSTONE = false, SERVE_ANY = true).*

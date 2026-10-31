@@ -118,9 +118,14 @@ impl Secrets for InMemory {
 }
 
 /// One sync of `pile` through `connection`, as the device `name` (`pile_sync::Sync`; tests stand
-/// in their own).
-pub type Run =
-    dyn Fn(&PileDir, &Connection, &str) -> io::Result<pile_sync::Report> + Send + std::marker::Sync;
+/// in their own), telling `open` of each page open here as it gains writing
+/// (`pile_sync::Sync::on_open`).
+pub type Run = dyn Fn(&PileDir, &Connection, &str, &Opened) -> io::Result<pile_sync::Report>
+    + Send
+    + std::marker::Sync;
+
+/// Told of a page open here that a sync brought writing to, from the sync's thread.
+pub type Opened = dyn Fn(&std::path::Path) + std::marker::Sync;
 
 pub struct State {
     secrets: Arc<dyn Secrets>,
@@ -903,9 +908,30 @@ pub fn sync_now(cx: &mut App) {
     state.running = true;
     let reports = std::mem::take(&mut state.reports);
     let pile = windows::pile(cx);
+    // Pages open here take what came through their window as it comes: on a first sync, today's
+    // page in seconds rather than once the whole pile is here.
+    let (opened, mut open) = futures::channel::mpsc::unbounded::<std::path::PathBuf>();
+    cx.spawn(async move |cx| {
+        while let Some(path) = futures::StreamExt::next(&mut open).await {
+            cx.update(|cx| {
+                for pad in windows::pads(cx) {
+                    if pad.pad.read(cx).path().is_some_and(|shown| shown == path) {
+                        pad.update(cx, |pad, window, cx| pad.take_in_elsewhere(window, cx));
+                    }
+                }
+            });
+        }
+    })
+    .detach();
     cx.spawn(async move |cx| {
         let result = cx
-            .background_spawn(async move { run(&pile, &connection, &name) })
+            .background_spawn(async move {
+                // A send fails only once nothing listens: pile is quitting.
+                let tell = move |path: &std::path::Path| {
+                    opened.unbounded_send(path.to_owned()).ok();
+                };
+                run(&pile, &connection, &name, &tell)
+            })
             .await;
         cx.update(|cx| {
             for report in reports {
@@ -915,13 +941,6 @@ pub fn sync_now(cx: &mut App) {
                 Ok(report) => {
                     for problem in &report.problems {
                         eprintln!("pile sync: {problem}");
-                    }
-                    // Pages open here take what came through their window.
-                    for pad in windows::pads(cx) {
-                        let shown = pad.pad.read(cx).path();
-                        if shown.is_some_and(|p| report.open.contains(&p)) {
-                            pad.update(cx, |pad, window, cx| pad.take_in_elsewhere(window, cx));
-                        }
                     }
                     Ok(Synced {
                         at: now(),
@@ -947,10 +966,10 @@ pub fn sync_now(cx: &mut App) {
     .detach();
 }
 
-fn run(pile: &PileDir, connection: &Connection, name: &str) -> io::Result<pile_sync::Report> {
+fn run(pile: &PileDir, connection: &Connection, name: &str, open: &Opened) -> io::Result<pile_sync::Report> {
     let store = connection.store()?;
     let keys = connection.keys()?;
-    Sync::new(pile, store.as_ref(), &keys, name).run(&now())
+    Sync::new(pile, store.as_ref(), &keys, name).on_open(open).run(&now())
 }
 
 /// A link another device wrote into this one's folder (`scripts/ios.sh device --sync`): the file
@@ -1211,8 +1230,8 @@ fn cli_run(args: &[String]) -> Result<(), String> {
         }
         Some("now") => {
             let pile = PileDir::from_env().map_err(|e| e.to_string())?;
-            let report =
-                run(&pile, &load()?, &connection::device_name()).map_err(|e| e.to_string())?;
+            let report = run(&pile, &load()?, &connection::device_name(), &|_| {})
+                .map_err(|e| e.to_string())?;
             println!(
                 "sent {} chunks; updated {}, made {}, moved aside {}; {} open in a window",
                 report.sent,

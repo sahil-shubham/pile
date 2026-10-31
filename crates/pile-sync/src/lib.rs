@@ -19,12 +19,15 @@
 //!   whole, to its copy of that device's segments, after the snapshots their records name, and
 //!   each page that changed takes them in (`pile_core::Doc::take_in`): pages not open here are
 //!   updated on disk now, open ones by their window. A page this device hasn't got is made from
-//!   the others' history.
+//!   the others' history. It goes in waves, the pages written most recently first, each wave's
+//!   pages landing before the next is asked for: on a first pull, today's page and the days
+//!   before it are there in seconds.
 //! - **Formats** (`pile_core::format`): every manifest says the format it's in and the newest
 //!   its device reads; a device writes no newer format than every device seen reads, and stops
 //!   taking a device's writing it can't read, saying so.
 //!
-//! Up to eight requests go at once when there are many (a first sync, a device joining).
+//! Up to eight writes go at once when there are many, and up to `READS` reads (a first sync, a
+//! device joining).
 //!
 //! The bucket isn't trusted: everything is sealed on the device (`crypto`), and what comes back
 //! is checked before it's used. The devices holding the key are: any of them could write as
@@ -320,6 +323,58 @@ struct Sent {
     chunks: usize,
 }
 
+/// Another device's newest manifest, read and checked, whose documents a pull takes
+/// (`take_all`), and what taking them came to.
+struct Taking {
+    writer: String,
+    name: String,
+    seq: u64,
+    base_seq: u64,
+    reads: u32,
+    f: u32,
+    /// All it says, or (`from_base` false: its base was taken whole before) what changed since.
+    docs: BTreeMap<String, DocEntry>,
+    /// The documents the manifest itself names (a delta's: what changed since its base).
+    delta: BTreeSet<String>,
+    from_base: bool,
+    /// What was taken of the device before.
+    before: Option<Seen>,
+    tag: Option<String>,
+    base_tag: Option<String>,
+    /// Every document taken whole; every one from its base; one in a format this build can't
+    /// read.
+    whole: bool,
+    base_whole: bool,
+    newer: bool,
+}
+
+/// One device's document in a pull's wave: `i` in `taking`; `ledger`, segment → bytes taken in.
+struct Job {
+    i: usize,
+    doc: String,
+    entry: DocEntry,
+    ledger: BTreeMap<String, u64>,
+}
+
+/// A `Job` done: whether anything came and all of it did (`append_doc`), and whether the ledger
+/// changed.
+struct Took {
+    i: usize,
+    doc: String,
+    entry: DocEntry,
+    ledger: BTreeMap<String, u64>,
+    saved: bool,
+    took: io::Result<(bool, bool)>,
+}
+
+/// What a pull lacks of one segment: where this device's copy ends, and the chunks after it.
+struct Wanted {
+    segment: String,
+    path: PathBuf,
+    have: u64,
+    chunks: Vec<(u64, u64)>,
+}
+
 /// What a sync did.
 #[derive(Debug, Default)]
 pub struct Report {
@@ -457,6 +512,8 @@ pub struct Sync<'a> {
     /// This device's name, for pages it moves aside.
     name: String,
     formats: Formats,
+    /// Told of each page open here that gained writing, as it does (`on_open`).
+    on_open: Option<&'a (dyn Fn(&Path) + std::marker::Sync)>,
 }
 
 /// Own manifests kept in the bucket: a device that finds the newest damaged takes an older one.
@@ -465,8 +522,19 @@ const KEEP_MANIFESTS: usize = 10;
 const DELTA_SHARE: usize = 4;
 /// How long growth that's only bookkeeping waits for a push with writing in it.
 const HOLD_SECS: i64 = 5 * 60;
-/// Requests in flight at once, when there are many.
+/// Requests in flight at once, when there are many; and pages landed at once.
 const PARALLEL: usize = 8;
+/// Reads in flight at once on a pull. Each is a round trip that waits on the bucket (about half
+/// a second through pile's Worker from India, `tests/worker_pull.rs`), and up to 64 at once take
+/// no longer each, so a first pull goes as fast as there are reads in flight.
+pub(crate) const READS: usize = 32;
+/// One chunk a wave asked for: its bytes, `None` when the carrier doesn't have it, or the error.
+type Fetched = io::Result<Option<Vec<u8>>>;
+/// A pull's first wave: the documents written most recently, landed before the rest is asked for.
+const FIRST_WAVE: usize = 32;
+/// Every later wave: at most this many documents, and about this many bytes of chunks.
+const WAVE_DOCS: usize = 512;
+const WAVE_BYTES: u64 = 64 << 20;
 /// The most one chunk holds; a push sends more as several, split between records.
 const MAX_CHUNK: u64 = 32 << 20;
 /// Bounds on what a manifest may claim, far past any real pile.
@@ -484,12 +552,21 @@ impl<'a> Sync<'a> {
             keys,
             name: name.to_owned(),
             formats: Formats::BUILD,
+            on_open: None,
         }
     }
 
     /// Syncs as a build with other formats would: for tests playing an older or newer pile.
     pub fn with_formats(mut self, formats: Formats) -> Self {
         self.formats = formats;
+        self
+    }
+
+    /// Tells `tell` of each page open here (`Report::open`) as soon as a pull brings it writing,
+    /// so its window takes it in then, not once the whole pull is done (on a first pull, minutes
+    /// later for today's page).
+    pub fn on_open(mut self, tell: &'a (dyn Fn(&Path) + std::marker::Sync)) -> Self {
+        self.on_open = Some(tell);
         self
     }
 
@@ -538,19 +615,22 @@ impl<'a> Sync<'a> {
 
     /// The format this device writes: the newest it writes that every device seen reads.
     fn writing(&self, state: &State) -> u32 {
-        state
-            .seen
-            .values()
-            .map(|seen| seen.reads)
-            .fold(self.formats.writes, u32::min)
-            .max(format::FIRST)
+        self.writing_for(state.seen.values().map(|seen| seen.reads))
     }
 
-    /// Pushes, then pulls.
+    /// The newest format this device writes that every one of `reads` reads.
+    fn writing_for(&self, reads: impl Iterator<Item = u32>) -> u32 {
+        reads.fold(self.formats.writes, u32::min).max(format::FIRST)
+    }
+
+    /// Pushes, then pulls. A push that fails (the server refusing this device's manifests, say)
+    /// doesn't keep the other devices' writing out: the pull runs anyway, and then the push's
+    /// error is the answer.
     pub fn run(&self, now: &Zoned) -> io::Result<Report> {
         let mut report = Report::default();
-        self.push(now, &mut report)?;
+        let pushed = self.push(now, &mut report);
         self.pull(now, &mut report)?;
+        pushed?;
         Ok(report)
     }
 
@@ -1486,8 +1566,7 @@ impl<'a> Sync<'a> {
     pub fn pull(&self, now: &Zoned, report: &mut Report) -> io::Result<()> {
         let mut state = self.load_state();
         let mut save = false;
-        let mut changed = BTreeMap::new();
-        let pulled = self.pull_manifests(&mut state, &mut save, &mut changed, report);
+        let pulled = self.pull_manifests(&mut state, &mut save, now, report);
         // What came is kept track of even if the bucket stopped answering part way.
         if save {
             self.save_state(&state)?;
@@ -1497,21 +1576,16 @@ impl<'a> Sync<'a> {
         // below the newest in what it has published.
         let published = state.published.as_ref().map_or(format::FIRST, history_format);
         format::agree(&self.pile.private(), self.writing(&state).max(published))?;
-        for (doc, (path, from)) in changed {
-            if let Err(e) = self.land(&doc, &path, &from, now, report) {
-                report.problems.push(format!("{path}: {e}"));
-            }
-        }
         Ok(())
     }
 
-    /// Brings every other device's newest good manifest's chunks. `changed`: document → (its
-    /// path, the device's name) for those whose history gained edits.
+    /// Brings every other device's newest good manifest's chunks, and lands the pages that
+    /// gained writing as they come (`take_all`).
     fn pull_manifests(
         &self,
         state: &mut State,
         save: &mut bool,
-        changed: &mut BTreeMap<String, (String, String)>,
+        now: &Zoned,
         report: &mut Report,
     ) -> io::Result<()> {
         let own = self.manifest_prefix(self.writer());
@@ -1541,6 +1615,8 @@ impl<'a> Sync<'a> {
             }
             known.insert(prefix, writer.clone());
         }
+        // Each device's manifest to take, read and checked, before anything of them is taken.
+        let mut taking = Vec::new();
         for (prefix, mut names) in listed {
             names.sort();
             let mut before = known.get(&prefix).and_then(|w| state.seen.get(w)).cloned();
@@ -1635,42 +1711,60 @@ impl<'a> Sync<'a> {
             }
             // What to look at: everything, or, on a base already taken whole, what changed since.
             let delta: BTreeSet<String> = manifest.docs.keys().cloned().collect();
-            let writer = manifest.writer.clone();
-            let name = manifest.name.clone();
-            let (seq, reads, manifest_f) = (manifest.seq, manifest.reads, manifest.f);
+            let (tag, base_tag) = (tag_of(manifest.seq), tag_of(base_seq));
+            let (writer, name, seq, reads, f) =
+                (manifest.writer.clone(), manifest.name.clone(), manifest.seq, manifest.reads, manifest.f);
             let (docs, from_base) = match (manifest.base, base) {
                 (None, _) => (manifest.docs, true),
                 (Some(_), None) => (manifest.docs, false),
                 (Some(_), Some(base)) => (manifest.on(base).docs, true),
             };
-            let (whole, base_whole) =
-                self.take_docs(&writer, &name, docs, &delta, state, save, changed, report);
-            let seen = Seen {
-                seq,
+            taking.push(Taking {
+                writer,
                 name,
-                base: base_seq,
-                whole,
-                base_whole: if from_base {
-                    base_whole
-                } else {
-                    before.as_ref().is_some_and(|b| b.base_whole)
-                },
+                seq,
+                base_seq,
                 reads,
+                f,
+                docs,
+                delta,
+                from_base,
+                before,
+                tag,
+                base_tag,
+                whole: true,
+                base_whole: true,
                 newer: false,
-                f: manifest_f,
-                tag: tag_of(seq),
-                base_tag: if from_base {
-                    tag_of(base_seq)
+            });
+        }
+        let took = self.take_all(&mut taking, state, save, now, report);
+        for t in taking {
+            let seen = Seen {
+                seq: t.seq,
+                name: t.name,
+                base: t.base_seq,
+                whole: t.whole,
+                base_whole: if t.from_base {
+                    t.base_whole
                 } else {
-                    before.as_ref().and_then(|b| b.base_tag.clone())
+                    t.before.as_ref().is_some_and(|b| b.base_whole)
+                },
+                reads: t.reads,
+                newer: false,
+                f: t.f,
+                tag: t.tag,
+                base_tag: if t.from_base {
+                    t.base_tag
+                } else {
+                    t.before.as_ref().and_then(|b| b.base_tag.clone())
                 },
             };
-            if before.as_ref() != Some(&seen) {
-                state.seen.insert(writer, seen);
+            if t.before.as_ref() != Some(&seen) {
+                state.seen.insert(t.writer, seen);
                 *save = true;
             }
         }
-        Ok(())
+        took
     }
 
     /// The newest of a device's manifests (`names`, oldest first) that can be taken, with the
@@ -1747,76 +1841,168 @@ impl<'a> Sync<'a> {
         Ok(true)
     }
 
-    /// Brings `writer`'s chunks of `docs`, up to `PARALLEL` documents at once. Whether every
-    /// document was taken whole, and every one not in `delta` (what came from the base).
-    #[allow(clippy::too_many_arguments)]
-    fn take_docs(
+    /// Brings the chunks of every document the manifests in `taking` name, in waves, the most
+    /// recently written first: a wave's chunks are asked for `READS` at once, then the snapshots
+    /// their records name, then each document's chunks are appended in order; its pages land
+    /// (`land_all`) and what was taken is saved before the next wave. So on a first pull today's
+    /// page and the days before it are there in a few round trips, and a pull cut short keeps
+    /// what it took. Sets each manifest's `whole` (every document taken whole), `base_whole`
+    /// (every one from its base) and `newer`.
+    fn take_all(
         &self,
-        writer: &str,
-        name: &str,
-        docs: BTreeMap<String, DocEntry>,
-        delta: &BTreeSet<String>,
+        taking: &mut [Taking],
         state: &mut State,
         save: &mut bool,
-        changed: &mut BTreeMap<String, (String, String)>,
+        now: &Zoned,
         report: &mut Report,
-    ) -> (bool, bool) {
+    ) -> io::Result<()> {
         let private = self.pile.private();
-        let ledger = state.received.entry(writer.to_owned()).or_default();
-        let mut jobs = Vec::new();
-        for (doc, entry) in docs {
-            if !safe_relative(&entry.path) {
-                report
-                    .problems
-                    .push(format!("{name}: a page named {:?} was skipped", entry.path));
-                continue;
+        let mut docs: BTreeMap<String, Vec<(usize, DocEntry)>> = BTreeMap::new();
+        for (i, t) in taking.iter_mut().enumerate() {
+            for (doc, entry) in std::mem::take(&mut t.docs) {
+                if !safe_relative(&entry.path) {
+                    report
+                        .problems
+                        .push(format!("{}: a page named {:?} was skipped", t.name, entry.path));
+                    continue;
+                }
+                docs.entry(doc).or_default().push((i, entry));
             }
-            let segments = ledger.remove(&doc).unwrap_or_default();
-            jobs.push((doc, entry, segments));
         }
-        let results = parallel(jobs, |(doc, entry, mut segments)| {
-            let mut saved = false;
-            let took = self.pull_doc(&private, writer, &doc, &entry, &mut segments, &mut saved);
-            (doc, entry, segments, saved, took)
+        if docs.is_empty() {
+            return Ok(());
+        }
+        // Pages land as they come, before the state is saved: in the format `pull` agrees once
+        // it's all taken (every device seen, those taken as their manifests say), but never newer
+        // than this pile writes now, since the state that would raise it isn't saved yet.
+        let published = state.published.as_ref().map_or(format::FIRST, history_format);
+        let untaken = state.seen.iter().filter(|(w, _)| !taking.iter().any(|t| &t.writer == *w));
+        let after = self.writing_for(untaken.map(|(_, seen)| seen.reads).chain(taking.iter().map(|t| t.reads)));
+        format::agree(&private, after.max(published).min(format::writing(&private)))?;
+        // A segment is named by the day it began (`pile_core::log`): a document's newest says
+        // when it was last written.
+        let mut docs: Vec<(String, Vec<(usize, DocEntry)>)> = docs.into_iter().collect();
+        docs.sort_by_cached_key(|(_, entries)| {
+            std::cmp::Reverse(entries.iter().filter_map(|(_, e)| e.segments.keys().next_back()).max().cloned())
         });
-        let (mut whole, mut base_whole, mut newer) = (true, true, false);
-        for (doc, entry, segments, saved, took) in results {
-            *save |= saved;
-            let complete = match took {
-                Ok((came, complete)) => {
-                    if came {
-                        changed.insert(doc.clone(), (entry.path.clone(), name.to_owned()));
-                    }
-                    complete
-                }
-                Err(e) if e.kind() == io::ErrorKind::Unsupported => {
-                    newer = true;
-                    false
-                }
-                Err(e) => {
-                    report.problems.push(format!("{}: {e}", entry.path));
-                    false
-                }
-            };
-            if !complete {
-                whole = false;
-                if !delta.contains(&doc) {
-                    base_whole = false;
+        let mut docs = docs.into_iter().peekable();
+        let mut most = FIRST_WAVE;
+        while docs.peek().is_some() {
+            let mut wave = Vec::new();
+            let (mut count, mut bytes) = (0, 0);
+            while count < most && bytes < WAVE_BYTES {
+                let Some((doc, entries)) = docs.next() else {
+                    break;
+                };
+                count += 1;
+                for (i, entry) in entries {
+                    let ledger = state
+                        .received
+                        .entry(taking[i].writer.clone())
+                        .or_default()
+                        .remove(&doc)
+                        .unwrap_or_default();
+                    bytes += entry
+                        .segments
+                        .iter()
+                        .map(|(s, c)| end_of(c).saturating_sub(ledger.get(s).copied().unwrap_or(0)))
+                        .sum::<u64>();
+                    wave.push(Job { i, doc: doc.clone(), entry, ledger });
                 }
             }
-            ledger.insert(doc, segments);
+            most = WAVE_DOCS;
+            let mut changed = BTreeMap::new();
+            for took in self.take_wave(&private, taking, wave) {
+                let t = &mut taking[took.i];
+                *save |= took.saved;
+                let complete = match took.took {
+                    Ok((came, complete)) => {
+                        if came {
+                            changed.insert(took.doc.clone(), (took.entry.path.clone(), t.name.clone()));
+                        }
+                        complete
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                        t.newer = true;
+                        false
+                    }
+                    Err(e) => {
+                        report.problems.push(format!("{}: {e}", took.entry.path));
+                        false
+                    }
+                };
+                if !complete {
+                    t.whole = false;
+                    if !t.delta.contains(&took.doc) {
+                        t.base_whole = false;
+                    }
+                }
+                state.received.entry(t.writer.clone()).or_default().insert(took.doc, took.ledger);
+            }
+            self.land_all(changed, now, report);
+            if std::mem::take(save) {
+                self.save_state(state)?;
+            }
         }
-        if newer {
-            report.problems.push(update_to_get(name));
+        for t in taking.iter().filter(|t| t.newer) {
+            report.problems.push(update_to_get(&t.name));
         }
-        (whole, base_whole)
+        Ok(())
     }
 
-    /// Brings `writer`'s chunks of a document this device hasn't got, whole, each after the
-    /// snapshots its records name. `ledger`: segment → bytes taken in. Whether anything came,
-    /// and whether all of it did (a chunk not in the bucket yet waits for next time). A segment
-    /// in a format this device can't read is `Unsupported`, and nothing of it is taken.
-    fn pull_doc(
+    /// Brings a wave's chunks: where each segment here stands (`received`), then every chunk
+    /// missing asked for `READS` at once, then the snapshots their records name that aren't here,
+    /// then each document's chunks appended in order (`append_doc`).
+    fn take_wave(&self, private: &Path, taking: &[Taking], wave: Vec<Job>) -> Vec<Took> {
+        let writer = |job: &Job| taking[job.i].writer.as_str();
+        let planned = parallel(wave, |mut job| {
+            let mut saved = false;
+            let plan = self.plan_doc(private, writer(&job), &job.doc, &job.entry, &mut job.ledger, &mut saved);
+            (job, saved, plan)
+        });
+        let mut asks = Vec::new();
+        for (n, (_, _, plan)) in planned.iter().enumerate() {
+            for wanted in plan.iter().flatten() {
+                for &(offset, len) in &wanted.chunks {
+                    asks.push((n, wanted.segment.clone(), offset, len));
+                }
+            }
+        }
+        let mut chunks: Vec<BTreeMap<(String, u64), Fetched>> = planned.iter().map(|_| BTreeMap::new()).collect();
+        let fetched = parallel_with(READS, asks, |(n, segment, offset, len)| {
+            let job = &planned[n].0;
+            let got = self.fetch_chunk(writer(job), &job.doc, &segment, offset, len);
+            (n, segment, offset, got)
+        });
+        for (n, segment, offset, got) in fetched {
+            chunks[n].insert((segment, offset), got);
+        }
+        // Asked for ahead, all at once: one that doesn't come is asked for again as its chunk
+        // is appended, which says why (`fetch_object`).
+        let mut objects = BTreeSet::new();
+        for bytes in chunks.iter().flat_map(|c| c.values()).filter_map(|got| got.as_ref().ok()?.as_ref()) {
+            for record in log::records_in(bytes) {
+                if let Record::Snap { obj, .. } = record
+                    && log::object_file(private, &obj).is_some_and(|path| !path.exists())
+                {
+                    objects.insert(obj);
+                }
+            }
+        }
+        parallel_with(READS, objects.into_iter().collect(), |obj: String| {
+            let _ahead = self.fetch_object(private, &obj);
+        });
+        let jobs: Vec<_> = planned.into_iter().zip(chunks).collect();
+        parallel(jobs, |((mut job, mut saved, plan), mut got)| {
+            let took = plan.and_then(|plan| self.append_doc(private, &job.doc, plan, &mut got, &mut job.ledger, &mut saved));
+            Took { i: job.i, doc: job.doc, entry: job.entry, ledger: job.ledger, saved, took }
+        })
+    }
+
+    /// What of `writer`'s document this device lacks, segment by segment: where its copy stands
+    /// (`received`, which puts it right), and the chunks after that. `ledger`: segment → bytes
+    /// taken in.
+    fn plan_doc(
         &self,
         private: &Path,
         writer: &str,
@@ -1824,29 +2010,48 @@ impl<'a> Sync<'a> {
         entry: &DocEntry,
         ledger: &mut BTreeMap<String, u64>,
         save: &mut bool,
-    ) -> io::Result<(bool, bool)> {
+    ) -> io::Result<Vec<Wanted>> {
         let dir = private.join("log").join(doc).join(writer);
-        let mut came = false;
-        let mut complete = true;
+        let mut plan = Vec::new();
         for (segment, chunks) in &entry.segments {
             let path = dir.join(segment);
-            let mut have =
-                self.received(writer, doc, segment, &path, chunks, ledger.get(segment))?;
+            let have = self.received(writer, doc, segment, &path, chunks, ledger.get(segment))?;
             if ledger.get(segment) != Some(&have) {
                 ledger.insert(segment.clone(), have);
                 *save = true;
             }
-            for &(offset, len) in chunks {
-                if offset + len <= have {
-                    continue;
-                }
+            let chunks = chunks.iter().copied().filter(|&(offset, len)| offset + len > have).collect();
+            plan.push(Wanted { segment: segment.clone(), path, have, chunks });
+        }
+        Ok(plan)
+    }
+
+    /// Appends a device's chunks of a document (`got`, as `take_wave` fetched them) to the
+    /// segments `plan` names, whole, in order, each after the snapshots its records name.
+    /// Whether anything came, and whether all of it did (a chunk not in the bucket yet waits for
+    /// next time). A segment in a format this device can't read is `Unsupported`, and nothing
+    /// more of it is taken.
+    fn append_doc(
+        &self,
+        private: &Path,
+        doc: &str,
+        plan: Vec<Wanted>,
+        got: &mut BTreeMap<(String, u64), io::Result<Option<Vec<u8>>>>,
+        ledger: &mut BTreeMap<String, u64>,
+        save: &mut bool,
+    ) -> io::Result<(bool, bool)> {
+        let mut came = false;
+        let mut complete = true;
+        for Wanted { segment, path, mut have, chunks } in plan {
+            for (offset, len) in chunks {
                 if offset != have {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("{segment}'s chunks don't line up with what came before"),
                     ));
                 }
-                let Some(bytes) = self.fetch_chunk(writer, doc, segment, offset, len)? else {
+                let fetched = got.remove(&(segment.clone(), offset)).expect("every chunk wanted was asked for");
+                let Some(bytes) = fetched? else {
                     // Not in the bucket yet: next time.
                     complete = false;
                     break;
@@ -1875,6 +2080,35 @@ impl<'a> Sync<'a> {
         // A page this device hasn't got yet is made here whatever came.
         let here = private.join("log").join(doc).join(self.writer());
         Ok((came || !here.exists(), complete))
+    }
+
+    /// Lands each page that gained writing (`land`): up to `PARALLEL` side by side, documents
+    /// for one place one after another. `changed`: document → (its path, the device's name).
+    /// A page open here is told at once (`on_open`).
+    fn land_all(&self, changed: BTreeMap<String, (String, String)>, now: &Zoned, report: &mut Report) {
+        let mut places: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        for (doc, (path, from)) in changed {
+            places.entry(path).or_default().push((doc, from));
+        }
+        let landed = parallel(places.into_iter().collect(), |(path, docs)| {
+            let mut landed = Report::default();
+            for (doc, from) in docs {
+                if let Err(e) = self.land(&doc, &path, &from, now, &mut landed) {
+                    landed.problems.push(format!("{path}: {e}"));
+                }
+            }
+            landed
+        });
+        for landed in landed {
+            if let Some(tell) = self.on_open {
+                landed.open.iter().for_each(|path| tell(path));
+            }
+            report.updated.extend(landed.updated);
+            report.open.extend(landed.open);
+            report.made.extend(landed.made);
+            report.moved.extend(landed.moved);
+            report.problems.extend(landed.problems);
+        }
     }
 
     /// How much of `writer`'s segment at `path` is theirs, whole chunks, having put it right:
@@ -2007,8 +2241,13 @@ impl<'a> Sync<'a> {
             Err(e) => return Err(e),
         };
         let Some(text) = text else {
-            if doc::create_from_elsewhere(&path, self.pile, doc, now)? {
-                report.made.push(path);
+            match doc::create_from_elsewhere(&path, self.pile, doc, now) {
+                Ok(true) => report.made.push(path),
+                Ok(false) => {}
+                // Open here before its first keystroke (the day page the app shows): its window
+                // takes it in (`Doc::take_in`).
+                Err(e) if e.kind() == io::ErrorKind::ResourceBusy => report.open.push(path),
+                Err(e) => return Err(e),
             }
             return Ok(());
         };
@@ -2132,6 +2371,11 @@ fn update_to_get(name: &str) -> String {
 /// `work` on every item, up to `PARALLEL` at once (one thread when there's one item); the
 /// results in the items' order.
 fn parallel<T: Send, R: Send>(items: Vec<T>, work: impl Fn(T) -> R + std::marker::Sync) -> Vec<R> {
+    parallel_with(PARALLEL, items, work)
+}
+
+/// `parallel`, up to `lanes` at once.
+fn parallel_with<T: Send, R: Send>(lanes: usize, items: Vec<T>, work: impl Fn(T) -> R + std::marker::Sync) -> Vec<R> {
     let n = items.len();
     if n <= 1 {
         return items.into_iter().map(work).collect();
@@ -2139,7 +2383,7 @@ fn parallel<T: Send, R: Send>(items: Vec<T>, work: impl Fn(T) -> R + std::marker
     let queue = Mutex::new(items.into_iter().enumerate());
     let results: Mutex<Vec<Option<R>>> = Mutex::new((0..n).map(|_| None).collect());
     std::thread::scope(|scope| {
-        for _ in 0..PARALLEL.min(n) {
+        for _ in 0..lanes.min(n) {
             scope.spawn(|| {
                 loop {
                     let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();

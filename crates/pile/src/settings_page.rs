@@ -34,7 +34,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, ElementId, Entity, EventEmitter,
     FocusHandle, Focusable, FontWeight, Global, Hsla, IntoElement, MouseButton, Pixels, Render,
-    ScrollHandle, SharedString, Subscription, Window, WindowBounds, WindowOptions, div, px, size,
+    ScrollHandle, SharedString, Subscription, Window, div, px,
 };
 use jiff::Zoned;
 use pile_agent::zdr::Verdict;
@@ -92,12 +92,7 @@ pub fn open(cx: &mut App) {
         return;
     }
     let pile = windows::pile(cx);
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::centered(size(px(560.), px(760.)), cx)),
-        titlebar: Some(windows::titlebar_options("Settings", cx)),
-        focus: true,
-        ..Default::default()
-    };
+    let options = windows::window_options("Settings", 560., 760., cx);
     match gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| SettingsPage::new(pile, window, cx))
     }) {

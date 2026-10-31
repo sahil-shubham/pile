@@ -221,6 +221,52 @@ fn stranger() -> DeviceKey {
     DeviceKey::from_seed(&[3; 32])
 }
 
+/// The same writer joining again as a new device (its connection forgotten and joined again,
+/// the app reinstalled with its writer restored, or rejoining after being removed): never two
+/// active devices under one prefix, and the new one can always publish once the old one is
+/// gone; a removed device's binding never stands in the way.
+#[test]
+fn the_same_writer_joining_again_takes_its_prefix_once_the_old_device_is_gone() {
+    let (mac, phone) = (mac(), phone());
+    let mut w = World::with_first(&mac);
+    w.add(&mac, &phone, 7);
+    let own = format!("m/{H}/");
+    assert_eq!(w.put(&phone, &format!("{own}000000000001"), b"m1").status, 201);
+
+    // Forgotten and joined again (or reinstalled): a new key for the same writer. The old
+    // device is still active, so the new one is told who holds the prefix, plainly.
+    let again = DeviceKey::from_seed(&[4; 32]);
+    w.add(&mac, &again, 8);
+    let held = w.put(&again, &format!("{own}000000000002"), b"m2");
+    assert_eq!((held.status, held.code()), (409, "prefix-held".to_owned()));
+    let holder = phone.id().to_string();
+    assert!(held.json()["error"].as_str().unwrap().contains(&holder), "{:?}", held.json());
+    // The devices list says which device holds which prefix.
+    let devices = w.send(&mac, "GET", "/v1/devices", b"", &[]).json();
+    let listed = devices["devices"].as_array().unwrap().iter().find(|d| d["id"] == holder.as_str()).unwrap().clone();
+    assert_eq!(listed["prefix"], own.as_str());
+
+    // Replacing it: the old device removed (by the new one: any device may remove any), the
+    // new one publishes under the writer's prefix; the old one can't any more.
+    assert_eq!(w.send(&again, "POST", &format!("/v1/devices/{holder}/remove"), b"", &[]).status, 200);
+    assert_eq!(w.put(&again, &format!("{own}000000000002"), b"m2").status, 201);
+    assert_eq!(w.put(&phone, &format!("{own}000000000003"), b"m3").code(), "removed");
+
+    // Removed, then joined again with yet another key: the removed binding doesn't block, but
+    // the active one does until it's removed too.
+    let third = DeviceKey::from_seed(&[5; 32]);
+    w.add(&mac, &third, 9);
+    assert_eq!(w.put(&third, &format!("{own}000000000003"), b"m3").code(), "prefix-held");
+    let again_id = again.id().to_string();
+    assert_eq!(w.send(&mac, "POST", &format!("/v1/devices/{again_id}/remove"), b"", &[]).status, 200);
+    assert_eq!(w.put(&third, &format!("{own}000000000003"), b"m3").status, 201);
+    // And the registry, read again from the bucket's notes, agrees: one active device per prefix.
+    let notes = block_on(w.server.control.notes());
+    let (control, _) = block_on(LocalControl::load_reconciled(w.bucket.clone(), w.rung.clone(), w.now, 2, notes)).unwrap();
+    w.server.control = control;
+    assert_eq!(w.put(&third, &format!("{own}000000000004"), b"m4").status, 201);
+}
+
 #[test]
 fn hello_says_the_versions_and_needs_no_signature() {
     let w = World::new();
@@ -262,7 +308,7 @@ fn every_name_rule_is_allowed_and_refused_as_the_table_says() {
     let phone = phone();
     w.add(&mac, &phone, 7);
     assert_eq!(w.put(&mac, &format!("{own}000000000002"), b"m2").status, 201);
-    assert_eq!(w.put(&phone, &format!("{own}000000000003"), b"forged").code(), "forbidden");
+    assert_eq!(w.put(&phone, &format!("{own}000000000003"), b"forged").code(), "prefix-held");
     assert_eq!(w.send(&phone, "DELETE", &format!("/v1/o/{own}000000000002"), b"", &[]).code(), "forbidden");
     assert_eq!(w.send(&phone, "GET", &format!("/v1/o/{own}000000000002"), b"", &[]).status, 200);
     assert_eq!(w.put(&phone, &format!("{other}000000000001"), b"p1").status, 201);

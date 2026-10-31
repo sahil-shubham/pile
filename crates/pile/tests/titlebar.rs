@@ -187,7 +187,7 @@ fn the_page_shown_and_the_history_reach_the_title_bar(cx: &mut TestAppContext) {
         app.cx.simulate_keystrokes(app.window, "cmd-[");
     }));
     assert!(app.drawn("week").is_some(), "back on today's week");
-    assert!(app.drawn("share-button").is_none());
+    assert!(app.drawn("share-button").is_some(), "Share on a day page too");
     set_now(None);
 }
 
@@ -356,5 +356,166 @@ fn sharing_reaches_the_title_bar(cx: &mut TestAppContext) {
     app.open("notes/Other.md");
     assert!(app.renders() > shared);
     assert!(app.drawn("shared-dot").is_none());
+    set_now(None);
+}
+
+use gpui_kit::{MouseButton, MouseDownEvent, MouseUpEvent, point};
+use jiff::civil::date;
+use pile::pad::Shown;
+use pile::windows::TitleBarWatch;
+
+impl App<'_> {
+    /// The `clicks`th press of a click at `at`, and its release.
+    fn press(&mut self, at: Point<Pixels>, clicks: usize) {
+        let mut visual = self.visual();
+        visual.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers: Modifiers::none(),
+            click_count: clicks,
+            first_mouse: false,
+        });
+        visual.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers: Modifiers::none(),
+            click_count: clicks,
+        });
+        self.settle();
+    }
+
+    fn press_on(&mut self, selector: &'static str, clicks: usize) {
+        let at = self.drawn(selector).expect("drawn").center();
+        self.press(at, clicks);
+    }
+
+    /// What the title bar asked of the window (`windows::watch_title_bars`).
+    fn watch(&mut self) -> TitleBarWatch {
+        self.cx.update(|cx| pile::windows::title_bar_watch(cx))
+    }
+
+    fn shown(&mut self) -> Option<Shown> {
+        self.cx.update(|cx| self.pad.read(cx).shown().cloned())
+    }
+}
+
+/// Each of the title bar's buttons takes both presses of a double click as two clicks of its
+/// own, and the window is never zoomed (nor moved).
+#[gpui_kit::test]
+fn a_double_click_on_a_title_bar_button_never_zooms_the_window(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("Pile/notes")).unwrap();
+    std::fs::write(dir.path().join("Pile/notes/Other.md"), "Peas.\n").unwrap();
+    let mut app = launch(cx, dir.path());
+    app.cx.update(pile::windows::watch_title_bars);
+    let today = Shown::Day(date(2026, 10, 29));
+    let reading = Shown::File(app.pile.root().join("notes/Reading.md"));
+    let sidebar = |app: &mut App| app.cx.update(|cx| app.pad.read(cx).sidebar().is_some());
+    let sheet = |app: &mut App| app.cx.update(|cx| app.pad.read(cx).share_sheet().is_some());
+    let still = TitleBarWatch::default();
+
+    // Back with nowhere to go: a press moves the window as the bar does, a double click's
+    // second press does nothing.
+    app.press_on("go-back", 1);
+    assert_eq!(app.watch().moves, 1);
+    app.press_on("go-back", 2);
+    assert_eq!(app.watch(), TitleBarWatch { moves: 1, double_clicks: 0 });
+    app.cx.update(pile::windows::watch_title_bars);
+
+    // The sidebar button: out, then away again.
+    app.press_on("toggle-sidebar", 1);
+    assert!(sidebar(&mut app), "the first click shows it");
+    app.press_on("toggle-sidebar", 2);
+    assert!(!sidebar(&mut app), "the second hides it");
+    assert_eq!(app.watch(), still);
+
+    // Back twice, through two notes.
+    app.open("notes/Reading.md");
+    app.open("notes/Other.md");
+    app.press_on("go-back", 1);
+    assert_eq!(app.shown(), Some(reading.clone()));
+    app.press_on("go-back", 2);
+    assert_eq!(app.shown(), Some(today.clone()));
+    assert_eq!(app.watch(), still);
+
+    // Back once, then nowhere to go: the second press lands on back used up under the first.
+    app.press_on("go-forward", 1);
+    app.press_on("go-forward", 2);
+    let other = Shown::File(app.pile.root().join("notes/Other.md"));
+    assert_eq!(app.shown(), Some(other), "forward twice");
+    app.press_on("go-back", 1);
+    assert_eq!(app.shown(), Some(reading.clone()));
+    app.press_on("go-back", 1);
+    assert_eq!(app.shown(), Some(today.clone()));
+    app.press_on("go-back", 2);
+    assert_eq!(app.shown(), Some(today.clone()), "nowhere further back");
+    assert_eq!(app.watch(), TitleBarWatch { moves: 0, double_clicks: 0 });
+
+    // A day in the week strip: opened, and opened again.
+    app.press_on("week-day-2026-10-28", 1);
+    app.press_on("week-day-2026-10-28", 2);
+    assert_eq!(app.shown(), Some(Shown::Day(date(2026, 10, 28))));
+    assert_eq!(app.watch(), still);
+
+    // Share: its popover opens; the second press, outside it, closes it.
+    app.press_on("share-button", 1);
+    assert!(sheet(&mut app), "the first click opens the popover");
+    app.press_on("share-button", 2);
+    assert!(!sheet(&mut app), "the second, outside it, closes it");
+    assert_eq!(app.watch(), still);
+    set_now(None);
+}
+
+/// "Today →" goes away under the first click of a double click: the second press lands on the
+/// empty bar, and still doesn't zoom, its first press having been the button's.
+#[gpui_kit::test]
+fn a_double_click_on_today_never_zooms_the_window_it_leaves(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(cx, dir.path());
+    app.open("notes/Reading.md");
+    app.visual().deactivate_window();
+    app.settle();
+    set_now(Some(at("2026-10-30T09:00[Asia/Kolkata]")));
+    app.cx.executor().advance_clock(Duration::from_secs(61));
+    app.settle();
+    app.cx.update(pile::windows::watch_title_bars);
+    let cue = app.drawn("today-cue").expect("Today →").center();
+    app.press(cue, 1);
+    assert_eq!(app.shown(), Some(Shown::Day(date(2026, 10, 30))));
+    assert!(app.drawn("today-cue").is_none());
+    app.press(cue, 2);
+    assert_eq!(
+        app.watch(),
+        TitleBarWatch {
+            moves: 1,
+            double_clicks: 0
+        },
+        "the bar's press, but no zoom"
+    );
+    set_now(None);
+}
+
+/// The empty title bar is the system's: a press moves the window, a double click does what the
+/// system's title bar does (zoom, by default). AppKit leaves the bar to pile, so it's the only
+/// one asking.
+#[gpui_kit::test]
+fn a_double_click_on_the_empty_title_bar_does_what_the_system_says(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(cx, dir.path());
+    assert!(
+        app.cx
+            .update(|cx| pile::window_options(true, cx).app_owns_titlebar_drag),
+        "AppKit doesn't move or zoom the window from the title bar itself"
+    );
+    app.open("notes/Reading.md");
+    app.cx.update(pile::windows::watch_title_bars);
+    let bar = app.drawn("titlebar").unwrap();
+    let empty = point(bar.left() + bar.size.width * 0.7, bar.center().y);
+    app.press(empty, 1);
+    assert_eq!(app.watch(), TitleBarWatch { moves: 1, double_clicks: 0 }, "a drag");
+    app.press(empty, 2);
+    assert_eq!(app.watch(), TitleBarWatch { moves: 1, double_clicks: 1 }, "a zoom");
+    app.press(empty, 1);
+    assert_eq!(app.watch().moves, 2, "a press after it: a drag again");
     set_now(None);
 }

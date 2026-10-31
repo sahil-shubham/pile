@@ -305,6 +305,39 @@ fn typing_while_the_phones_writing_is_on_its_way_keeps_both(cx: &mut TestAppCont
     assert_eq!(phone.file(), merged, "both agree");
 }
 
+/// A device's first sync: pile shows today's page, empty (no file before its first keystroke),
+/// and the other device's writing of the day arrives; the window takes it in as it would any,
+/// and typing goes on after it, saved with it.
+#[gpui_kit::test]
+fn todays_page_shown_empty_takes_in_the_other_devices_writing_of_the_day(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(cx, &dir.path().canonicalize().unwrap());
+    let day = now().date();
+    let pad = app.pad.clone();
+    app.cx
+        .update_window(app.window, |_, window, cx| pad.update(cx, |pad, cx| pad.show(Shown::Day(day), window, cx)))
+        .unwrap();
+    app.cx.run_until_parked();
+    let path = app.pile.day_page(day);
+    assert!(!path.exists(), "nothing typed yet");
+
+    let phone = Phone::new();
+    let (mut today, _) = Doc::open_day(&phone.pile, day, &now()).unwrap();
+    today.update("Written on the phone.\n", Src::Key, &now(), &now()).unwrap();
+    today.close(&now()).unwrap();
+    carry(&phone.pile, &app.pile, &pile_core::page::day_id(day).to_string());
+    app.take_in();
+    assert!(app.body().ends_with("Written on the phone.\n"), "{:?}", app.body());
+
+    let end = app.body().len();
+    app.place_caret(end);
+    app.input("Typed here.\n");
+    app.settle();
+    let file = fs::read_to_string(&path).unwrap();
+    assert!(file.ends_with("Written on the phone.\nTyped here.\n"), "{file:?}");
+    assert_eq!(file.matches("id: ").count(), 1, "one frontmatter: {file:?}");
+}
+
 #[gpui_kit::test]
 fn where_a_thread_sits_is_kept_as_soon_as_the_phones_writing_lands(cx: &mut TestAppContext) {
     use pile::thread::{Meta, load_meta, quote_at, save_meta};

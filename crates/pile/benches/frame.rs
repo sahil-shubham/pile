@@ -409,8 +409,13 @@ fn direct(report: &mut Report) {
                 std::fs::write(pile.root().join(format!("Note {i:02}.md")), PARA).unwrap();
             }
             let closed = cx.update(|cx| pad.read(cx).column(px(900.), cx).text);
+            // At rest from the start, as a window opening with its sidebar has it: the bench
+            // measures typing beside it, not its slide.
             cx.update_window(handle, |_, window, cx| {
-                pad.update(cx, |pad, cx| pad.open_sidebar(view, false, window, cx));
+                pad.update(cx, |pad, cx| {
+                    pad.open_sidebar(view, false, window, cx);
+                    pad.settle_sidebar();
+                });
             })
             .unwrap();
             cx.run_until_parked();

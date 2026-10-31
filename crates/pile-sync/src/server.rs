@@ -228,6 +228,16 @@ impl ServerStore {
         self.json(reply, "removing the device")
     }
 
+    /// The active device other than this one that publishes under `prefix` (this device's
+    /// writer's, `crate::manifest_prefix`): an earlier join of the same writer (its connection
+    /// forgotten, the app reinstalled with its writer restored). While it's there, the server
+    /// refuses this device's manifests (`prefix-held`); `remove` it to publish from here. Never
+    /// two active devices under one prefix.
+    pub fn holder_of(&self, prefix: &str) -> io::Result<Option<api::Device>> {
+        let me = self.device().to_string();
+        Ok(self.devices()?.devices.into_iter().find(|d| d.id != me && d.removed.is_none() && d.prefix.as_deref() == Some(prefix)))
+    }
+
     /// The name of a device as people know it, from the server's list: sealed with the pile's
     /// key, so only a device can read it. `None` for the first device, or a name that doesn't open.
     pub fn device_name(keys: &Keys, device: &api::Device) -> Option<String> {

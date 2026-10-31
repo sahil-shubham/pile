@@ -10,7 +10,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     Action, AnyElement, AnyWindowHandle, App, ClickEvent, Context, Entity, FocusHandle, Focusable,
     FontWeight, IntoElement, KeyBinding, MenuItem, Render, ScrollHandle, SharedString, WeakEntity,
-    Window, WindowBounds, WindowOptions, div, px, relative, size,
+    Window, div, px, relative,
 };
 use pile_vim::{self as vim, Leader};
 
@@ -60,12 +60,7 @@ pub fn open(cx: &mut App) {
     {
         return;
     }
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::centered(size(px(520.), px(680.)), cx)),
-        titlebar: Some(crate::windows::titlebar_options("Keyboard Shortcuts", cx)),
-        focus: true,
-        ..Default::default()
-    };
+    let options = crate::windows::window_options("Keyboard Shortcuts", 520., 680., cx);
     match gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| Shortcuts::new(window, cx))
     }) {

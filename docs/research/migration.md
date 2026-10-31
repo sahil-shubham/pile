@@ -25,8 +25,8 @@ it, a listing of the bucket, and a comparison of two of either in plain words (�
   shows no differences. Until then, going back is using it again.
 - **Built and rehearsed** (§9, §10): installing the Worker onto the bucket as it is, `pile sync server move`
   (`--rollback`, `--finish`), checked on a copy of the journal (§10 A) and on a real `pile-poc-*` bucket (§10 B).
-  **Rehearsal B found a Worker bug** (the Durable Object panicked on join, fixed since and rerun clean); two of its
-  three unknowns wait for Sahil's consents (§10 B).
+  **Rehearsal B found two server bugs**: the Durable Object panicked on join (fixed, rerun clean), and a device
+  rejoining with a writer id the server knows can't publish (being fixed). Its three unknowns are confirmed (§10 B).
 
 ## 0. What's being moved (read on 2026-10-30)
 
@@ -380,40 +380,60 @@ made (`pile-poc-ioqkpugg`), connected by hand (`pile sync connect`, the account 
 | Compare Mac / iPhone; Mac before / converged | **No differences in pages or histories**, both |
 | `--rollback`, `pile sync now` | back, sent 0 |
 
-**The three unknowns:**
+**Through pile's own OAuth client** (Sahil's consents; the POC token can't make or delete tokens, `/user/tokens*`
+answers 9109, and isn't given more since it's on the main account). A throwaway example minted a token
+`pile-poc-rehearsal-<time>` for the bucket alone (`account-api-tokens.write workers-r2.write`) and made it the
+scratch Mac's key, as the app's own devices have; then `pile sync server move` with a blank code ran the app's own
+`install_server_onto`, naming the Worker `pile-poc-<8>` since the bucket is a POC one (`new_worker_name`).
 
-- *Reading a Worker's settings finds its bucket*: **confirmed.** `GET …/workers/scripts/pile-poc-5oxzhp3h/settings`
-  lists the binding `BUCKET` → `pile-poc-ioqkpugg` (the call `bound_bucket` makes for update and fresh setup).
-- *Binding a bucket needs no R2 permission*, and *a deleted token is refused within a minute*: **not yet measured.**
-  The POC token can't mint or delete tokens (`/user/tokens*` answers 9109) and has R2 permission, and it won't be
-  given more (it's on the main account). Both run through pile's own OAuth client, in three consents Sahil gives:
-  `~/pile-rehearsal/b/rehearse-token.sh onto` (mint `pile-poc-rehearsal-<time>` for the bucket alone with
-  `Session::rekey`, `crates/pile/examples/rehearse_mint.rs`; then `pile sync server move`, blank code, the app's own
-  `install_server_onto` with `account-settings.read workers-scripts.edit` only, naming the Worker `pile-poc-<8>`
-  since the bucket is a POC one), the iPhone stand-in joining, then `rehearse-token.sh finish` (`--finish`, the
-  bucket probed every 2 s with the deleted key). Results go here.
-- **Run 2026-10-31, consent 2 refused.** The bucket token minted fine (`account-api-tokens.write workers-r2.write`);
-  the install's consent (`account-settings.read workers-scripts.edit`) got through the subdomain read and the script
-  list, then HTTP 403 "No access to the specified resource. (0)" on the upload (`PUT …/workers/scripts/{name}`),
-  and on taking it back (`DELETE`). Cause, from Cloudflare's roles page: Editor "Cannot create or delete Workers";
-  creating one needs Workers Admin, and the delete accepts only Scripts Write or Admin. Fixed: setup and a move onto
-  a bucket ask `workers-scripts.admin` (`SERVER_SCOPES`, `ONTO_SCOPES`); update keeps Editor; every Cloudflare
-  refusal now names its method and path; a stand-in that refuses what the consent doesn't cover guards it
-  (`cloudflare::tests`, `each_consent_covers_every_call…`, `workers_editor_alone_is_refused…`). Waiting on Sahil to
-  tick **Workers Admin** on the OAuth client (its probe answers `invalid_scope` for `workers-scripts.admin` until
-  then), then the retry.
+| Step | Result |
+|---|---|
+| Mint, sync with the minted key | `pile-poc-rehearsal-1793444465`; sent 0 |
+| Install, run 1 (`account-settings.read workers-scripts.edit`) | **STOPPED at 2/6**: subdomain read and script list fine, then HTTP 403 "No access to the specified resource. (0)" on the upload (`PUT …/workers/scripts/{name}`) and on taking it back (`DELETE`); nothing was created (`deploy -- status`: no `pile-poc-ogx45s4m`); the Mac stayed on its bucket. Cause, from Cloudflare's roles page: Workers Editor "Cannot create or delete Workers". Fixed (1a15274): setup and a move onto a bucket ask `workers-scripts.admin` (`SERVER_SCOPES`, `ONTO_SCOPES`), update keeps Editor; every refusal names its method and path; a stand-in that refuses what a consent doesn't cover guards it (`cloudflare::tests`). Sahil ticked Workers Admin on the OAuth client |
+| Install, run 2 (`account-settings.read workers-scripts.admin`) | `pile-poc-9yk394q6` up; **6/6 "sent nothing"**; compare before / after: **no differences in pages or histories**; bucket: every object unchanged, 2 new under `s/i/` |
+| iPhone stand-in invite / join | both showed `650 036`; joined in 10.7 s; **first pull 487 s** for 2,000 pages; Mac, iPhone, Mac: sent 0 |
+| Compare Mac / iPhone; Mac before / converged | **No differences in pages or histories**, both |
+| `--finish` | listed only `pile-poc-rehearsal-1793444465` (this device's); one consent (`account-api-tokens.write`); "Finished: 1 deleted"; Cloudflare lists none; its own check that the bucket refuses the key passed; then sent 0 through the server |
+| Probe with the deleted key (`pile check --bucket`, one listing about every 8 s) | taken at +13.9, +23.2 and +31.3 s after `--finish` started (the consent in the browser included); **refused at +39.1 s**, and from then on. `--finish` itself ended at +40.5 s, after deleting, checking Cloudflare's list and its own refusal check, so the refusal came at most about 39 s after the deletion, and within one probe (7.8 s) of the last time the key was taken. Run notes put the deletion about 16 s before the refusal; the probe alone can't place it closer |
+
+**The three unknowns: all confirmed.**
+
+- *Reading a Worker's settings finds its bucket*: `GET …/workers/scripts/pile-poc-5oxzhp3h/settings` lists `BUCKET` →
+  `pile-poc-ioqkpugg` (the call `bound_bucket` makes for update and fresh setup).
+- *Binding a bucket needs no R2 permission*: run 2's consent had nothing of R2 and bound the bucket; what it did need
+  was Workers **Admin**, not Editor (run 1).
+- *A deleted token is refused within a minute*: refused by 39 s after `--finish` started, consent and deletion
+  included (about 16 s after the deletion by the run's notes); `--finish` waits up to 60 s for it (`REFUSED_WITHIN`)
+  and its own check passed.
+
+**Rejoining with a writer id the server already knows fails.** The first join after run 2 reused the earlier phone
+stand-in's writer (same install, a new device on the server): its sync failed with "writing
+m/37fe…/000000000002: another device publishes under this prefix (forbidden)", and since the push fails first it
+pulled nothing. The bucket's `s/b/` note binding that prefix to the old device outlives the device and the Worker.
+It bites an install that rejoins after being removed or after forgetting its connection; not the first move (the
+iPhone has never synced). DirectWrites is fixing it. A fresh writer (new `HOME`) joined as above.
+
+Everything was undone after: `deploy -- undo` of each Worker and of the bucket, the `pile-rehearsal-*` Keychain items
+deleted, `~/pile-rehearsal` removed; `deploy -- status` shows no `pile-poc-*` Worker or bucket. The throwaway example
+and the token call it used (`Session::rekey`) are removed; `new_worker_name`'s `pile-poc-<8>` stays.
 
 ### What's still risky for the real move
 
-1. **The Worker's invite/join**: broke in B, fixed, passed once after; the iPhone step needs the fix deployed (the
-   install uploads the bundle pile carries: build it after the fix) and should be rehearsed once more after any
-   change to `doorbell.rs`.
-2. **The two unmeasured unknowns** above. If the install's consent can't bind the bucket, the move stops at step 2 and
-   takes the Worker back; nothing else changes. If the bucket keeps taking a deleted token past a minute, `--finish`
-   says so (`still_taken`); the token is gone from Cloudflare either way.
-3. **A first pull through the Worker is slow**: 2,000 pages in 686 s, against 72–88 s from the native server and 27 s
-   for the journal copy's 661 pages from it. The journal's 661 pages should take a few minutes on the iPhone; keep it
-   in front and awake.
+1. **The Worker's invite/join**: broke in B (the Durable Object panic), fixed, passed after on two Workers; the
+   install uploads the bundle pile carries, so build pile after the fix, and rehearse again after any change to
+   `doorbell.rs`.
+2. **Rejoining** with a known writer id fails until DirectWrites' fix lands (above). On the day, if the iPhone's
+   join has to be redone, remove the half-joined device first and expect this until the fix.
+3. **A first pull through the Worker is slow**: 2,000 pages in 487–686 s, against 72–88 s from the native server and
+   27 s for the journal copy's 661 pages from it. Where it went (`pile-sync/tests/worker_pull.rs`, from this Mac): a
+   read through the Worker takes 0.4–0.8 s (Worker alone 0.15 s, its Durable Object 0.03 s, R2 the rest), and reads
+   don't slow each other up to 64 at once (8: 10.6 a second; 32: 61; 64: 98); the pull had 8 in flight, each
+   document's reads one after another, and ureq kept 3 connections, so most reads paid two handshakes more. Since
+   2026-10-31 a pull keeps 32 reads in flight and a connection each, takes the pages written most recently first in
+   waves (32, then up to 512), lands each wave before the next, and tells today's window as soon as its page lands:
+   300 pages through a fresh Worker in 42 s (907 requests), today's page in its window after 9.5 s. Locally the rest is
+   disk: about 15 `F_FULLFSYNC` a page landed (661 pages: 23 s from the native server, 28 s at +480 ms a read). Writing
+   in today's page meanwhile is fine and merges (`pile-sync/tests/first_pull.rs`).
 4. **Empty pages don't reach the other device**: the 5 empty day pages in the journal stayed on the Mac. Nothing is
    lost (they're empty and the Mac keeps them), but the iPhone won't list them.
 5. **What sync doesn't carry**: 78 images and `.gitignore` (no asset sync), histories of pages no longer in the

@@ -24,7 +24,7 @@ use std::sync::Arc;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{
     AppContext, AssetSource, HeadlessAppContext, InputEvent, Result, SharedString, WindowBounds,
-    WindowOptions, px, size,
+    px, size,
 };
 use pile::pad::Pad;
 use pile_core::PileDir;
@@ -249,10 +249,8 @@ fn main() {
         .ok()
         .and_then(|h| h.parse::<f32>().ok());
     // As the app opens it, or that tall, with the same title bar.
-    let options = |width: f32, height: f32, title: &str, cx: &mut gpui_kit::App| WindowOptions {
-        window_bounds: Some(WindowBounds::centered(size(px(width), px(height)), cx)),
-        titlebar: Some(pile::windows::titlebar_options(title, cx)),
-        ..Default::default()
+    let options = |width: f32, height: f32, title: &str, cx: &mut gpui_kit::App| {
+        pile::windows::window_options(title, width, height, cx)
     };
     let mut tall_window = None;
     let mut page = None;

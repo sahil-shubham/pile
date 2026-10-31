@@ -186,9 +186,14 @@ fn configured(redirects: Option<u32>) -> ureq::Agent {
         .provider(ureq::tls::TlsProvider::NativeTls)
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .build();
+    // A connection kept for each read a pull has in flight (`READS`): ureq keeps three a host
+    // by default, and every other read would open a new one (a TCP and a TLS handshake: two
+    // round trips more, about 0.3 s through pile's Worker from India).
     let mut config = ureq::Agent::config_builder()
         .tls_config(tls)
         .http_status_as_error(false)
+        .max_idle_connections(crate::READS)
+        .max_idle_connections_per_host(crate::READS)
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_global(Some(Duration::from_secs(120)));
     if let Some(redirects) = redirects {

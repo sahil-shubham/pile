@@ -290,9 +290,12 @@ fn write_beside<'a>(cx: &'a mut TestAppContext, pile: &PileDir, view: View) -> W
         pile::windows::open_main(cx)
     });
     cx.run_until_parked();
+    // Out at once, as a window opening with it has it: these are about the sidebar at rest.
     cx.update_window(main.window, |_, window, cx| {
-        main.pad
-            .update(cx, |pad, cx| pad.open_sidebar(view, false, window, cx))
+        main.pad.update(cx, |pad, cx| {
+            pad.open_sidebar(view, false, window, cx);
+            pad.settle_sidebar();
+        })
     })
     .unwrap();
     cx.run_until_parked();

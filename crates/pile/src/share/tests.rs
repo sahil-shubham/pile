@@ -144,46 +144,56 @@ fn sharing_again_updates_the_same_page_and_unsharing_deletes_it() {
 }
 
 #[test]
-fn day_pages_are_never_offered_or_shared() {
+fn day_pages_and_stems_share_with_their_dates_as_titles() {
     let (_dir, pile) = pile();
-    let day = write(&pile, "days/2026-10-30.md", "Today I [[Garden]].\n");
-    let stem = write(&pile, "days/2026-10-30.work.md", "Work.\n");
-    assert!(is_journal(&pile, &day) && is_journal(&pile, &stem));
-    let place = folder_place(&pile);
-    assert!(
-        share(
-            &pile,
-            &place,
-            &Request {
-                note: day,
-                text: "x".into(),
-                also: vec![],
-                index: false
-            },
-            None,
-            1
-        )
-        .is_err()
-    );
-    let note = write(
+    let day = write(
         &pile,
-        "notes/Garden.md",
-        "On [[2026-10-30]] and [[Oct 30, 2026]] and [[Seeds]].\n",
+        "days/2026-10-31.md",
+        "Today I [[Garden]] and [[2026-10-31.work]].\n",
     );
-    write(&pile, "notes/Seeds.md", "x\n");
-    let text = std::fs::read_to_string(&note).unwrap();
+    let stem = write(&pile, "days/2026-10-31.work.md", "Work, on [[2026-10-31]].\n");
+    write(&pile, "notes/Garden.md", "x\n");
+    assert_eq!(title_of(&pile, &day), "Saturday, 31 October 2026");
+    assert_eq!(title_of(&pile, &stem), "work · Saturday, 31 October 2026");
+    assert_eq!(journal_day(&pile, &pile.root().join("notes/Garden.md")), None);
+
+    // The day offers its linked notes and stems, unticked.
+    let text = std::fs::read_to_string(&day).unwrap();
     let offered = linked(
         &pile,
         &Folder::list(&pile),
-        &note,
+        &day,
         &text,
         &Registry::default(),
         "folder",
     );
     assert_eq!(
         offered.iter().map(|l| l.title.as_str()).collect::<Vec<_>>(),
-        ["Seeds"]
+        ["Garden", "work · Saturday, 31 October 2026"]
     );
+
+    // A stem alone: its link back to the unshared day stays plain text.
+    let place = folder_place(&pile);
+    let request = |note: &std::path::PathBuf| Request {
+        note: note.clone(),
+        text: std::fs::read_to_string(note).unwrap(),
+        also: vec![],
+        index: false,
+    };
+    let shared_stem = share(&pile, &place, &request(&stem), None, 1).unwrap();
+    assert_eq!(shared_stem.title, "work · Saturday, 31 October 2026");
+    assert!(!page_of(&pile, &shared_stem).contains("href=\"../"));
+
+    // The day: titled by its date, its link to the shared stem works.
+    let shared_day = share(&pile, &place, &request(&day), None, 2).unwrap();
+    assert_eq!(shared_day.title, "Saturday, 31 October 2026");
+    let page = page_of(&pile, &shared_day);
+    assert!(page.contains("Saturday, 31 October 2026"), "{page}");
+    assert!(page.contains(&format!("../{}/", shared_stem.id)), "{page}");
+
+    // Shared again, the stem links back to its day.
+    let again = share(&pile, &place, &request(&stem), None, 3).unwrap();
+    assert!(page_of(&pile, &again).contains(&format!("../{}/", shared_day.id)));
 }
 
 #[test]

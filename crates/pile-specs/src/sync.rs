@@ -534,7 +534,7 @@ impl Replay {
                 let cut = pick_or(picks, "pullCut", "none");
                 let (answer, report) = match cut {
                     "crashBeforeSave" | "crashBeforeLand" => {
-                        self.crashing_pull(d, cut == "crashBeforeLand")
+                        self.crashing_pull(d, cut == "crashBeforeSave")
                     }
                     _ => self.pull(d, Mode::of(cut)),
                 };
@@ -616,11 +616,12 @@ impl Replay {
         (answer, report)
     }
 
-    /// A pull killed before it saved its state (`land` = false) or before it landed the pages
-    /// (`land` = true), and the device restarted: the pull runs, then everything it wrote after
-    /// that point is undone. What stays: the other writer's segments it appended to, the
-    /// snapshots it fetched, and, past the save, the sync state and the agreed format.
-    fn crashing_pull(&self, d: &str, saved: bool) -> (io::Result<()>, Report) {
+    /// A pull killed before it landed the pages (`landed` = false) or after, before it saved its
+    /// state (`landed` = true), and the device restarted: the pull runs, then everything it wrote
+    /// after that point is undone. What stays: the other writer's segments it appended to, the
+    /// snapshots it fetched, the format it agreed before taking anything (`take_all`), and, once
+    /// landed, everything but the sync state.
+    fn crashing_pull(&self, d: &str, landed: bool) -> (io::Result<()>, Report) {
         let dev = self.device(d);
         let root = dev.pile.root().to_owned();
         let snapshot = tempfile::tempdir_in(root.parent().unwrap()).unwrap();
@@ -631,10 +632,14 @@ impl Replay {
         for file in files(&root) {
             let rel = file.strip_prefix(&root).unwrap();
             let parts: Vec<&str> = rel.iter().map(|p| p.to_str().unwrap()).collect();
+            // The format as agreed before anything was taken: never newer than before the pull.
+            let agreed = |path: &Path| fs::read_to_string(path).ok().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(1);
             let keep = match parts.as_slice() {
+                [".pile", "sync", ..] => false,
+                [".pile", "format"] => agreed(&file) <= agreed(&copy.join(rel)),
+                _ if landed => true,
                 [".pile", "log", _, w, ..] => *w == theirs,
                 [".pile", "objects", ..] => true,
-                [".pile", "sync", ..] | [".pile", "format"] => saved,
                 _ => false,
             };
             if keep {

@@ -297,7 +297,8 @@ impl Pad {
         });
     }
 
-    /// Puts the sidebar away; in touch mode the panel slides back in. Focus stays where it is.
+    /// Puts the sidebar away; in touch mode the panel slides back in, on the Mac the sidebar
+    /// slides away beside the page (`reveal`). Focus stays where it is.
     pub(super) fn close_panel(&mut self, cx: &mut Context<Self>) {
         if self.sidebar_open && touch::enabled(cx) {
             let now = cx.background_executor().now();
@@ -306,6 +307,8 @@ impl Pad {
                 to: 0.,
                 at: now,
             });
+        } else if self.sidebar_open {
+            self.slide_sidebar(false, cx);
         }
         self.sidebar_open = false;
         cx.notify();

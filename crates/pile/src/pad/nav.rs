@@ -3,7 +3,8 @@
 //! - **Sidebar, back, forward** right of the window buttons, on every page. Sidebar does what
 //!   ⌘⇧L does and is in ink while the sidebar shows; back and forward do what ⌘[ and ⌘] do. With
 //!   nothing to go back or forward to, one is fainter and doesn't answer the pointer or a click
-//!   (a press there moves the window, as the rest of the bar does).
+//!   (a press there moves the window, as the rest of the bar does; a double click there doesn't
+//!   zoom it: no button does).
 //! - **Share** at the right, only on a note pile would share (never a day page or its stems),
 //!   doing what File → Share… and ⌘⇧S do, with a small accent dot once the note is shared.
 //!
@@ -117,16 +118,13 @@ impl Pad {
         self.nav
     }
 
-    /// Whether the page shown is a note pile would share: a Markdown file in the pile, not a day
-    /// page or one of its stems (`share::is_journal`).
+    /// Whether the page shown is one pile would share: a day page, or a Markdown file in the pile
+    /// (a note or a stem).
     pub(super) fn shareable(&self) -> bool {
         match &self.shown {
-            Some(Shown::File(path)) => {
-                !crate::share::is_journal(&self.pile, path)
-                    && self.pile.contains(path)
-                    && is_markdown(path)
-            }
-            _ => false,
+            Some(Shown::Day(_)) => true,
+            Some(Shown::File(path)) => self.pile.contains(path) && is_markdown(path),
+            None => false,
         }
     }
 
@@ -188,7 +186,7 @@ impl Pad {
             .child(forward)
     }
 
-    /// Share, for the title bar's right, on a note pile would share; none on anything else.
+    /// Share, for the title bar's right, on a page pile would share (`shareable`); none on anything else.
     pub(super) fn render_share(
         &self,
         style: &Style,
@@ -294,12 +292,18 @@ impl Pad {
                     this.hover_nav(control, *hovered, cx)
                 }),
             )
+            // A button, not the title bar: pressing it doesn't move the window. An unusable one
+            // lets a press through to move it, never a double click's second (no icon zooms the
+            // window, even one back or forward used up under the first click).
+            .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                if can || event.click_count > 1 {
+                    cx.stop_propagation();
+                }
+            })
             .when(can, |d| {
-                // A button, not the title bar: pressing it doesn't move the window.
-                d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.press(control, window, cx)
-                    }))
+                d.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.press(control, window, cx)
+                }))
             })
             .when(fading && can, |d| {
                 window.request_animation_frame();

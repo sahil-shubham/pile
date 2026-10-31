@@ -642,3 +642,54 @@ fn until_for(bell: &Doorbell, wait: Duration, wanted: impl Fn(&Event) -> bool) -
     }
     None
 }
+
+/// The same writer joining the server again as a new device: its connection forgotten and
+/// joined again, the app reinstalled with its writer restored, or joined again after it was
+/// removed. While the earlier device is active the server refuses the new one's manifests
+/// (`prefix-held`), plainly, but its sync still takes in everyone's writing; once the earlier
+/// device is removed (`holder_of` finds it), the new one publishes under its writer's prefix.
+/// A removed device never stands in the way.
+#[test]
+fn the_same_writer_joining_again_still_pulls_and_publishes_once_its_old_device_is_removed() {
+    let pile = Pile::new();
+    let (mac, iphone) = (Device::new(MAC, "Mac"), Device::new(PHONE, "iPhone"));
+    let prefix = pile_sync::manifest_prefix(&pile.keys, PHONE);
+    let first_phone = pile.add(&pile.first, "iPhone");
+    iphone.write("phone.md", |_| "from the phone\n".into());
+    iphone.sync(&first_phone, &pile.keys);
+    mac.write("mac.md", |_| "from the Mac\n".into());
+    mac.sync(&pile.first, &pile.keys);
+
+    // Forgotten and joined again: a new device for the same writer. Its push is refused,
+    // saying so; its pull still runs.
+    let again = pile.add(&pile.first, "iPhone");
+    iphone.write("phone.md", |b| format!("{b}after joining again\n"));
+    let refused = Sync::new(&iphone.pile, &again, &pile.keys, "iPhone").run(&common::now()).unwrap_err();
+    assert!(refused.to_string().contains("prefix"), "{refused}");
+    assert_eq!(iphone.read("mac.md").as_deref(), Some("from the Mac\n"), "pulled though the push was refused");
+    // The earlier device is found, replaced, and the new one publishes.
+    let holder = again.holder_of(&prefix).unwrap().expect("the earlier join holds the prefix");
+    assert_eq!(holder.id, first_phone.device().to_string());
+    again.remove(first_phone.device()).unwrap();
+    assert!(again.holder_of(&prefix).unwrap().is_none());
+    assert!(iphone.sync(&again, &pile.keys).sent > 0);
+    mac.sync(&pile.first, &pile.keys);
+    assert_eq!(mac.read("phone.md"), iphone.read("phone.md"));
+
+    // Reinstalled with its pile and writer restored (from a backup): a new device again, while
+    // the one before is still on the list.
+    let third = pile.add(&pile.first, "iPhone");
+    assert_eq!(third.holder_of(&prefix).unwrap().map(|d| d.id), Some(again.device().to_string()));
+    third.remove(again.device()).unwrap();
+    iphone.write("phone.md", |b| format!("{b}reinstalled\n"));
+    assert!(iphone.sync(&third, &pile.keys).sent > 0);
+
+    // Removed, then joined again: the removed binding doesn't stand in the way.
+    pile.first.remove(third.device()).unwrap();
+    let fourth = pile.add(&pile.first, "iPhone");
+    assert!(fourth.holder_of(&prefix).unwrap().is_none());
+    iphone.write("phone.md", |b| format!("{b}after removal\n"));
+    assert!(iphone.sync(&fourth, &pile.keys).sent > 0);
+    mac.sync(&pile.first, &pile.keys);
+    assert_eq!(mac.read("phone.md"), iphone.read("phone.md"));
+}

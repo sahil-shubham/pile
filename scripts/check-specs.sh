@@ -209,6 +209,9 @@ check() {
   [[ ${args[0]} == verify ]] && args+=(--server-endpoint "$ENDPOINT" --tlc-config "$TLC_CONFIG" --verbosity 3)
   run_quint "$LOGS/$name.log" "$limit" "${args[@]}"
   record "$name" "$want" "$RESULT" "$SECONDS_TAKEN" "$(detail "$LOGS/$name.log")"
+  # TLC's states for this check (gigabytes for the liveness ones); checks run one at a time, so
+  # nothing else is using them. Left behind, a full run filled the disk (2026-10-31: 18 GB).
+  find "$OUT/tmp" -mindepth 1 -delete 2>/dev/null || true
 }
 must_pass() { check ok "$@"; }
 must_fail() { check violation "$@"; }

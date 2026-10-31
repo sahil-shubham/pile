@@ -65,6 +65,7 @@ mod picker;
 mod peek;
 mod thread;
 mod fade;
+mod reveal;
 mod nav;
 mod titlebar;
 pub mod swipe;
@@ -214,6 +215,8 @@ pub struct Pad {
     card: Option<Card>,
     sidebar: Option<Entity<Sidebar>>,
     sidebar_open: bool,
+    /// The Mac's sidebar sliding out or back, while it does (`reveal`).
+    sidebar_slide: Option<reveal::Reveal>,
     quick_open: Option<Entity<QuickOpen>>,
     /// Settings, as a sheet over the page (touch mode; the Mac opens it in its own window).
     settings: Option<Entity<crate::settings_page::SettingsPage>>,
@@ -631,6 +634,7 @@ impl Pad {
             file_image: None,
             sidebar: None,
             sidebar_open: false,
+            sidebar_slide: None,
             quick_open: None,
             settings: None,
             share_sheet: None,
@@ -1289,22 +1293,19 @@ impl Pad {
     /// away when there isn't room for both (it comes back when the window widens). In touch mode
     /// the sidebar is a panel over the page, which keeps the window's width.
     pub fn layout(&self, width: Pixels, cx: &App) -> Layout {
-        let space = Style::get(cx).space;
         Layout {
-            sidebar: self.sidebar_open
-                && !touch::enabled(cx)
-                && width >= space.sidebar + space.min_page,
+            sidebar: self.sidebar_open && Self::sidebar_fits(width, cx),
         }
     }
 
     /// Where the writing column sits in a window `width` wide: wider in wider windows
-    /// (`Space::column`), narrowed to what the page leaves beside the sidebar, always a whole
-    /// number of characters. The editor keeps nothing around its text, so its box is the column.
+    /// (`Space::column`), narrowed to what the page leaves beside the sidebar (also while it
+    /// slides, `reveal`), always a whole number of characters. The editor keeps nothing around
+    /// its text, so its box is the column.
     pub fn column(&self, width: Pixels, cx: &App) -> Column {
         let space = Style::get(cx).space;
-        let layout = self.layout(width, cx);
         let mut page = width - space.side * 2.;
-        if layout.sidebar {
+        if self.column_beside_sidebar(width, cx) {
             page -= space.sidebar;
         }
         let text = space.cells(space.column(width).min(page)).max(px(0.));
@@ -1460,8 +1461,8 @@ impl Pad {
 
     // ---- sidebar and quick open -------------------------------------------------------
 
-    /// Shows the sidebar on `view`, focusing it if asked. In touch mode it slides out over the
-    /// page.
+    /// Shows the sidebar on `view`, focusing it if asked. On the Mac it slides out beside the
+    /// page (`reveal`); in touch mode it slides out over the page.
     pub fn open_sidebar(
         &mut self,
         view: View,
@@ -1510,8 +1511,12 @@ impl Pad {
                 sidebar
             }
         };
-        if !self.sidebar_open && touch::enabled(cx) {
-            self.slide_panel_out(cx);
+        if !self.sidebar_open {
+            if touch::enabled(cx) {
+                self.slide_panel_out(cx);
+            } else {
+                self.slide_sidebar(true, cx);
+            }
         }
         self.sidebar_open = true;
         sidebar.update(cx, |s, cx| s.set_view(view, cx));
@@ -2153,8 +2158,9 @@ impl Pad {
     /// Reads whether the note shown is shared, at any place (`share::Registry`), off the UI
     /// thread: when it opens, and after a share or an unshare (`share::refresh`).
     pub fn read_shared(&mut self, cx: &mut Context<Self>) {
-        let note = match &self.shown {
-            Some(Shown::File(path)) if self.shareable() => path.clone(),
+        let shown = self.shown.clone();
+        let note = match self.path() {
+            Some(path) if self.shareable() => path,
             _ => {
                 if self.shared {
                     self.shared = false;
@@ -2172,7 +2178,7 @@ impl Pad {
         cx.spawn(async move |this, cx| {
             let shared = read.await;
             this.update(cx, |pad, cx| {
-                if pad.shown.as_ref() == Some(&Shown::File(note)) && pad.shared != shared {
+                if pad.shown == shown && pad.shared != shared {
                     pad.shared = shared;
                     cx.notify();
                 }
@@ -2182,14 +2188,11 @@ impl Pad {
         .detach();
     }
 
-    /// Share (⌘⇧S, the title bar's button, File → Share…): the popover for the note shown, with its text as on screen. Not for a day page
-    /// (the journal is never offered), a page with nothing written yet, or a file outside the pile.
+    /// Share (⌘⇧S, the title bar's button, File → Share…): the popover for the page shown (a note,
+    /// a day page or a stem), with its text as on screen. Not for a page with nothing written yet or
+    /// a file outside the pile.
     pub fn share_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.path() else { return };
-        if crate::share::is_journal(&self.pile, &path) {
-            self.say(crate::share::DAY_LINE, Lasts::UntilTyping, cx);
-            return;
-        }
         if !self.pile.contains(&path) || !is_markdown(&path) {
             self.say("Only notes in your pile can be shared", Lasts::UntilTyping, cx);
             return;
@@ -2884,7 +2887,7 @@ impl PaintProbe {
 }
 
 /// A day page's title, as the title bar shows it: "Sunday, 25 October 2026".
-fn day_title(date: Date) -> String {
+pub(crate) fn day_title(date: Date) -> String {
     date.strftime("%A, %-d %B %Y").to_string()
 }
 
@@ -3316,8 +3319,9 @@ impl Render for Pad {
             return self.render_embedded(window, cx);
         }
         let style = Style::get(cx).clone();
-        let layout = self.layout(window.viewport_size().width, cx);
-        let column = self.column(window.viewport_size().width, cx);
+        let width = window.viewport_size().width;
+        let reveal = self.sidebar_reveal(window, cx);
+        let column = self.column(width, cx);
         let line_age = self.line_age(window, cx);
         let touch_menu = self.render_touch_menu(cx);
         let thread_card = self.render_thread_card(column.editor, window, cx);
@@ -3455,13 +3459,7 @@ impl Render for Pad {
                     .when_some(self.swipe_shift(), |row, shift| row.relative().left(shift))
                     // Drawn again only when it changes (it redraws itself, `Sidebar`), not with
                     // every keystroke's frame.
-                    .children(self.sidebar().filter(|_| layout.sidebar).map(|sidebar| {
-                        sidebar.clone().cached(
-                            gpui_kit::StyleRefinement::default()
-                                .w(style.space.sidebar)
-                                .h_full(),
-                        )
-                    }))
+                    .children(self.render_sidebar_slot(reveal, width, &style, cx))
                     .children(self.card.as_ref().map(|card| {
                         let says = self.card_says(cx);
                         render_card(card, says, self.file_image(), &style, cx)

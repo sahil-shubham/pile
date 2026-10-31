@@ -221,6 +221,15 @@ each fix has a test that fails without it.
   `crates/pile-server-worker/tests/workerd.rs` runs the release bundle in Miniflare (real DO storage and R2) with 64
   signed requests at once, half writing notes; it panicked as on Cloudflare before the fix (`--ignored`: needs Node
   and Miniflare).
+- **The same writer joining again** (found on Cloudflare by the migration rehearsal, 2026-10-31). A device that
+  joins for a writer the server already binds to another active device (its connection forgotten and joined again,
+  the app reinstalled with its writer restored) had every manifest refused, and since the push failed first it
+  pulled nothing. Now: a removed device's binding never stands in the way (Verus P2, `bind_decision`); an active
+  one's is refused with its own code, `prefix-held` (409), naming the holder, and `/v1/devices` says each device's
+  prefix, so the new device finds it (`ServerStore::holder_of`) and, if the user says so, removes it and publishes
+  (`pile sync server join`/`setup`/`recover` ask); never two active devices under one prefix (N7). `Sync::run`
+  pulls even when its push is refused. Checked: Quint S7 (the design before and two seeded ones must fail), its
+  replay, `rules.rs` and `tests/server.rs` (joined again after a forget, after a reinstall, after a removal).
 
 Not built: per-IP rate limits (§4.8). A join costs the server a little only once its invite resolves, and a guessed
 invite dies after five wrong proofs, but nothing yet slows one address sending many requests.

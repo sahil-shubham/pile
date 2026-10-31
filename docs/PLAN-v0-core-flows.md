@@ -86,6 +86,12 @@ current folder opening in their own window (`research/notes-corpus.md` §B 3.8).
 `pad.rs`; flows are tested in `crates/pile/tests/open.rs`.
 
 - **The main window is your pile.** It shows one document. The sidebar is hidden by default; ⌘⇧L toggles it.
+  *(Animated 2026-10-31, `pad/reveal.rs`)*: on the Mac it slides in from the window's left edge as the page makes
+  room (200 ms, easing out, so it answers at once) and back out as the page takes the room again (160 ms, easing
+  in: it leaves sooner than it came). The writing column moves over with the page and keeps its width meanwhile,
+  so its text is wrapped again at most once. Toggled midway it turns back from where it is; with Reduce Motion it
+  is there or gone at once. Frames are asked for only while it moves; at rest it's replayed as before. The
+  iPhone's panel keeps its own slide.
 - **Sidebar**: three views, switched with ⌃⌘1 / ⌃⌘2 / ⌃⌘3 (Typora's keys, and one more):
   - **Files**: the folder tree, with `days/` newest first.
   - **Outline**: the headings of the current document; Enter jumps.
@@ -139,18 +145,30 @@ current folder opening in their own window (`research/notes-corpus.md` §B 3.8).
     accessibility (label, key, the sidebar's toggled state). Muted like the dim week strip, they fade up to full
     strength under the pointer the same way, with a faint tint behind. With nothing to go back or forward to,
     one is fainter, doesn't light up, and a press there moves the window like the rest of the bar.
-  - **Share** at the right, on a note pile would share and never on a day page or its stems *(Built,
-    2026-10-31)*: what File → Share… and **⌘⇧S** do (free in every keymap: gpui-base's, pile-editor's, the
-    viewer's, and Vim takes no ⌘ keys): a small popover under the button (on the iPhone the same as a compact
-    sheet from the bottom). Not shared: "Anyone with the link can read it." and Share, and quietly under them
-    the notes it links to, to tick ("Also share:"), and "Let search engines list it". Shared: the link with Copy
-    link, then "Update · Unshare…" (Unshare asks once), and "Changed since shared" when the note was saved after
-    its last share. Esc or a click outside closes it; nothing is drawn while it's closed. Once the note is
+  - **Share** at the right, on any page pile would share: notes, day pages and their stems *(Built,
+    2026-10-31; day pages too since the same day, sharing.md §1)*: what File → Share… and **⌘⇧S** do (free in
+    every keymap: gpui-base's, pile-editor's, the viewer's, and Vim takes no ⌘ keys): a popover under the button
+    (on the iPhone the same as a compact sheet from the bottom), 320 × 308 pt in every state so nothing jumps
+    (redone 2026-10-31 from Sahil's screenshots). On a day page the button sits right of the week strip and never
+    over it. Top to bottom: a title ("Share this note" / "Share this day"), "Anyone with the link can read it."
+    ("…this whole day." on a day page), the middle, a status line that's always there (empty when there's
+    nothing to say), and a row of 32 pt buttons. Not shared: the middle is the notes it links to (a day's stems
+    too), unticked, under "Also share:", and "Let search engines list it"; then a full-width Share, which becomes
+    a spinner and "Sharing…", dead, the same size, while it works. Shared: the link in a read-only field,
+    cut in the middle, with Copy in it (a check and "Copied" for 1.5 s), and under it the same options, saying
+    what's published ("Also shared:", ticked where shared; search engines as set): changing one waits for
+    Update. The status line says "Shared · 5 min ago" or "Changed since shared" (the note saved, or an option
+    changed, since; or for a moment "Updated" / "Unshared"); Update (outlined; "Updating…" with a
+    spinner) and Unshare… (quiet, red). Unshare asks in the same place ("Unshare? The link stops working." with
+    Cancel / Unshare), then "Unsharing…", then the popover is the not-shared one. A failure goes in the status
+    line in red with Try again. ↩ presses what's in focus (the state's main button at first; a ring shows it),
+    ⇥ / ⇧⇥ move along, ⌘C copies the link, Esc or a click outside closes it; nothing is drawn while it's closed,
+    and the spinner asks for frames only while something works. Once the note is
     shared, a 5 pt accent dot on the button's corner ("Shared · Share…" in the tooltip). Whether it's shared is
     read off the UI thread when the note opens and after any share or unshare, never per frame. A failed save
     and "Today →" sit to its left.
   - **The iPhone's top bar** *(Built, 2026-10-31)*: the sidebar button at the left (it brings out the panel) and
-    Share at the right on notes, 44 pt targets with 18 pt glyphs, muted and tinted while pressed. No back or
+    Share at the right, 44 pt targets with 18 pt glyphs, muted and tinted while pressed. No back or
     forward (no room, and the edge swipe is the panel's).
   - **Drawn only when it changes** *(Built, 2026-10-31, `pad/titlebar.rs`, render-cost.md E2)*: the bar is a view
     of its own; each frame the page compares what the bar was drawn from (the page and its title, the week's
@@ -176,7 +194,14 @@ current folder opening in their own window (`research/notes-corpus.md` §B 3.8).
     shows the date. The full date stays the window's title. The iPhone keeps the date: seven days fill its top bar
     edge to edge, narrower than a finger, and there's no pointer to brighten them.
   - The save state on the right (§5).
-  - Dragging it moves the window; double-clicking zooms, as the system title bar would.
+  - Dragging its empty space moves the window; double-clicking it does what the system title bar would (System
+    Settings' "Double-click a window's title bar to": zoom, fill, minimise or nothing). The bar is pile's alone
+    (gpui's `app_owns_titlebar_drag`): before, AppKit kept the system title bar's strip at the window's top for
+    itself, moving and zooming the window from a press there, the buttons included, so a quick double click on
+    the sidebar button zoomed the window. Now a button takes both presses
+    of a double click as two clicks (the sidebar out and back, back twice; an unusable one swallows the second),
+    and a double click counts only if its first press reached the empty bar too, so one on "Today →", which goes
+    away under the first click, never zooms *(2026-10-31, `crates/pile/tests/titlebar.rs`)*.
 
   The window keeps a system title (the same text) for Mission Control and the Window menu. There's no toolbar
   or status bar; chrome appears only when asked for.

@@ -2,15 +2,16 @@
 //! stays there, once as it goes to the back, and never while it's in the back; one sync at a
 //! time, with requests during one folded into one more after it; a disconnect while one runs
 //! stays disconnected; what a sync skipped shows in Settings until one goes through clean; a
-//! link left in the folder is removed as soon as it's read. On GPUI's test clock, with each sync
-//! counted instead of run.
+//! link left in the folder is removed as soon as it's read; a page shown takes in what a sync
+//! brings it while the sync runs. On GPUI's test clock, with each sync counted instead of run.
 
 use std::collections::VecDeque;
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gpui_kit::{AnyWindowHandle, AppContext, TestAppContext, VisualTestContext};
+use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext, VisualTestContext};
+use pile::pad::Pad;
 use pile::sync::{self, EVERY, InMemory, Secrets, Synced};
 use pile_core::PileDir;
 use pile_sync::Report;
@@ -18,9 +19,16 @@ use pile_sync::connection::Connection;
 
 const MAC: &str = "01J9ZK3Q6V8M2T4N7R1B5C0D9E";
 
-/// What the syncs did: how many ran, and what the next ones report (clean when none is queued).
+/// What a sync does while it runs, with what it tells of pages open here.
+type During = Box<dyn FnOnce(&sync::Opened) + Send>;
+
+/// What the syncs did: how many ran, what the next ones report (clean when none is queued), and
+/// what the next ones do while they run.
 #[derive(Clone, Default)]
-struct Syncs(Arc<Mutex<(usize, VecDeque<io::Result<Report>>)>>);
+struct Syncs(Arc<Mutex<Queued>>);
+
+/// How many syncs ran, the reports the next ones give, and what the next ones do while they run.
+type Queued = (usize, VecDeque<io::Result<Report>>, VecDeque<During>);
 
 impl Syncs {
     fn ran(&self) -> usize {
@@ -31,9 +39,16 @@ impl Syncs {
         self.0.lock().unwrap().1.push_back(report);
     }
 
-    fn run(&self) -> io::Result<Report> {
+    fn next_does(&self, during: impl FnOnce(&sync::Opened) + Send + 'static) {
+        self.0.lock().unwrap().2.push_back(Box::new(during));
+    }
+
+    fn run(&self, open: &sync::Opened) -> io::Result<Report> {
         let mut syncs = self.0.lock().unwrap();
         syncs.0 += 1;
+        if let Some(during) = syncs.2.pop_front() {
+            during(open);
+        }
         syncs.1.pop_front().unwrap_or_else(|| Ok(Report::default()))
     }
 }
@@ -41,6 +56,8 @@ impl Syncs {
 struct App<'a> {
     cx: &'a mut TestAppContext,
     window: AnyWindowHandle,
+    pad: Entity<Pad>,
+    pile: PileDir,
     syncs: Syncs,
     _dir: tempfile::TempDir,
 }
@@ -72,15 +89,18 @@ fn launch(cx: &mut TestAppContext) -> App<'_> {
         sync::init_with(
             Some("Mac".into()),
             Arc::new(secrets),
-            Arc::new(move |_: &PileDir, _: &Connection, _: &str| counted.run()),
+            Arc::new(move |_: &PileDir, _: &Connection, _: &str, open: &sync::Opened| counted.run(open)),
             cx,
         );
         pile::windows::open_main(cx)
     });
     cx.run_until_parked();
+    let pile = cx.update(|cx| pile::windows::pile(cx));
     App {
         cx,
         window: main.window,
+        pad: main.pad,
+        pile,
         syncs,
         _dir: dir,
     }
@@ -341,4 +361,42 @@ fn going_to_the_back_keeps_pile_running_until_its_syncs_are_done(cx: &mut TestAp
     app.go_back();
     assert_eq!(app.syncs.ran(), 4);
     assert_eq!(asked.lock().unwrap()[2..], [("keep", 4), ("let go", 4)]);
+}
+
+/// A first sync on a big pile takes minutes; today's page, shown as pile starts (empty: no file
+/// before its first keystroke), takes in what the sync brings it as the sync tells of it, while
+/// the sync still runs: the report at its end says nothing of the page here.
+#[gpui_kit::test]
+fn a_page_shown_takes_in_what_a_sync_brings_it_while_the_sync_runs(cx: &mut TestAppContext) {
+    use pile_core::time::now;
+    let mut app = launch(cx);
+    let day = now().date();
+    let today = app.pile.day_page(day);
+    let pad = app.pad.clone();
+    assert_eq!(app.cx.update(|cx| pad.read(cx).path()), Some(today.clone()), "pile shows today");
+    let (private, at) = (app.pile.private(), today.clone());
+    app.syncs.next_does(move |open| {
+        // What a pull appends: another device's history of the day. Then it tells of the page,
+        // and goes on.
+        let start = pile_core::Page::day(day).text();
+        let id = pile_core::page::day_id(day).to_string();
+        let mut theirs =
+            pile_core::log::DocLog::start(&private, "01JA0000000000000000000001", &id, &at, &start, None, &now()).unwrap();
+        theirs.record(&format!("{start}Written on the phone.\n"), pile_core::Src::Key, &now(), &now()).unwrap();
+        theirs.sync().unwrap();
+        open(&at);
+    });
+    app.ask();
+    let body = |app: &mut App| app.cx.update(|cx| pad.read(cx).body(cx));
+    for _ in 0..1000 {
+        app.cx.run_until_parked();
+        if body(&mut app).ends_with("Written on the phone.\n") {
+            break;
+        }
+        // The writer works the merge out on its own thread; the page looks on its clock.
+        std::thread::sleep(Duration::from_millis(10));
+        app.cx.executor().advance_clock(Duration::from_millis(10));
+    }
+    assert!(body(&mut app).ends_with("Written on the phone.\n"), "{:?}", body(&mut app));
+    assert_eq!(app.syncs.ran(), 1);
 }

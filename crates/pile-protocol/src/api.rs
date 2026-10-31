@@ -86,10 +86,13 @@ pub enum Code {
     Pending,
     /// The bucket didn't answer.
     Unavailable,
+    /// Another active device publishes under the manifest prefix this device's writer has (the
+    /// same writer joined again as a new device): remove that one to publish here.
+    PrefixHeld,
 }
 
 impl Code {
-    pub const ALL: [Code; 16] = [
+    pub const ALL: [Code; 17] = [
         Code::Unsigned,
         Code::BadSignature,
         Code::Stale,
@@ -106,6 +109,7 @@ impl Code {
         Code::WrongProof,
         Code::Pending,
         Code::Unavailable,
+        Code::PrefixHeld,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -126,6 +130,7 @@ impl Code {
             Code::WrongProof => "wrong-proof",
             Code::Pending => "pending",
             Code::Unavailable => "unavailable",
+            Code::PrefixHeld => "prefix-held",
         }
     }
 
@@ -141,7 +146,7 @@ impl Code {
             Code::BadRequest => 400,
             Code::TooLarge => 413,
             Code::Expired | Code::Dead => 410,
-            Code::Used => 409,
+            Code::Used | Code::PrefixHeld => 409,
             Code::Pending => 202,
             Code::Unavailable => 503,
         }
@@ -259,6 +264,10 @@ pub struct Device {
     /// Sealed with the encryption key (`NewInvite::name`); empty for the first.
     pub name: String,
     pub removed: Option<Removal>,
+    /// The manifest prefix (`m/<32 hex>/`) it publishes under, once it has published: its
+    /// writer's, so a device joining again for the same writer can find the one holding it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

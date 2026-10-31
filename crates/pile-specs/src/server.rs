@@ -267,7 +267,7 @@ impl Pile {
 
     /// The whole join, as `crates/pile-server/tests/rules.rs` does it: `by` invites, `new`
     /// joins, `by` checks the claim and seals the key, `new` opens it.
-    fn add(&mut self, by: &str, new: &str, secret: u8) {
+    pub fn add(&mut self, by: &str, new: &str, secret: u8) {
         let invite = Invite { flags: 0, id: [secret; 16], secret: [secret.wrapping_add(1); 16], server: SERVER.into() };
         assert_eq!(self.create_invite(by, &invite), 201);
         let one_time = KeyPair::from_secret([secret; 32]);

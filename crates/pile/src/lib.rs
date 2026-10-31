@@ -33,10 +33,7 @@ pub mod vim_config;
 pub mod windows;
 
 use gpui_kit::base::input as editor;
-use gpui_kit::{
-    App, Global, KeyBinding, Menu, MenuItem, OsAction, TitlebarOptions, WindowBounds,
-    WindowOptions, actions, px, size,
-};
+use gpui_kit::{App, Global, KeyBinding, Menu, MenuItem, OsAction, WindowOptions, actions};
 
 use crate::settings::{ImagePreviews, Settings};
 use crate::style::Style;
@@ -188,6 +185,12 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("escape", agent::CloseSetup, Some(agent::CONTEXT)),
         KeyBinding::new("escape", agent::CloseSetup, Some("AgentSetup > Input")),
         KeyBinding::new("escape", share_sheet::CloseShareSheet, Some(share_sheet::CONTEXT)),
+        // Share's popover: ↩ does what's in focus (its main button at first), ⇥ / ⇧⇥ move along,
+        // ⌘C copies the link once shared.
+        KeyBinding::new("enter", share_sheet::Press, Some(share_sheet::CONTEXT)),
+        KeyBinding::new("tab", share_sheet::FocusNext, Some(share_sheet::CONTEXT)),
+        KeyBinding::new("shift-tab", share_sheet::FocusPrevious, Some(share_sheet::CONTEXT)),
+        KeyBinding::new("cmd-c", share_sheet::CopyLink, Some(share_sheet::CONTEXT)),
         KeyBinding::new("cmd-w", CloseWindow, None),
         KeyBinding::new("cmd-shift-l", ToggleSidebar, None),
         // Free in every keymap (gpui-base, pile-editor, the viewer, Vim, which takes no ⌘ keys);
@@ -604,16 +607,10 @@ pub fn highlight_action(colour: highlight::Colour) -> Box<dyn gpui_kit::Action> 
     }
 }
 
-/// The main window: no system title bar; pile draws its own and keeps the window buttons.
+/// The main window, with pile's title bar (`windows::window_options`).
 pub fn window_options(focus: bool, cx: &App) -> WindowOptions {
     WindowOptions {
-        window_bounds: Some(WindowBounds::centered(size(px(900.), px(820.)), cx)),
-        titlebar: Some(TitlebarOptions {
-            title: Some("pile".into()),
-            appears_transparent: true,
-            traffic_light_position: Some(Style::get(cx).space.window_buttons),
-        }),
         focus,
-        ..Default::default()
+        ..windows::window_options("pile", 900., 820., cx)
     }
 }

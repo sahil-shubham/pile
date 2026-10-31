@@ -25,10 +25,11 @@
 // - The carrier between a device and the bucket drops a request, delivers it and loses the answer,
 //   or delays it (`inflight`: it lands later, or never, after anything else); a device may die in
 //   the middle of a push or a pull and restart (`restart`: its first `dirty::take` is `All`).
-// - `push` follows `Sync::push_dirty` (lib.rs:499-675), `pull` follows `Sync::pull`
-//   (lib.rs:1321-1341) and `pull_manifests`/`newest_usable`/`pull_doc`/`received`
-//   (lib.rs:1345-1749). Full manifests and deltas on a base (`manifest_bytes`) are both
-//   modelled: a delta may go whenever a base is usable (`full` picks; the code goes by size).
+// - `push` follows `Sync::push_dirty` (lib.rs:499-675), `pull` follows `Sync::pull` and
+//   `pull_manifests`/`newest_usable`/`take_all`/`plan_doc`/`received`/`append_doc`/`land_all`
+//   (one wave: the model's pile is small). Full manifests and deltas on a base
+//   (`manifest_bytes`) are both modelled: a delta may go whenever a base is usable (`full`
+//   picks; the code goes by size).
 //
 // Claims (docs/PLAN-guarantees.md), every one in `Safety` but the temporal ones:
 //   G4  EveryoneConverges (temporal): devices that stop writing end up with the same edits;
@@ -510,7 +511,7 @@ module sync {
     }
   }
 
-  // One document of `v`'s taken in (`pull_doc` and `received`, lib.rs:1654-1749): the copy here
+  // One document of `v`'s taken in (`plan_doc` with `received`, then `append_doc`): the copy here
   // is put right against the ledger (bytes past it cut; one never ledgered checked chunk by
   // chunk), then the chunks it lacks are appended whole, in order.
   type Took = { err: str, file: Chunk, ledger: int, came: bool, complete: bool }
@@ -625,23 +626,29 @@ module sync {
     // RollbackReported's monitor: the newest the bucket offers is older than what was taken.
     val offered = if (proceed and not(failedManifests) and got.kind != "none") gotSeq else newest
     val shouldReport = before.has and listed and offered < before.seq
-    val crashed = cut == "crashBeforeSave"
+    // Pages land as their chunks come (`take_all`), each wave's before the state is saved: a
+    // crash before the save leaves the copies and the format agreed (`crashBeforeLand`), and the
+    // pages landed too (`crashBeforeSave`); the state stays as it was.
+    val crashed = cut == "crashBeforeSave" or cut == "crashBeforeLand"
     val saved = not(crashed) and not(failedManifests)
+    // The format agreed before anything lands: what the saved state will make it, but never
+    // newer than now (the state that would raise it isn't saved yet).
     val agreed1 = min2(max2(writingOf(st1, d), if (st1.hasPub) hfOf(st1.pub) else FIRST), logWrites(d))
-    val me1 = { ...me, recv: me.recv.set(v, recv1) }
-    val me2 = if (not(saved)) { ...me1, dirtyAll: me.dirtyAll or crashed }
-      else { ...me1, st: st1, agreed: agreed1 }
-    // `land` (lib.rs:1830-1905): each page that gained edits takes them in, or is made; this
-    // device's segment of it opens (in the format just agreed) if it hadn't one.
-    val lands = saved and cut != "crashBeforeLand"
-    val me3 = if (not(lands)) { ...me2, dirtyAll: me2.dirtyAll or cut == "crashBeforeLand" }
+    val agreed0 = if (tookAny and docs.keys().size() > 0) min2(me.agreed, agreed1) else me.agreed
+    val me1 = { ...me, recv: me.recv.set(v, recv1), agreed: agreed0 }
+    // `land` (`land_all`): each page that gained edits takes them in, or is made; this device's
+    // segment of it opens (in the format agreed) if it hadn't one.
+    val lands = not(failedManifests) and cut != "crashBeforeLand"
+    val me2 = if (not(lands)) me1
       else {
         // Opening the page (or making it) writes bookkeeping in this device's segment of it.
-        val segF = DOCS.mapBy(doc => if (changed.contains(doc) and me2.segF.get(doc) == 0) logFormat(me2, d) else me2.segF.get(doc))
-        val hist = DOCS.mapBy(doc => if (changed.contains(doc)) me2.hist.get(doc).append(bk(d, doc)) else me2.hist.get(doc))
-        val me2s = { ...me2, segF: segF, hist: hist, dirty: me2.dirty.union(changed), here: me2.here.union(changed) }
-        { ...me2s, file: DOCS.mapBy(doc => if (changed.contains(doc)) shown(s.deps, logOf(me2s, doc)) else me2.file.get(doc)) }
+        val segF = DOCS.mapBy(doc => if (changed.contains(doc) and me1.segF.get(doc) == 0) logFormat(me1, d) else me1.segF.get(doc))
+        val hist = DOCS.mapBy(doc => if (changed.contains(doc)) me1.hist.get(doc).append(bk(d, doc)) else me1.hist.get(doc))
+        val me1s = { ...me1, segF: segF, hist: hist, dirty: me1.dirty.union(changed), here: me1.here.union(changed) }
+        { ...me1s, file: DOCS.mapBy(doc => if (changed.contains(doc)) shown(s.deps, logOf(me1s, doc)) else me1.file.get(doc)) }
       }
+    val me3 = if (not(saved)) { ...me2, dirtyAll: me2.dirtyAll or crashed }
+      else { ...me2, st: st1, agreed: agreed1 }
     {
       ...s,
       dev: s.dev.set(d, me3),

@@ -34,9 +34,8 @@ pub const REGISTRY: &str = "shares.json";
 /// Said wherever sharing starts: what a share is, plainly.
 pub const PUBLIC_LINE: &str = "Anyone with the link can read it.";
 
-/// Why a day page isn't offered.
-pub const DAY_LINE: &str =
-    "Day pages aren't shared: they're your journal. To share part of one, move it into a note.";
+/// Said on a day page's popover instead: what's being shared is the whole day.
+pub const DAY_PUBLIC_LINE: &str = "Anyone with the link can read this whole day.";
 
 // ---- What this device remembers -------------------------------------------------------------------------------
 
@@ -168,9 +167,19 @@ impl Publisher for ServerPublisher {
 
 // ---- Which notes ----------------------------------------------------------------------------------------------
 
-/// Whether `note` is a day page or a stem of one (anything in `days/`): never offered for sharing.
-pub fn is_journal(pile: &PileDir, note: &Path) -> bool {
-    note.starts_with(pile.days())
+/// What `note` is in the journal: a day page `(date, None)`, a stem of one `(date, Some(name))`, or neither.
+pub fn journal_day(pile: &PileDir, note: &Path) -> Option<(jiff::civil::Date, Option<String>)> {
+    if note.parent()? != pile.days() {
+        return None;
+    }
+    let stem = note.file_stem()?.to_str()?;
+    let (date, name) = match stem.split_once('.') {
+        Some((date, name)) if !name.is_empty() => (date, Some(name.to_owned())),
+        Some(_) => return None,
+        None => (stem, None),
+    };
+    let date = jiff::civil::Date::strptime("%Y-%m-%d", date).ok()?;
+    Some((date, name))
 }
 
 /// `note` relative to the pile, with `/`.
@@ -181,10 +190,16 @@ pub fn relative(pile: &PileDir, note: &Path) -> String {
         .replace('\\', "/")
 }
 
-/// A note's title on its page: its file name without `.md`.
-pub fn title_of(note: &Path) -> String {
-    note.file_stem()
-        .map_or_else(|| "Note".to_owned(), |s| s.to_string_lossy().into_owned())
+/// A note's title on its page: a day page's date ("Saturday, 31 October 2026"), a stem's
+/// "<name> · <date>", else its file name without `.md`.
+pub fn title_of(pile: &PileDir, note: &Path) -> String {
+    match journal_day(pile, note) {
+        Some((date, None)) => crate::pad::day_title(date),
+        Some((date, Some(name))) => format!("{name} · {}", crate::pad::day_title(date)),
+        None => note
+            .file_stem()
+            .map_or_else(|| "Note".to_owned(), |s| s.to_string_lossy().into_owned()),
+    }
 }
 
 /// A note `note` links to, as Share's popover offers it.
@@ -262,7 +277,7 @@ impl Folder {
     }
 }
 
-/// The notes `text` (the note at `note`) links to, each once, without itself and day pages.
+/// The notes `text` (the note at `note`) links to, each once, without itself.
 pub fn linked(
     pile: &PileDir,
     folder: &Folder,
@@ -277,12 +292,12 @@ pub fn linked(
         let Some(path) = folder.note_of(note, &link) else {
             continue;
         };
-        if path == note || is_journal(pile, &path) || out.iter().any(|l| l.path == path) {
+        if path == note || out.iter().any(|l| l.path == path) {
             continue;
         }
         let shared = registry.of(&relative(pile, &path), place).cloned();
         out.push(Linked {
-            title: title_of(&path),
+            title: title_of(pile, &path),
             path,
             shared,
         });
@@ -360,11 +375,6 @@ pub fn share(
     highlighter: Option<&dyn Highlighter>,
     now: i64,
 ) -> io::Result<Entry> {
-    for note in std::iter::once(&request.note).chain(&request.also) {
-        if is_journal(pile, note) {
-            return Err(io::Error::other(DAY_LINE));
-        }
-    }
     let folder = Folder::list(pile);
     let mut registry = Registry::load(pile);
     let mut shared: HashMap<String, ShareId> = registry
@@ -392,7 +402,7 @@ pub fn share(
         } else {
             std::fs::read_to_string(&note)?
         };
-        let title = title_of(&note);
+        let title = title_of(pile, &note);
         let url = place.publisher.page_url(&id);
         // The main note as the sheet says; a note shared with it keeps its own choice.
         let index = if note == request.note {
@@ -523,10 +533,25 @@ struct SharedList {
 
 impl Global for SharedList {}
 
+/// A place set by a test, used instead of the pile's own (`use_place`).
+struct PlaceOverride(Place);
+
+impl Global for PlaceOverride {}
+
+/// Shares go to `place` from now on, whatever the pile syncs through: for tests that hold the
+/// publisher to see the popover while it works.
+#[doc(hidden)]
+pub fn use_place(place: Place, cx: &mut App) {
+    cx.set_global(PlaceOverride(place));
+}
+
 /// This app's place for shares.
 pub fn current_place(cx: &App) -> (PileDir, Place) {
     let pile = crate::windows::pile(cx);
-    let place = place(&pile, crate::sync::connection(cx).as_ref());
+    let place = match cx.try_global::<PlaceOverride>() {
+        Some(o) => o.0.clone(),
+        None => place(&pile, crate::sync::connection(cx).as_ref()),
+    };
     (pile, place)
 }
 

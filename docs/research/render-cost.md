@@ -279,6 +279,10 @@ with Files open; stock keystroke p50 0.49 → 0.45 ms, scroll p50 0.215 → 0.20
   sidebar notifies on every change it shows: everything it draws is its own state, and the rest refreshes the
   window (focus, private mode, style), or notifies the view itself (its scroll and scrollbar). Its one deferred
   effect, `scroll_to_item`, is covered by the out-of-view notify above.
+  Since the sidebar slides out and back (2026-10-31, `pad/reveal.rs`), it's drawn afresh each frame of a slide
+  (its bounds change, and GPUI keys a cached view on its bounds and content mask), ~10 frames for 200 ms; at rest
+  it's the same `.cached` element as before, and nothing asks for frames. The direct section opens it already out
+  (`Pad::settle_sidebar`, as a window restoring it does), so its numbers are typing beside it at rest.
 - **E2** (shipped later the same day, with the title bar's icons): the title bar is its own view
   (`pad/titlebar.rs`), drawn from `Pad::render_titlebar` inside it. Rather than notifying it from each place
   that changes what it shows, `Pad::render` compares a cheap record of all of it (`Shows`: the page, a thread's

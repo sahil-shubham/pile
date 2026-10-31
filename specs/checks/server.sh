@@ -114,6 +114,18 @@ must_fail "server S6 sharesNoTombstone GoneNeverServed" 600 -- \
 must_fail "server S6 sharesServeAny SharesOnlyPublic" 600 -- \
   verify server.qnt --main sharesServeAny --backend tlc --invariant SharesOnlyPublic
 
+# S7: one writer's devices: never two active under one prefix; an active device can publish.
+must_pass "server S7 prefixesBuilt NeverTwoActive (TLC, every state)" 600 -- \
+  verify server.qnt --main prefixesBuilt --backend tlc --invariant NeverTwoActive
+must_pass "server S7 prefixesBuilt ActiveCanPublish (TLC, fairness)" 900 -- \
+  verify server.qnt --main prefixesBuilt --backend tlc --temporal ActiveCanPublish
+must_fail "server S7 prefixesNoReplace ActiveCanPublish" 900 -- \
+  verify server.qnt --main prefixesNoReplace --backend tlc --temporal ActiveCanPublish
+must_fail "server S7 prefixesRemovedKeeps ActiveCanPublish" 900 -- \
+  verify server.qnt --main prefixesRemovedKeeps --backend tlc --temporal ActiveCanPublish
+must_fail "server S7 prefixesNoHeldCheck NeverTwoActive" 600 -- \
+  verify server.qnt --main prefixesNoHeldCheck --backend tlc --invariant NeverTwoActive
+
 # Traces for crates/pile-specs (tests/server_*.rs), from fixed seeds.
 traces server registry-built 11 40 -- server.qnt --main registryBuilt --max-steps 30 --max-samples 40
 traces server invites-built 12 40 -- server.qnt --main invitesBuilt --max-steps 30 --max-samples 40
@@ -131,4 +143,5 @@ counterexample server manifests-no-look 30 -- server.qnt --main manifestsNoLook 
 counterexample server manifests-listing-teaches 31 -- server.qnt --main manifestsListingTeaches --step stepReplay --max-steps 20 --max-samples 1000000 --invariant NotStuck
 counterexample server uploads-wake-floor 27 -- server.qnt --main uploadsWakeFloor --max-steps 20 --max-samples 1000000 --invariant FreshNeverRefused
 counterexample server uploads-large-grace 28 -- server.qnt --main uploadsLargeGrace --max-steps 16 --max-samples 1000000 --invariant DeletedStaysDeleted
+traces server prefixes-built 33 40 -- server.qnt --main prefixesBuilt --max-steps 20 --max-samples 40
 counterexample server shares-no-tombstone 29 -- server.qnt --main sharesNoTombstone --max-steps 12 --max-samples 100000 --invariant GoneNeverServed
