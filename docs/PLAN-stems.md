@@ -131,7 +131,11 @@ is on decides.
 ## Seeing the shape
 
 - **The title bar** of a stem names its parent: "Tuesday, 14 October 2026 › work". The parent part opens it; so does
-  **`gp`** (Vim) / ⌃⌘↑ (⌘↑ already moves to the top of the page).
+  **`gp`** (Vim) / ⌃⌘↑ (⌘↑ already moves to the top of the page). Built for day stems (2026-11-20, feedback
+  2026-11-03: "I anyway wrote it when I was creating it"): the week strip's chip is the day, which a click opens, and
+  the stem's name follows the strip ("› trip › packing" for a stem's stem); the window's title, and the title bar
+  where the strip doesn't fit, say "Friday, 30 October 2026 › trip › packing". Any other note is titled by its name
+  without `.md`.
 - **`Space l`** (Vim) / **⌃⌘L** opens the picker on this note's connections, in one list, streamed:
   parent · stems · links out · links in. Links in are found by searching the folder for links to this file's name
   (S-I5); nothing is cached.
@@ -148,7 +152,7 @@ is on decides.
 | **S1 Follow** | Find links (Markdown + wiki + Obsidian dates) at the caret; resolve (relative → by name → Obsidian day → not found); `gd`, ⌘-click, ⌘⇧-click; missing links dimmer | Built except the dimmer missing links and the picker fallback. Tests: resolution; following each kind; a missing note's notice; back returns; `gD` / ⌘⇧-click into a new window |
 | **S2 Type** | `[[` list; name rules; New note makes the file; Markdown link written; caret moves, Esc, Vim | Built. Tests: each row of the names table; the note made once, never over a file; caret rules; undo |
 | **S3 Stem** | `Space n` / ⌥⌘N with and without a selection; move, dedent, append to an existing note | Tests: the page changes only in the moved range; the note gets the lines; the crash order; undo brings lines back |
-| **S4 Shape** | Title bar parent, `gp`; `Space l` connections in the picker; picker labels; **peek**: the note of the link under the caret in a card under its line | Peek built 2026-10-29 (`tests/note_peek.rs`: shows, switches between two links on a line, hides off the link, missing note's quiet card, heading links start there, rows don't move, Vim Normal, follows the file on disk). Still to come: parent from names; links in found by search; labels |
+| **S4 Shape** | Title bar parent, `gp`; `Space l` connections in the picker; picker labels; **peek**: the note of the link under the caret in a card under its line | Peek built 2026-10-29 (`tests/note_peek.rs`: shows, switches between two links on a line, hides off the link, missing note's quiet card, heading links start there, rows don't move, Vim Normal, follows the file on disk). Title bar parent for day stems built 2026-11-20 (`tests/week_strip.rs`). Still to come: `gp`; parent from names for notes' stems; links in found by search; labels |
 
 Each tranche ships on its own, with flow tests through the real (headless) window, as everything since the picker.
 No testing in Sahil's running pile without asking.

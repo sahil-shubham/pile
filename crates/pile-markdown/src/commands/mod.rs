@@ -492,6 +492,13 @@ pub(crate) fn unfold(state: &EditorState, goal: Option<Px>) -> Option<Transactio
     Some(TransactionSpec::select(Selection::single(caret)).with_user_event(UserEvent::Select(Select::Unfold)).scrolled())
 }
 
+/// Opens the host's folded frontmatter (D26): a caret at the end of its last property line, as ↑ from the page's
+/// first row does. `None` unless it is folded. A host with a caret of its own asks for it where that step says so
+/// ([`layout::RowStep::opens`]).
+pub fn open_frontmatter(state: &EditorState) -> Option<TransactionSpec> {
+    unfold(state, None)
+}
+
 /// ⌘↑: the document's start, or the page's while the host's frontmatter is folded; a caret already there opens
 /// the frontmatter ("⌘↑ twice", D26).
 pub fn move_to_document_start(state: &EditorState) -> Option<TransactionSpec> {

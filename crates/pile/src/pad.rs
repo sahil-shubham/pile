@@ -93,6 +93,9 @@ const BRIEF: Duration = Duration::from_secs(4);
 /// Typing takes a notice away only once it has been up this long, so the edit a notice reports
 /// (a restore, a pasted image), whose change arrives just after it, doesn't take it away again.
 const HUSH_AFTER: Duration = Duration::from_millis(500);
+/// An undo taking back at least this much writing from before the last pause says where it's kept
+/// (`Pad::tell_undo_reach`): about two sentences, more than a slip of the keys.
+const UNDO_NOTICE_BYTES: usize = 200;
 
 /// How long a notice stays up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -483,6 +486,8 @@ impl Pad {
                     this.leave();
                     this.close_context_menu(cx);
                     this.flush_and_save(cx);
+                    // Writing after coming back is a step of its own, even in one Insert session.
+                    this.editor.update(cx, |editor, cx| editor.split_history_group(cx));
                 }
                 // The line's age shows only with the caret, which shows only in front.
                 cx.notify();
@@ -906,17 +911,26 @@ impl Pad {
         self.select(selection, true, cx);
     }
 
-    /// Puts the editor's selection on `selection` (of its text), clamped to the text.
+    /// Puts the editor's selection on `selection` (of its text), clamped to the text; a caret keeps the side and
+    /// goal it came with.
     fn select(&mut self, selection: Selection, scroll: bool, cx: &mut Context<Self>) {
         let text = self.editor.read(cx).text();
         let clamp = |at: usize| text.floor_char_boundary(at.min(text.len()));
-        let ranges = selection
-            .ranges()
-            .iter()
-            .map(|r| pile_markdown::SelRange::range(clamp(r.anchor()), clamp(r.head())));
+        let ranges = selection.ranges().iter().map(|r| {
+            let range = pile_markdown::SelRange::range(clamp(r.anchor()), clamp(r.head())).with_goal_x(r.goal_x());
+            if range.is_empty() { range.with_assoc(r.assoc()) } else { range }
+        });
         let selection = Selection::new(ranges.collect::<Vec<_>>(), selection.main_index());
         self.editor
             .update(cx, |editor, cx| editor.set_selection(selection, scroll, cx));
+    }
+
+    /// Puts Vim's caret on the character at `at`, with the side `After`: the block Normal mode draws covers the
+    /// character after its place, so at a row's first character it is on the row that character starts, and ↑ and
+    /// ⌘← go from there rather than from the end of the row above.
+    fn place_caret(&mut self, at: usize, cx: &mut Context<Self>) {
+        let caret = pile_markdown::SelRange::cursor(at).with_assoc(Some(Assoc::After));
+        self.select(Selection::single(caret), true, cx);
     }
 
     /// Puts the keyboard focus in the page.
@@ -1337,22 +1351,28 @@ impl Pad {
         }
     }
 
-    /// The title bar's text: the day, the file's name, or the folder's. A thread note says what
-    /// it's about.
+    /// The title bar's text: the day, a day's stem by its day and name, a note's name, or the
+    /// folder's. A thread note says what it's about.
     pub fn title(&self) -> String {
         match &self.shown {
             Some(Shown::Day(date)) => day_title(*date),
             Some(Shown::File(path)) => match self.thread_about() {
                 Some(about) => format!("Thread on {}", self.page_title(&about)),
-                None => file_name(path),
+                None => self.page_title(path),
             },
             None => file_name(&self.root),
         }
     }
 
-    /// The title as it's shown: a day page's date as it is, any other made up in private mode
-    /// (`crate::private`).
+    /// The title as it's shown: a day's date as it is, a stem's name and any other title made up
+    /// in private mode (`crate::private`).
     pub fn shown_title(&self, cx: &App) -> SharedString {
+        if let Some(Shown::File(path)) = &self.shown
+            && self.thread_about().is_none()
+            && let Some((date, stem)) = self.day_stem(path)
+        {
+            return format!("{} › {}", day_title(date), crate::private::shown(&stem, cx)).into();
+        }
         let title = self.title();
         match self.shown {
             Some(Shown::Day(_)) => title.into(),
@@ -1360,12 +1380,27 @@ impl Pad {
         }
     }
 
-    /// How a page is named: a day page by its day, any other by its file name.
+    /// How a page is named: a day page by its day, a day's stem by its day and its own name
+    /// ("Thursday, 29 October 2026 › work", `PLAN-stems.md`), any other by its file name, a
+    /// Markdown file's without `.md`: the name given when it was made.
     fn page_title(&self, path: &Path) -> String {
-        match self.pile.day_of(path) {
-            Some(date) => day_title(date),
-            None => file_name(path),
+        if let Some(date) = self.pile.day_of(path) {
+            return day_title(date);
         }
+        match self.day_stem(path) {
+            Some((date, stem)) => format!("{} › {stem}", day_title(date)),
+            None => note_name(path),
+        }
+    }
+
+    /// The day and the name of a stem in the pile's `days/` (`week::stem_name`).
+    fn day_stem(&self, path: &Path) -> Option<(Date, String)> {
+        if path.parent() != Some(self.pile.days().as_path()) {
+            return None;
+        }
+        let name = path.file_name()?.to_str()?;
+        let (date, _) = week::note_of(name)?;
+        Some((date, week::stem_name(name)?))
     }
 
     /// Takes in what the writer reported. Results are polled on the UI's own tick rather than
@@ -1433,7 +1468,11 @@ impl Pad {
         let (Some(shown), Some(path)) = (self.shown.clone(), self.path()) else {
             return;
         };
-        let name = self.page_title(&path);
+        // The file, as the Trash in the Finder will name it; a day page by its day.
+        let name = match self.pile.day_of(&path) {
+            Some(date) => day_title(date),
+            None => file_name(&path),
+        };
         let Some(bin) = crate::thread::trash_dir(cx) else {
             self.say(
                 format!("Couldn't move “{name}” to the Trash: no Trash folder"),
@@ -1685,10 +1724,19 @@ impl Pad {
         let src = src_of(origin);
         // Someone else's text has no age here yet (it's in their history, not this device's).
         let change = src.map(|src| Change {
-            at: Timestamp::now(),
+            at: pile_core::time::timestamp(),
             src,
         });
+        // How far back an undo reaches: the bytes it took out, and the earliest writing among them.
+        let undo = origin.user_event == Some(UserEvent::Undo);
+        let (mut taken, mut reach) = (0, None::<Timestamp>);
         for (from, to, text) in changes.iter_sequential() {
+            if undo && let AgesState::Ready(ages) = &self.ages {
+                taken += to - from;
+                if let Some(earliest) = ages.earliest(from..to) {
+                    reach = Some(reach.map_or(earliest.at, |at| at.min(earliest.at)));
+                }
+            }
             self.ages.replace(from..to, text.len(), change);
             // Text from elsewhere is placed by whoever put it there; your edits move the answer's
             // place.
@@ -1696,6 +1744,9 @@ impl Pad {
                 self.map_answer_place(from, to, text.len());
             }
             self.map_page_threads(from, to, text.len(), cx);
+        }
+        if let Some(reach) = reach {
+            self.tell_undo_reach(taken, reach, cx);
         }
         self.refresh_marks(cx);
         let Some(src) = src else {
@@ -1741,6 +1792,27 @@ impl Pad {
             })
             .detach();
         }
+    }
+
+    /// An undo that took back a good deal of writing from before the last pause says so, and where
+    /// it's kept: the next keystroke ends redo, and an Insert session can hold a long stretch of
+    /// writing. Writing just typed or pasted and taken back says nothing.
+    fn tell_undo_reach(&mut self, taken: usize, reach: Timestamp, cx: &mut Context<Self>) {
+        let now = now();
+        if taken < UNDO_NOTICE_BYTES
+            || now.timestamp().as_second() - reach.as_second() < quick_open::PAUSE_SECONDS
+        {
+            return;
+        }
+        let (_, when) = quick_open::when(reach, &now);
+        self.say(
+            format!(
+                "Undo took back writing begun {when}. ⌘⇧Z brings it back; every version is in \
+                 the page's history: ⌘⇧H."
+            ),
+            Lasts::UntilTyping,
+            cx,
+        );
     }
 
     /// Runs every 100 ms while there is unrecorded, unsaved or unsynced work. Returns whether to
@@ -1858,7 +1930,7 @@ impl Pad {
         }
         let change = ages.latest(line.clone())?;
         let end = line.end.saturating_sub(self.body_start(cx));
-        Some((end, change.label(Timestamp::now()).into()))
+        Some((end, change.label(pile_core::time::timestamp()).into()))
     }
 
     /// Every image the page lays out now: where its reference leads, and what its place shows
@@ -2636,6 +2708,12 @@ impl Pad {
     /// Gives Vim `key` (or, with `None`, runs the search that waited for the page's search text)
     /// with the page as it is, and carries out what it asks. Whether Vim took the key.
     fn run_vim(&mut self, key: Option<&vim::Key>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // The rows `j` and `k` step through are laid out before they're asked, as the editor does for its own ↓ and
+        // ↑ (D11); Insert mode takes no step.
+        if self.vim.as_ref().is_some_and(|vim| vim.mode() != Mode::Insert) {
+            let at = self.editor.read(cx).selection().main().head();
+            self.editor.update(cx, |editor, _| editor.lay_out_rows(at, window));
+        }
         let (text, selection, rows, page_start, state) = {
             let editor = self.editor.read(cx);
             let main = editor.selection().main();
@@ -2672,6 +2750,12 @@ impl Pad {
                 Err(pile_editor::NotMade) => vim::Found::NotYet,
             }
         };
+        // Display rows as the editor has laid them out: one step is what ↓ or ↑ would do from there.
+        let editor = self.editor.read(cx);
+        let step = |from: vim::RowFrom| {
+            let moved = editor.row_step(from.at, from.forward, from.goal.map(pile_markdown::Px), from.select);
+            vim::RowTo { at: moved.at, goal: moved.goal.map(|goal| goal.0), opens: moved.opens }
+        };
         let ctx = vim::Ctx {
             text: &text,
             selection: selection.clone(),
@@ -2680,6 +2764,7 @@ impl Pad {
             page_start,
             page,
             search: Some(&find),
+            rows: Some(&step),
         };
         let Some(vim) = self.vim.as_mut() else {
             return false;
@@ -2739,7 +2824,7 @@ impl Pad {
                     self.editor
                         .update(cx, |editor, cx| editor.dispatch(Some(spec), cx));
                 }
-                vim::Effect::Cursor(at) => self.select(Selection::cursor(at), true, cx),
+                vim::Effect::Cursor(at) => self.place_caret(at, cx),
                 // Tab / ⇧Tab on the list items the caret's line or the selection touches, as the
                 // page's own keys, `count` times over the selection as each leaves it, in one step;
                 // the caret stays on its character, at the selection's start.
@@ -2749,7 +2834,7 @@ impl Pad {
                         editor.dispatch(spec, cx);
                     });
                     let at = self.editor.read(cx).selection().main().from();
-                    self.select(Selection::cursor(at), true, cx);
+                    self.place_caret(at, cx);
                 }
                 // The view follows the end that moves, as it follows the caret in Normal mode.
                 vim::Effect::Select { range, head } => {
@@ -2779,14 +2864,13 @@ impl Pad {
                     // The editor selects what undo brought back; Vim puts the caret at its start.
                     if changed {
                         let at = self.editor.read(cx).selection().main().from();
-                        self.select(Selection::cursor(at), true, cx);
+                        self.place_caret(at, cx);
                     }
                 }
-                vim::Effect::RowDown => {
-                    window.dispatch_action(Box::new(pile_editor::keymap::MoveDown), cx)
-                }
-                vim::Effect::RowUp => {
-                    window.dispatch_action(Box::new(pile_editor::keymap::MoveUp), cx)
+                // Up out of the page's first row (`k`): the frontmatter folded above it opens, as ↑ does. The
+                // `Effect::Cursor` after it puts the caret on the character it ends on.
+                vim::Effect::OpenFrontmatter => {
+                    self.editor.update(cx, |editor, cx| editor.open_frontmatter(cx));
                 }
                 vim::Effect::Save => self.flush_and_save(cx),
                 vim::Effect::Close => window.dispatch_action(Box::new(CloseWindow), cx),
@@ -2931,6 +3015,14 @@ fn file_name(path: &Path) -> String {
     )
 }
 
+/// A file's name as a title says it: a Markdown file's without its extension, any other's whole.
+fn note_name(path: &Path) -> String {
+    match path.file_stem() {
+        Some(stem) if is_markdown(path) => stem.to_string_lossy().into_owned(),
+        _ => file_name(path),
+    }
+}
+
 pub(crate) fn is_markdown(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         matches!(
@@ -2952,9 +3044,11 @@ fn page_config(read_only: bool, parse: bool, cx: &App) -> Arc<Config> {
         // Enter writes one line break: pages are written a thought a line (lists still continue;
         // PLAN-editor D16). ⇧Enter is a line break too.
         enter: pile_markdown::EnterMode::Line,
-        // A morning's writing stays undoable step by step (the editor's own default keeps 100).
+        // A morning's writing stays undoable step by step (the editor's own default keeps 100), and a
+        // Vim Insert session takes a new step at the pause that separates moments in History.
         history: pile_markdown::HistoryConfig {
             min_depth: 10_000,
+            held_pause_ms: crate::quick_open::PAUSE_SECONDS as u64 * 1_000,
             ..Default::default()
         },
         ..Config::default()

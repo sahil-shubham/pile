@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use proptest::prelude::*;
 
-use super::layout::{Layout, Point, Rect, delete_to_line_boundary, move_to_line_boundary, move_vertically, select_vertically};
+use super::layout::{Layout, Point, Rect, delete_to_line_boundary, move_to_line_boundary, move_vertically, row_step, select_vertically};
 use super::tests::{marked, state_of};
 use super::*;
 use crate::history::undo;
@@ -326,6 +326,29 @@ fn up_on_a_later_row_of_a_wrapped_first_paragraph_moves_a_row() {
     assert_eq!(moved.selection().main().head(), FM.len() + 6);
     let moved = run(&state, move_vertically(&state, &PageGrid::new(&state, 80), false, None).unwrap());
     assert!(moved.fold().is_none(), "unwrapped, the same caret is on the first row");
+}
+
+#[test]
+fn a_hosts_row_step_up_from_the_first_row_opens_where_up_does() {
+    // Vim's `k` (`row_step`): ↑'s answer, with the place the host opens it at, which `open_frontmatter` goes to.
+    let state = page(&with_fm("bo‸dy\nmore"));
+    let head = state.selection().main().head();
+    let step = row_step(&state, &PageGrid::new(&state, 80), head, false, None, false);
+    assert!(step.opens);
+    assert_eq!(step.at, LAST_PROPERTY);
+    let open = run(&state, open_frontmatter(&state).unwrap());
+    assert_eq!(open.selection().main().head(), step.at);
+    assert!(open.fold().is_none());
+    assert!(open_frontmatter(&open).is_none(), "open already");
+    // A later row of a wrapped paragraph: a row, not the frontmatter. A selection's head never opens it.
+    let state = page(&with_fm("aaaaaaaaaa bbbbb‸bbbb"));
+    let head = state.selection().main().head();
+    let step = row_step(&state, &PageGrid::new(&state, 10), head, false, None, false);
+    assert_eq!((step.opens, step.at), (false, FM.len() + 6));
+    let state = page(&with_fm("bo‸dy"));
+    let head = state.selection().main().head();
+    let step = row_step(&state, &PageGrid::new(&state, 80), head, false, None, true);
+    assert_eq!((step.opens, step.at), (false, FM.len()), "to the page's start");
 }
 
 #[test]

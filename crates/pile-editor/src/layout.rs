@@ -2446,14 +2446,21 @@ fn lay_out_unit(
             .max()
             .unwrap_or(0)
     };
-    // A line's marker shown as its source widens its first row (W10): the unit keeps the rows its text takes with
-    // every marker in it shown, so the caret entering one never changes a height (I4); the text rewraps within them.
-    // One row with room left for the markers needs no second shaping.
+    // A heading's marker shown as its source widens its first row (W10): the unit keeps the rows its text takes with
+    // the marker shown, so the caret on a heading (which shows its `#`s anywhere on the line) never changes a height
+    // (I4); the text rewraps within them. One row with room left for the marker needs no second shaping. List, task
+    // and quote markers keep no rows: they show only with the caret inside them, and a spare row under every line
+    // that only just fits drawn cost more than that line rewrapping while the caret is in its marker.
     let marker_rows = if collapsed || plan.source {
         0
     } else {
-        let hidden: SmallVec<[Range<usize>; 1]> =
-            lines.iter().filter_map(|l| line_marker(block, l)).map(|(r, _)| start + r.start..start + r.end).filter(|r| !reveal.shows(r)).collect();
+        let hidden: SmallVec<[Range<usize>; 1]> = lines
+            .iter()
+            .filter_map(|l| line_marker(block, l))
+            .filter(|(_, kind)| *kind == MarkerKind::Heading)
+            .map(|(r, _)| start + r.start..start + r.end)
+            .filter(|r| !reveal.shows(r))
+            .collect();
         let advance = |c: char| m.text_system.advance(font_id, size, c).map_or(f32::from(size) / 2.0, |s| f32::from(s.width));
         let fits = |shaped: &WrappedLine| {
             let wider: f32 = hidden.iter().flat_map(|r| doc.slice_to_string(r.clone()).chars().collect::<SmallVec<[char; 8]>>()).map(advance).sum();

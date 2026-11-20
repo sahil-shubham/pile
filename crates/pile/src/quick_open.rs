@@ -107,7 +107,7 @@ const SEARCH_DELAY: Duration = Duration::from_millis(30);
 /// The most moments of a page's history listed.
 const MAX_POINTS: usize = 500;
 /// Edits closer together than this are one stretch of writing: one moment in the history.
-const PAUSE_SECONDS: i64 = 120;
+pub(crate) const PAUSE_SECONDS: i64 = 120;
 
 /// Registers the picker's key bindings. Called from `crate::init`, after pile's own bindings.
 pub fn init(cx: &mut App) {
@@ -1449,7 +1449,7 @@ impl Stretch {
 /// When `at` was, as listed ("Today 14:02", "Yesterday 09:15", "Mon 12 Oct 18:40", with the
 /// year when it isn't this one) and as a sentence says it ("at 14:02", "yesterday at 09:15",
 /// "on Mon 12 Oct at 18:40").
-fn when(at: Timestamp, now: &Zoned) -> (String, String) {
+pub(crate) fn when(at: Timestamp, now: &Zoned) -> (String, String) {
     let local = at.to_zoned(now.time_zone().clone());
     let time = local.strftime("%H:%M").to_string();
     let date = local.date();

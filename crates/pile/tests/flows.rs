@@ -15,7 +15,7 @@ use pile_core::doc::doc_id;
 use pile_core::log::{Record, Target, history, state_at};
 use pile_core::page::Page;
 use pile_core::pile::day_of;
-use pile_core::time::now;
+use pile_core::time::{now, set_now};
 use pile_core::{PileDir, Src};
 
 struct App<'a> {
@@ -843,6 +843,63 @@ fn vim_undo_takes_back_one_change_at_a_time(cx: &mut TestAppContext) {
     assert_eq!(sidebar(&mut app), Some(pile::sidebar::View::Outline));
     app.keys("escape space o");
     assert_eq!(sidebar(&mut app), None, "again from the page closes it");
+}
+
+/// An Insert session left open isn't one undo of everything in it: a paste is a step of its own, and
+/// so is the writing after the window comes back to the front. An undo that takes back writing from
+/// before the last pause says where it's kept, since the next keystroke ends redo. (One ⌘Z once took
+/// back a morning's page after hours in Insert mode, and the paste after it ended redo.)
+#[gpui_kit::test]
+fn an_insert_session_left_open_is_undone_a_piece_at_a_time(cx: &mut TestAppContext) {
+    set_now(Some("2026-11-19T12:26[Asia/Kolkata]".parse().unwrap()));
+    let disk = Disk::new();
+    let mut app = launch(cx, &disk.pile);
+    app.come_forward();
+    app.cx.dispatch_action(app.window, pile::ToggleVim);
+    app.wait(16);
+    app.keys("i");
+    let morning = "The intro through agents isn't done, the profile db needs its s3 setup and \
+                   migration, logo.dev remains, local dev photos don't work, and the emails to \
+                   interviewees go out today to get a sense of who to talk to next.";
+    app.type_text(morning);
+    app.pause();
+    app.go_back();
+    app.come_forward();
+    app.type_text(" Desk mats:");
+    app.cx.write_to_clipboard(ClipboardItem::new_string(
+        " Kawaii Cats (900x400, ₹1,600)".into(),
+    ));
+    app.keys("cmd-v");
+    app.type_text(" maybe");
+
+    app.keys("cmd-z");
+    assert_eq!(
+        app.body(),
+        format!("{morning} Desk mats: Kawaii Cats (900x400, ₹1,600)"),
+        "the typing after the paste"
+    );
+    app.keys("cmd-z");
+    assert_eq!(app.body(), format!("{morning} Desk mats:"), "the paste on its own");
+    app.keys("cmd-z");
+    assert_eq!(app.body(), morning, "the writing since the window came back");
+    assert_eq!(app.notice(), None, "nothing from before a pause was taken back");
+
+    // Ten minutes on, one more ⌘Z takes the morning's writing back, and the page says where it is.
+    set_now(Some("2026-11-19T12:36[Asia/Kolkata]".parse().unwrap()));
+    app.keys("cmd-z");
+    assert_eq!(app.body(), "");
+    assert_eq!(
+        app.notice().as_deref(),
+        Some(
+            "Undo took back writing begun at 12:26. ⌘⇧Z brings it back; every version is in the \
+             page's history: ⌘⇧H."
+        )
+    );
+    app.keys("cmd-shift-z");
+    assert_eq!(app.body(), morning);
+    app.pause();
+    disk.assert_consistent(&app.body());
+    set_now(None);
 }
 
 #[gpui_kit::test]

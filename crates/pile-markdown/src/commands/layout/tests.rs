@@ -376,3 +376,54 @@ fn without_layout_motion_follows_hard_lines() {
     check(UNLAID, "- o‸ne\n- two", &[home], "- ‸one\n- two");
     check(UNLAID, "- o‸ne\n- two", &[delete_back], "- ‸ne\n- two");
 }
+
+/// One row down or up for a host's own caret ([`row_step`]) from the caret's place, shown as the other commands show
+/// theirs.
+#[track_caller]
+fn stepped(style: Style, before: &str, forward: bool, goal: Option<f32>) -> String {
+    let state = state_of(before);
+    let at = state.selection().main().head();
+    let step = row_step(&state, &Grid::new(&state, style), at, forward, goal.map(Px), false);
+    marked(&state.update(TransactionSpec::select(crate::selection::Selection::cursor(step.at))).state())
+}
+
+#[test]
+fn a_hosts_caret_on_a_rows_first_character_goes_one_row() {
+    // Rows of ten: `dandelion `, `dandelion `, `dandelion`. The caret on a row's first character is on that row
+    // (the block covers the character after it), whatever side a selection would give it: ↑ goes up exactly one row,
+    // not two (to the end of the row above that, which is what a caret with no side did).
+    let up = |before: &str| stepped(NARROW, before, false, None);
+    let down = |before: &str| stepped(NARROW, before, true, None);
+    assert_eq!(up("dandelion dandelion ‸dandelion"), "dandelion ‸dandelion dandelion");
+    assert_eq!(up("dandelion ‸dandelion dandelion"), "‸dandelion dandelion dandelion");
+    assert_eq!(down("dandelion ‸dandelion dandelion"), "dandelion dandelion ‸dandelion");
+    assert_eq!(down("‸dandelion dandelion dandelion"), "dandelion ‸dandelion dandelion");
+    // A character in is a row too.
+    assert_eq!(up("dandelion dandelion d‸andelion"), "dandelion d‸andelion dandelion");
+}
+
+#[test]
+fn a_hosts_step_past_a_rows_end_lands_on_its_last_character() {
+    // Aiming 100 px across, past the end of a row (its last character is at 90): that last character, which is
+    // the trailing space, not the start of the next row, which is where the scan answers.
+    let step = |before: &str, forward: bool| stepped(NARROW, before, forward, Some(100.0));
+    assert_eq!(step("dan‸delion dandelion dandelion", true), "dandelion dandelion‸ dandelion");
+    assert_eq!(step("dandelion dandelion dan‸delion", false), "dandelion dandelion‸ dandelion");
+    // The last row of a line has no next row: its end, which the host clamps to a character.
+    assert_eq!(step("dandelion ‸dandelion dandelion", true), "dandelion dandelion dandelion‸");
+}
+
+#[test]
+fn a_hosts_step_gives_back_the_goal_it_aimed_at_even_where_it_ran_out_of_rows() {
+    let state = state_of("dandelion dandelion dan‸delion");
+    let at = state.selection().main().head();
+    let grid = Grid::new(&state, NARROW);
+    // ↓ from the last row goes to the document's end and clears the editor's goal; the host keeps its own.
+    let step = row_step(&state, &grid, at, true, None, false);
+    assert_eq!((step.at, step.goal, step.opens), (29, Some(Px(30.0)), false));
+    let again = row_step(&state, &grid, step.at, true, step.goal, false);
+    assert_eq!((again.at, again.goal), (29, Some(Px(30.0))), "nowhere to go: it stays, aiming as before");
+    // Up from there goes back across the rows to where it aimed.
+    let back = row_step(&state, &grid, step.at, false, step.goal, false);
+    assert_eq!(back.at, 13, "the second row, three characters in");
+}

@@ -30,6 +30,14 @@ impl MarkdownEditor {
         self.dispatch(spec, cx)
     }
 
+    /// Opens the host's folded frontmatter, as ↑ from the page's first row does: the caret goes to the end of its
+    /// last property line. For a host with a caret of its own (Vim's `k`, [`MarkdownEditor::row_step`]). Returns
+    /// whether anything happened.
+    pub fn open_frontmatter(&mut self, cx: &mut Context<Self>) -> bool {
+        let spec = commands::open_frontmatter(self.state());
+        self.dispatch(spec, cx)
+    }
+
     /// Whether the view shows the host's frontmatter folded.
     pub fn frontmatter_folded(&self) -> bool {
         self.view.oracle.fold.is_some()

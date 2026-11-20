@@ -44,6 +44,8 @@ mod sessions;
 mod writing;
 /// How a list looks: wrapped rows hung at the text column, bullets at the style's size (Sahil, 2026-10-25).
 mod lists;
+/// Vim's `j` and `k` by display rows, through the real Vim keys and the painted caret (Sahil, 2026-11-20).
+mod vim_rows;
 
 struct NoAssets;
 

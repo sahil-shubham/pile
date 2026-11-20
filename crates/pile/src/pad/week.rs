@@ -141,6 +141,18 @@ pub(crate) fn note_of(name: &str) -> Option<(Date, bool)> {
     Some((date.parse().ok()?, page))
 }
 
+/// A stem's own name as its title says it after its day, a stem's stem after its parent:
+/// `2026-10-14.work.md` is "work", `2026-10-14.trip.packing.md` "trip › packing". `None` for a
+/// day's page or a name `note_of` doesn't take.
+pub(crate) fn stem_name(name: &str) -> Option<String> {
+    let (_, page) = note_of(name)?;
+    if page {
+        return None;
+    }
+    let stem = &name["2026-10-14.".len()..name.len() - ".md".len()];
+    Some(stem.split('.').collect::<Vec<_>>().join(" › "))
+}
+
 /// The order of one day's notes (names `note_of` takes): the page, then the stems by the parts
 /// of their names, so each stem's own stems follow it; case aside, as the Mac's file system
 /// names them.
@@ -270,7 +282,9 @@ impl Pad {
     }
 
     /// The strip for the title bar, while a day page or stem is shown and the strip fits in
-    /// `room` (else the title bar shows the date). Asks for the next frame only while it's fading.
+    /// `room` (else the title bar shows the title). A stem's name follows the strip, "› work", so
+    /// the bar names the note shown as its title would: the day (the chip) and the stem. Asks for
+    /// the next frame only while it's fading.
     pub(super) fn render_week(
         &self,
         style: &Style,
@@ -282,12 +296,16 @@ impl Pad {
         let open = self.open_note()?;
         // The page's font is monospaced: a label is as wide as its characters.
         let cell = style.space.cell * (style.type_.small_size / style.type_.body_size);
+        let stem = stem_name(&open.1).map(|name| format!("› {}", crate::private::shown(&name, cx)));
         let width: Pixels = week
             .days()
             .enumerate()
             .map(|(i, date)| cell * label(date, i == 0).chars().count() as f32 + DAY_PADDING * 2.)
             .sum::<Pixels>()
-            + DAY_GAP * 6.;
+            + DAY_GAP * 6.
+            + stem
+                .as_ref()
+                .map_or(px(0.), |stem| cell * stem.chars().count() as f32 + DAY_PADDING * 2. + DAY_GAP);
         if width > room {
             return None;
         }
@@ -364,7 +382,22 @@ impl Pad {
                 .items_center()
                 .gap(DAY_GAP)
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.hover_week(*hovered, cx)))
-                .children(days),
+                .children(days)
+                // The stem's name, on the labels' line as a day's label is, with no dots under it.
+                .children(stem.map(|stem| {
+                    div()
+                        .id("week-stem")
+                        .debug_selector(|| "week-stem".to_owned())
+                        .flex()
+                        .flex_col()
+                        .px(DAY_PADDING)
+                        .pt(ABOVE)
+                        .pb(BELOW)
+                        .text_color(plain)
+                        .line_height(LABEL_LINE)
+                        .child(SharedString::from(stem))
+                        .child(div().mt(DOT_GAP).h(DOT))
+                })),
         )
     }
 

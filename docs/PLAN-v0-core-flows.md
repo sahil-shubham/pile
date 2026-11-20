@@ -301,11 +301,12 @@ pile → Vim Keys turns them on in every window; `editor.vim` in `.pile/settings
   keystroke interceptor while the page has the caret, and applies the effects through the editor. Vim's edits are
   ordinary editor changes: one undo step each, logged as `key` like typing, attributed and in the line's age.
 - **What:** Normal, Insert, Visual and Visual Line modes; counts; `h j k l w b e W B E 0 ^ $ gg G { } f F t T ; , %
-  + -`, `gj`/`gk` by displayed row, Ctrl-D/U; the operators `d c y > <` with any motion or text object (`iw aw iW
-  aW`, quotes, brackets, `ip ap`), doubled for whole lines; `x X s S r D C Y p P J ~ u` Ctrl-R; `i a I A o O`
-  (`o` on a list item continues the list, like Enter); `.`; `/ ? n N * #` (plain text, smartcase); `:w :q :wq :x
-  :N :$`, `ZZ`; Tab and ⇧Tab in Normal and Visual mode nest list items and move them out, as the page's own keys (a
-  count repeats them), and change nothing else.
+  + -`, Ctrl-D/U; `j`, `k` and the arrows go by displayed row (a count or an operator makes them lines, `3j` and
+  `dj`; Sahil, 2026-11-20), `gj`/`gk` the same, counted in rows; the operators `d c y > <` with any motion or text
+  object (`iw aw iW aW`, quotes, brackets, `ip ap`), doubled for whole lines; `x X s S r D C Y p P J ~ u` Ctrl-R;
+  `i a I A o O` (`o` on a list item continues the list, like Enter); `.`; `/ ? n N * #` (plain text, smartcase); `:w
+  :q :wq :x :N :$`, `ZZ`; Tab and ⇧Tab in Normal and Visual mode nest list items and move them out, as the page's
+  own keys (a count repeats them), and change nothing else.
 - **Leaving Insert mode:** Esc, Ctrl-[, and the writer's own escapes, never pile's: the Insert-mode mappings of two
   or three plain keys to Esc (`inoremap jk <Esc>`, `vim.keymap.set('i', 'jk', '<Esc>')`) and `timeoutlen`, read from
   Vim's, Neovim's (with LazyVim's 300 ms), IdeaVim's, the pile's `.obsidian.vimrc`, VS Code's and Zed's config
@@ -325,7 +326,9 @@ pile → Vim Keys turns them on in every window; `editor.vim` in `.pile/settings
 - **Undo:** `u` and Ctrl-R take back one Vim change at a time, as Vim does: an Insert session together with the
   command that started it (`o`, `cw`, `A`…) up to Esc, and a command that edits in several places (`3J`, `.`).
   This holds an undo group open in the editor (a gpui-base patch, `vendor/README.md`); ⌘Z, a new page or turning
-  Vim off ends it.
+  Vim off ends it. Unlike Vim, a session left open isn't one step of everything in it: a paste is a step of its
+  own, and so is the writing after a pause of two minutes or after the window was in the background
+  (`PLAN-editor.md` D6). An undo that takes back writing from before a pause says where it's kept.
 - **Leader keys** (Space, then): `Space` find a file, `/` search text, `e` the sidebar's files, `o` the outline
   (`e` / `o` again from the page closes it), `a` the Ask panel, `t` today.
 - **Where things show:** in Normal mode a solid block as tall as the type and as wide as the character under the

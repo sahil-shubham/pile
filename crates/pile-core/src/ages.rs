@@ -164,6 +164,32 @@ impl Ages {
         latest
     }
 
+    /// The earliest of the last changes to the bytes in `range`: how far back the writing there
+    /// reaches. `None` for an empty range or bytes with no known history.
+    pub fn earliest(&self, range: Range<usize>) -> Option<Change> {
+        if range.is_empty() {
+            return None;
+        }
+        let mut at = 0;
+        let mut earliest: Option<Change> = None;
+        for (len, change) in &self.runs {
+            let run = at..at + len;
+            at += len;
+            if run.end <= range.start {
+                continue;
+            }
+            if run.start >= range.end {
+                break;
+            }
+            if let Some(change) = change
+                && earliest.is_none_or(|e| change.at < e.at)
+            {
+                earliest = Some(*change);
+            }
+        }
+        earliest
+    }
+
     /// The byte ranges whose last change came from `src`, in order, neighbours joined.
     pub fn written_by(&self, src: Src) -> Vec<Range<usize>> {
         let mut ranges: Vec<Range<usize>> = Vec::new();

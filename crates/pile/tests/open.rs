@@ -215,7 +215,7 @@ fn a_note_in_the_pile_opens_in_place_and_back_returns_to_today(cx: &mut TestAppC
     app.open(&idea, None);
     assert_eq!(app.windows().len(), 1, "inside the pile: no new window");
     assert_eq!(app.shown(&main), Some(Shown::File(idea.clone())));
-    assert_eq!(app.title(&main), "idea.md");
+    assert_eq!(app.title(&main), "idea", "the name it was made with");
     assert_eq!(app.caret(&main), 0, "a file opens at its top");
 
     // Edits go to the file, whole, with nothing added.

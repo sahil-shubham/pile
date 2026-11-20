@@ -29,6 +29,13 @@
 //! caret sits on a character (never past the last one of a non-empty line). On the page a line's
 //! block marker hides until the caret steps into it (`Ctx::page`): `0` goes to the marker's start,
 //! `^` and `I` to where the line's text starts, `h` stops at the marker's start.
+//!
+//! `j` and `k`, and the arrows, go by the page's display rows, the lines as the page wraps them, in Normal and
+//! charwise Visual mode, as LazyVim's `v:count == 0 ? 'gj' : 'j'` does: a paragraph written as one line is a few
+//! rows, and `j` steps down one. With a count (`3j`) or an operator (`dj`, `>j`) they are lines, linewise, as are
+//! Visual Line mode, `+`, `-`, `gg` and `G`. Rows are the host's to say ([`Ctx::rows`]); without them (a `.` being
+//! replayed) `j` and `k` are lines. `gj` and `gk` are the same steps, counted in rows. Up from the page's first
+//! row opens the frontmatter folded above it ([`Effect::OpenFrontmatter`]), as ↑ does.
 
 pub mod config;
 
@@ -116,9 +123,9 @@ pub enum Effect {
     Clipboard(String),
     Undo,
     Redo,
-    /// Move the caret by one displayed (wrapped) row.
-    RowDown,
-    RowUp,
+    /// Open the frontmatter the page folds away above its first row, as ↑ from that row does (PLAN-editor D26):
+    /// `k` there. The caret goes in it where [`RowTo::at`] said, in an [`Effect::Cursor`] after this.
+    OpenFrontmatter,
     /// `:w`, `:q`.
     Save,
     Close,
@@ -359,7 +366,7 @@ pub const COMMANDS: &[Commands] = &[
     Commands {
         title: "Moving",
         commands: &[
-            cmd(&["h", "j", "k", "l"], "Left, down, up, right"),
+            cmd(&["h", "j", "k", "l"], "Left, down, up, right (down and up go by rows as a line wraps)"),
             cmd(&["w", "b", "e"], "Next word, back a word, the word's end"),
             cmd(&["W", "B", "E"], "The same, punctuation and all"),
             cmd(&["0", "^", "$"], "Line start, where its text starts, line end"),
@@ -369,7 +376,7 @@ pub const COMMANDS: &[Commands] = &[
             cmd(&[";", ","], "The last f or t again, or back"),
             cmd(&["%"], "The matching bracket"),
             cmd(&["+", "-"], "The next line's text, the previous line's"),
-            cmd(&["gj", "gk"], "Down, up a row as the line wraps"),
+            cmd(&["gj", "gk"], "Down, up by rows, counted in rows (3j counts lines)"),
             cmd(&["Ctrl-D", "Ctrl-U"], "Half a page down, up"),
         ],
     },
@@ -473,11 +480,45 @@ pub struct Ctx<'a> {
     /// offset (or the last before it), wrapping, never inside the folded frontmatter. `None`:
     /// Vim searches the bytes itself (text it edits on its own, a `.` being replayed).
     pub search: Option<PageSearch<'a>>,
+    /// The page's display rows, as the host has laid them out: one step down or up from a place on the page, so
+    /// `j` and `k` go by the lines as the page wraps them (module docs). `None`: nothing on a screen (text Vim
+    /// edits on its own, a `.` being replayed), where they go by lines.
+    pub rows: Option<Rows<'a>>,
 }
 
 /// The page's matcher a host gives Vim ([`Ctx::search`]): pattern, whether case matters, offset,
 /// forward; what it found.
 pub type PageSearch<'a> = &'a dyn Fn(&str, bool, usize, bool) -> Found;
+
+/// The host's display rows ([`Ctx::rows`]): where one row down or up from a place on the page is.
+pub type Rows<'a> = &'a dyn Fn(RowFrom) -> RowTo;
+
+/// A step by one display row, asked of the host ([`Ctx::rows`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowFrom {
+    /// The character the caret is on.
+    pub at: usize,
+    /// Down, else up.
+    pub forward: bool,
+    /// The x the steps before this one aimed at, in the host's own measure: where the caret keeps to as it
+    /// passes short rows. `None` aims where the caret is.
+    pub goal: Option<f32>,
+    /// A Visual mode's head steps: it never opens the frontmatter.
+    pub select: bool,
+}
+
+/// Where a step by one display row came to ([`RowFrom`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowTo {
+    /// The character the caret lands on (past a row's end, that row's last one); [`RowFrom::at`] again where
+    /// there is no row to go to.
+    pub at: usize,
+    /// The goal to give the next step.
+    pub goal: Option<f32>,
+    /// The step went up out of the page's first row: into the frontmatter the page folds away. The host opens it
+    /// ([`Effect::OpenFrontmatter`]) and `at` is where the caret goes there.
+    pub opens: bool,
+}
 
 /// What the page's matcher found ([`PageSearch`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -579,6 +620,22 @@ struct InsertStart {
     keys: Vec<Key>,
 }
 
+/// How far from the page's left edge a step by display rows aims after `$`: past every row, so the caret stays at
+/// row ends (in the host's pixels).
+const ROW_END: f32 = 1.0e6;
+
+/// What `j` and `k` aim for, and the caret as they left it. An aim holds only while the caret is still there: a
+/// click, an undo, the frontmatter opening or any other move not their own starts again from where the caret is.
+#[derive(Clone, Copy, Debug, Default)]
+struct Aim {
+    /// Where the caret was left.
+    at: Option<usize>,
+    /// The column a step by lines aims for, in characters; `usize::MAX` after `$`.
+    column: Option<usize>,
+    /// The x a step by display rows aims for, in the host's measure ([`RowFrom::goal`]).
+    x: Option<f32>,
+}
+
 #[derive(Clone)]
 pub struct Vim {
     mode: Mode,
@@ -589,8 +646,8 @@ pub struct Vim {
     op: Option<Op>,
     op_count: Option<usize>,
     wait: Wait,
-    /// The column `j` and `k` aim for (in characters); `usize::MAX` after `$`.
-    goal: Option<usize>,
+    /// What `j` and `k` aim for.
+    aim: Aim,
     find: Option<(char, bool, bool)>,
     search: Option<(String, bool)>,
     /// `/`, `?` or `:` and what's been typed after it.
@@ -638,7 +695,7 @@ impl Vim {
             op: None,
             op_count: None,
             wait: Wait::None,
-            goal: None,
+            aim: Aim::default(),
             find: None,
             search: None,
             cmdline: None,
@@ -844,7 +901,7 @@ impl Vim {
             });
         }
         self.mode = Mode::Normal;
-        self.goal = None;
+        self.aim = Aim::default();
         let back = if caret > line_start(t, caret) {
             prev(t, caret)
         } else {
@@ -1240,27 +1297,17 @@ impl Vim {
         let pending = (self.count, self.op, self.op_count);
         let (n, typed) = self.take_count();
         let op = self.op.take();
-        // Display rows exist only on screen: as a plain motion they're the editor's; with an
-        // operator they act like `j` and `k`.
-        if op.is_none() && !self.visual() && matches!(motion, Motion::RowDown | Motion::RowUp) {
-            self.finish(false);
-            let effect = if motion == Motion::RowDown {
-                Effect::RowDown
-            } else {
-                Effect::RowUp
-            };
-            return vec![effect; n];
-        }
-        // `k` on the page's first line opens the frontmatter folded above it (PLAN-editor D26),
-        // as ↑ does: the editor's own vertical motion, which knows the fold.
-        if op.is_none()
-            && !self.visual()
-            && motion == Motion::Up
-            && cx.page_start > 0
-            && line_of(t, from) <= line_of(t, cx.page_start.min(t.len()))
-        {
-            self.finish(false);
-            return vec![Effect::RowUp];
+        // `j`, `k` and the arrows go by display rows, the lines as the page wraps them, and so do `gj` and `gk`
+        // (counted in rows): the host's step (`Ctx::rows`), in Normal and Visual mode. With a count (`3j`) or an
+        // operator (`dj`) `j` and `k` are lines, linewise, as LazyVim's `v:count == 0 ? 'gj' : 'j'` has them; Visual
+        // Line mode selects lines; an operator takes `gj` for `j`.
+        let by_rows = match motion {
+            Motion::RowDown | Motion::RowUp => true,
+            Motion::Down | Motion::Up => !typed,
+            _ => false,
+        };
+        if let Some(rows) = cx.rows.filter(|_| by_rows && op.is_none() && self.mode != Mode::VisualLine) {
+            return self.by_rows(matches!(motion, Motion::Down | Motion::RowDown), n, rows, cx);
         }
         // `cw` on a word is `ce`.
         let motion = match (op, motion) {
@@ -1282,7 +1329,7 @@ impl Vim {
             self.cancel();
             return self.searched(motion).into_iter().collect();
         };
-        if !matches!(
+        let vertical = matches!(
             motion,
             Motion::Down
                 | Motion::Up
@@ -1291,13 +1338,17 @@ impl Vim {
                 | Motion::RowDown
                 | Motion::RowUp
                 | Motion::LineEnd
-        ) {
-            self.goal = None;
+        );
+        if !vertical {
+            self.aim = Aim::default();
         }
         let mut effects = match op {
             Some(op) => self.apply(op, from, to, kind, cx),
             None if self.visual() => {
                 self.head = to.min(t.len());
+                if vertical {
+                    self.aim.at = Some(self.head);
+                }
                 self.finish(false);
                 vec![self.selection(t)]
             }
@@ -1309,11 +1360,55 @@ impl Vim {
                 if cx.page.is_some() && kind == Kind::Linewise {
                     at = at.max(text_start(cx, to));
                 }
+                if vertical {
+                    self.aim.at = Some(at);
+                }
                 vec![Effect::Cursor(at)]
             }
         };
         effects.extend(self.searched(motion));
         effects
+    }
+
+    /// `n` display rows down or up from the caret, as the host has laid the page out ([`Ctx::rows`]); the caret lands
+    /// on a character, as it must in Normal mode, and a Visual mode's head moves. The x the host aims at comes with
+    /// the step to the next while the caret stays where this left it (`Aim`); after `$` it aims at every row's end.
+    /// Up out of the page's first row the frontmatter opens, as ↑ does.
+    fn by_rows(&mut self, forward: bool, n: usize, rows: Rows, cx: &Ctx) -> Vec<Effect> {
+        let t = cx.text;
+        let visual = self.visual();
+        let from = self.cursor(cx);
+        if self.aim.at != Some(from) {
+            self.aim = Aim::default();
+        }
+        let end = self.aim.column == Some(usize::MAX);
+        let mut goal = if end { Some(ROW_END) } else { self.aim.x };
+        let (mut at, mut opens) = (from, false);
+        for _ in 0..n {
+            let to = rows(RowFrom { at, forward, goal, select: visual });
+            goal = to.goal.or(goal);
+            // In the text of its line, never in a marker it would show.
+            let landed = if cx.page.is_some() { clamp_normal(t, to.at).max(text_start(cx, to.at)) } else { clamp_normal(t, to.at) };
+            let moved = landed != at;
+            at = landed;
+            opens = to.opens;
+            if opens || !moved {
+                break;
+            }
+        }
+        self.finish(false);
+        self.aim = Aim { at: Some(at), column: end.then_some(usize::MAX), x: goal };
+        if opens {
+            return vec![Effect::OpenFrontmatter, Effect::Cursor(at)];
+        }
+        if visual {
+            self.head = at;
+            return vec![self.selection(t)];
+        }
+        if at == from {
+            return Vec::new();
+        }
+        vec![Effect::Cursor(at)]
     }
 
     /// After a search motion, found or not: what the page shows of the search
@@ -1368,23 +1463,30 @@ impl Vim {
                     _ => n,
                 };
                 let down = matches!(motion, Motion::Down | Motion::HalfDown | Motion::RowDown);
+                // Up stops at the page's first line: the frontmatter folded above it isn't the page's (`k` from
+                // the first row opens it, by rows).
+                let first = line_of(t, cx.page_start.min(t.len())).min(line);
                 let target = if down {
                     (line + step).min(last)
                 } else {
-                    line.saturating_sub(step)
+                    line.saturating_sub(step).max(first)
                 };
                 if target == line {
                     return None;
                 }
+                // The aim holds while the caret is where the last `j`, `k` or `$` left it.
+                if self.aim.at != Some(from) {
+                    self.aim = Aim::default();
+                }
                 // On the page, columns count from where each line's text starts: a line's hidden
                 // indentation and its marker are no columns, so `j` never lands in them.
-                let goal = *self.goal.get_or_insert_with(|| page_column(cx, from));
+                let goal = *self.aim.column.get_or_insert_with(|| page_column(cx, from));
                 (to_page_column(cx, line_start_at(t, target), goal), Kind::Linewise)
             }
             Motion::LineStart => (first_stop(cx, from), Kind::Exclusive),
             Motion::FirstNonBlank => (text_start(cx, from), Kind::Exclusive),
             Motion::LineEnd => {
-                self.goal = Some(usize::MAX);
+                self.aim = Aim { column: Some(usize::MAX), ..Aim::default() };
                 let target = line_start_at(t, (line + n - 1).min(last));
                 let end = line_end(t, target);
                 if end == line_start(t, target) {
@@ -1699,7 +1801,7 @@ impl Vim {
     /// Insert mode at `at`, in a text `len` bytes long once the effects before this apply.
     fn enter_insert(&mut self, at: usize, len: usize) -> Vec<Effect> {
         self.mode = Mode::Insert;
-        self.goal = None;
+        self.aim = Aim::default();
         self.insert = Some(InsertStart {
             at,
             len,
@@ -2164,6 +2266,7 @@ impl Vim {
                         page_start: cx.page_start,
                         page: None,
                         search: None,
+                        rows: None,
                     };
                     self.command(key, &cx)
                 };
@@ -2189,6 +2292,7 @@ impl Vim {
                         page_start: cx.page_start,
                         page: None,
                         search: None,
+                        rows: None,
                     };
                     self.escape_insert(&cx)
                 };
@@ -2897,6 +3001,10 @@ mod tests {
         said: Vec<Effect>,
         /// Every effect, in order.
         all: Vec<Effect>,
+        /// The page's display rows (`Ctx::rows`): every line wraps each this many characters. `None`: no rows.
+        rows: Option<usize>,
+        /// Where the page starts and where its folded frontmatter opens (`Ctx::page_start`); `None`: nothing folded.
+        folded: Option<(usize, usize)>,
     }
 
     impl Page {
@@ -2912,12 +3020,27 @@ mod tests {
                 clock: None,
                 said: Vec::new(),
                 all: Vec::new(),
+                rows: None,
+                folded: None,
             }
         }
 
         /// With the writer's Vim config (Vimscript).
         fn vimrc(mut self, vimrc: &str) -> Self {
             self.vim.set_config(&config::Config::parse(config::Syntax::Vimscript, vimrc, std::path::Path::new("/vimrc")));
+            self
+        }
+
+        /// With display rows `width` characters wide.
+        fn wrapped(mut self, width: usize) -> Self {
+            self.rows = Some(width);
+            self
+        }
+
+        /// With the frontmatter folded away above the page, which starts at `page_start`; `k` from its first row opens
+        /// it with the caret at `opens`.
+        fn folded(mut self, page_start: usize, opens: usize) -> Self {
+            self.folded = Some((page_start, opens));
             self
         }
 
@@ -2949,14 +3072,17 @@ mod tests {
                 let effects = {
                     let text = &self.text;
                     let page = self.page.map(|f| move |at: usize| f(text, at));
+                    let (width, folded) = (self.rows, self.folded);
+                    let rows = width.map(|width| move |from: RowFrom| step_rows(text, width, folded, from));
                     let cx = Ctx {
                         text,
                         selection: self.selection.clone(),
                         clipboard: &read,
                         page_lines: 20,
-                        page_start: 0,
+                        page_start: folded.map_or(0, |(start, _)| start),
                         page: page.as_ref().map(|p| p as &dyn Fn(usize) -> (usize, usize)),
                         search: None,
+                        rows: rows.as_ref().map(|r| r as Rows),
                     };
                     self.vim.key(&key, &cx)
                 };
@@ -3028,6 +3154,171 @@ mod tests {
 
     fn run(marked: &str, keys: &str) -> String {
         Page::new(marked).keys(keys).shown()
+    }
+
+    /// The display rows of a page whose lines wrap every `width` characters (`Ctx::rows`): one row down or up from
+    /// `from`, aiming `goal` columns across the row as the editor's ↓ and ↑ do; past a row's end, its last character
+    /// (the line's end on its last row, the document's end below the last). `folded` is the page's start and where
+    /// up out of its first row opens the frontmatter.
+    fn step_rows(text: &str, width: usize, folded: Option<(usize, usize)>, from: RowFrom) -> RowTo {
+        let page_start = folded.map_or(0, |(start, _)| start);
+        let (ls, le) = (line_start(text, from.at), line_end(text, from.at));
+        let col = text[ls..from.at].chars().count();
+        let x = from.goal.unwrap_or((col % width) as f32);
+        let rows_in = |line: &str| line.chars().count().max(1).div_ceil(width);
+        let (line, row) = if from.forward {
+            if col / width + 1 < rows_in(&text[ls..le]) {
+                (ls, col / width + 1)
+            } else if le < text.len() {
+                (le + 1, 0)
+            } else {
+                return RowTo { at: text.len(), goal: Some(x), opens: false };
+            }
+        } else if col / width > 0 {
+            (ls, col / width - 1)
+        } else if ls > page_start {
+            let above = line_start(text, ls - 1);
+            (above, rows_in(&text[above..ls - 1]) - 1)
+        } else {
+            return match folded {
+                Some((_, opens)) if !from.select => RowTo { at: opens, goal: Some(x), opens: true },
+                _ => RowTo { at: ls, goal: Some(x), opens: false },
+            };
+        };
+        let end = line_end(text, line);
+        let last = row + 1 == rows_in(&text[line..end]);
+        let want = row * width + x as usize;
+        let col = if last { want.min(text[line..end].chars().count()) } else { want.min((row + 1) * width - 1) };
+        let at = text[line..end].char_indices().nth(col).map_or(end, |(i, _)| line + i);
+        RowTo { at, goal: Some(x), opens: false }
+    }
+
+    /// `j` and `k` go by the page's display rows when the host has them (`Ctx::rows`), the lines as it wraps them:
+    /// a count or an operator makes them lines, and `gj` and `gk` are rows whatever comes before them (Sahil,
+    /// 2026-11-20: a paragraph is one line, and `j` crossed all of it).
+    #[test]
+    fn j_and_k_go_by_display_rows_and_a_count_or_an_operator_by_lines() {
+        // Rows of five: `abcde|fghij|klmno`, then `pqrst|uvwxy`, then `z`.
+        let rows = |marked: &str, keys: &str| Page::new(marked).wrapped(5).keys(keys).shown();
+        let text = "a|bcdefghijklmno\npqrstuvwxy\nz";
+        assert_eq!(rows(text, "j"), "abcdef|ghijklmno\npqrstuvwxy\nz");
+        assert_eq!(rows(text, "jj"), "abcdefghijk|lmno\npqrstuvwxy\nz", "the line's third row");
+        assert_eq!(rows(text, "jjj"), "abcdefghijklmno\np|qrstuvwxy\nz", "the next line's first row");
+        assert_eq!(rows(text, "jjjj"), "abcdefghijklmno\npqrstu|vwxy\nz");
+        assert_eq!(rows(text, "jjjjj"), "abcdefghijklmno\npqrstuvwxy\n|z", "a short line: its last character");
+        assert_eq!(rows(text, "jjjjjk"), "abcdefghijklmno\npqrstu|vwxy\nz", "back up by the same rows");
+        assert_eq!(rows("abcdefghijklmno\npqrstuv|wxy\nz", "kkk"), "abcdefg|hijklmno\npqrstuvwxy\nz");
+        // The arrows are the same keys; `gj` and `gk` too.
+        assert_eq!(rows(text, "<down><down>"), rows(text, "jj"));
+        assert_eq!(rows("abcdefghijklmno\npqrstuv|wxy\nz", "<up>"), rows("abcdefghijklmno\npqrstuv|wxy\nz", "k"));
+        assert_eq!(rows(text, "gjgj"), rows(text, "jj"));
+        // With a count they are lines: `2j` two lines (the last, the column clamped), `2gj` two rows; a typed one too.
+        assert_eq!(rows(text, "2j"), "abcdefghijklmno\npqrstuvwxy\n|z");
+        assert_eq!(rows(text, "2gj"), "abcdefghijk|lmno\npqrstuvwxy\nz");
+        assert_eq!(rows(text, "1j"), "abcdefghijklmno\np|qrstuvwxy\nz");
+        assert_eq!(rows("abcdefghijklmno\npqrstuvwxy\n|z", "2k"), "|abcdefghijklmno\npqrstuvwxy\nz", "column 0");
+        // An operator is linewise, by lines: `dj` takes two lines, whatever the rows (`dgj` too).
+        assert_eq!(rows(text, "dj"), "|z");
+        assert_eq!(rows(text, "dgj"), "|z");
+        assert_eq!(rows("abcdefghijklmno\npqrstuvwxy\n|z", "dk"), "|abcdefghijklmno", "two lines, the line above and its own");
+        // A host with no rows has lines only.
+        assert_eq!(run(text, "j"), "abcdefghijklmno\np|qrstuvwxy\nz");
+    }
+
+    #[test]
+    fn visual_mode_goes_by_rows_and_visual_line_mode_by_lines() {
+        let rows = |marked: &str, keys: &str| Page::new(marked).wrapped(5).keys(keys).shown();
+        let text = "a|bcdefghijklmno\npqrstuvwxy\nz";
+        assert_eq!(rows(text, "vj"), "a[bcdefg]hijklmno\npqrstuvwxy\nz");
+        assert_eq!(rows(text, "vjj"), "a[bcdefghijkl]mno\npqrstuvwxy\nz");
+        assert_eq!(rows(text, "vjjk"), "a[bcdefg]hijklmno\npqrstuvwxy\nz");
+        assert_eq!(rows(text, "Vj"), "[abcdefghijklmno\npqrstuvwxy]\nz");
+        // A count is lines in Visual mode too.
+        assert_eq!(rows(text, "v2j"), "a[bcdefghijklmno\npqrstuvwxy\nz]");
+    }
+
+    /// The x a step by rows aims at stays through short lines and rows, and goes when the caret is moved by anything
+    /// that isn't a `j`, `k` or `$`: a click, an undo, the frontmatter opening. After `$` it is every row's end.
+    #[test]
+    fn the_aim_holds_only_while_the_caret_is_where_it_left_it() {
+        let mut page = Page::new("abc|defgh\nij\nklmnopqrst").wrapped(5);
+        page.keys("j");
+        assert_eq!(page.shown(), "abcdefg|h\nij\nklmnopqrst", "the last row ends at `h`");
+        page.keys("j");
+        assert_eq!(page.shown(), "abcdefgh\ni|j\nklmnopqrst", "a two-character line: its last");
+        page.keys("j");
+        assert_eq!(page.shown(), "abcdefgh\nij\nklm|nopqrst", "the column it started with, back");
+        // A click, then `j`: it aims where the click was, not where `j` had been aiming.
+        let mut page = Page::new("abc|defgh\nij\nklmnopqrst").wrapped(5);
+        page.keys("j");
+        page.selection = 1..1;
+        page.keys("j");
+        assert_eq!(page.shown(), "abcdef|gh\nij\nklmnopqrst");
+        // The same for lines: a click between `j` and `jj`.
+        let mut page = Page::new("abc|def\nx\nabcdef");
+        page.keys("3j");
+        page.selection = 1..1;
+        page.keys("2j");
+        assert_eq!(page.shown(), "abcdef\nx\na|bcdef");
+        // After `$` the caret stays at the ends of the rows, by rows or by lines.
+        let rows = |marked: &str, keys: &str| Page::new(marked).wrapped(5).keys(keys).shown();
+        assert_eq!(rows("ab|cdefghijklmno\npqrstuvwxy", "$j"), "abcdefghijklmno\npqrs|tuvwxy");
+        assert_eq!(rows("ab|cdefghijklmno\npqrstuvwxy", "$jj"), "abcdefghijklmno\npqrstuvwx|y");
+        assert_eq!(rows("ab|cdefghijklmno\npqrstuvwxy", "$jjk"), "abcdefghijklmno\npqrs|tuvwxy");
+    }
+
+    /// `j` on the last row goes to the end, on the last character; it isn't a dead key while rows are below.
+    #[test]
+    fn j_on_the_last_row_goes_to_the_end_and_k_comes_back_to_where_it_aimed() {
+        let rows = |marked: &str, keys: &str| Page::new(marked).wrapped(5).keys(keys).shown();
+        assert_eq!(rows("a|bcdefghij", "j"), "abcdef|ghij", "a row below: it moves");
+        assert_eq!(rows("a|bcdefghij", "jj"), "abcdefghi|j", "the last row: the end");
+        assert_eq!(rows("a|bcdefghij", "jjj"), "abcdefghi|j", "at the end: nowhere to go");
+        assert_eq!(rows("a|bcdefghij", "jjjk"), "a|bcdefghij", "the x it aimed at before the end");
+        assert_eq!(rows("abcdefgh|ij", "j"), "abcdefghi|j");
+    }
+
+    /// `k` from the page's first row opens the frontmatter folded above it, as ↑ does; the page's first line is where
+    /// `gg` goes, and a line step never goes above it.
+    #[test]
+    fn gg_goes_to_the_page_start_and_k_there_opens_the_frontmatter() {
+        let text = "---\nid: one\n---\n\nabcdefghij\nxy";
+        let (start, opens) = (text.find("abc").unwrap(), text.find("\n---\n").unwrap());
+        let on = |at: usize| format!("{}|{}", &text[..at], &text[at..]);
+        let page = |at: usize| Page::new(&on(at)).wrapped(5).folded(start, opens);
+        let mut p = page(text.len() - 1);
+        p.keys("gg");
+        assert_eq!(p.selection, start..start, "the page's first line, not the frontmatter's");
+        // The first row: the frontmatter opens, the caret on the last character of its last property line.
+        let mut p = page(start + 1);
+        p.keys("k");
+        assert_eq!(p.all, [Effect::OpenFrontmatter, Effect::Cursor(opens - 1)]);
+        // The second row: the first, not the frontmatter.
+        let mut p = page(start + 6);
+        p.keys("k");
+        assert_eq!(p.all, [Effect::Cursor(start + 1)]);
+        p.keys("<up>");
+        assert_eq!(p.all.last(), Some(&Effect::Cursor(opens - 1)), "↑ is the same key");
+        // `gk` and `kk` from the second row.
+        let mut p = page(start + 6);
+        p.keys("kk");
+        assert_eq!(p.all, [Effect::Cursor(start + 1), Effect::OpenFrontmatter, Effect::Cursor(opens - 1)]);
+        // Lines never go above the page: a count, an operator, Visual Line mode do nothing there.
+        for keys in ["3k", "dk", "Vk", "<c-u>"] {
+            let mut p = page(start + 1);
+            p.keys(keys);
+            assert!(!p.all.iter().any(|e| matches!(e, Effect::Edit { .. } | Effect::OpenFrontmatter)), "{keys}: {:?}", p.all);
+            assert_eq!(p.text, text, "{keys}");
+        }
+        // A Visual mode's head stops at the page's start: it never opens the frontmatter.
+        let mut p = page(start + 1);
+        p.keys("vk");
+        assert!(!p.all.contains(&Effect::OpenFrontmatter));
+        assert_eq!(p.selection, start..start + 2);
+        // Without rows (nothing on a screen) `k` is a line step, and the first line has none above it.
+        let mut p = Page::new(&on(start + 1)).folded(start, opens);
+        p.keys("k");
+        assert!(p.all.is_empty());
     }
 
     #[test]
@@ -3191,6 +3482,7 @@ mod tests {
             page_start: 0,
             page: None,
             search: None,
+            rows: None,
         };
         assert_eq!(
             page.vim.key(&Key::char('d'), &cx),
@@ -3233,43 +3525,11 @@ mod tests {
             page_start: 0,
             page: None,
             search: None,
+            rows: None,
         };
         assert_eq!(
             page.vim.key(&Key::named("enter"), &cx),
             Some(vec![Effect::Save, Effect::Close])
-        );
-    }
-
-    #[test]
-    fn gg_goes_to_the_page_start_and_k_there_opens_the_frontmatter() {
-        let text = "---\nid: one\n---\n\nfirst\nsecond";
-        let start = text.find("first").unwrap();
-        let clip = || None;
-        let cx = |at: usize| Ctx {
-            text,
-            selection: at..at,
-            clipboard: &clip,
-            page_lines: 20,
-            page_start: start,
-            page: None,
-            search: None,
-        };
-        let mut vim = Vim::new();
-        vim.key(&Key::char('g'), &cx(text.len() - 1));
-        assert_eq!(
-            vim.key(&Key::char('g'), &cx(text.len() - 1)),
-            Some(vec![Effect::Cursor(start)]),
-            "the page's first line, not the frontmatter's"
-        );
-        assert_eq!(
-            vim.key(&Key::char('k'), &cx(start + 2)),
-            Some(vec![Effect::RowUp]),
-            "the editor's ↑, which opens the fold"
-        );
-        // Further down, and with nothing folded, `k` is Vim's own.
-        assert_eq!(
-            vim.key(&Key::char('k'), &cx(text.len() - 1)),
-            Some(vec![Effect::Cursor(start + 4)])
         );
     }
 
@@ -3310,6 +3570,7 @@ mod tests {
                 page_start: 0,
                 page: None,
                 search: Some(&find),
+                rows: None,
             };
             for e in vim.key(&key, &cx).unwrap_or_default() {
                 if let Effect::Cursor(c) = e {
@@ -3340,7 +3601,7 @@ mod tests {
         let clip = || None;
         let mut all = Vec::new();
         for key in parse(keys) {
-            let cx = Ctx { text, selection: *at..*at, clipboard: &clip, page_lines: 20, page_start: 0, page: None, search: Some(find) };
+            let cx = Ctx { text, selection: *at..*at, clipboard: &clip, page_lines: 20, page_start: 0, page: None, search: Some(find), rows: None };
             for e in vim.key(&key, &cx).unwrap_or_default() {
                 if let Effect::Cursor(c) = e {
                     *at = c;
@@ -3482,7 +3743,7 @@ mod tests {
         let not_yet = |_: &str, _: bool, _: usize, _: bool| Found::NotYet;
         let ready = bytes_matcher(text);
         fn cx<'a>(text: &'a str, search: PageSearch<'a>) -> Ctx<'a> {
-            Ctx { text, selection: 0..0, clipboard: &|| None, page_lines: 20, page_start: 0, page: None, search: Some(search) }
+            Ctx { text, selection: 0..0, clipboard: &|| None, page_lines: 20, page_start: 0, page: None, search: Some(search), rows: None }
         }
         let cx = |search| cx(text, search);
         let mut vim = Vim::new();
@@ -3559,6 +3820,7 @@ mod tests {
             page_start: 0,
             page: None,
             search: None,
+            rows: None,
         };
         let leads = [
             (' ', Leader::FindFile),
@@ -3687,7 +3949,7 @@ mod tests {
     #[test]
     fn tab_and_shift_tab_nest_list_items_in_normal_and_visual_mode() {
         let clip = || None;
-        let cx = Ctx { text: "- a\n- b", selection: 4..4, clipboard: &clip, page_lines: 20, page_start: 0, page: None, search: None };
+        let cx = Ctx { text: "- a\n- b", selection: 4..4, clipboard: &clip, page_lines: 20, page_start: 0, page: None, search: None, rows: None };
         let mut vim = Vim::new();
         assert_eq!(vim.key(&Key::named("tab"), &cx), Some(vec![Effect::Nest { out: false, count: 1 }]));
         assert_eq!(vim.key(&Key::named("shift-tab"), &cx), Some(vec![Effect::Nest { out: true, count: 1 }]));

@@ -22,7 +22,7 @@ use pile_markdown::rangeset::{RangeSet, RangeValue, side};
 use pile_markdown::reveal::{Freeze, Reveal, RevealInput};
 use pile_markdown::syntax::{BlockId, MarkerKind, NodeKind, ParserFault, SpanKind, Syntax};
 use pile_markdown::{
-    Assoc, ChangeSet, Config, Edit, EditorState, Effect, HistoryPolicy, Input, Isolate, Origin, SelRange, Selection, Text,
+    Assoc, ChangeSet, Config, Edit, EditorState, Effect, HistoryPolicy, Input, Isolate, Origin, Px, SelRange, Selection, Text,
     Transaction, TransactionSpec, UserEvent, ViewMode,
 };
 
@@ -534,6 +534,19 @@ impl MarkdownEditor {
         Some(p.to_window(Rect { left: rect.left, top: rect.top, right: rect.right + 1.0, bottom: rect.bottom }))
     }
 
+    /// One row down (`forward`) or up from the character at `at`, for a host that keeps a caret of its own, as Vim does
+    /// its block: where ↓ and ↑ would take a caret there ([`motion::row_step`]), or with `select` a selection's head.
+    /// It reads the layout as the last frame and [`Self::lay_out_rows`] left it.
+    pub fn row_step(&self, at: usize, forward: bool, goal: Option<Px>, select: bool) -> motion::RowStep {
+        motion::row_step(&self.state, &self.doc_layout(), at, forward, goal, select)
+    }
+
+    /// Lays out the rows around `pos`, which [`Self::row_step`] reads (D11): the host asks before its keys do, as the
+    /// editor does before its own layout commands.
+    pub fn lay_out_rows(&mut self, pos: usize, window: &Window) {
+        self.lay_out_around(pos, self.row_reach(), window);
+    }
+
     /// The row of an empty document, which has no blocks: one body line at the top.
     pub(crate) fn empty_row(&self) -> Rect {
         let lh = f32::from(self.style.line_height(LineKind::Paragraph));
@@ -803,14 +816,23 @@ impl MarkdownEditor {
     }
 
     /// Opens a held undo group: every edit until [`MarkdownEditor::end_history_group`] is one undo step, whatever
-    /// the time between them or their isolation (Vim's Insert session, `o` included, is one `u`). An undo or redo
-    /// ends it; edits from elsewhere are mapped over it and never join it.
+    /// its isolation (Vim's Insert session, `o` included, is one `u`), except that a paste or a drop is a step of
+    /// its own and a pause (`HistoryConfig::held_pause_ms`) starts the next step. An undo or redo ends it; edits
+    /// from elsewhere are mapped over it and never join it.
     pub fn begin_history_group(&mut self, cx: &mut Context<Self>) {
         self.hold_history(true, cx);
     }
 
     pub fn end_history_group(&mut self, cx: &mut Context<Self>) {
         self.hold_history(false, cx);
+    }
+
+    /// Starts the next step of an open held group, as a pause would (the window went to the background). Does
+    /// nothing when no group is held.
+    pub fn split_history_group(&mut self, cx: &mut Context<Self>) {
+        if self.state.history().is_held() {
+            self.hold_history(true, cx);
+        }
     }
 
     fn hold_history(&mut self, open: bool, cx: &mut Context<Self>) {
@@ -1780,22 +1802,32 @@ impl MarkdownEditor {
         self.view.placement.map_or(0.0, |p| f32::from(p.bounds.size.height))
     }
 
+    /// How far either side of a caret's row a layout command reads: two heading lines.
+    fn row_reach(&self) -> f32 {
+        2.0 * f32::from(self.style.line_height(LineKind::Heading(1)))
+    }
+
+    /// Lays out the rows within `reach` either side of the row holding `pos`, what a layout command reads (D11).
+    fn lay_out_around(&mut self, pos: usize, reach: f32, window: &Window) {
+        if let Some(layout) = self.ensure_pos(pos, window)
+            && let Some((i, start, _)) = self.state.syntax().block_at(pos)
+            && let Some(r) = layout.row_box(pos - start, Assoc::After)
+        {
+            let top = self.view.heights.top_of(i);
+            self.ensure_span(top + r.top - reach, top + r.bottom + reach, window);
+        }
+    }
+
     fn run_layout(&mut self, command: LayoutCommand, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let page = (self.view_height() - f32::from(self.style.line_height(LineKind::Paragraph))).max(0.0);
         // Lay out what the command reads first (D11): the rows around each end, a page further for page motion.
         let reach = match command {
             LayoutCommand::MovePage { .. } => page,
             _ => 0.0,
-        } + 2.0 * f32::from(self.style.line_height(LineKind::Heading(1)));
+        } + self.row_reach();
         let ends: Vec<usize> = self.state.selection().ranges().iter().flat_map(|r| [r.head(), r.anchor()]).collect();
         for pos in ends {
-            if let Some(layout) = self.ensure_pos(pos, window)
-                && let Some((i, start, _)) = self.state.syntax().block_at(pos)
-                && let Some(r) = layout.row_box(pos - start, Assoc::After)
-            {
-                let top = self.view.heights.top_of(i);
-                self.ensure_span(top + r.top - reach, top + r.bottom + reach, window);
-            }
+            self.lay_out_around(pos, reach, window);
         }
         let spec = {
             let layout = self.doc_layout();

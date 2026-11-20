@@ -1,12 +1,14 @@
-title: Vim: j, gg and G on the page land in the text, a column counted from where each line's text starts
+title: Vim: j goes down a row and 1j a line, gg and G on the page too: each lands in the text, never in a marker
 setups: line paragraph
 vim: normal
 start: "plain\n  - item\n- [ ] task"
-expect both: "Aplain\n  - Xitem\n- [ ] Ytask"
+expect both: "Aplain\n  - BXitem\n- [ ] Ytask"
 ---
-// `gg` to `plain`; `j` keeps column 0 of the text: `item`'s first letter, not the hidden indentation.
+// `gg` to `plain`; `j` goes down a row, to where the text starts: `item`'s first letter, not the hidden indentation.
 ggjiX<escape>
-// From `X` (the text's first column), `j` to `task`'s, not into the box's `]`.
+// From `X` (the text's start), `j` to the row of `task`: where its text starts, not into the box's `]`.
 jiY<escape>
 // `gg` to the page's first text, typed at.
 ggiA<escape>
+// `1j` is a line, a column counted from where each line's text starts: `item`'s first letter again (`X`).
+1jiB<escape>

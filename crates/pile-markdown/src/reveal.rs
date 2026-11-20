@@ -173,8 +173,8 @@ impl Reveal {
         Reveal { spans: vec![span], fences: Vec::new() }
     }
 
-    /// This reveal with `ranges` (marker regions) shown too: what a layout measures a line's rows by with its marker
-    /// as source, so the caret entering the marker never changes a height (I4, W10).
+    /// This reveal with `ranges` (marker regions) shown too: what a layout measures a heading's rows by with its `#`s
+    /// as source, so the caret on a heading never changes a height (I4, W10).
     pub fn and_shown(&self, ranges: impl IntoIterator<Item = Range<usize>>) -> Reveal {
         let mut spans = self.spans.clone();
         spans.extend(ranges);

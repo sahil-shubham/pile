@@ -880,12 +880,18 @@ fn perform(h: &mut Harness, step: &Step) {
     }
 }
 
+/// Vim's caret on the character at `at`, as the pad places it (`Pad::place_caret`): the side `After`, since the
+/// block Normal mode draws covers the character after its place.
+pub(super) fn vim_caret(at: usize) -> pile_markdown::Selection {
+    pile_markdown::Selection::single(pile_markdown::SelRange::cursor(at).with_assoc(Some(Assoc::After)))
+}
+
 /// pile's Vim keys (`pile_vim`), fed as the pad feeds them and their effects applied as the pad applies them to
 /// the editor (`pile::pad::Pad::apply_vim`): edits as typing, carets and selections, Tab and ⇧Tab on list items,
 /// undo, the yank register, notices (refused commands), the search's highlights; a search waiting for the page's
 /// search text runs when the editor says it's made. A session can't use what needs the window (leader keys,
 /// saving, links).
-struct VimKeys {
+pub(super) struct VimKeys {
     vim: pile_vim::Vim,
     clipboard: Option<String>,
     /// What Vim said (`Effect::Notice`).
@@ -896,7 +902,7 @@ struct VimKeys {
 
 impl VimKeys {
     /// With the writer's Vim config (`vimrc:`), or none.
-    fn new(vimrc: Option<&str>, h: &mut Harness) -> Self {
+    pub(super) fn new(vimrc: Option<&str>, h: &mut Harness) -> Self {
         let mut vim = pile_vim::Vim::new();
         if let Some(vimrc) = vimrc {
             let config = pile_vim::config::Config::parse(pile_vim::config::Syntax::Vimscript, vimrc, Path::new("vimrc"));
@@ -946,12 +952,28 @@ impl VimKeys {
         true
     }
 
+    /// Presses `keys` as a person types them, for tests beside the sessions: a character each, `<name>` for a named
+    /// key (`<up>`, `<escape>`); Vim takes what it takes and nothing else is pressed.
+    pub(super) fn keys(&mut self, h: &mut Harness, keys: &str) {
+        let mut chars = keys.chars();
+        while let Some(c) = chars.next() {
+            let step = if c == '<' { Step::Key(chars.by_ref().take_while(|&c| c != '>').collect()) } else { Step::Char(c) };
+            self.press(h, &step, std::time::Instant::now());
+        }
+    }
+
     /// Runs `f` with the page as the pad gives it to Vim.
     fn run(
         &mut self,
         h: &mut Harness,
         f: impl FnOnce(&mut pile_vim::Vim, &pile_vim::Ctx) -> Option<Vec<pile_vim::Effect>>,
     ) -> Option<Vec<pile_vim::Effect>> {
+        // The rows `j` and `k` step through are laid out before they're asked, as the pad does (Insert mode takes no
+        // step).
+        if self.vim.mode() != pile_vim::Mode::Insert {
+            let at = h.main().head();
+            h.with_window(|editor, window, cx| editor.update(cx, |ed, _| ed.lay_out_rows(at, window)));
+        }
         let state = h.read(|ed| ed.state().clone());
         let text = state.doc().to_string();
         let main = state.selection().main();
@@ -968,6 +990,12 @@ impl VimKeys {
             Ok(None) => pile_vim::Found::Nothing,
             Err(crate::NotMade) => pile_vim::Found::NotYet,
         };
+        // Display rows as the editor has laid them out, as the pad gives them.
+        let harness = RefCell::new(&mut *h);
+        let step = |from: pile_vim::RowFrom| {
+            let moved = harness.borrow_mut().read(|ed| ed.row_step(from.at, from.forward, from.goal.map(pile_markdown::Px), from.select));
+            pile_vim::RowTo { at: moved.at, goal: moved.goal.map(|goal| goal.0), opens: moved.opens }
+        };
         let cx = pile_vim::Ctx {
             text: &text,
             selection: main.from()..main.to(),
@@ -976,6 +1004,7 @@ impl VimKeys {
             page_start: state.fold().map_or(0, |fold| fold.end),
             page: (!state.config().shows_source()).then_some(&stops as &dyn Fn(usize) -> (usize, usize)),
             search: Some(&find),
+            rows: Some(&step),
         };
         let effects = f(&mut self.vim, &cx);
         let editor = h.editor.clone();
@@ -999,14 +1028,14 @@ impl VimKeys {
                     ed.dispatch(Some(spec), cx);
                 });
             }
-            Effect::Cursor(at) => h.select(Selection::cursor(at)),
+            Effect::Cursor(at) => h.select(vim_caret(at)),
             Effect::Nest { out, count } => {
                 h.update(|ed, cx| {
                     let spec = pile_markdown::commands::structure::nest_list_items(ed.state(), out, count);
                     ed.dispatch(spec, cx);
                 });
                 let at = h.main().from();
-                h.select(Selection::cursor(at));
+                h.select(vim_caret(at));
             }
             Effect::Select { range, head } => {
                 let backward = head == range.start || head < range.end && head - range.start < range.end - head;
@@ -1022,10 +1051,12 @@ impl VimKeys {
                     }
                 });
                 let at = h.main().from();
-                h.select(Selection::cursor(at));
+                h.select(vim_caret(at));
             }
-            Effect::RowDown => h.press("down"),
-            Effect::RowUp => h.press("up"),
+            // Up out of the page's first row: the frontmatter opens, as ↑ does.
+            Effect::OpenFrontmatter => h.update(|ed, cx| {
+                ed.open_frontmatter(cx);
+            }),
             Effect::Notice(text) => self.notices.push(text),
             // The search's highlights, as the pad shows them.
             Effect::SearchTyping { pattern, match_case, from, forward, all } => {

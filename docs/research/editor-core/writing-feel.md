@@ -293,15 +293,18 @@ a marker) or, if it would reshape other lines, when you finish the line (Enter) 
   - **Keys:** typing, ⌫ and ⌦ edit the source a character at a time (`[ ]` → `[x]` ticks the box, `1.` → `2.`
     renumbers, `##` → `#` a level up); Enter, ⇧Enter, Tab and ⇧Tab inside the marker do what they do where the text
     starts, and so does ⌫ at the marker's start (W7, W8). Vim: `0` goes to the marker's start, `^` and `I` to the
-    text's, `h` stops at the marker's start; `j`, `k`, `+`, `-`, `gg`, `G` count columns from each line's text and
-    land in it; Normal and Visual mode Tab and ⇧Tab nest list items and move them out (a count repeats them over
-    the selection, in one step; text that isn't a list item doesn't change). A line's marker is its innermost
-    (`- > q` shows `> `); a selection's end at a line's start belongs to the line above and shows nothing there.
-  - **Heights (I4):** a marker shown in the line can make it wrap. A line with markers keeps the rows its text takes
-    with them shown, whether or not the caret is there (the same reserve as a display formula's source), so the
-    caret entering a marker never changes a height. The cost: a spare row under a line whose drawn text only just
-    fits its rows. A shown marker never shows on a page that isn't parsed (`Config::parse` off shows every line as
-    written) or in source mode (everything shows).
+    text's, `h` stops at the marker's start; `+`, `-`, `gg`, `G`, and `j`, `k` with a count or an operator, count
+    columns from each line's text and land in it, while plain `j` and `k` go by display rows, as ↓ and ↑ do (Sahil,
+    2026-11-20), and land in the text too; Normal and Visual mode Tab and ⇧Tab nest list items and move them out (a
+    count repeats them over the selection, in one step; text that isn't a list item doesn't change). A line's
+    marker is its innermost (`- > q` shows `> `); a selection's end at a line's start belongs to the line above and
+    shows nothing there.
+  - **Heights (I4):** a marker shown in the line can make it wrap. A heading keeps the rows its text takes with its
+    `#`s shown, whether or not the caret is there (the same reserve as a display formula's source). List, task and
+    quote lines first kept that reserve too, at the cost of a spare row under a line whose drawn text only just
+    fits; reported twice (2026-11-02, -16), it was dropped for them (2026-11-20): the caret inside their marker can
+    rewrap the line by a row until it leaves. A shown marker never shows on a page that isn't parsed
+    (`Config::parse` off shows every line as written) or in source mode (everything shows).
 - **W11 — A lone `-` is never a setext underline** (Sahil 2026-10-26, reported twice: "typing `- ` on a new line
   after a line makes the line above it become a heading"; W5 held it only while typed, and leaving the line let
   CommonMark make `something` an H2). pile's parse (vendored pulldown, `VENDOR.md` change 12) reads a line of one

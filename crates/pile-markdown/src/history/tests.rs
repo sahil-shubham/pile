@@ -1036,8 +1036,8 @@ fn hold(state: &EditorState, open: bool) -> EditorState {
 }
 
 #[test]
-fn a_held_group_is_one_step_whatever_the_time_isolation_and_outside_edits() {
-    // Vim's Insert session: `o` (an isolated structure edit), typing minutes apart, an agent's text landing in
+fn a_held_group_is_one_step_whatever_the_isolation_and_outside_edits() {
+    // Vim's Insert session: `o` (an isolated structure edit), typing a minute apart, an agent's text landing in
     // between, then Esc. `u` takes the whole session back and leaves the agent's text.
     let mut state = ty(&mk_state("one"), " two");
     state = hold(&state, true);
@@ -1045,7 +1045,7 @@ fn a_held_group_is_one_step_whatever_the_time_isolation_and_outside_edits() {
     state = state.update(o).state();
     state = timed_type(&state, "three", NOW + 60_000);
     state = receive(&state, "[agent]", 0, 0);
-    state = timed_type(&state, "!", NOW + 600_000);
+    state = timed_type(&state, "!", NOW + 119_000);
     state = hold(&state, false);
     // After Esc, typing is a step of its own.
     state = ty(&state, " after");
@@ -1057,6 +1057,44 @@ fn a_held_group_is_one_step_whatever_the_time_isolation_and_outside_edits() {
     state = command(&state, undo);
     assert_eq!(doc(&state), "[agent]one");
     assert!(undo(&state).is_none());
+}
+
+#[test]
+fn a_pause_starts_the_next_step_of_a_held_group() {
+    // An Insert session left open over lunch: the morning's writing and the afternoon's are two steps, so one
+    // `u` never takes back hours of writing.
+    let mut state = hold(&mk_state(""), true);
+    state = timed_type(&state, "morning", NOW);
+    state = timed_type(&state, " notes", NOW + 119_999);
+    state = timed_type(&state, " afternoon", NOW + 119_999 + 120_000);
+    state = timed_type(&state, " more", NOW + 119_999 + 120_001);
+    state = command(&state, undo);
+    assert_eq!(doc(&state), "morning notes");
+    state = command(&state, undo);
+    assert_eq!(doc(&state), "");
+}
+
+#[test]
+fn a_paste_is_a_step_of_its_own_in_a_held_group() {
+    let paste = |state: &EditorState, text: &str| {
+        state
+            .update(
+                TransactionSpec::edits([Edit::insert(state.doc().len(), text)])
+                    .with_user_event(UserEvent::Input(Input::Paste))
+                    .at(NOW + 2),
+            )
+            .state()
+    };
+    let mut state = hold(&mk_state(""), true);
+    state = timed_type(&state, "list:", NOW);
+    state = paste(&state, " a, b, c");
+    state = timed_type(&state, " and d", NOW + 3);
+    state = command(&state, undo);
+    assert_eq!(doc(&state), "list: a, b, c", "the typing after the paste");
+    state = command(&state, undo);
+    assert_eq!(doc(&state), "list:", "the paste alone");
+    state = command(&state, undo);
+    assert_eq!(doc(&state), "");
 }
 
 #[test]

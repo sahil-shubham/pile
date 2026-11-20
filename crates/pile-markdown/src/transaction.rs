@@ -160,8 +160,10 @@ pub enum Effect {
     SyntaxParsed { doc: Text, syntax: Arc<Syntax> },
     Host(Arc<dyn HostEffect>),
     /// Opens (`true`) or closes a held undo group: while it is open every recorded edit joins one step, whatever
-    /// the time between them or their isolation (Vim's Insert session, from `o` to Esc, is one `u`). An undo or
-    /// redo closes it; edits from elsewhere are mapped over it as over any step.
+    /// its isolation (Vim's Insert session, from `o` to Esc, is one `u`), except that a paste or a drop is a step
+    /// of its own and a pause of `HistoryConfig::held_pause_ms` starts the next step. Opening it again while it
+    /// is open starts the next step too. An undo or redo closes it; edits from elsewhere are mapped over it as
+    /// over any step.
     HoldHistory(bool),
 }
 

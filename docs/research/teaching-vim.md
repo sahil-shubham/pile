@@ -84,11 +84,13 @@ system clipboard (`crates/pile-vim/src/lib.rs:5-12`; `docs/PLAN-v0-core-flows.md
 registers, marks, macros, Replace mode, Visual Block, `.` after a Visual change, regex search
 (`docs/PLAN-v0-core-flows.md:238-239`). Two behaviours matter for prose:
 
-- **`j`, `k` and the arrows move by line, not by row** in Normal mode (`crates/pile-vim/src/lib.rs:475-476`,
-  `:507-508`, `:710-722`); `gj`/`gk` move by displayed row (`:416-417`, `:610-620`). A paragraph written without
-  hard line breaks is one line, so wherever a line is longer than the column (106 characters at the base width,
-  `docs/PLAN-v0-core-flows.md:184-186`), `j` crosses all its rows at once. In Insert mode, and with Vim off, ↓
-  moves one row.
+- **`j`, `k` and the arrows move by display row** in Normal and Visual mode (Sahil, 2026-11-20, after his feedback of
+  2026-11-12, "weird behaviour of j/k when moving in the same line which is long": his own Neovim has LazyVim's
+  `j` as `v:count == 0 ? 'gj' : 'j'`). A paragraph written without hard line breaks is one line, so wherever a line
+  is longer than the column (106 characters at the base width, `docs/PLAN-v0-core-flows.md:184-186`), `j` goes down
+  one row of it, as ↓ does in Insert mode and with Vim off. With a count or an operator (`3j`, `dj`) they are lines,
+  and `gj`/`gk` are rows however many. Before, `j` crossed all of a line's rows at once, `k` on the page's first
+  line walked them (it was the editor's ↑) and `j` on its last line did nothing.
 - **⌃ keys are swallowed in Normal mode.** Only Ctrl-R, Ctrl-D and Ctrl-U mean something; ⌃A, ⌃E, ⌃K and the rest
   are taken and dropped (`crates/pile-vim/src/lib.rs:460-471`), so the Mac's Emacs keys work only in Insert mode.
 
@@ -331,12 +333,12 @@ Criteria, from how the page teaches Markdown: **in place** (taught where the key
 | 13 | **A Learn page** written as a pile page, practice on its own text, checks itself | **Yes.** Neovim's tutor shows it works and how (✓/✗ from expected lines kept beside the page). Lessons of a few minutes each. Every exercise is also a writing session (`start`, keys, expected bytes; `sessions.rs:14-35`), so a change to pile-vim that breaks a lesson fails a test. §6.4. |
 | 14 | **Help → Vim**, a cheat sheet from the same table | **Yes.** Today Help has only the Space keys. Sections: moving, changing, objects, finding, pile's own (Space, `gd`, Tab), and "not in pile's Vim". Reference, not teaching (Lane), so it's cheap and secondary. |
 | 15 | **Counts of what you used** | **Yes, local.** Beside each row in Help → Vim: used this week. Shows what's next to learn, and is the measurement in §7. Counts of keys, never text; kept in `.pile/`, never sent (`docs/PLAN-roadmap.md:57`: "No account, no telemetry"). |
-| 16 | A first-week order (hjkl → w/b → operators → text objects) | **Yes, as the Learn page's order, never pushed** — but not hjkl first. Arrows already work in Normal mode (`lib.rs:473-476`) and `j` crosses a whole paragraph, so for prose hjkl is the least useful first step. §6.5. |
+| 16 | A first-week order (hjkl → w/b → operators → text objects) | **Yes, as the Learn page's order, never pushed** — but not hjkl first. Arrows already work in Normal mode (`lib.rs:473-476`, by row, as `j` and `k` since 2026-11-20), so for prose hjkl is the least useful first step. §6.5. |
 | 17 | Vim on by default | **No.** Writers' apps don't, §3.2-3.3 is what a newcomer would meet, and the iPhone has none. |
 | 18 | Ask at first launch (Zed's checkbox) | **No.** It puts jargon in front of every writer to serve a minority who'll look for it anyway. Settings and the offer (19) reach them. |
 | 19 | **Offer it once** to someone who shows Vim habits with it off | **Yes.** Signals: `:w`/`:wq` then Return typed as text; Esc followed within a second by `dd`, `:w`, `jk`, `jj` or `hjkl`. Measured: none of `:w`, `jk`, `jj` occurs in 128,569 words of English prose; `jk` alone is useless in Dutch (§3.4). A line under the title bar, once, remembered like `focus_explained`. |
 | 20 | Pages open in Insert mode, as an option or while learning (Sublime's default, Zed's `default_mode`) | **Ask Sahil.** It removes most of §3.2. It changes his chosen behaviour (`PLAN-v0-core-flows.md:237`), so at most a setting, on while learning. |
-| 21 | `j`/`k` by displayed row (what `gj`/`gk` do) | **Ask Sahil.** For wrapped prose it's what a newcomer expects; it isn't Vim's default, and his Obsidian vimrc didn't remap it. |
+| 21 | `j`/`k` by displayed row (what `gj`/`gk` do) | **Decided, Sahil 2026-11-20: yes.** For wrapped prose it's what a newcomer expects, and it's what his own Neovim does (LazyVim's `j` and `k` are `gj` and `gk` without a count); only his Obsidian vimrc didn't remap it. A count or an operator keeps them linewise (`3j`, `dj`). |
 | 22 | Selection first, as Helix and Kakoune | **No.** It would change every key Sahil and Vim users know. Visual mode gives the same "see it, then act" inside Vim: the Learn page can teach `v` + motion + `d` early. |
 | 23 | Point to vimtutor or Vim Adventures | **Yes, with a warning**: they teach `U`, `:s`, `R`, registers and marks, which pile lacks (§3.5). |
 | 24 | The agent as tutor ("how do I delete a paragraph?") | **Later.** Once the built-in `pile` skill exists (`docs/PLAN-roadmap.md:126-127`), generated from the same table, so it never suggests a key pile lacks. Needs an agent set up. |

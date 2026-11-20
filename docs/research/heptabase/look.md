@@ -101,6 +101,10 @@ doesn't drag the window; the rest of the bar does. A week across two months name
 edge with days narrower than a finger, wider still in Menlo, and with no pointer it would never brighten. Code:
 `crates/pile/src/pad/week.rs`; tests: `crates/pile/tests/week_strip.rs`.
 
+A stem's name follows the strip, in the labels' colour and on their line ("› work", "› trip › packing" for a
+stem's stem; 2026-11-20, after "I anyway wrote it when I was creating it"), so the bar names the note shown: the
+chip is its day. Where the strip doesn't fit, the title says both: "Friday, 30 October 2026 › work".
+
 **Second round (2026-10-29), from Sahil using it:** the strip fades between dim and full instead of switching
 (150 ms easing out as the pointer arrives, 200 ms easing in and out as it leaves, turned back from wherever it is;
 at once with Reduce Motion), and each dot names a note: the page first, then the stems by name with each stem's

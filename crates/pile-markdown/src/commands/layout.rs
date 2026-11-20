@@ -152,13 +152,54 @@ pub fn move_vertically(state: &EditorState, layout: &dyn Layout, forward: bool, 
             // The goal is the head's x; moving from the anchor end starts afresh.
             caret(end, forward).with_goal_x(r.goal_x().filter(|_| end == r.head()))
         };
-        let moved = vertical(state, layout, start, forward, distance, true, &opened);
-        if distance.is_none() && crosses_onto_closing_fence(state, start.head(), moved.head(), forward) {
-            return vertical(state, layout, moved, forward, None, true, &opened);
-        }
-        moved
+        step_over_fences(state, layout, start, forward, distance, &opened)
     })?;
     Some(if opened.get() { spec.with_user_event(UserEvent::Select(Select::Unfold)) } else { spec })
+}
+
+/// One vertical step of a caret, over a fenced code block's closing fence if it would land there (W9). Page motion
+/// (`distance`) lands where it lands.
+fn step_over_fences(state: &EditorState, layout: &dyn Layout, start: SelRange, forward: bool, distance: Option<f32>, opened: &Cell<bool>) -> SelRange {
+    let moved = vertical(state, layout, start, forward, distance, true, opened);
+    if distance.is_none() && crosses_onto_closing_fence(state, start.head(), moved.head(), forward) {
+        return vertical(state, layout, moved, forward, None, true, opened);
+    }
+    moved
+}
+
+/// What one row down or up came to for a caret of a host's own ([`row_step`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowStep {
+    /// Where the caret lands: on a row's last character, never at the end of a row that wraps (which is the next
+    /// row's start, drawn on that row); at the document's start or end where the step ran out of rows.
+    pub at: usize,
+    /// The x the step aimed at, to give the next one. Kept at the document's edges, where ↑ and ↓ clear it: a host
+    /// whose caret stays put there keeps its column.
+    pub goal: Option<Px>,
+    /// The step went up out of the page's first row into the frontmatter folded above it (D26): `at` is where the
+    /// caret goes once the host opens it ([`super::open_frontmatter`]).
+    pub opens: bool,
+}
+
+/// One row down or up from a caret a host keeps itself, as Vim does its block: the step ↓ and ↑ take
+/// ([`move_vertically`]: from the page's first row, ↑ opens the frontmatter; a code fence's closing line is passed
+/// over), or with `select` the step ⇧↓ and ⇧↑ take a selection's head ([`select_vertically`]). `at` is the character
+/// the caret is on, so the side `After`, whatever the host's selection says: a block covers the character after its
+/// place, which at a row's start is on that row, and ↑ from there goes up exactly one row. `goal` is the x the steps
+/// before it aimed at; `None` aims where the caret is.
+pub fn row_step(state: &EditorState, layout: &dyn Layout, at: usize, forward: bool, goal: Option<Px>, select: bool) -> RowStep {
+    let (left, _) = layout.content_bounds();
+    let goal = goal.or_else(|| layout.coords_at(at, Assoc::After).map(|r| Px(r.left - left)));
+    let start = SelRange::cursor(at).with_assoc(Some(Assoc::After)).with_goal_x(goal);
+    let opened = Cell::new(false);
+    let moved = if select { vertical(state, layout, start, forward, None, false, &opened) } else { step_over_fences(state, layout, start, forward, None, &opened) };
+    let head = moved.head();
+    // Past a row's end the scan answers with the next row's start on its `Before` side, the end of the row it came
+    // to: its last character is where a block caret goes.
+    let row_end = moved.assoc() == Some(Assoc::Before)
+        && matches!((layout.coords_at(head, Assoc::Before), layout.coords_at(head, Assoc::After)), (Some(a), Some(b)) if a.top != b.top);
+    let at = if row_end { char_before(state, head).unwrap_or(head) } else { head };
+    RowStep { at, goal, opens: opened.get() }
 }
 
 /// Whether a row's motion from `from` to `to` lands on a fenced code block's closing fence line, coming from

@@ -37,11 +37,14 @@ pub struct HistoryConfig {
     pub grouping: Grouping,
     /// `None` joins edits that touch the open step's.
     pub join: Option<JoinFn>,
+    /// A pause this long ends a held group's step: the next edit starts another step in the same group, so an
+    /// Insert session left open for hours is never one undo of it all.
+    pub held_pause_ms: u64,
 }
 
 impl Default for HistoryConfig {
     fn default() -> Self {
-        HistoryConfig { min_depth: 100, grouping: Grouping::FromStart { window_ms: 3000 }, join: None }
+        HistoryConfig { min_depth: 100, grouping: Grouping::FromStart { window_ms: 3000 }, join: None, held_pause_ms: 120_000 }
     }
 }
 
@@ -120,7 +123,8 @@ pub struct History {
     /// Time the open group started.
     group_started: u64,
     prev_user_event: Option<UserEvent>,
-    /// A held group is open ([`Effect::HoldHistory`]): recorded edits join regardless of time and isolation.
+    /// A held group is open ([`Effect::HoldHistory`]): recorded edits join regardless of isolation, short of a
+    /// paste, a drop or a pause.
     held: bool,
     /// The held group has its step: the top event, which the next recorded edit joins.
     held_step: bool,
@@ -229,6 +233,11 @@ fn joinable(event: Option<UserEvent>) -> bool {
     matches!(event, None | Some(UserEvent::Input(Input::Type | Input::Compose)) | Some(UserEvent::Delete(_)))
 }
 
+/// A paste or a drop: a step of its own, in a held group too.
+fn pasted(event: Option<UserEvent>) -> bool {
+    matches!(event, Some(UserEvent::Input(Input::Paste | Input::Drop)))
+}
+
 impl History {
     /// Undoable steps.
     pub fn undo_depth(&self) -> usize {
@@ -241,6 +250,11 @@ impl History {
 
     fn isolate(&self) -> History {
         History { prev_time: None, ..self.clone() }
+    }
+
+    /// Whether a held group is open (it ends at an undo or redo too, not only when let go).
+    pub fn is_held(&self) -> bool {
+        self.held
     }
 
     /// Opens or closes a held group. Opening closes the group before, so the session is a step of its own.
@@ -309,7 +323,13 @@ impl History {
         let compose = user_event == Some(UserEvent::Input(Input::Compose));
         let last = self.done.last();
         let join = match (last, &event.changes) {
-            (Some(last), Some(_)) if self.held => self.held_step && last.changes.as_ref().is_some_and(|c| !c.is_empty()),
+            (Some(last), Some(_)) if self.held => {
+                self.held_step
+                    && last.changes.as_ref().is_some_and(|c| !c.is_empty())
+                    && !pasted(user_event)
+                    && !pasted(self.prev_user_event)
+                    && self.prev_time.is_none_or(|prev| time.saturating_sub(prev) < config.history.held_pause_ms)
+            }
             (Some(last), Some(changes)) if last.changes.as_ref().is_some_and(|c| !c.is_empty()) && joinable(user_event) => {
                 let last_changes = last.changes.as_ref().expect("checked");
                 compose

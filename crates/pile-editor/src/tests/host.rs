@@ -57,7 +57,8 @@ fn events(h: &mut Harness) -> Rc<RefCell<Vec<EditorEvent>>> {
 
 #[test]
 fn a_held_group_is_one_undo_step_and_leaves_the_agents_text() {
-    // Vim: `o`, typing over two minutes with the agent writing meanwhile, Esc, then `u` (pile's
+    // Vim: `o`, typing with the agent writing meanwhile, the last key a minute and a half after the one before
+    // (under the pause that starts a new step), Esc, then `u` (pile's
     // `elsewhere.rs::vim_u_takes_back_the_insert_session_and_leaves_the_agents_text`).
     let clock = ManualClock::new(1_000);
     let mut h = harness("one", Config { clock: clock.clone(), ..Config::default() });
@@ -67,9 +68,9 @@ fn a_held_group_is_one_undo_step_and_leaves_the_agents_text() {
     h.update(|ed, cx| ed.begin_history_group(cx));
     h.press("enter");
     h.input("three");
-    clock.advance(60_000);
+    clock.advance(45_000);
     h.update(|ed, cx| ed.apply_external(ChangeSet::of([Edit::insert(0, "[agent] ")], ed.text().len()), Origin::agent(), cx));
-    clock.advance(60_000);
+    clock.advance(45_000);
     h.input("!");
     h.update(|ed, cx| ed.end_history_group(cx));
     assert_eq!(h.text(), "[agent] one two\n\nthree!");

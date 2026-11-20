@@ -260,6 +260,13 @@ Rendering is a function of `(text, parse, selection)`.
   eagerly and into older events lazily when those are popped (`history.ts:276-305`). Undo after an agent edit
   undoes the user's own edit, shifted correctly.
 - **Undo clears marked text** (Zed `editor.rs:7981-7999`) and carries `scroll_into_view`.
+- **A held group** (`Effect::HoldHistory`, Vim's Insert session from `o` or `cw` to Esc) joins every edit into
+  one step whatever its isolation, but never across a paste or a drop (each is a step of its own) or a pause of
+  `held_pause_ms` (pile: 120 s, the pause between moments in History), and the host starts its next step when the
+  window goes to the background. pile keeps Insert mode as a resting state, so an unbounded session once held a
+  whole day's page: one ⌘Z took it back and the paste after it ended redo (feedback 2026-11-19). An undo that
+  takes back 200 bytes or more of writing from before such a pause says so under the title bar, with ⌘⇧Z and
+  History (⌘⇧H).
 - **Tests run with an injected clock and grouping off unless opted in** ("a footgun", Zed `text.rs:225-230`). The
   CM6 history test suite is ported as-is (`commands/test/test-history.ts`).
 
@@ -399,14 +406,22 @@ CM6 enforces "selection-dependent decorations may not add block widgets or hide 
   - **Keys:** typing, ⌫ and ⌦ edit the source like text (`[ ]`→`[x]`, `1.`→`2.`, `##`→`#`). Enter, ⇧Enter, Tab
     and ⇧Tab inside a marker act as at the text's start, and so does ⌫ at the marker's start
     (`commands::caret_out_of_marker`). pile's Vim: `0` to the marker's start, `^`/`I` to the text's, `h` stops at
-    the marker's start; `j`, `k`, `+`, `-`, `gg` and `G` count columns from where each line's text starts and land
-    in the text, never in a marker or hidden indentation; Tab and ⇧Tab in Normal and Visual mode nest and lift
-    list items only (`structure::nest_list_items`; a count repeats over the selection each time leaves, one undo
-    step, Visual mode ends, `.` doesn't repeat them).
+    the marker's start; `+`, `-`, `gg`, `G` and `j`, `k` with a count or an operator (`3j`, `dj`) count columns from
+    where each line's text starts and land in the text, never in a marker or hidden indentation; plain `j` and `k`
+    and the arrows go by display rows, one step of ↓ and ↑ (`commands::layout::row_step`: a block caret sits on a
+    character, so on the row that character starts when it starts one, and it lands on a row's last character, never
+    at its end), `k` out of the page's first row opens the frontmatter (D26), and the x they aim at holds while the
+    caret stays where they left it (Sahil, 2026-11-20, after feedback 2026-11-12: a paragraph is one line, and `j`
+    crossed all of it, while `k` on the page's first line walked its rows and `j` on its last did nothing);
+    Tab and ⇧Tab in Normal and Visual mode nest and lift list items only (`structure::nest_list_items`; a count
+    repeats over the selection each time leaves, one undo step, Visual mode ends, `.` doesn't repeat them).
   - **Clicks:** a click in a shown source puts the caret there; a click on a drawn box ticks it.
-  - **I4:** a line with markers keeps the rows its text takes with every marker in it shown, whether or not the
-    caret is there (`layout.rs`, the same reserve as a display formula's source), so a reveal never changes a
-    height. The cost: a spare row under a line whose drawn text only just fits.
+  - **I4:** a heading keeps the rows its text takes with its `#`s shown, whether or not the caret is there
+    (`layout.rs`, the same reserve as a display formula's source), since its `#`s show anywhere on its line and
+    moving through headings never changes a height. List, task and quote lines keep only the rows their drawn
+    text takes (Sahil, 2026-11-20, after feedback 2026-11-02 and -16: the old reserve left a spare row under
+    about one task in nine of 80+ characters, moving the next item down); the caret inside such a marker can
+    rewrap its line by a row until it leaves, as inline reveals do.
   - Not on an unparsed page (`Config::parse` off: no markers in its syntax, every line as written) nor in source
     mode, which shows everything.
   - **Bare markers:** a marker with nothing after it (`#`, `-`, `1.`, `>`) is text on every line (W2), so what is
@@ -894,8 +909,9 @@ switch (E5) the editor gets the whole file, and it keeps both properties:
 
 - **Folded away.** pile's own frontmatter (only keys pile writes) is a folded block of no height. Frontmatter with
   anything else in it, yours or Obsidian's properties, stays shown as the muted block decided on 2026-10-10.
-- **One step up opens it.** ↑ (or Vim `k`) on the page's first line, or ⌘↑ twice, moves the caret into the
-  frontmatter's last line and opens it above; ↓ past its closing `---`, a click in the page or Esc fold it again.
+- **One step up opens it.** ↑ (or Vim `k`: it goes by display rows, like ↑) from the page's first row, or ⌘↑ twice,
+  moves the caret into the frontmatter's last line and opens it above; ↓ past its closing `---`, a click in the page
+  or Esc fold it again.
   The page keeps its place while it opens: the scroll stays anchored to the line you were on, then the caret is
   scrolled into view. A fold opened by moving into it is a deliberate move across a boundary, not reveal, so I4
   still holds for everything the caret merely passes over.

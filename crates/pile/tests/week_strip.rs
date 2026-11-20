@@ -507,6 +507,7 @@ fn the_strip_fades_up_under_the_pointer_and_back(cx: &mut TestAppContext) {
     set_now(None);
 }
 
+/// A note that isn't a day's is titled by the name it was made with, without `.md`.
 #[gpui_kit::test]
 fn a_page_other_than_a_day_keeps_its_title(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -519,7 +520,44 @@ fn a_page_other_than_a_day_keeps_its_title(cx: &mut TestAppContext) {
     app.settle();
     assert_eq!(app.shown(), Some(Shown::File(note)));
     assert!(app.visual().debug_bounds("week").is_none(), "no strip");
-    assert_eq!(app.cx.update(|cx| app.pad.read(cx).title()), "Reading.md");
+    assert_eq!(app.cx.update(|cx| app.pad.read(cx).title()), "Reading");
+    set_now(None);
+}
+
+/// A stem is named in the title bar: its day is the strip's chip and its own name follows the
+/// strip on the labels' line ("› trip › packing" for a stem's stem); its title says both, for the
+/// window's title and wherever the strip doesn't fit. A day's page has no name after the strip.
+#[gpui_kit::test]
+fn a_stem_is_named_after_the_strip(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = launch(cx, dir.path());
+    app.open_note("2026-10-30.trip.packing.md");
+    assert_eq!(
+        app.cx.update(|cx| app.pad.read(cx).title()),
+        "Friday, 30 October 2026 › trip › packing"
+    );
+    assert_eq!(app.chip(), [d(30)]);
+    let stem = app
+        .visual()
+        .debug_bounds("week-stem")
+        .expect("the stem's name after the strip");
+    let sunday = app.day(d(1)).unwrap();
+    assert!(stem.origin.x >= sunday.right(), "after the week: {stem:?} {sunday:?}");
+    assert!(
+        (f32::from(stem.origin.y) - f32::from(sunday.origin.y)).abs() < 0.5,
+        "on the labels' line: {stem:?} {sunday:?}"
+    );
+
+    app.open_note("2026-10-30.work.md");
+    assert_eq!(
+        app.cx.update(|cx| app.pad.read(cx).title()),
+        "Friday, 30 October 2026 › work"
+    );
+    assert!(app.visual().debug_bounds("week-stem").is_some());
+
+    app.click(d(30));
+    assert_eq!(app.shown(), Some(Shown::Day(d(30))));
+    assert!(app.visual().debug_bounds("week-stem").is_none(), "a day's page: just the week");
     set_now(None);
 }
 

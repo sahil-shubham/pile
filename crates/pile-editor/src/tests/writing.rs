@@ -147,24 +147,48 @@ fn a_quote_in_an_item_shows_its_own_marker_with_the_bullet_drawn() {
     assert_eq!(h.main().head(), item - 1, "then the line above, never the hidden `- `");
 }
 
-/// I4 under W10: a marker shown as its source can make its line wrap; the line keeps the rows that takes whether
-/// or not the caret is in it, so no height on the page depends on the caret.
+/// I4 under W10: a heading's `#`s shown as their source can make its line wrap; the line keeps the rows that takes
+/// whether or not the caret is on it, so moving through headings never changes a height.
 #[test]
-fn a_shown_marker_never_changes_a_height() {
-    for (marker, into) in [("## ", "right"), ("- [ ] ", "left"), ("1. ", "left"), ("> ", "left")] {
+fn a_shown_heading_marker_never_changes_a_height() {
+    for words in 1..40 {
+        let text = format!("## {}", vec!["word"; words].join(" "));
+        let mut h = Harness::new(&format!("{text}\n\nend"), 300., 800.);
+        h.select(Selection::cursor(text.len() + 2));
+        let away = h.read(|ed| ed.content_height());
+        h.select(Selection::cursor(0));
+        let shown = h.read(|ed| ed.shown_text(0)).unwrap();
+        assert!(shown.starts_with("##"), "{shown:?}");
+        assert_eq!(h.read(|ed| ed.content_height()), away, "{text:?}");
+    }
+}
+
+/// A list item, a task or a quote holds the rows its drawn text takes and no more: a line that only just fits beside
+/// its bullet, box or bar has no empty row under it, so the next item sits right under it (feedback 2026-11-02 and
+/// -16). ← into the marker shows its source, and the line may take one more row until the caret leaves it.
+#[test]
+fn an_item_holds_only_the_rows_its_drawn_text_takes() {
+    for marker in ["- [ ] ", "1. ", "- ", "> "] {
         for words in 1..40 {
             let text = format!("{marker}{}", vec!["word"; words].join(" "));
-            let mut h = Harness::new(&format!("{text}\n\nend"), 300., 800.);
-            h.select(Selection::cursor(text.len() + 2));
+            let doc = format!("{text}\n\nend");
+            let mut h = Harness::new(&doc, 300., 800.);
+            h.select(Selection::cursor(doc.len()));
+            let (rows, height, line) = h.read(|ed| {
+                let (i, _, _) = ed.state().syntax().block_at(0).unwrap();
+                let layout = &ed.view.laid[&i];
+                let unit = layout.slots[layout.plan.unit_at(0)].unit.as_ref().unwrap();
+                (unit.rows(), unit.height(), unit.line_height)
+            });
+            assert_eq!(height, line * rows as f32, "{text:?}: {rows} drawn rows");
             let away = h.read(|ed| ed.content_height());
-            // In the marker: a heading's shows anywhere on its line; an item's or quote's once ← steps into it.
-            h.select(Selection::cursor(if into == "right" { 0 } else { marker.len() }));
-            if into == "left" {
-                h.press("left");
-            }
-            let shown = h.read(|ed| ed.shown_text(0)).unwrap();
-            assert!(shown.starts_with(marker.trim_end()), "{shown:?}");
-            assert_eq!(h.read(|ed| ed.content_height()), away, "{text:?}");
+            h.select(Selection::cursor(marker.len()));
+            h.press("left");
+            assert!(h.read(|ed| ed.shown_text(0)).unwrap().starts_with(marker.trim_end()));
+            let more = h.read(|ed| ed.content_height()) - away;
+            assert!(more.abs() < 0.5 || (more - line).abs() < 0.5, "{text:?}: at most one row more with the marker shown");
+            h.select(Selection::cursor(doc.len()));
+            assert_eq!(h.read(|ed| ed.content_height()), away, "{text:?}: back once the caret leaves");
         }
     }
 }
