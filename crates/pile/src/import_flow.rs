@@ -690,7 +690,7 @@ fn capitalized(text: &str) -> String {
 
 // ---- The command line ---------------------------------------------------------------------------
 
-const USAGE: &str = "usage: pile import obsidian <vault> [<pile>] [--dry-run] [--leave-out FOLDER]... [--lookalikes-as-notes]
+pub const USAGE: &str = "usage: pile import obsidian <vault> [<pile>] [--dry-run] [--leave-out FOLDER]... [--lookalikes-as-notes]
 
 Copies an Obsidian vault into a pile (by default $PILE_DIR, else ~/Pile; a folder that isn't there
 yet becomes a new pile). Daily notes become days/YYYY-MM-DD.md, everything else keeps its folders,

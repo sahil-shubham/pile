@@ -91,6 +91,8 @@ pub struct Config {
     pub root: PathBuf,
     /// Where thread files go (`.pile/threads`).
     pub threads: PathBuf,
+    /// pile's manual, for the `manual` tool.
+    pub manual: Arc<tools::Manual>,
 }
 
 impl Session {
@@ -208,10 +210,12 @@ impl<F: FnMut(Event)> Worker<F> {
         ];
 
         // The page last: feedback says where it was said from.
-        let mut tools = Tools::new(&self.config.root).with_open(
-            &self.config.root.join(&question.note),
-            question.note_text.clone(),
-        );
+        let mut tools = Tools::new(&self.config.root)
+            .with_manual(self.config.manual.clone())
+            .with_open(
+                &self.config.root.join(&question.note),
+                question.note_text.clone(),
+            );
         if let (Some(page), Some(text)) = (&question.page, &question.page_text) {
             tools = tools.with_open(&self.config.root.join(page), text.clone());
         }
@@ -335,6 +339,7 @@ fn describe(call: &ToolCall) -> String {
     match call.name.as_str() {
         "search" => pick("query").map(|q| format!("\"{q}\"")),
         "read_skill" => pick("name"),
+        "manual" => pick("section").or(Some("contents".to_owned())),
         "note_feedback" => pick("about").or(Some(tools::FEEDBACK.to_owned())),
         _ => pick("path").map(|p| {
             if p.is_empty() {
@@ -376,6 +381,9 @@ pub fn system_prompt(root: &std::path::Path) -> String {
          they copy what they want. Paths are relative to the pile folder.\n\
          When they tell you something about pile itself (how it looks, feels, works or fails), call \
          note_feedback with it, then say briefly that you noted it.\n\
+         When they ask what pile can do or how to do something in it (a key, a menu command, a \
+         setting, sync, history, the command line), read pile's manual with the manual tool and \
+         answer from it rather than guessing.\n\
          Be brief and concrete. Write in markdown."
     );
     if let Ok(soul) = std::fs::read_to_string(root.join("agent/SOUL.md"))

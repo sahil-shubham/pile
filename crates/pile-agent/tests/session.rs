@@ -2,10 +2,12 @@
 
 use std::fs;
 use std::sync::mpsc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use pile_agent::fake::{FakeModel, Reply};
 use pile_agent::store;
+use pile_agent::tools::{Manual, ManualSection};
 use pile_agent::{Config, Endpoint, Event, Question, Session};
 use serde_json::json;
 
@@ -28,6 +30,13 @@ fn setup(model: &FakeModel) -> Setup {
         },
         root: dir.path().to_path_buf(),
         threads: dir.path().join(".pile/threads"),
+        manual: Arc::new(Manual {
+            sections: vec![ManualSection {
+                id: "saving".into(),
+                title: "Saving and history".into(),
+                markdown: "There's no Save command.".into(),
+            }],
+        }),
     };
     let session = Session::spawn(config, move |e| {
         let _ = tx.send(e);
@@ -170,6 +179,49 @@ fn feedback_about_pile_is_written_down() {
 }
 
 #[test]
+fn questions_about_pile_are_answered_from_its_manual() {
+    let model = FakeModel::start(vec![
+        Reply::Tool {
+            name: "manual",
+            arguments: json!({"section": "saving"}),
+        },
+        Reply::Text(vec!["Nothing to save: pile keeps every keystroke."]),
+    ]);
+    let s = setup(&model);
+    s.session.ask(question("how do I save?", vec![]));
+    s.session.settle();
+    let events: Vec<Event> = s.events.try_iter().collect();
+    assert_eq!(
+        events[0],
+        Event::Tool {
+            name: "manual".into(),
+            detail: "saving".into()
+        }
+    );
+    assert_eq!(events.last(), Some(&Event::Done));
+    let requests = model.requests();
+    // The model is told to answer such questions from the manual, and has the tool.
+    assert!(
+        requests[0]["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("with the manual tool")
+    );
+    assert!(
+        requests[0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["function"]["name"] == "manual")
+    );
+    let second = requests[1]["messages"].as_array().unwrap();
+    assert_eq!(
+        second.last().unwrap()["content"],
+        "# Saving and history\n\nThere's no Save command."
+    );
+}
+
+#[test]
 #[allow(clippy::single_range_in_vec_init)]
 fn stopping_keeps_what_arrived_and_the_thread_goes_on() {
     let model = FakeModel::start(vec![Reply::Hang("Half an"), Reply::Text(vec!["Next."])]);
@@ -246,6 +298,7 @@ fn errors_say_what_happened() {
             endpoint: unreachable,
             root: s.dir.path().into(),
             threads: s.dir.path().join("t"),
+            manual: Default::default(),
         },
         move |e| {
             let _ = tx.send(e);

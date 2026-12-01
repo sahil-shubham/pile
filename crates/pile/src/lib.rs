@@ -12,6 +12,7 @@ pub mod icon;
 pub mod import_flow;
 pub mod images;
 pub mod links;
+pub mod manual;
 pub mod markdown;
 pub mod pad;
 pub mod perf;
@@ -263,6 +264,7 @@ pub fn init(cx: &mut App) {
     quick_open::init(cx);
     pad::find::init(cx);
     sidebar::init(cx);
+    manual::init(cx);
     #[cfg(target_os = "macos")]
     update::init(cx);
     cx.on_action(|_: &Quit, cx| cx.quit());
@@ -595,6 +597,7 @@ pub fn menus(
             MenuItem::action("Private Mode", TogglePrivate).checked(private),
         ]),
         Menu::new("Help").items([
+            MenuItem::action("pile Manual", manual::ShowManual),
             MenuItem::action("Keyboard Shortcuts", ShowShortcuts),
             MenuItem::separator(),
             MenuItem::action("Send Feedback…", feedback::SendFeedback),

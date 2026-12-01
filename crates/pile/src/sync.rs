@@ -1208,7 +1208,7 @@ pub fn finished_adding(cx: &mut App, from: &Connection, name: &str) {
 
 // ---- `pile sync …` --------------------------------------------------------------------------
 
-const USAGE: &str = "usage: pile sync connect | invite <device> | link | kit | join | now | status | forget | server …\n\
+pub const USAGE: &str = "usage: pile sync connect | invite <device> | link | kit | join | now | status | forget | server …\n\
 connect   ask for an S3-compatible bucket's details (its endpoint, or a Cloudflare account id for R2; the region; \
 the bucket; an access key id and secret), or a folder (file:///…, as links take), and its recovery words if it \
 already holds a pile; check it, and keep it in the Keychain (with a new encryption key for an empty one)\n\

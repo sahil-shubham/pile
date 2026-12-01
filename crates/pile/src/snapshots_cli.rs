@@ -12,9 +12,9 @@ use pile_core::backup;
 
 use crate::settings::Settings;
 
-const SNAPSHOTS: &str = "usage: pile snapshots [--from DIR]";
-const BACKUP: &str = "usage: pile backup [--to DIR]";
-const RESTORE: &str = "usage: pile restore <name|latest> --to DIR [--from DIR] [PATH...]\n\
+pub const SNAPSHOTS: &str = "usage: pile snapshots [--from DIR]";
+pub const BACKUP: &str = "usage: pile backup [--to DIR]";
+pub const RESTORE: &str = "usage: pile restore <name|latest> --to DIR [--from DIR] [PATH...]\n\
 Restores into DIR, which must not exist or be empty; PATHs (files or folders in the pile) limit it.";
 
 enum Command {

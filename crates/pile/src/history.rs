@@ -10,7 +10,7 @@ use pile_core::doc::doc_id;
 use pile_core::log::{Record, Target, history, state_at};
 use pile_core::page::Page;
 
-const USAGE: &str = "usage: pile history <path> [--timeline | --seq N | --at TIME]\n\
+pub const USAGE: &str = "usage: pile history <path> [--timeline | --seq N | --at TIME]\n\
 TIME is RFC 3339 (2026-10-08T14:00:00+05:30), a local date-time (2026-10-08T14:00) or a local time today (14:00).";
 
 pub fn run(args: &[String]) -> i32 {

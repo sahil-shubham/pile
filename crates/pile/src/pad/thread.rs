@@ -711,6 +711,7 @@ impl Pad {
                 endpoint,
                 root: root.clone(),
                 threads: self.pile.private().join("threads"),
+                manual: crate::manual::for_agent(cx),
             };
             thread.session = Some(Session::spawn(config, move |event| {
                 let _ = tx.send(event);

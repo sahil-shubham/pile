@@ -1,16 +1,18 @@
 //! Help → Keyboard Shortcuts: every key pile answers to, in a window of its own, grouped like the
-//! menus (`crate::menus`), then the keys that work in the page, in a thread note, in the picker,
-//! and Vim's. The keys are read from the keymap as the window opens, so the list says what the
-//! keys do, not what they did when it was written. Vim reads its keys itself, so its part comes
-//! from its own tables (`vim::COMMANDS`, `vim::LEADER_KEYS`) and the writer's config (the keys
-//! their Vim maps to Esc), with the one place recommended to learn it
-//! (`docs/research/teaching-vim.md` §6.6). Settings → Editor → See the keys opens the window there.
+//! menus (`crate::menus`), then the keys that work in the page (writing, formatting, tables), in
+//! the find bar, in a thread note, in the image viewer, in the picker, and Vim's. The keys are read
+//! from the keymap as the window opens, so the list says what the keys do, not what they did when
+//! it was written. Vim reads its keys itself, so its part comes from its own tables
+//! (`vim::COMMANDS`, `vim::LEADER_KEYS`) and the writer's config (the keys their Vim maps to Esc),
+//! with the one place recommended to learn it (`docs/research/teaching-vim.md` §6.6). Settings →
+//! Editor → See the keys opens the window there. Help → pile Manual (`crate::manual`) lists the
+//! same keys from the same functions.
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
     Action, AnyElement, AnyWindowHandle, App, ClickEvent, Context, Entity, FocusHandle, Focusable,
-    FontWeight, IntoElement, KeyBinding, MenuItem, Render, ScrollHandle, SharedString, WeakEntity,
-    Window, div, px, relative,
+    FontWeight, IntoElement, KeyBinding, KeyContext, Keymap, MenuItem, Render, ScrollHandle,
+    SharedString, WeakEntity, Window, div, px, relative,
 };
 use pile_vim::{self as vim, Leader};
 
@@ -53,11 +55,12 @@ pub struct Row {
 
 /// Opens Keyboard Shortcuts, or brings it forward if it's open.
 pub fn open(cx: &mut App) {
-    if let Some((window, _)) = window(cx)
-        && window
-            .update(cx, |_, window, _| window.activate_window())
-            .is_ok()
-    {
+    if let Some((window, _)) = window(cx) {
+        // Deferred: chosen with Keyboard Shortcuts in front, Help → Keyboard Shortcuts arrives
+        // inside its window's own update, which holds the window.
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, _| window.activate_window());
+        });
         return;
     }
     let options = crate::windows::window_options("Keyboard Shortcuts", 520., 680., cx);
@@ -92,14 +95,120 @@ pub fn window(cx: &App) -> Option<(AnyWindowHandle, Entity<Shortcuts>)> {
 pub fn sections(cx: &App) -> Vec<Section> {
     let keymap = cx.key_bindings();
     let keymap = keymap.borrow();
-    let row = |what: &str, action: &dyn Action| -> Option<Row> {
-        let mut keys: Vec<String> = Vec::new();
-        for binding in keymap.bindings_for_action(action) {
-            let key = mac_keys(binding);
-            if !keys.contains(&key) {
-                keys.push(key);
+    let mut sections: Vec<Section> = Vec::new();
+    for command in menu_commands() {
+        let keys = keys_for(&keymap, command.action.as_ref());
+        if keys.is_empty() {
+            continue;
+        }
+        let row = Row {
+            what: command.name,
+            keys,
+        };
+        // A submenu's items list under the menu holding it (Edit → Find).
+        match sections.last_mut() {
+            Some(section) if section.title == command.menus[0] => section.rows.push(row),
+            _ => sections.push(Section {
+                title: command.menus[0].clone(),
+                under: None,
+                rows: vec![row],
+            }),
+        }
+    }
+    sections.extend(place_sections(&keymap));
+    sections.extend(vim_sections(&crate::vim_config::config(cx)));
+    sections
+}
+
+/// A command in the menu bar: the menus it's in, outermost first (Edit, then Find), its name
+/// and its action.
+pub struct MenuCommand {
+    pub menus: Vec<SharedString>,
+    pub name: SharedString,
+    pub action: Box<dyn Action>,
+}
+
+/// Every command in the menu bar (`crate::menus`), in its order.
+pub fn menu_commands() -> Vec<MenuCommand> {
+    fn walk(items: Vec<MenuItem>, menus: &[SharedString], commands: &mut Vec<MenuCommand>) {
+        for item in items {
+            match item {
+                MenuItem::Action { name, action, .. } => commands.push(MenuCommand {
+                    menus: menus.to_vec(),
+                    name,
+                    action,
+                }),
+                MenuItem::Submenu(menu) => {
+                    let mut inside = menus.to_vec();
+                    inside.push(menu.name);
+                    walk(menu.items, &inside, commands);
+                }
+                _ => {}
             }
         }
+    }
+    let mut commands = Vec::new();
+    for menu in crate::menus(
+        false,
+        false,
+        false,
+        false,
+        crate::WritingModes::default(),
+        crate::settings::ImagePreviews::default(),
+    ) {
+        walk(menu.items, std::slice::from_ref(&menu.name), &mut commands);
+    }
+    commands
+}
+
+/// Every key bound to `action`, as the Mac writes them, each once, in the order they were bound.
+pub fn keys_for(keymap: &Keymap, action: &dyn Action) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for binding in keymap.bindings_for_action(action) {
+        let key = mac_keys(binding);
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+/// The keys of the page's own `action` (pile-editor's), but for those a menu command takes first
+/// in the page: there ⌘0 is View → Actual Size, not Typora's Paragraph, and ⌘L is Ask About
+/// Selection, not Select Line. A key whose first taker leaves it to the page (⌘↩ sends a thread
+/// note, and adds a table row anywhere else) stays.
+fn page_keys(keymap: &Keymap, action: &dyn Action, menus: &[MenuCommand]) -> Vec<String> {
+    let mut page = KeyContext::new_with_defaults();
+    page.add(pile_editor::keymap::CONTEXT);
+    let page = [page];
+    let mut keys: Vec<String> = Vec::new();
+    for binding in keymap.bindings_for_action(action) {
+        let (takers, _) = keymap.bindings_for_input(binding.keystrokes(), &page);
+        let taken = takers
+            .iter()
+            .take_while(|taker| !taker.action().partial_eq(action))
+            .any(|taker| menus.iter().any(|m| m.action.partial_eq(taker.action())));
+        let key = mac_keys(binding);
+        if !taken && !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    keys
+}
+
+/// The keys that work in one place each: the page (writing, formatting, tables), the find bar,
+/// a thread note, the image viewer and the picker. A row without a key isn't listed.
+pub fn place_sections(keymap: &Keymap) -> Vec<Section> {
+    let menus = menu_commands();
+    let row = |what: &str, action: &dyn Action| -> Option<Row> {
+        let keys = keys_for(keymap, action);
+        (!keys.is_empty()).then(|| Row {
+            what: SharedString::from(what.to_owned()),
+            keys,
+        })
+    };
+    let page = |what: &str, action: &dyn Action| -> Option<Row> {
+        let keys = page_keys(keymap, action, &menus);
         (!keys.is_empty()).then(|| Row {
             what: SharedString::from(what.to_owned()),
             keys,
@@ -113,85 +222,100 @@ pub fn sections(cx: &App) -> Vec<Section> {
             rows,
         })
     };
-
-    let mut sections: Vec<Section> = crate::menus(
-        false,
-        false,
-        false,
-        false,
-        crate::WritingModes::default(),
-        crate::settings::ImagePreviews::default(),
-    )
-        .into_iter()
-        .filter_map(|menu| {
-            // A submenu's items list under the menu holding it (Edit → Find).
-            fn rows_of(items: &[MenuItem], row: &dyn Fn(&str, &dyn Action) -> Option<Row>) -> Vec<Option<Row>> {
-                items
-                    .iter()
-                    .flat_map(|item| match item {
-                        MenuItem::Action { name, action, .. } => vec![row(name, action.as_ref())],
-                        MenuItem::Submenu(menu) => rows_of(&menu.items, row),
-                        _ => Vec::new(),
-                    })
-                    .collect()
-            }
-            section(&menu.name, rows_of(&menu.items, &row))
-        })
-        .collect();
-    sections.extend(section(
-        "Find bar",
-        vec![
-            row("Next match", &crate::pad::find::FindBarEnter),
-            row("Previous match", &crate::pad::find::FindBarShiftEnter),
-            row("Replace every match", &crate::pad::find::ReplaceAll),
-            row("The other field", &crate::pad::find::FindBarNextField),
-            row("Close, the match selected", &crate::pad::find::CloseFind),
-        ],
-    ));
-    sections.extend(section(
-        "Writing",
-        vec![
-            row("Continue a list or quote", &pile_editor::keymap::InsertNewline),
-            row("Nest a list item", &pile_editor::keymap::InsertTab),
-            row("Un-nest a list item", &pile_editor::keymap::InsertBacktab),
-        ],
-    ));
-    sections.extend(section(
-        "Thread notes",
-        vec![
-            row("Send the note", &SendQuestion),
-            row("Stop the answer", &StopAnswer),
-        ],
-    ));
-    sections.extend(section(
-        "Image viewer",
-        vec![
-            row("Zoom in", &pile_editor::viewer::ZoomIn),
-            row("Zoom out", &pile_editor::viewer::ZoomOut),
-            row("Actual size", &pile_editor::viewer::ActualSize),
-            row("Zoom to fit", &pile_editor::viewer::ZoomToFit),
-            row("Previous image", &pile_editor::viewer::Previous),
-            row("Next image", &pile_editor::viewer::Next),
-            row("Close", &pile_editor::viewer::Close),
-        ],
-    ));
-    sections.extend(section(
-        "Picker",
-        vec![
-            row("Next result", &quick_open::SelectNext),
-            row("Previous result", &quick_open::SelectPrevious),
-            row("Open", &quick_open::OpenSelected),
-            row("Open in a new window", &quick_open::OpenInNewWindow),
-            row("Close", &quick_open::Close),
-        ],
-    ));
-    sections.extend(vim_sections(&crate::vim_config::config(cx)));
-    sections
+    use pile_editor::keymap as editor;
+    [
+        section(
+            "Find bar",
+            vec![
+                row("Next match", &crate::pad::find::FindBarEnter),
+                row("Previous match", &crate::pad::find::FindBarShiftEnter),
+                row("Replace every match", &crate::pad::find::ReplaceAll),
+                row("The other field", &crate::pad::find::FindBarNextField),
+                row("Close, the match selected", &crate::pad::find::CloseFind),
+            ],
+        ),
+        section(
+            "Writing",
+            vec![
+                page("Continue a list or quote", &editor::InsertNewline),
+                page("A line break in the same paragraph", &editor::InsertLineBreak),
+                page("Nest a list item", &editor::InsertTab),
+                page("Un-nest a list item", &editor::InsertBacktab),
+                page("Check or uncheck a task", &editor::ToggleTaskStatus),
+                page("Select the word", &editor::SelectWord),
+                page("Scroll to the selection", &editor::JumpToSelection),
+                page("Paste as plain text", &editor::PasteAsPlainText),
+            ],
+        ),
+        section(
+            "Formatting",
+            vec![
+                page("Bold", &editor::Strong),
+                page("Italic", &editor::Emphasis),
+                page("Code", &editor::InlineCode),
+                page("Strikethrough", &editor::Strike),
+                page("Link, to the address on the clipboard", &editor::Hyperlink),
+                page("Paragraph", &editor::Paragraph),
+                page("Heading 1", &editor::Heading1),
+                page("Heading 2", &editor::Heading2),
+                page("Heading 3", &editor::Heading3),
+                page("Heading 4", &editor::Heading4),
+                page("Heading 5", &editor::Heading5),
+                page("Heading 6", &editor::Heading6),
+                page("Heading one level up", &editor::IncreaseHeadingLevel),
+                page("Heading one level down", &editor::DecreaseHeadingLevel),
+            ],
+        ),
+        section(
+            "Tables",
+            vec![
+                page("Insert a table", &editor::InsertTable),
+                page("Add a row below", &editor::AddRowBelow),
+                page("Delete the row", &editor::DeleteRow),
+                page("Move the row up", &editor::MoveRowUp),
+                page("Move the row down", &editor::MoveRowDown),
+                page("Move the column left", &editor::MoveColumnLeft),
+                page("Move the column right", &editor::MoveColumnRight),
+            ],
+        ),
+        section(
+            "Thread notes",
+            vec![
+                row("Send the note", &SendQuestion),
+                row("Stop the answer", &StopAnswer),
+            ],
+        ),
+        section(
+            "Image viewer",
+            vec![
+                row("Zoom in", &pile_editor::viewer::ZoomIn),
+                row("Zoom out", &pile_editor::viewer::ZoomOut),
+                row("Actual size", &pile_editor::viewer::ActualSize),
+                row("Zoom to fit", &pile_editor::viewer::ZoomToFit),
+                row("Previous image", &pile_editor::viewer::Previous),
+                row("Next image", &pile_editor::viewer::Next),
+                row("Close", &pile_editor::viewer::Close),
+            ],
+        ),
+        section(
+            "Picker",
+            vec![
+                row("Next result", &quick_open::SelectNext),
+                row("Previous result", &quick_open::SelectPrevious),
+                row("Open", &quick_open::OpenSelected),
+                row("Open in a new window", &quick_open::OpenInNewWindow),
+                row("Close", &quick_open::Close),
+            ],
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 /// Vim's part: what it does, by kind, the writer's own way back to Normal mode with the rest
 /// of Insert mode's keys, then the leader's keys.
-fn vim_sections(config: &vim::config::Config) -> Vec<Section> {
+pub fn vim_sections(config: &vim::config::Config) -> Vec<Section> {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let mut sections: Vec<Section> = vim::COMMANDS
         .iter()
@@ -244,7 +368,7 @@ fn vim_sections(config: &vim::config::Config) -> Vec<Section> {
 }
 
 /// A Vim key as the list writes keys: `Ctrl-D` as ⌃D, Tab as ⇥, Esc as ⎋.
-fn vim_keys(keys: &str) -> String {
+pub fn vim_keys(keys: &str) -> String {
     match keys {
         "Esc" => "⎋".into(),
         "Tab" => "⇥".into(),

@@ -1,5 +1,6 @@
-//! What the agent can do. Four tools read the pile; one, `note_feedback`, appends to
-//! `agent/feedback.md`, and nothing else in this module writes anything.
+//! What the agent can do. Four tools read the pile and one, `manual`, reads pile's own manual;
+//! one, `note_feedback`, appends to `agent/feedback.md`, and nothing else in this module writes
+//! anything.
 //!
 //! Scope: paths resolve inside the pile root (symlinks are followed, then checked). A deny list
 //! beats scope: `.env*`, `*.pem`, `*.key`, `id_*` and the app-private `.pile/`.
@@ -7,6 +8,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 
@@ -16,12 +18,28 @@ const MAX_SEARCH_BYTES: u64 = 2 * 1024 * 1024;
 
 pub const FEEDBACK: &str = "agent/feedback.md";
 
+/// pile's manual as the app makes it (`pile::manual`), from the app itself: what the `manual` tool
+/// reads.
+#[derive(Clone, Debug, Default)]
+pub struct Manual {
+    pub sections: Vec<ManualSection>,
+}
+
+/// A section of the manual: its id, its title and its text, in Markdown.
+#[derive(Clone, Debug)]
+pub struct ManualSection {
+    pub id: String,
+    pub title: String,
+    pub markdown: String,
+}
+
 pub struct Tools {
     root: PathBuf,
     /// Files open in pile, as they are on screen (newer than the disk by up to a save).
     open: Vec<(PathBuf, String)>,
     /// The page the thread was started from, relative to the root, for feedback entries.
     page: Option<String>,
+    manual: Arc<Manual>,
 }
 
 impl Tools {
@@ -31,6 +49,7 @@ impl Tools {
             root,
             open: Vec::new(),
             page: None,
+            manual: Arc::default(),
         }
     }
 
@@ -42,6 +61,12 @@ impl Tools {
             .ok()
             .map(|p| p.display().to_string());
         self.open.push((path, text));
+        self
+    }
+
+    /// The manual the `manual` tool reads.
+    pub fn with_manual(mut self, manual: Arc<Manual>) -> Self {
+        self.manual = manual;
         self
     }
 
@@ -99,6 +124,14 @@ impl Tools {
                 }),
                 &["text"],
             ),
+            function(
+                "manual",
+                "pile's own manual, made from the app itself: what pile can do and how (today's page and notes, where files go, saving and history, the editor, finding things, sync and backup, sharing, Vim keys, the agent), every menu command with its keys, every setting and every command-line command. Call it without a section for the list of sections, then with a section's id to read that section. Use it whenever they ask what pile can do, how to do something in pile, or what a key, menu item or setting does, and answer from it rather than from memory.",
+                json!({
+                    "section": { "type": "string", "description": "A section's id from the list; leave it out for the list." },
+                }),
+                &[],
+            ),
         ]
     }
 
@@ -135,6 +168,7 @@ impl Tools {
                 Some(text) => self.note_feedback(text, str_arg("about"), &jiff::Zoned::now()),
                 None => Err("text is required".into()),
             },
+            "manual" => self.manual(str_arg("section").unwrap_or("")),
             _ => Err(format!("there is no tool called {name}")),
         };
         result.unwrap_or_else(|e| format!("error: {e}"))
@@ -376,6 +410,31 @@ impl Tools {
         file.write_all(entry.as_bytes())
             .map_err(|e| e.to_string())?;
         Ok(format!("Noted in {FEEDBACK}."))
+    }
+
+    /// The manual's sections, one a line, or one section by its id (or its title).
+    fn manual(&self, section: &str) -> Result<String, String> {
+        let sections = &self.manual.sections;
+        if sections.is_empty() {
+            return Err("the manual isn't available here".into());
+        }
+        let section = section.trim();
+        if section.is_empty() {
+            let mut list = String::from("The manual's sections, as id: title. Read one by its id.\n");
+            for s in sections {
+                list.push_str(&format!("\n{}: {}", s.id, s.title));
+            }
+            return Ok(list);
+        }
+        sections
+            .iter()
+            .find(|s| s.id == section)
+            .or_else(|| sections.iter().find(|s| s.title.eq_ignore_ascii_case(section)))
+            .map(|s| format!("# {}\n\n{}", s.title, s.markdown))
+            .ok_or_else(|| {
+                let ids: Vec<&str> = sections.iter().map(|s| s.id.as_str()).collect();
+                format!("there's no section {section}; the sections are {}", ids.join(", "))
+            })
     }
 }
 
@@ -629,6 +688,43 @@ mod tests {
              \n## 2026-10-09 14:32 · caret\nThe caret is too thin!!. (said while in days/2026-10-09.md)\n\
              \n## 2026-10-09 14:32\nSaving felt slow. (said while in days/2026-10-09.md)\n\
              \n## 2026-10-09 14:32\nthird (said while in days/2026-10-09.md)\n"
+        );
+    }
+
+    #[test]
+    fn the_manual_lists_its_sections_and_reads_one() {
+        let dir = pile();
+        let section = |id: &str, title: &str, markdown: &str| ManualSection {
+            id: id.into(),
+            title: title.into(),
+            markdown: markdown.into(),
+        };
+        let manual = Manual {
+            sections: vec![
+                section("saving", "Saving and history", "There's no Save command."),
+                section("keys", "Keys", "| What | Keys |"),
+            ],
+        };
+        let tools = Tools::new(dir.path()).with_manual(Arc::new(manual));
+        assert_eq!(
+            tools.call("manual", "{}"),
+            "The manual's sections, as id: title. Read one by its id.\n\nsaving: Saving and history\nkeys: Keys"
+        );
+        assert_eq!(
+            tools.call("manual", r#"{"section":"saving"}"#),
+            "# Saving and history\n\nThere's no Save command."
+        );
+        assert_eq!(
+            tools.call("manual", r#"{"section":"saving and history"}"#),
+            "# Saving and history\n\nThere's no Save command."
+        );
+        assert_eq!(
+            tools.call("manual", r#"{"section":"sync"}"#),
+            "error: there's no section sync; the sections are saving, keys"
+        );
+        assert_eq!(
+            Tools::new(dir.path()).call("manual", "{}"),
+            "error: the manual isn't available here"
         );
     }
 }

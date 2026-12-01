@@ -13,6 +13,7 @@ fn main() {
         Some("check") => std::process::exit(pile::check::run(&args[1..])),
         Some("sync") => std::process::exit(pile::sync::cli(&args[1..])),
         Some("import") => std::process::exit(pile::import_flow::cli(&args[1..])),
+        Some("manual") => std::process::exit(pile::manual::cli(&args[1..])),
         Some(command @ ("snapshots" | "backup" | "restore")) => {
             std::process::exit(pile::snapshots_cli::run(command, &args[1..]))
         }

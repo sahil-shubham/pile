@@ -23,7 +23,7 @@ use pile_sync::StateSummary;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const USAGE: &str = "usage: pile check [<pile folder>] [--out FILE] [--writer ID] [--no-keychain]\n       \
+pub const USAGE: &str = "usage: pile check [<pile folder>] [--out FILE] [--writer ID] [--no-keychain]\n       \
 pile check --bucket [--out FILE]\n       \
 pile check --compare A.json B.json\n\
 Writes a fingerprint of the pile (by default $PILE_DIR, else ~/Pile) as JSON to stdout or FILE (never inside the pile), \
