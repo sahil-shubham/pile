@@ -1,149 +1,144 @@
 # pile
 
-A keyboard-first place to write, with an agent you talk to beside your writing, never inside it.
+**Just write. It's already kept.**
 
-Open pile and today's page is under the caret. There's no save, no titles, no folders to choose: the page saves
-itself, every change goes through a write-ahead edit log first. Select a passage and press ⌘L to ask about it: the
-answer streams into a thread beside the page. The agent can read your pile but not change it; the one thing it
-writes is `agent/feedback.md`, when you tell it something about pile itself.
+pile is a Markdown editor for the notes you keep. It opens on today's page, in a folder of plain files, and takes
+away the things you shouldn't have to think about while you write: where it goes, whether it's saved, and what
+changed when.
 
-The first time, pile makes its folder, `~/Pile` (or the one `PILE_DIR` names), without asking, and today's page opens
-with a welcome under its first line: what pile is, where the pages are (Show in Finder), the keys to get around, a
-Vim keys switch and, once the pile syncs, its recovery kit. It goes at the first key and never comes back once
-anything has been written. After that an empty day page shows a quiet hint (where it's saved, ⌘P, ⌘⇧L, ⌘L) until
-each key it names has been used once. Settings → Pages shows the folder. Private Mode and the line's age ("You,
-just now" after the caret's line when you pause) each say what they are the first time they show, and the sidebar
-says what `agent/` is for.
+![Today's page in pile: Markdown rendered as you type, the markers showing only where the caret is](docs/images/today.webp)
 
-Something wrong, or an idea? Help → Send Feedback… (Settings → Send Feedback… on the iPhone) writes Sahil an email
-from your own mail; diagnostics are optional and shown in full first.
+macOS 14 or later. A beta for friends: download it from [pile.quest](https://pile.quest).
 
-Native macOS app in Rust on [GPUI](https://www.gpui.rs) via [gpui-kit](https://gpui-kit.com) (base layer only).
+## Where it goes
 
-## Build and run
+Nowhere you have to choose. pile makes one folder, `~/Pile`, and today's page is open when it starts:
 
-Needs Rust 1.98+ and Xcode 27 with the Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`). The
-build uses Xcode even if `xcode-select` points at the Command Line Tools (`.cargo/config.toml`).
-
-```sh
-scripts/bundle.sh --install                   # build, sign and install /Applications/pile.app (restarting a running pile); links `pile` in ~/.local/bin
-git config core.hooksPath .githooks           # once, on the maintainer's Mac: every commit, merge, rebase and branch switch reinstalls /Applications/pile.app in the background
-cargo run -p pile --release                   # or run it from here; writes to ~/Pile
-PILE_DIR=/tmp/pile-try cargo run -p pile      # a scratch pile
-cargo test --workspace                        # unit tests + whole user flows through the real window
-scripts/bench.sh --launch                     # perf against bench/budgets.json (opens pile.app 22 times)
-scripts/ios.sh sim [--screenshot out.png]     # iOS: build crates/pile-ios and run it on an iPhone 17 simulator
-scripts/ios.sh test                           # iOS: XCUITest on the simulator (typing, Return, the panel, the picker)
-scripts/ios.sh device [--sync]                # iOS: on a paired iPhone (release; signed with the Xcode account); --sync joins this Mac's sync
-scripts/ios.sh bench [N] [--pile DIR]         # iOS: perf on the iPhone against bench/budgets-ios.json (unlocked, Auto-Lock off)
-pile sync connect | link | join | now | status | forget   # Settings' sync, from a terminal
+```
+~/Pile
+├── days/2026-12-01.md      today, made with the first key you type
+├── notes/reading-list.md   ⌘N, or type [[ and a name
+├── assets/                 images you paste or drop
+└── .pile/                  the edit log, settings, history
 ```
 
-iOS needs `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`, `brew install xcodegen` and, for `sim`,
-the simulator runtime (`xcodebuild -downloadPlatform iOS`). The pile is in the app's Documents folder, which the
-Files app shows. On the phone, swipe in from the left edge for the sidebar (files, outline, threads) and pull the
-page down from its top for the picker.
+No titles to invent, no folder to pick, no "new note" ceremony. After midnight pile moves on to the new day at
+your first pause, so a sentence never splits across two pages. ⌘P finds any file, ⌘⇧F searches the text of all of
+them, and `[[` links a note with an ordinary Markdown link any other app can follow.
 
-With the hooks on, `scripts/install-latest.sh` rebuilds after git changes the code and installs without
-interrupting you: a running pile keeps its build until you next open it. It builds the commit, not uncommitted
-edits (in a checkout at `target/install-tree`, sharing `target/`); `scripts/bundle.sh --install` builds what's in
-the working tree. `PILE_INSTALL_DRY=1 scripts/install-latest.sh` builds without installing. Builds log to
-`target/install.log`.
+## Whether it's saved
 
-Everything built from this repo goes to one `target/` (the vendored crates' own tests and pile-merge's fuzz and
-wasm crates too), and debug builds keep only line tables for pile's code and no debug info for dependencies
-(`.cargo/config.toml`; `CARGO_PROFILE_DEV_DEBUG=full` for a debugger). After each install, `scripts/sweep.sh`
-removes build files unused for a week and keeps `target/` under 30 GB (needs `cargo install cargo-sweep`).
+There's no Save. Every change reaches an append-only, checksummed log on disk before the page's file is
+replaced, and the file is replaced atomically (`F_FULLFSYNC`, then a rename) on a thread typing never waits for.
 
-Settings: ⌘, on the Mac, Settings at the bottom of the panel on the iPhone. Sync & backup (`docs/PLAN-sync.md`):
-every device writes offline and their writing merges. Signing in needs a Cloudflare account, which is free: your
-notes go to R2, Cloudflare's storage, in your own account, free up to 10 GB, though turning R2 on asks for a card
-(Settings says so beside the button). On the Mac, Sign in with Cloudflare makes the bucket and this
-Mac's key; then Add a device… under Devices makes the other device a key of its own (Cloudflare asks in the browser
-each time) and copies its link, which you paste into Settings there (Join from another device), once; Remove
-deletes a device's key. Or make an R2 bucket and token in the dashboard and enter them under "Another S3 bucket…";
-the other devices then paste that device's link (Copy link) and share its key. Everything is encrypted on the
-device; the bucket, token and key live in each device's Keychain. pile syncs every 30 seconds while it's in front,
-and when you switch to or away from it. Snapshots to a folder are a row in the same section (pile → Back Up Now
-makes one at once). Settings → Editor → See the keys opens Help → Keyboard Shortcuts at what pile's Vim does.
+- If pile crashes or is killed, nothing you saw on screen is lost.
+- If the power goes, at most the last flush window is lost (up to 2 s today).
+- The file on disk never holds text the log can't reproduce, and never half of an old and a new version.
 
-The first ⌘↩ in a thread asks for an OpenRouter key (made at openrouter.ai/keys, a link in the setup; OpenRouter is
-prepaid) and a model; requests only go to providers that keep nothing. The key goes to the keychain, one for all your
-piles (a scratch pile named by `PILE_DIR` keeps its own, so trying pile never replaces yours). Esc leaves the setup
-and the question stays in its note: connect later in Settings → Agent, then ⌘↩ in the note sends it. The setup and
-Settings offer OpenRouter only; there's no model on this Mac in either. A server you run yourself, such as Ollama
-(`http://localhost:11434/v1`) or LM Studio (`http://localhost:1234/v1`), needs no key: put its `base_url` and `model`
-under `agent` in `.pile/settings.json`. pile can't tell where such a server sends your words (a proxy on this Mac
-forwards them to the cloud). ⌘↩ sends, ⌘. stops, Esc goes back to the page.
+That isn't only tested, it's checked three ways (`specs/README.md`, `docs/PLAN-guarantees.md`):
 
-Any markdown or text file opens in pile: Finder's Open With, a drop on the Dock icon, ⌘O, or `pile path[:line]` in a
-terminal. `pile .` opens the current folder (only that window, if pile wasn't running), and a bare `pile` brings pile
-forward; both hand off to the one running pile. Files in `~/Pile`
-open in place in the main window; anything else gets a window for its folder. ⌘P (Vim: `Space Space`) finds a file,
-⌘⇧F (Vim: `Space /`) searches the text of every file in the folder, ⌘⇧L shows the folder and the outline, ⌘[ / ⌘]
-go back and forward (so do a mouse's back and forward buttons, and a swipe across the trackpad as System Settings
-sets it, as in Safari), ⌥⌘[ / ⌥⌘] step through days. ⌘-click or ⌥↩ (Vim: `gd`) follows a link (a web address, bare
-`https://…` too, opens in the browser); ⌘⇧-click or ⌥⇧↩ (Vim: `gD`), or ⌘↩ instead of ↩ in ⌘P / ⌘⇧F, opens it in a
-new window. A file
-is shown in one window at a time: opening it again brings that window forward.
+1. **Modelled.** The save sequence is a [Quint](https://quint-lang.org) model with a power cut possible between any
+   two steps, checked in every state. Each claim is paired with a deliberately broken order that must fail:
+   logging after the swap, reporting "saved" too early, swapping in an unflushed file.
+2. **Replayed on the real code.** The model's traces drive the real `Doc`, `Writer` and log on a simulated disk
+   that loses whatever a real one may lose at a power cut. The editor ↔ writer threads run under
+   [Shuttle](https://github.com/awslabs/shuttle)'s schedulers, 2,000 runs each.
+3. **Proved.** The small functions that decide what is kept, such as reading a log up to a torn record and the order
+   of a save, are proved with [Verus](https://github.com/verus-lang/verus) for every input. The proved function is
+   the one that ships, and each proof has a planted bug that must break it.
 
-Most commands are in the menu bar with their keys, and Help → Keyboard Shortcuts lists those and the page's own
-(continuing and nesting lists); the formatting keys (⌘B, ⌘I, ⌘K for a link, ⌘1–⌘6 for headings) aren't in a menu yet.
-Right-click opens pile's own menu for where you clicked: a link's commands, Cut / Copy / Paste, highlighting in five
-colours (a row of dots; `==text==` for yellow, Obsidian's `<mark style>` for the rest), Ask About Selection and Page
-History.
+## What changed, and when
 
-**Private mode** (View → Private Mode, ⌃⌘P), for showing pile to people or sharing a screenshot: every word on screen,
-file names included, is shown as a made-up word of the same shape, and images as coarse mosaics, while everything
-keeps working and the files, saves, copy, the agent and sync see the real text. The words come from a keyed
-cryptographic hash with a random key made each time the mode is turned on and never saved, so a screenshot can't
-be decoded; word lengths, capitals, punctuation and the page's structure still show. Day titles stay real dates.
+Because every edit is in the log with its time, every page has its history to the keystroke. ⌘⇧H lists a page's
+moments; ↓ shows the page as it was; ↩ puts it back as one edit you can undo. When you pause, the caret's line says
+who last changed it and when.
 
-⌘N (Vim: `Space n`) makes a note in `notes/` (or opens the one already called that), and ⌘P offers "New note …" when
-nothing has the name you typed. File → Rename… renames the page in its folder, its history going with it (day pages
-keep their date; links to the old name aren't rewritten), and File → Move to Trash puts it in the Trash. A copy made
-in the Finder starts its own history and never touches the original's. ⌘= / ⌘- / ⌘0 make the page's text bigger,
-smaller or its usual 16 px (12 to 28, saved as `editor.text_size`). After midnight, the main window moves on to the
-new day's page at the first minute without typing, so a sentence isn't split across two days.
+![Page History: the moments of today's page, one previewed](docs/images/history.webp)
 
-**History**: ⌘⇧H (Vim: `Space h`) lists the moments of the page shown, newest first: where writing paused, and every
-change from outside pile or another device. ↓ previews the page as it was then; ↩ puts it back as one edit that ⌘Z
-takes back. The notices after a crash or an outside change point here.
+```sh
+pile history days/2026-12-01.md            # every change, in order
+pile history days/2026-12-01.md --at 14:00 # the page as it was at two
+```
 
-**Vim keys**: pile → Vim Keys (saved as `editor.vim` in `.pile/settings.json`). Normal, Insert, Visual and Visual
-Line; counts, motions, `d c y > <` with motions and text objects, `.`, `/ ? n N * #`, `:w :q :wq :x :N`, `ZZ`, Tab and
-⇧Tab on list items. Esc leaves Insert mode, and so do your own escapes: an `inoremap jk <Esc>` (and `timeoutlen`) in
-`~/.vimrc`, Neovim's `init.lua`/`init.vim`, `~/.ideavimrc`, the pile's `.obsidian.vimrc`, VS Code's
-`vim.insertModeKeyBindings` or Zed's keymap, read when Vim keys turn on and again when those files change; pile has no
-`jk` of its own. Yanks go to the system clipboard. A Vim command pile lacks (registers, marks, macros, `gU`, `:s`, …)
-is refused by name and does nothing; `:q!` says pile keeps every keystroke instead of closing. The full list is at
-the top of `crates/pile-vim/src/lib.rs`.
+Changes made by other apps are noticed and merged in as edits of their own, never written over. pile never
+rewrites a byte you didn't touch: line endings, encoding and permissions stay as they were.
 
-**Snapshots**: pile → Backup Folder… picks a folder (an external disk, iCloud Drive, a NAS; saved as `backup.folder`
-in `.pile/settings.json`) and pile backs up the whole pile there, `.pile/` included: 60 s after launch, every hour,
-when the day changes and on quit, or now with pile → Back Up Now. Files are stored once by content and nothing in
-the folder is ever rewritten, so sync services have nothing to conflict on. `pile snapshots` lists them,
-`pile backup [--to DIR]` takes one, and `pile restore <name|latest> --to DIR [PATH...]` restores into a new folder,
-checking every file against its hash (`--from DIR` reads another backup folder, for a pile that's gone).
+## The editor
 
-`pile history <file> [--at 14:00 | --seq N]` rebuilds a page as it was; `pile perf` summarises launch and running
-cost from the local perf log. `pile check [FOLDER] [--out FILE]` writes a fingerprint of the pile without writing
-anything in it (every page's SHA-256, every history segment, what each history replays to and whether the page holds
-it, the sync state), `pile check --bucket` lists the bucket, and `pile check --compare A B` says how two of either
-differ (`docs/research/migration.md`).
+pile's editor is its own, written in Rust on [GPUI](https://www.gpui.rs). Markdown renders as you type, and the
+syntax only shows on the span your caret is in.
 
-## Where things are
+![The same line twice: the bold markers showing at the caret, then hidden](docs/images/markers.webp)
 
-| Path | What |
+Headings, emphasis, lists and tasks, quotes, highlights, code blocks with highlighting, tables you can resize by
+dragging, math (KaTeX-compatible, offline) and inline images. Find and replace with regex, focus and typewriter
+modes, a source view (⌘/), and Vim keys if you want them.
+
+It's small and quick. On an M-series Mac, release build:
+
+| | |
 |---|---|
-| `crates/pile-core` | No GPUI: pages, atomic saves, the edit log, the writer thread, perf counters |
-| `crates/pile-agent` | No GPUI: the agent loop, tools, endpoints and the privacy rule, thread files |
-| `crates/pile` | The app: window, editor, markdown styling, the Ask panel, style system, perf probes |
-| `vendor/` | gpui-kit and gpui-base with small patches (see `vendor/README.md`) |
-| `docs/` | Plans, spikes and measurements, research (`docs/README.md`) |
+| Click to typing, 616-day journal | about 0.25 s |
+| A keystroke | on screen within the next frame |
+| Memory at rest | about 40 MB, of which pile's own heap is about 3 MB |
+| CPU while idle | 0.5 %, since the caret doesn't blink |
+
+Measured by `scripts/bench.sh` against `bench/budgets.json` (`docs/SPIKES.md`).
+
+## Also
+
+- **Sync**, if you want it, through a Cloudflare R2 or any S3 bucket you own. Everything is encrypted on the device
+  before it leaves, and every device can write offline.
+- **Snapshots** to any folder, an external disk or a NAS: content-addressed and write-once. `pile backup`,
+  `pile restore`.
+- **Obsidian import** copies a vault (never writing to it) and turns its daily notes into days.
+- **Updates** come from pile.quest, once a day, and only install with a matching SHA-256 and signature.
+- An **agent** you can ask about a passage, off until you give it a key. It can read your pile but never change it.
+
+Everything pile does, with every key, setting and command, is in its manual: Help → pile Manual, or
+`pile manual`. The manual is generated by pile itself, so it matches the build you run.
+
+## What to expect
+
+pile is young. Your writing is safe; the app has rough edges.
+
+- Built and tested on Apple silicon. Windows and Linux aren't built yet.
+- Not yet: backlinks, export, diagrams and footnotes.
+- Keep `~/Pile` out of iCloud Drive or Dropbox for now. Use pile's own sync or snapshots.
+- Something wrong? Help → Send Feedback… writes an email from your own mail app, with diagnostics only if you tick
+  them, shown in full first.
+
+## Build from source
+
+Rust 1.98+ and Xcode 27 with the Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`).
+
+```sh
+PILE_DIR=/tmp/pile-try cargo run -p pile --release   # a scratch pile, leaving ~/Pile alone
+scripts/bundle.sh --install                          # build, sign and install /Applications/pile.app
+cargo test -p <crate>                                # the tests of what you changed
+scripts/ios.sh sim                                   # the iPhone app on a simulator (also: test, device, bench)
+```
+
+The iPhone build needs `rustup target add aarch64-apple-ios aarch64-apple-ios-sim` and `brew install xcodegen`.
+On the maintainer's Mac, `git config core.hooksPath .githooks` reinstalls `/Applications/pile.app` in the
+background after every commit (`scripts/install-latest.sh`).
+
+[CONTRIBUTING.md](CONTRIBUTING.md) has the checks; [docs/](docs/README.md) has the plans and research behind each
+part, and [docs/RELEASING.md](docs/RELEASING.md) how a release is cut.
+
+| Crate | What |
+|---|---|
+| `pile-core` | Pages, the edit log, atomic saves, the writer thread, snapshots |
+| `pile-markdown`, `pile-editor` | The parser and the live-rendering editor |
+| `pile` | The app: windows, menus, history, search, settings, the manual |
+| `pile-merge`, `pile-sync`, `pile-protocol` | Merging edits from other devices, sync, the encrypted formats |
+| `pile-server`, `pile-server-worker`, `pile-share` | The optional sync server on Cloudflare Workers, public share pages |
+| `pile-vim`, `pile-agent`, `pile-import`, `pile-update` | Vim keys, the agent, Obsidian import, the updater |
+| `pile-specs` | Replays of the Quint models through the real code |
+| `pile-ios` | The iPhone app (in testing) |
 
 ## Licence
 
-pile is licensed under the [Apache License 2.0](LICENSE). `NOTICE` lists the software by others it includes, and
-`pile.app` carries the full third-party notices (`scripts/notices.sh`). The name pile, its icon and its Cloudflare
-OAuth client aren't covered by the licence: see [TRADEMARKS.md](TRADEMARKS.md).
+[Apache License 2.0](LICENSE). `NOTICE` lists the software by others pile includes, and `pile.app` carries the full
+third-party notices. The name pile, its icon and its Cloudflare OAuth client aren't covered by the licence: see
+[TRADEMARKS.md](TRADEMARKS.md).

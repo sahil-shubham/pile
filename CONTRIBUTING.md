@@ -9,7 +9,7 @@ For a change bigger than a small fix, open an issue first so we can agree on the
 ## Build and check
 
 pile builds on macOS with Rust 1.98+ and Xcode 27 with the Metal toolchain (`xcodebuild -downloadComponent
-MetalToolchain`); the README has the rest (iOS, the server, scratch piles).
+MetalToolchain`); the README has the rest (iOS, scratch piles); `pile manual` lists every command.
 
 ```sh
 PILE_DIR=/tmp/pile-try cargo run -p pile         # run it on a scratch pile
