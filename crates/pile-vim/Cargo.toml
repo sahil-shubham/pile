@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish = false
 
 # No GPUI: the pad applies its effects through the editor, and the writing sessions replay them headless. serde_json
 # reads VS Code's and Zed's settings for the writer's Insert-mode escapes (`config`).

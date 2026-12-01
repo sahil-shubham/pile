@@ -27,7 +27,7 @@ build uses Xcode even if `xcode-select` points at the Command Line Tools (`.carg
 
 ```sh
 scripts/bundle.sh --install                   # build, sign and install /Applications/pile.app (restarting a running pile); links `pile` in ~/.local/bin
-git config core.hooksPath .githooks           # once: every commit, merge, rebase and branch switch reinstalls in the background
+git config core.hooksPath .githooks           # once, on the maintainer's Mac: every commit, merge, rebase and branch switch reinstalls /Applications/pile.app in the background
 cargo run -p pile --release                   # or run it from here; writes to ~/Pile
 PILE_DIR=/tmp/pile-try cargo run -p pile      # a scratch pile
 cargo test --workspace                        # unit tests + whole user flows through the real window
@@ -141,3 +141,9 @@ differ (`docs/research/migration.md`).
 | `crates/pile` | The app: window, editor, markdown styling, the Ask panel, style system, perf probes |
 | `vendor/` | gpui-kit and gpui-base with small patches (see `vendor/README.md`) |
 | `docs/` | Plans, spikes and measurements, research (`docs/README.md`) |
+
+## Licence
+
+pile is licensed under the [Apache License 2.0](LICENSE). `NOTICE` lists the software by others it includes, and
+`pile.app` carries the full third-party notices (`scripts/notices.sh`). The name pile, its icon and its Cloudflare
+OAuth client aren't covered by the licence: see [TRADEMARKS.md](TRADEMARKS.md).

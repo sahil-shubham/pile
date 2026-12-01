@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish = false
 
 # The Worker is the cdylib built for wasm32; the deploy tool and its guards are the rlib and the
 # `deploy` binary, built natively. Each side's dependencies are its own target's.

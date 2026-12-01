@@ -34,3 +34,19 @@ vendor/gpui-base vendor/gpui-kit | git apply --3way`, and check whether upstream
 (2026-10-16, gpui-pre 0.3.8 → 0.3.9, the snapshot `gpui-pre-mobile` builds on) applied every patch cleanly.
 `gpui-pre-macos` must be the gpui-pre version gpui-kit pins (`Cargo.lock`): copy it from `~/.cargo/registry` in the
 same upgrade and re-apply its patch the same way.
+
+## Licences
+
+Each copy keeps its upstream licence, and pile's changes to it (the table above) are under the same licence:
+
+| Crate | Licence | Copyright |
+|---|---|---|
+| `gpui-kit` | Apache-2.0 (`LICENSE-APACHE`) | Longbridge |
+| `gpui-base` | Apache-2.0 (`LICENSE-APACHE`) | Longbridge |
+| `gpui-pre-macos` | Apache-2.0 (`LICENSE-APACHE`) | Zed Industries, Inc. |
+| `gpui-pre-mobile` | GPL-3.0-or-later, AGPL-3.0-or-later or Apache-2.0, at the user's choice; pile uses it under Apache-2.0 | Longbridge (Balamurali Pandranki) |
+
+gpui-kit's crates.io package carries no licence file, so `vendor/gpui-kit/LICENSE-APACHE` is gpui-base's, from the
+same repository. gpui-mobile's `LICENSE-APACHE` was cut short upstream at `c24a130`; the copy here is the full
+Apache-2.0 text. `LICENSE-GPL` and `LICENSE-AGPL` stay beside it as upstream ships them, but neither applies to
+pile.

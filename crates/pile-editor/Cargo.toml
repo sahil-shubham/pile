@@ -4,7 +4,8 @@ description = "A Typora-model Markdown editor element for GPUI, over pile-markdo
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license = "MIT OR Apache-2.0"
+license.workspace = true
+publish = false
 
 # GPUI only, not gpui-kit (D18): any GPUI app can use it.
 [dependencies]

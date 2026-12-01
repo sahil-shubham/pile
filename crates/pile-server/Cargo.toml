@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish = false
 
 # No runtime, no I/O of its own: the native build (axum) and the Worker build (wasm) each give it
 # a bucket, a doorbell and a clock.

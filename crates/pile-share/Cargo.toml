@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish = false
 
 [dependencies]
 # The editor's parser and options, so a shared page reads the note as the page does (docs/research/sharing.md §5).

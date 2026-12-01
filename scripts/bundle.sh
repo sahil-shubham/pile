@@ -14,6 +14,9 @@
 # into Contents/Resources/pile-server.bundle, beside its SHA-256 (pile-server.bundle.sha256).
 # pile uploads that file as it is; it never builds the Worker itself.
 #
+# It also carries LICENSE, NOTICE and THIRD-PARTY-NOTICES.html in Contents/Resources; the last is
+# target/notices/THIRD-PARTY-NOTICES.html, made by scripts/notices.sh when it isn't there yet.
+#
 # Signing: $PILE_SIGN_IDENTITY, else the first "Developer ID Application" or "Apple Development"
 # identity in your keychain, else ad hoc. A real identity keeps the app's identity stable across
 # rebuilds, so macOS remembers "Always Allow" for pile's keychain item.
@@ -50,6 +53,9 @@ cp "$target/release/pile" "$app/Contents/MacOS/pile"
 cp bundle/pile.icns "$app/Contents/Resources/pile.icns"
 cp "$server_bundle" "$app/Contents/Resources/pile-server.bundle"
 (cd "$app/Contents/Resources" && shasum -a 256 pile-server.bundle >pile-server.bundle.sha256)
+notices=$target/notices/THIRD-PARTY-NOTICES.html
+[[ -f "$notices" ]] || scripts/notices.sh >/dev/null
+cp LICENSE NOTICE "$notices" "$app/Contents/Resources/"
 sed -e "s/@VERSION@/$version/" -e "s/@BUILD@/$build/" bundle/Info.plist >"$app/Contents/Info.plist"
 
 identity=${PILE_SIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null |

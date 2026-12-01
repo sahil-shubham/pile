@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish = false
 
 # One dependency, which a normal build erases to nothing: Verus's specifications (`walk.rs`
 # `Span::split`), proved by `scripts/check-verus.sh`. The engine builds for macOS, iOS and wasm32

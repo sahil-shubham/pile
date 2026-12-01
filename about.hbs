@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>pile: third-party notices</title>
+<style>
+body { font: 14px/1.5 -apple-system, "Helvetica Neue", sans-serif; max-width: 52em; margin: 2em auto; padding: 0 1em; color: #222; }
+h1, h2, h3 { font-weight: 600; }
+pre { white-space: pre-wrap; background: #f6f6f6; padding: 1em; font: 12px/1.4 Menlo, monospace; }
+ul.crates { columns: 2; }
+</style>
+</head>
+<body>
+<h1>pile: third-party notices</h1>
+<p>pile is licensed under the Apache License, Version 2.0 (LICENSE and NOTICE, beside this file). It includes the
+software below, under these licences. Where a crate is offered under several licences, pile uses the one it is
+listed under here.</p>
+<p>The MPL-2.0 crates are used unmodified; their source is on crates.io under the name and version shown.</p>
+
+<h2>Overview</h2>
+<ul>
+{{#each overview}}
+<li><a href="#{{id}}">{{name}}</a> ({{count}})</li>
+{{/each}}
+<li><a href="#other">Other software and data</a></li>
+</ul>
+
+<h2>Rust crates</h2>
+{{#each licenses}}
+<h3 id="{{id}}">{{name}}</h3>
+<p>Used by:</p>
+<ul class="crates">
+{{#each used_by}}
+<li><a href="{{#if crate.repository}}{{crate.repository}}{{else}}https://crates.io/crates/{{crate.name}}{{/if}}">{{crate.name}} {{crate.version}}</a></li>
+{{/each}}
+</ul>
+<pre>{{text}}</pre>
+{{/each}}
+
+<h2 id="other">Other software and data</h2>
+<p>Code ported into pile, and data compiled into it, that no crate's metadata lists.</p>
+<!-- pile:hand-written -->
+</body>
+</html>

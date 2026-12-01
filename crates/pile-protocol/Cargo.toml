@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish = false
 
 # No I/O and no clock: the app, the native server and the Worker (wasm32) all build it, so the
 # signing and sealing can't drift between them. Randomness is the caller's (`random`, for the

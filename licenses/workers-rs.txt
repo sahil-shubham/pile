@@ -1,0 +1,7 @@
+workers-rs worker-build (Apache License 2.0)
+
+The module shim of pile's Cloudflare Worker (crates/pile-server-worker/js/shim.js, inside
+pile-server.bundle) is worker-build 0.8.7's src/js/shim.js, unchanged but for a comment, and
+crates/pile-server-worker/src/deploy/bundle.rs follows worker-build's bundling. worker-build is part of
+Cloudflare's workers-rs, https://github.com/cloudflare/workers-rs, under the Apache License, Version 2.0,
+whose text is in LICENSE beside this file.

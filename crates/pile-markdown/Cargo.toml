@@ -4,7 +4,8 @@ description = "The document side of a Typora-model Markdown editor: text, change
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license = "MIT OR Apache-2.0"
+license.workspace = true
+publish = false
 # Test data under other licences (the CommonMark spec is CC-BY-SA) and the fuzz crate stay out of the package.
 exclude = ["src/syntax/testdata", "fuzz", "proptest-regressions"]
 

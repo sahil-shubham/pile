@@ -1,0 +1,29 @@
+pile
+Copyright 2026 Sahil Shubham
+
+Licensed under the Apache License, Version 2.0 (LICENSE).
+
+pile includes software and data by others, each under its own licence. The licences of the Rust crates pile
+links, and the notices below in full, are in THIRD-PARTY-NOTICES.html inside pile.app (scripts/notices.sh
+makes it; licenses/ holds the hand-written parts).
+
+- GPUI, by Zed Industries, Inc., Apache-2.0: the gpui-pre crates, and vendor/gpui-pre-macos, modified by pile.
+- gpui-kit and gpui-base, by Longbridge, Apache-2.0: vendor/gpui-kit and vendor/gpui-base, modified by pile.
+- gpui-mobile, by Longbridge, offered under GPL-3.0-or-later, AGPL-3.0-or-later or Apache-2.0; pile uses it
+  under Apache-2.0: vendor/gpui-mobile, modified by pile.
+  Every change to the vendored crates is listed in vendor/README.md and shows in `git log -p vendor/<crate>`.
+- pulldown-cmark, Copyright 2015 Google Inc., MIT: crates/pile-markdown/src/pulldown, modified by pile
+  (crates/pile-markdown/src/pulldown/VENDOR.md).
+- CodeMirror 6, Copyright (C) 2018-2021 by Marijn Haverbeke and others, MIT: ported in crates/pile-markdown
+  (change sets, undo history, selections, cursor motion).
+- cmark-gfm, Copyright (c) 2014, John MacFarlane, BSD-2-Clause: its autolink rules, ported in
+  crates/pile-markdown.
+- workers-rs worker-build, by Cloudflare, Apache-2.0: crates/pile-server-worker/js/shim.js.
+- Lucide icons (ISC) and Feather icons (MIT): crates/pile/assets/icons.
+- The KaTeX fonts, Copyright (c) 2009-2010 Design Science, Inc., Copyright (c) 2014-2018 Khan Academy,
+  SIL OFL-1.1, embedded through ratex-katex-fonts.
+- Sublime Text's syntax definitions (sublimehq/Packages) through syntect: their own permissive licence, and
+  MIT for some.
+- The BIP-39 English word list, MIT: crates/pile-sync/src/bip39-english.txt.
+
+The name pile, its icon and mark, and its Cloudflare OAuth client are not licensed by LICENSE (TRADEMARKS.md).
