@@ -26,8 +26,7 @@ Research snapshot, 2026-10-08. Source: `../liminal` (PLAN.md, src/, src-tauri/sr
 
 ## What carries into pile
 
-- **The day is the surface.** Your Obsidian vault agrees: 436 daily notes, with most tasks in them
-  (`notes-corpus.md` §A).
+- **The day is the surface.** Your Obsidian vault agrees: 436 daily notes, with most tasks in them.
 - **Organization should disappear.** Liminal's own phrase was "without manual tagging or folder structures". The
   agent links, summarizes and resurfaces; you don't file.
 - What changes:

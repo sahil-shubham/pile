@@ -371,7 +371,7 @@ mod tests {
 
     #[test]
     fn a_workers_dev_address_names_its_worker() {
-        assert_eq!(worker_of("https://pile-abcd1234.example.workers.dev"), Some(("pile-abcd1234".into(), "sahil".into())));
+        assert_eq!(worker_of("https://pile-abcd1234.example.workers.dev"), Some(("pile-abcd1234".into(), "example".into())));
         for not in ["http://pile-a.example.workers.dev", "https://pile-a.workers.dev", "https://pile.example.com", "https://a.b.c.workers.dev"] {
             assert_eq!(worker_of(not), None, "{not}");
         }

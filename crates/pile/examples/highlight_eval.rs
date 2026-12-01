@@ -1,4 +1,5 @@
-//! pile's code highlighter on a sample of fences (`docs/research/editor-core/e6/highlight-eval/`).
+//! pile's code highlighter on a sample of fences. The sample `docs/research/editor-core/e6/code-images.md` §1.3
+//! measured came from private notes and isn't in the repo; any JSONL of fences in the same format works.
 //!
 //! `cargo run --release -p pile --example highlight_eval -- classes IN.jsonl OUT.jsonl` writes, per block of IN
 //! (`{"lang", "text"}` lines), `{"pile": "<class digit per byte>"}` (null when pile shows it plain): the input of

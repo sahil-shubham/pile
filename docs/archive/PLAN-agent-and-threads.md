@@ -2,7 +2,7 @@
 
 Status: **Plan, rev 2 (2026-10-08).** Part of `PLAN-roadmap.md`. Interaction model from Delta (`docs/research/delta.md`),
 mechanics from fx and ACP (`docs/research/fx-paperoll-acp.md`), the reason for all of it from the old pile's
-co-editing post-mortem (`docs/research/old-pile-and-openrouter.md` §1.6). Rev 2: engine decision (§4, from
+co-editing post-mortem. Rev 2: engine decision (§4, from
 `docs/research/agent-engine.md`), selection-first entry (§7), transcript on pile-ui instead of gpui-component.
 
 ## The model in one paragraph

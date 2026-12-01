@@ -14,7 +14,6 @@ Status: **Plan (2026-10-08), not started** (M4 in `PLAN-v0-core-flows.md` §10, 
 Research:
 - `research/agent-extensibility.md`: MCP / `rmcp`, config formats, Agent Skills, ACP.
 - `research/sandboxing.md`: Seatbelt, proxies, VMs, bhatti.
-- `research/delta-local.md`: Delta's workspaces, reverse-engineered on this Mac.
 
 ## The answer in one paragraph
 
@@ -30,7 +29,7 @@ changes. External agents talk to their own providers and write files directly; e
 routing file access through the client (`agent-extensibility.md` §4.2).
 
 Sandboxing is day 1. Every process pile starts runs inside a macOS Seatbelt profile generated for that process
-alone; in v0 those processes are MCP servers. Delta has no sandbox at all (`delta-local.md` §5).
+alone; in v0 those processes are MCP servers. Delta has no sandbox at all (observed on this Mac).
 
 ## 1. Shape
 
@@ -159,7 +158,7 @@ pub trait ThreadBackend {
 - Each profile carries a tag. One `log stream` watcher maps denials back to the server.
 - The thread shows "Blocked: github-mcp tried to read ~/Documents/x" with *Allow once · For this server · Never*.
 - The model gets a clear "blocked by pile's sandbox" result instead of a confusing permission error. That fixes the
-  old pile's misdiagnosis problem (`research/old-pile-and-openrouter.md` §1.6.4).
+  old pile's misdiagnosis problem.
 
 **Never sandboxed, never exposed**: model requests (OpenRouter, Ollama) are made by pile itself; API keys never
 enter a child's environment.
@@ -171,7 +170,7 @@ enter a child's environment.
 - The read-only agent needs no workspace; it reads `~/Pile` directly, with open buffers winning.
 - MCP servers are shared across threads, one sandboxed process per server.
 
-**How Delta does it** (`delta-local.md` §3–4, observed on this Mac):
+**How Delta does it** (observed on this Mac):
 - Each thread gets its own **separate git clone** at `<repo>/.delta/clones/<id>/` (git objects shared with your repo
   through `alternates`), with its working tree at `<repo>/.delta/worktrees/<id>/`.
 - Remotes are `origin`, plus `local` pointing at your repo with `receive.denyCurrentBranch=updateInstead`. That's

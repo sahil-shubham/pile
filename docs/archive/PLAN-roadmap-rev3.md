@@ -2,7 +2,7 @@
 
 Status: **direction proposed, rev 3 (2026-10-08)**, fresh repo (`pile-reimagined`, no commits). This is the map
 the other plans hang off; the research behind each decision is in `docs/research/`. Supersedes
-`../pile.quest/PLAN.md` (Electrobun + Hermes), whose lessons are in `docs/research/old-pile-and-openrouter.md` §1.
+`../pile.quest/PLAN.md` (Electrobun + Hermes).
 
 - Rev 2: UI on gpui-base; own agent loop (zeroclaw evaluated); any OpenAI-compatible endpoint; selection-first
   agent entry.
@@ -46,8 +46,8 @@ the other plans hang off; the research behind each decision is in `docs/research
 
 ## First principles
 
-1. **One writer per user file, and it's the editor.** Agent proposes, editor applies (`old-pile-and-openrouter.md`
-   §1.6). Captures are user actions, so they go through the same write path.
+1. **One writer per user file, and it's the editor.** Agent proposes, editor applies (the old pile's co-editing
+   post-mortem). Captures are user actions, so they go through the same write path.
 2. **Files are the database, and other tools' files are respected.** Open any folder; never rewrite bytes you didn't
    edit; never write metadata into notes; honour Obsidian/Typora attachment conventions.
 3. **One process, one binary.** Rust + GPUI; the agent loop does no IO of its own.
@@ -61,7 +61,7 @@ the other plans hang off; the research behind each decision is in `docs/research
 ## Where we are (2026-10-08)
 
 - Repo empty. Research in `docs/research/`:
-  - **Your notes** (`notes-corpus.md`):
+  - **Your notes**:
     - Second-Brain is an Obsidian vault with vim mode on, 2,696 wiki links, 2,366 tasks, 1,146 tags, 1,230 remote
       images and 54 `![[Pasted image]]` embeds from `Assets/`, and Obsidian's reminder plugin.
     - The Typora notes add inline LaTeX, `./assets/` images with `<img height>`, and `<sub>/<sup>`.

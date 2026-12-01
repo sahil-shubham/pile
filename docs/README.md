@@ -27,10 +27,8 @@ Research (dated snapshots with sources; plans cite them by section):
 |---|---|
 | `research/sharing.md` | Public link sharing, as built: what a share is (`p/<id>/` files), the id, rendering with the editor's parser, images stripped of metadata, links to shared and unshared notes, updating and unsharing, what's public, the words, the server interface |
 | `research/migration.md` | Moving the journal from per-device bucket tokens onto pile's own server without losing anything: `pile check` (fingerprint, bucket list, compare), the safety nets, each step and what it writes, going back at each step, what can't be undone, the rehearsal on a copy and on 2,000 pages, what's missing |
-| `research/delta-local.md` | Delta reverse-engineered on this Mac: per-thread clones, data layout, no sandbox, ACP/MCP in the binary |
 | `research/agent-extensibility.md` | rmcp, MCP config formats across 9 clients, Agent Skills spec + dirs, ACP registry and Zed's dual architecture |
 | `research/sandboxing.md` | Seatbelt status, Codex/Anthropic/Gemini profiles, Rust crates, bhatti/krucible numbers, clonefile, proxies |
-| `research/notes-corpus.md` | Your real notes (Obsidian Second-Brain, Typora-era) counted; Typora's model |
 | `research/liminal.md` | The Tauri/days attempt: what it built, what it planned, what carries over |
 | `research/typora.md` | Typora 1.14 studied from its source, CSS, release notes and hands-on use: why it won, how each part works, what pile takes (details in `research/typora/`) |
 | `research/block-editor.md` | Building a Typora-model block editor in GPUI: what exists in Rust (velotype, writ, …), why so few, what GPUI gives, component plan and estimate (details in `research/block-editor/`) |
@@ -45,8 +43,6 @@ Research (dated snapshots with sources; plans cite them by section):
 | `research/delta.md` | Zed's Delta, every docs page (model for step 1) |
 | `research/agent-engine.md` | zeroclaw, rig, Codex, goose, Zed crates; Ollama / LM Studio |
 | `research/fx-paperoll-acp.md` | fx, paperoll, Agent Client Protocol |
-| `research/old-pile-and-openrouter.md` | pile.quest post-mortem; OpenRouter privacy and OAuth |
-| `research/mexit-sputlit.md` | Sputlit bar and Mexit editor, from the code |
 | `research/quick-capture.md` | macOS capture mechanisms (feature removed; kept as facts) |
 | `research/benchmarking.md` | How other projects measure launch and input latency, and what pile copies |
 | `research/ui-placement.md` | Markdown in the right-click menu (marker rows by context, a Format menu, the iPhone's bar above the keyboard), a sidebar button in the title bar, an optional Recent + Folders tree; Sahil's pile measured by names and mtimes (for discussion) |

@@ -46,8 +46,8 @@ way of someone who already knows.
   `:78`). It turns on from pile → Vim Keys (`crates/pile/src/lib.rs:453`, no key) or Settings → Editor → Vim keys
   (`crates/pile/src/settings_page.rs:2043-2059`), for every window (`crates/pile/src/lib.rs:267-283`). Settings
   hides it on the iPhone (`crates/pile/src/settings_page.rs:1681-1683`), so the phone has no Vim.
-- **Where it came from.** Sahil's Obsidian vault ran `vimMode: true` with `.obsidian.vimrc` = `imap jk <Esc>`
-  (`docs/research/notes-corpus.md:14`, `:43`). pile copies that: `jk` within a second leaves Insert mode
+- **Where it came from.** Sahil's Obsidian vault ran `vimMode: true` with `.obsidian.vimrc` = `imap jk <Esc>`.
+  pile copies that: `jk` within a second leaves Insert mode
   (`crates/pile/src/pad.rs:74-75`, `:2402-2431`; `docs/PLAN-v0-core-flows.md:223`). `jj` isn't there, and
   neither can be changed.
 - **Tested** by writing sessions that start in Normal mode (`vim: normal`, `crates/pile-editor/src/tests/sessions.rs:20-23`,

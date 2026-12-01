@@ -265,7 +265,7 @@ Main page: https://code.visualstudio.com/docs/agents/run/review-code-edits
   - Acknowledgement is an 👀 reaction plus a "Copilot started work" timeline event.
 
 ## 6. Delta (from pile's own research; DeltaThreads covers it in depth)
-- The agent edits an **isolated per-thread clone**, not the user's folder (`docs/research/delta-local.md` §3).
+- The agent edits an **isolated per-thread clone**, not the user's folder (observed on this Mac).
 - Changes tab with diff bases **branch / Last Commit / Last Turn** and a per-file **Seen** mark that resets on new edits. Documented: **no per-hunk accept/reject** (`docs/research/delta.md:32`, :82).
 - Comments: "Select text in transcript, file or diff and just start typing → draft comment anchored to span". They stay pending until the next send, and agent replies link back (`delta.md:33`).
 - Review threads with a change guide and **Submit Review** → Approve / Request Changes; **Pull Changes** (`delta.md:34`).
@@ -389,9 +389,9 @@ These map the evidence onto pile's invariants:
    - Why live rather than a proposal: for a person working on their own note, seeing the page change is the point. Every coding tool except Claude Manual and Delta went this way. pile already owns the only writer, so the bugs that make "live" dangerous elsewhere do not exist here: external disk writes racing the editor, stale snapshots replayed later.
 2. **External ACP agents (Claude Code, Codex, pi…): give each thread a workspace and import its changes.**
    - Zed's maintainer says ACP's fs-callback route is gone in v2 and was barely adopted (§1.1). pile cannot rely on an external agent calling back into its editor.
-   - Run the agent in the per-thread APFS-clone workspace (`delta-local.md` §6), sandboxed so it cannot write `~/Pile`.
+   - Run the agent in the per-thread APFS-clone workspace, sandboxed so it cannot write `~/Pile`.
    - pile watches the workspace. Each file change becomes a **pending ChangeSet against the baseline**.
-   - "Bring in" applies it through the editor as an `Agent{…}` transaction. If the page moved since the baseline, the ChangeSet is mapped through the user's changes; overlapping hunks are shown for a decision, never merged silently. This is the bring-back merge in `delta-local.md` §6.
+   - "Bring in" applies it through the editor as an `Agent{…}` transaction. If the page moved since the baseline, the ChangeSet is mapped through the user's changes; overlapping hunks are shown for a decision, never merged silently. This is the bring-back merge of Delta's per-thread clones.
 3. **One review surface for both.** The thread view's diff is "what this thread contributed to each file" either way. A badge per file says **in page** (pile's agent, already applied) or **waiting** (external workspace, not yet brought in). Keep, Reject and comments behave the same.
 4. **Pre-write approval only where it is earned.** Use Claude Manual-style approval only for files outside `~/Pile` or files the user marks protected (cf. VS Code `chat.tools.edits.autoApprove` globs). Do not make it the default: Claude made auto the default and documents post-hoc review for acceptEdits (§4.1).
 
@@ -442,7 +442,7 @@ These map the evidence onto pile's invariants:
 - Hunks that later edits overlapped are listed for a decision.
 - This is strictly better than whole-tree snapshot restore (Zed git checkpoint; Cursor, VS Code, Claude), all of which overwrite later user edits or miss non-tracked writes (§1.6, §4.1).
 - Offer Claude's three-way split: **revert files / rewind conversation / both**. Editing an earlier message should offer "revert this turn's edits too", not auto-keep earlier turns as Zed does (`thread_view.rs:2378-2412`).
-- External-workspace threads revert by resetting the workspace to the baseline plus the replayed diff up to turn N−1 (`delta-local.md` §6).
+- External-workspace threads revert by resetting the workspace to the baseline plus the replayed diff up to turn N−1.
 
 ### E. The comment queue (Delta's model, with what others learned)
 

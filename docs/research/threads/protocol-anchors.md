@@ -347,7 +347,7 @@ and a position hint** (re-anchors after edits outside pile), and an **original s
 
 ### 3.1 What our docs already say
 
-- **`docs/research/delta-local.md` §6:**
+- **The per-thread workspace design (from studying Delta on this Mac):**
   - One workspace per thread, under app data, not inside `~/Pile`.
   - A baseline (hash + mtime) for each attached file, materialized with APFS `clonefile` (copy-on-write).
   - A path map for one-off files outside `~/Pile`.
@@ -468,8 +468,8 @@ and a position hint** (re-anchors after edits outside pile), and an **original s
 - **External ACP agents:** works for **all of them** without their cooperation, shell writes included. This is
   the only option of the three that does.
 - **Failure modes:**
-  - iCloud "dataless" files must be materialized before cloning, or the clone fails (`delta-local.md`, open
-    questions).
+  - iCloud "dataless" files must be materialized before cloning, or the clone fails (an open question from the
+    Delta study).
   - Cross-volume one-off files can't be cloned and have to be copied.
   - Symlinks.
   - Agents nested inside pile's sandbox may break (Codex and Claude bring their own sandboxes,
@@ -683,8 +683,8 @@ and a position hint** (re-anchors after edits outside pile), and an **original s
   ignore them (§1.4).
 - Watching `~/Pile` directly to attribute agent writes. You can't tell the agent from the user, iCloud or git
   (§1.8 R3).
-- Recursive `clonefile` on directories (`man 2 clonefile`), and git alternates-style sharing (`delta-local.md`
-  open questions).
+- Recursive `clonefile` on directories (`man 2 clonefile`), and git alternates-style sharing (open questions from
+  the Delta study).
 - Anchors that drop silently, as CM6's `RangeSet.map` does on collapse, or that rely on a single mechanism.
   Always keep the quote and the original state.
 - Turning Claude's per-edit permission prompt into the main review UX. It is modal and per tool call, not the

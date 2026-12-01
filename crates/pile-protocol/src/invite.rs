@@ -515,8 +515,8 @@ mod tests {
             assert_eq!(Invite::parse(&format!(" {code}\n")).unwrap(), invite(server));
         }
         assert_eq!(MAX_SERVER, 75);
-        // An address like Sahil's today: 104 characters.
-        assert_eq!(invite("https://pile-j0urnal1.example.workers.dev").code().len(), 104);
+        // A typical workers.dev address: 107 characters.
+        assert_eq!(invite("https://pile-j0urnal1.example.workers.dev").code().len(), 107);
     }
 
     #[test]

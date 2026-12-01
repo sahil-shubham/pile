@@ -217,7 +217,7 @@ The keys follow Typora, which pile's keymap already follows (`PLAN-editor.md:516
 ```
 
 - **Aa** opens a sheet with the block row (`¶` `#` `##` `###` `-` `1.` `[ ]` `>` ```` ``` ````) and the inline row, as Notes' Aa does.
-- **`-`** and **`[ ]`** turn the line into a list or a task. Tasks live mostly in day pages: of the 381 files with tasks in his Obsidian vault, 313 were daily notes (`docs/research/notes-corpus.md:26`).
+- **`-`** and **`[ ]`** turn the line into a list or a task. Tasks live mostly in day pages: of the 381 files with tasks in his Obsidian vault, 313 were daily notes.
 - **⇤ ⇥** are the phone's only way to nest a list.
 - **⌄** hides the keyboard.
 - The phone has no slash command: `/` is on the 123 layer.

@@ -4,3 +4,11 @@
 vendor/*/target
 vendor/*/Cargo.lock
 crates/pile-ios/ios/pile.xcodeproj
+*.swp
+*.swo
+.env
+.env.*
+.dev.vars
+.wrangler/
+__pycache__/
+specs/_apalache-out/

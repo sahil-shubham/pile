@@ -192,7 +192,7 @@ impl Stand {
 }
 
 fn his() -> Cloud {
-    let mut cloud = Cloud { subdomain: Some("sahil".into()), ..Default::default() };
+    let mut cloud = Cloud { subdomain: Some("example".into()), ..Default::default() };
     cloud.scripts = vec!["my-site".into(), "pile-api".into()];
     cloud.buckets.insert("pile-j0urnal1".into(), StandBucket { rules: json!([]), ..Default::default() });
     cloud

@@ -10,7 +10,7 @@ Status: **Plan, rev 3 (2026-10-08).** Part of `PLAN-roadmap.md`.
   - Sputlit/Mexit are references for feel, not a spec.
 
 Grounding:
-- `docs/research/notes-corpus.md`: your real notes (Obsidian Second-Brain, 1,322 files; Typora-era notes).
+- Your real notes (Obsidian Second-Brain, 1,322 files; Typora-era notes), counted by hand.
 - `docs/research/zorite-editor.md`, `docs/research/quick-capture.md`, `docs/research/gpui-base.md`,
   `docs/research/awesome-gpui.md`.
 
@@ -145,7 +145,7 @@ Typora's calm:
 
 ### 4.3 The markdown surface (what must render)
 
-Requirements come from your notes (`notes-corpus.md`), not from a feature wishlist.
+Requirements come from your notes, not from a feature wishlist.
 
 | Construct | In your notes | Plan |
 |---|---|---|

@@ -489,7 +489,7 @@ pile's frame, for reference:
 - **pile:**
   - `==text==` highlights are drawn, in nine colours (`crates/pile-editor/src/style.rs:83,157`), with ⇧⌘H
     (`crates/pile-editor/src/keymap.rs:26`).
-  - Sahil's vault has 70 files using them (`docs/research/notes-corpus.md:28`).
+  - Sahil's vault has 70 files using them.
   - The roadmap already plans "Facts with sources: queries over notes (tasks, highlights, headings, frontmatter)"
     (`docs/PLAN-roadmap.md:34`).
 - **Adapt, without new objects:** a query block or view listing every `==highlight==` in a folder or source, each
@@ -497,7 +497,7 @@ pile's frame, for reference:
   Highlights then become material for threads ("what connects my highlights in these three articles?") without a
   card type.
 - **Avoid** making highlights separate files. The text would live in two places, and a highlight would stop being
-  ordinary Markdown that other apps read (`==…==` is Obsidian's and Typora's syntax, `docs/research/notes-corpus.md:246`).
+  ordinary Markdown that other apps read (`==…==` is Obsidian's and Typora's syntax).
 - **Watch out:** Heptabase still can't filter highlights by source in its panel (§1.4), a reminder to put the
   source in the query result.
 
@@ -514,7 +514,7 @@ pile's frame, for reference:
     text/HTML→markdown, URL, title, og:image, user-chosen page-content" (`docs/research/quick-capture.md:122`), and
     treating captured content as untrusted (`:135`).
   - Sahil's Obsidian web clippings already use `title, source, author, published, created, description, tags`
-    frontmatter (`docs/research/notes-corpus.md:34`).
+    frontmatter.
 - **Adapt:**
   - A clip is `reading/<slug>.md`: that frontmatter, the readable article as Markdown, and images saved locally in
     `assets/`. That is the offline snapshot, in a format that opens anywhere.
@@ -529,8 +529,8 @@ pile's frame, for reference:
 
 - **Heptabase:** live two-way-ish Readwise sync, and the support page documents "edited highlights or notes reverted
   to earlier content". Zotero sync is beta.
-- **pile:** Sahil's vault has `Literature/` with 755 Readwise imports via `readwise-official`
-  (`docs/research/notes-corpus.md:15-16`). The import plan lets him leave that folder out
+- **pile:** Sahil's vault has `Literature/` with 755 Readwise imports via `readwise-official`. The import plan lets
+  him leave that folder out
   (`docs/research/import-obsidian.md:39,440`).
 - **Adapt:** a skill that pulls Readwise's export **one way** into `reading/<book>.md`, appending new highlights and
   never rewriting text you edited. Heptabase's own Step 1 is "export all the highlights of the book into a Markdown
@@ -562,8 +562,8 @@ pile's frame, for reference:
 - **Adapt:** a skill that converts a PDF (or a page range) to Markdown under `reading/`, keeping page markers as
   headings (`## p. 32`). Then it's readable and highlightable in pile, and L3 can cite pages. Alan's case for parsing
   (control over context instead of RAG, §2.2) is the case for this conversion.
-- [INFERENCE] Converters like `marker` already appear in Sahil's skill corpus
-  (`docs/research/editor-core/e6/highlight-eval/shell.jsonl:37`). This waits on running skill scripts, which aren't
+- [INFERENCE] Converters like `marker` already appear in the skills Sahil uses. This waits on running skill scripts,
+  which aren't
   in v0 (`docs/PLAN-v0-agent-platform.md:245-248`).
 
 ### L9. Explicit, bounded context: already have; extend with ranges

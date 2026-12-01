@@ -355,7 +355,7 @@ Environment:
 
 - Apple M4, 24 GB, rustc 1.98.1
 - `--release`, `lto="fat"`, `codegen-units=1` (`bench/Cargo.toml`)
-- Corpus: 905 `.md` files from `a private agent-skills repo` and `pile-reimagined/docs`, sorted and concatenated. That
+- Corpus: 905 `.md` files from a private agent-skills repo and `pile-reimagined/docs`, sorted and concatenated. That
   is 11.2 MB, 184k lines, about 10k table lines and 6.4k fence lines. It is cut at the last newline before each
   size.
 - 2 warm-up runs and 20 timed runs. Nearest-rank percentiles, so **p99 is the slowest of 20**.
@@ -795,4 +795,4 @@ What the profile pointed at, in order (`samply`, inline frames):
 pulldown-cmark is now 62 % of a full parse; nothing of pile's own is over 6 %. The budgets in `PLAN-editor.md`
 D21 were set from pulldown's time alone (§4); they are now set at twice what the whole pipeline costs:
 keystroke p99 ≤ 50 µs, a 150 KB list ≤ 2 ms, a full parse ≤ 9 ms per MB. Sahil's largest note is 87 KB and the
-99th percentile 22 KB (`notes-corpus.md`), so a list re-read in a real note stays under 0.2 ms.
+99th percentile 22 KB, so a list re-read in a real note stays under 0.2 ms.

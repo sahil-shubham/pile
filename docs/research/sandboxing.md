@@ -118,8 +118,8 @@ Date 2026-10-08. Everything below is cited to a URL, a file path or a tool resul
 - **Env leak:** secrets in the parent environment pass to children unless scrubbed (Claude docs).
 - **File-level subtleties:** rename-out-of-deny (`mv .env x`), and fcntl F_TRANSFEREXTENTS through read-only fds (Codex). Both are fixed in the profiles above.
 - **Kernel-level limits** that sandbox-exec cannot address: raw `socket()` fd creation and Go-runtime Mach IPC (issue #737 reporter, 40/42 escape vectors blocked).
-- **Opacity.** Denials surface as EPERM and the agent misreads them (my old-pile note: an EPERM on /dev/null was misdiagnosed as a network block — docs/research/old-pile-and-openrouter.md:36). Hence the log-stream monitor.
-- **Last-match-wins** ordering is the whole policy language (old-pile note, same file).
+- **Opacity.** Denials surface as EPERM and the agent misreads them (in the old pile an EPERM on /dev/null was misdiagnosed as a network block). Hence the log-stream monitor.
+- **Last-match-wins** ordering is the whole policy language (the old pile's experience too).
 
 ## 2. Rust crates
 | Crate | What | Verdict |
@@ -221,7 +221,7 @@ Covers skill scripts (`scripts/*`), stdio MCP servers, ACP agent processes (clau
 
 Per-thread `SandboxPolicy`:
 - `write_roots`: `[thread_ws, thread_scratch (TMPDIR), tool_state_dir]`. For an ACP agent also its own state dir (e.g. ~/.codex, ~/.claude) because it must persist sessions. Be careful: giving write access to ~/.claude includes its settings/hooks/MCP list, which the tool will execute unsandboxed (Claude docs, protected paths). Prefer a per-thread copy of the agent's config dir.
-- `read_roots`: `[thread_ws, system dirs (/usr, /bin, /System, /Library/Frameworks, /opt/homebrew read), the tool's install dir]`. Do NOT allow `/Users/<u>` broadly; use deny-by-default with explicit allows. Codex's base policy has no broad home read; Claude/Gemini allow almost all reads, which is weaker for secrets. Explicitly deny `~/.ssh ~/.aws ~/.gnupg ~/Library/Keychains ~/Library/Cookies ~/Library/Messages ~/.config/gh` etc. regardless. Old pile did this: docs/research/old-pile-and-openrouter.md:36.
+- `read_roots`: `[thread_ws, system dirs (/usr, /bin, /System, /Library/Frameworks, /opt/homebrew read), the tool's install dir]`. Do NOT allow `/Users/<u>` broadly; use deny-by-default with explicit allows. Codex's base policy has no broad home read; Claude/Gemini allow almost all reads, which is weaker for secrets. Explicitly deny `~/.ssh ~/.aws ~/.gnupg ~/Library/Keychains ~/Library/Cookies ~/Library/Messages ~/.config/gh` etc. regardless. Old pile did this.
 - `deny_write_within_roots`: `.git/hooks`, `.git/config`, `.mcp.json`, `.pile/**/skills|hooks`, shell rc files. Copy sandbox-runtime's mandatory-denies idea.
 - `net`: default `None` (profile contains no network rules, so DNS fails too). Opt-in `Proxy{port, allow:[domains]}` per tool; allow rules only to `localhost:<port>`.
 - `unix_sockets`: none by default; never docker.sock, ssh-agent or 1Password sockets.

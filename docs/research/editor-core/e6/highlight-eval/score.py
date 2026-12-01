@@ -1,16 +1,16 @@
-# Scores highlighters against the hand-labelled samples (code-images.md §1.3-1.4).
+# Scores highlighters against the hand-labelled samples (code-images.md §1.3-1.4). The samples came from private
+# notes and aren't in the repo; any JSONL in the formats below works.
 #
-#   python3 score.py shell.jsonl probe-shell.jsonl pile-shell.jsonl
-#   python3 score.py unlabelled.jsonl probe-unlabelled.jsonl
+#   python3 score.py LABELLED.jsonl CANDIDATE.jsonl…
 #
 # The first file has the labels; every other file has one line per block, in the same order, of
 # {"<candidate>": "<class digit per byte>" or null (shown plain)}.
 #
-# shell.jsonl ({"text", "labels"}, a class digit per byte): units are §1.3's parts, word runs or single symbols, a
-# part's class its first byte's. "false" is the share of parts the labels call plain that the candidate colours;
-# "missed" the share of coloured parts it leaves plain.
+# A labelled shell sample ({"text", "labels"}, a class digit per byte): units are §1.3's parts, word runs or single
+# symbols, a part's class its first byte's. "false" is the share of parts the labels call plain that the candidate
+# colours; "missed" the share of coloured parts it leaves plain.
 #
-# unlabelled.jsonl ({"text", "holds", "colour"}, colour one of code / either / plain): per verdict, the share of
+# An unlabelled sample ({"text", "holds", "colour"}, colour one of code / either / plain): per verdict, the share of
 # parts each candidate colours. pile shows every unlabelled fence plain, so it colours none.
 import collections, json, re, sys
 

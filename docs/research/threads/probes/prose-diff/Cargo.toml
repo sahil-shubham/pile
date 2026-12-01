@@ -2,10 +2,12 @@
 name = "probe"
 version = "0.0.0"
 edition = "2021"
+# The three diff crates are local clones in `ref/` beside this file, at the commits listed in
+# `notes-agents.md` §8 (mitsuhiko/similar, dtolnay/dissimilar, pascalkuthe/imara-diff).
 [dependencies]
-similar = { path = "~/ref/similar", features = ["unicode", "inline"] }
-dissimilar = { path = "~/ref/dissimilar" }
-imara-diff = { path = "~/ref/imara-diff" }
+similar = { path = "ref/similar", features = ["unicode", "inline"] }
+dissimilar = { path = "ref/dissimilar" }
+imara-diff = { path = "ref/imara-diff" }
 unicode-segmentation = "1"
 
 # Standalone: not part of the pile workspace.

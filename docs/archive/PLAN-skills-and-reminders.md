@@ -2,9 +2,8 @@
 
 Status: **Plan, rev 2 (2026-10-08).** Part of `PLAN-roadmap.md`. Skill format from Delta and fx
 (`docs/research/delta.md` §4, `docs/research/fx-paperoll-acp.md` §A); platform facts from
-`docs/research/gpui-kit.md` §3 and `docs/research/awesome-gpui.md` §2.2; reminder UX from Mexit
-(`docs/research/mexit-sputlit.md` §4); what the old pile planned and never built from
-`docs/research/old-pile-and-openrouter.md` §1.4.
+`docs/research/gpui-kit.md` §3 and `docs/research/awesome-gpui.md` §2.2; reminder UX from Mexit; what the old pile
+planned and never built.
 
 The old app planned cron and reminders through a second Hermes process and never shipped them. Here they are a
 file, a timer and a notification inside the one process.
@@ -47,8 +46,8 @@ plan) still apply.
 Built-ins are not seeded to disk. "Customize" copies one into `~/Pile/skills/<name>/`, which then overrides it by
 name. This avoids the old app's hash-manifest seeding and sync (SK-P0) entirely: there is nothing on disk to drift.
 
-Starter built-ins: the selection verbs `explain`, `summarize`, `continue`, `actionable` (Mexit's AI popover set,
-`mexit-sputlit.md` §2 AI), `make-skill` (turns the current thread's procedure into a skill proposal),
+Starter built-ins: the selection verbs `explain`, `summarize`, `continue`, `actionable` (Mexit's AI popover set),
+`make-skill` (turns the current thread's procedure into a skill proposal),
 `weekly-review`, `reminders` (how to phrase and confirm reminders).
 
 ### Use
@@ -115,7 +114,7 @@ validated. Visible in the vault on purpose: it's yours.
 
 ### Creating
 
-Parsing is local and works without any model endpoint (Mexit's `getTimeInText` behaviour, `mexit-sputlit.md` §4):
+Parsing is local and works without any model endpoint (Mexit's `getTimeInText` behaviour):
 - **Anywhere text is typed**: `/remind call the bank thu` in a note (the `/` combobox shows the parsed time live as
   you type, as Mexit's slash command did), or "Remind: …" in the bar. A local parser pulls out the time phrase and
   the rest becomes the title. A bare day name or "tomorrow" means 09:00. On Enter, if both title and time parse,
@@ -190,7 +189,7 @@ into "summon").
 ## Open questions
 
 1. Reminders inside notes: your daily notes use Obsidian's reminder-plugin syntax `- [ ] task (@2024-04-23 06:44)`
-   (12 uses in 9 files, `notes-corpus.md` §A). Should pile read that syntax as reminders (read-only, never writing
+   (12 uses in 9 files). Should pile read that syntax as reminders (read-only, never writing
    markup)? It would be a second source of truth next to `reminders.json`. Roadmap open question 3.
 2. Travel: one-shot reminders fire at the stored instant; should repeats follow the machine's current zone
    instead of the zone they were created in? Proposed: follow the current zone.

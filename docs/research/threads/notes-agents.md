@@ -582,7 +582,7 @@ Patterns:
   - In *propose* mode, agent ChangeSets go to the thread's pending layer and appear only in the Changes diff.
   - In *apply* mode, they hit the page live but are still reviewable afterwards.
   - Both share one diff UI. `[INFERENCE]` Default to apply-with-review for pile's own agent, since revert is cheap.
-    Default external agents to propose until a worktree/workspace story exists (`delta-local.md`).
+    Default external agents to propose until a worktree/workspace story exists.
 
 ### 7.3 The diff
 

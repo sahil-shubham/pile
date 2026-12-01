@@ -12,8 +12,7 @@
 #   plain     everything else: arguments, flags, paths, numbers, assignment names and values, prompts, output,
 #             and documentation placeholders written `<name>` (they read as one word, not as redirections)
 #
-# This script writes the draft; the draft was then read block by block and corrected by hand in
-# `corrections.json`, which `make_sample.py` applies.
+# This script writes the draft; the draft was then read block by block and corrected by hand.
 # Classes: 0 plain 1 comment 2 string 3 number 4 keyword 5 type 6 function 7 constant 8 operator.
 import re
 

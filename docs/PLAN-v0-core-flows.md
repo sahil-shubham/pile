@@ -80,7 +80,7 @@ the new path, as long as its content didn't change too (edit-log spec, Doc ident
 ## 3. Window model (Typora)
 
 Typora: one document per view, a sidebar you toggle for files and the outline, quick open, and files outside the
-current folder opening in their own window (`research/notes-corpus.md` §B 3.8). pile, the same.
+current folder opening in their own window. pile, the same.
 
 *(Built, 2026-10-09, except where marked.)* Window routing is `crates/pile/src/windows.rs`; a window's view is
 `pad.rs`; flows are tested in `crates/pile/tests/open.rs`.

@@ -66,7 +66,7 @@ The test for anything new: is it a piece, or one person's behaviour? Pieces go i
 Every earlier attempt spent its attention on breadth before the core felt right: pile.quest (an agent co-editing the
 same note, readers, a Python/Node runtime), liminal (sidebar, settings and embeddings while typography stayed
 "deferred"), and this plan's rev 1–3 (everything designed before a page was written). What you actually did for years
-was write daily notes (436 in your Obsidian vault) and open loose files (`research/notes-corpus.md`). The core is still
+was write daily notes (436 in your Obsidian vault) and open loose files. The core is still
 that, now with reading and the agent in it.
 
 ---

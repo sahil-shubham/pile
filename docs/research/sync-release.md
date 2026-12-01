@@ -81,9 +81,9 @@ token made in the dashboard works as before (§2.5, step 4).
 On the Mac, Settings → **Connect Cloudflare…**:
 
 1. Open Cloudflare's consent page with PKCE: `ASWebAuthenticationSession` (no local server; `https` callbacks on
-   macOS 14.4+) or a loopback redirect as Wrangler does. Client: private, in Sahil's account. Scopes: R2 Storage Write
-   (buckets, locks), Account API Tokens Write, and reading the account list (`account:read` in the `cf` client's
-   catalog). **No `offline_access`**: pile keeps no OAuth token after this.
+   macOS 14.4+) or a loopback redirect as Wrangler does. Client: in Sahil's account, public (§2.5). Scopes: R2
+   Storage Write (buckets, locks), Account API Tokens Write, and reading the account list (`account:read` in the
+   `cf` client's catalog). **No `offline_access`**: pile keeps no OAuth token after this.
 2. Pick the account (`GET /accounts`). If R2 isn't enabled, open the dashboard's R2 page: enabling it (a card) is the
    one manual step (`PLAN-roadmap.md:165`).
 3. `POST /accounts/{id}/r2/buckets` with a random name (`pile-k3f9…`) and a location hint near Sahil (APAC)
@@ -159,7 +159,8 @@ says this build has no Cloudflare sign-in and points to the S3 section.
    API Tokens Write** (`account-api-tokens.write`, the bucket's token). OAuth scope ids are the token permission
    names, dot-separated; the colon form (`account:read`) this note first gave is rejected. No `offline_access`:
    pile keeps nothing after the sign-in.
-5. Leave it **private** (only your account can use it; no domain check). Create it and copy the **Client ID**.
+5. Create it **private** (only your account can use it; no domain check) and copy the **Client ID**. Make it public
+   once it works (see "Made public" below).
    The same, by API (a token with *OAuth Clients Write*):
    ```bash
    curl -X POST "https://api.cloudflare.com/client/v4/accounts/$ACCOUNT_ID/oauth_clients" \
@@ -172,7 +173,7 @@ says this build has no Cloudflare sign-in and points to the S3 section.
 7. The id goes in `.cargo/config.toml`'s `[env]` (`PILE_CLOUDFLARE_CLIENT_ID`), so every build of this repo has
    it; the variable in the environment at run time overrides it, and a fork sets its own.
 
-**Done 2026-10-27.** Sahil created the client: id `304b1bf18b49b169d55366d126a61847`, private, PKCE, redirect
+**Done 2026-10-27.** Sahil created the client: id `304b1bf18b49b169d55366d126a61847`, PKCE, redirect
 `http://127.0.0.1:47321/pile/oauth/callback`. Checked without signing in, by authorization requests that stop
 before the login page: Cloudflare accepts the client, the redirect and exactly the three scopes above (any other
 scope string comes back `invalid_scope`, "The OAuth 2.0 Client is not allowed to request scope …"), and sends a
@@ -180,9 +181,14 @@ request with all three, or with the two a device's key needs, on to its login pa
 sign-in: that the consent grants them, that `account-api-tokens.write` can make a bucket-scoped token and list and
 delete the ones pile made, and the bucket lock calls.
 
+**Made public 2026-12-01.** Any Cloudflare user can now authorize the client. Public visibility is permanent (a
+public client can't go back to private), and it needed a client URL, a logo and a DNS TXT record on `pile.quest`
+proving the domain, which Cloudflare verified. Official builds carry this id; a fork registers its own client and
+sets its id (`TRADEMARKS.md`).
+
 **Why a loopback redirect.** RFC 8252 §7.3 (OAuth for native apps) names the loopback redirect for desktop apps:
 the system browser shows Cloudflare's own page (pile never sees the password), and the browser hands the code to
-`127.0.0.1`, which never leaves the Mac. The client is private: only members of Sahil's account can authorize it.
+`127.0.0.1`, which never leaves the Mac. The client is public: any Cloudflare user can authorize it.
 A code another local process catches (one that grabbed the port first, or reads the request) is useless without
 the PKCE verifier, which stays in pile's memory, and the `state` check refuses a callback from any sign-in pile
 didn't start. Alternatives, judged:

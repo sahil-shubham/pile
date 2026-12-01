@@ -4,10 +4,9 @@ use std::time::{Duration, Instant};
 
 use pulldown_cmark::{Event, Options, Parser, Tag};
 
-const ROOTS: &[&str] = &[
-    "~/Projects/a private agent-skills repo",
-    "~/Projects/pile-reimagined/docs",
-];
+// Folders of `.md` files to concatenate, relative to this crate (run it from here). The measurements in
+// `parsing.md` §4 also included a private repo of agent skills, which isn't public; add any folder of notes.
+const ROOTS: &[&str] = &["../../../.."];
 const SIZES: &[(usize, &str)] = &[
     (10 * 1024, "10 KB"),
     (100 * 1024, "100 KB"),

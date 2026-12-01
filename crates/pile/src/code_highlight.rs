@@ -1,7 +1,7 @@
 //! pile's code highlighter (docs/PLAN-editor.md D17, `e6/code-images.md` §1.4): syntect's default Sublime grammars
 //! with the pure-Rust regex engine, scopes collapsed into the editor's nine [`CodeClass`]es by gpu-lexer's
 //! `classFromScopes` (`packages/training/src/classes.js`) with changes measured on Sahil's fences
-//! (`e6/highlight-eval/`): a shell command and a Go call are functions (`variable.function.shell`, `.go`; Python's
+//! (`e6/code-images.md` §1.3): a shell command and a Go call are functions (`variable.function.shell`, `.go`; Python's
 //! calls stay plain, as Shiki has them), and a shell option's dashes, a line continuation and an unquoted word (an
 //! assignment's value) are plain, as arguments are.
 //!

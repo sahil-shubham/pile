@@ -101,10 +101,11 @@ pub trait Highlighter: Send + Sync + 'static {
 
 ### 1.3 The corpus and how to measure it
 
-- **Where the notes are.** `notes-corpus.md` covers only Second-Brain and the Typora-era repos. Neither is in
+- **Where the notes are.** Sahil's older notes (Second-Brain and the Typora-era repos) aren't in
   pile's folder. The 2026-10-10 "~7,800 fences" count used this command (session
   `2026-10-08T04-21-44-333Z_01a119be…` transcript):
-  `find a private agent-skills repo ~/Pile pile-reimagined/docs bhatti/docs -name '*.md' | xargs grep -h -E '^\s*(```|~~~)[A-Za-z0-9_+.-]*\s*$'`.
+  `find agent-skills ~/Pile pile-reimagined/docs bhatti/docs -name '*.md' | xargs grep -h -E '^\s*(```|~~~)[A-Za-z0-9_+.-]*\s*$'`
+  (`agent-skills` is a private repo of agent skills).
   - This note's extraction and scoring: `/tmp/e6-hl/extract_and_score.py extract|score` (reproduces the
     tables below).
   - `~/Pile` is now a symlink to `~/Projects/journal`, created 2026-10-12 22:25, after that count. A plain `find`
@@ -214,14 +215,14 @@ Coverage: syntect labels 3,258 of 3,381 labelled blocks, two-face 3,303, tree-si
 - Still to measure before deciding: a hand-labelled shell sample and the 100 unlabelled blocks (§1.3). Done
   below: the reading holds.
 
-**Hand-labelled samples** (2026-10-24, M-series Mac, release; files, scripts and rerun steps in
-`highlight-eval/`):
+**Hand-labelled samples** (2026-10-24, M-series Mac, release; the labelling and scoring scripts are in
+`highlight-eval/`; the samples themselves come from private notes and aren't in the repo):
 
 - **Shell, 100 blocks** (the first 50 bash and 50 sh of §1.3's sample, 8,179 parts). The policy is "arguments
   plain": the command word is a function, reserved words and `export`/`local` are keywords, quoted text and
   here-documents are strings, `#…` is a comment, `$X`/`${…}` are constants, pipes, `&&`, `;` and redirections are
   operators, and everything else is plain (flags, paths, numbers, `<placeholder>`s). `label_shell.py` drafts it;
-  I then read every block and fixed what the draft got wrong (`corrections.json`).
+  I then read every block and fixed what the draft got wrong.
 
   | Candidate | Agree | False colour | Missed |
   |---|---|---|---|
@@ -244,8 +245,7 @@ Coverage: syntect labels 3,258 of 3,381 labelled blocks, two-face 3,303, tree-si
   - Python's calls stay plain, as Shiki has them: mapping all of `variable.function` raised Python's false colour
     from 7.7% to 27.4%.
   - TypeScript through JavaScript's grammar: 81.5% (29.7% with no grammar).
-- **Unlabelled, 100 blocks** (§1.3's sample). I read each block and marked whether it should be coloured
-  (`unlabelled.jsonl`):
+- **Unlabelled, 100 blocks** (§1.3's sample). I read each block and marked whether it should be coloured:
   - **72 plain:** output, logs, trees, diagrams, tables, prose, templates, listings and CLI help.
   - **15 either way:** console sessions mixing a command with its output, dotenv and ini, pseudo-code.
   - **13 code:** 7 shell, 3 Python, 2 JSON and 1 YAML.
@@ -368,8 +368,8 @@ pub trait ImageSource: Send + Sync + 'static {
     gets an image **slot** right after the line's unit in `BlockLayout.slots`.
   - The slot has no shaped text and no caret stops, like a rule (`has_stops`, `ED/layout.rs:163-166`).
   - Its height is the image rows' height plus padding.
-  - Several images on a line are laid side by side while they fit the column, then wrap (Typora's two `<img>` on
-    adjacent lines: `notes-corpus.md:100`, `:234`).
+  - Several images on a line are laid side by side while they fit the column, then wrap (Typora's notes put two
+    `<img>` on adjacent lines).
 - **Heights:**
   - Until `info` returns, the slot uses an estimate: `min(column, 480 pt) × 9/16` [INFERENCE: placeholder ratio]
     via the oracle, like `estimate` (`ED/layout.rs:875-883`).
@@ -379,8 +379,7 @@ pub trait ImageSource: Send + Sync + 'static {
 - **Size rules** [INFERENCE: proposal; Typora and Obsidian draw 1 image px = 1 CSS px, capped to the column]:
   - Default: the natural size in points, capped to the column width, aspect kept.
   - `![[x.png|500]]`: 500 pt wide. `|500x300`: both dimensions.
-  - `<img width=… height=…>`: px are points, `%` of the column. `style="zoom:50%"`: half the natural size
-    (`notes-corpus.md:228`, `:257`).
+  - `<img width=… height=…>`: px are points, `%` of the column. `style="zoom:50%"`: half the natural size.
   - The PLAN should state this rule, because Retina screenshots then show at twice their on-screen size.
 - **The line itself (D10 unchanged):** outside reveal, markers and the destination are hidden, so the line shows
   the alt text as a caption (`Screenshot … PM`), or the file name for `![[…]]` (today's `Role::Image`).
@@ -413,11 +412,11 @@ pub trait ImageSource: Send + Sync + 'static {
     `editor.images_changed()` [INFERENCE: API name], which drops the size-cache entries of missing refs.
   - The gate test creates the file, then calls `images_changed`.
 - **Remote:** a fixed-height placeholder "Image on the web, not loaded: <url>" (D24; `P/pad.rs` today).
-  Second-Brain's 1,230 remote images would show this (`notes-corpus.md:24`). They aren't in `~/Pile` today.
+  Second-Brain's 1,230 remote images would show this. They aren't in `~/Pile` today.
 
 ### 2.6 Paths with `#fragment` (row 108)
 
-- Typora writes `image.png#center` (`notes-corpus.md` §3.3; Typora 1.1/1.10).
+- Typora writes `image.png#center` (Typora 1.1/1.10).
 - **In `ImageSource`'s resolver** (host side; editor bytes untouched):
   1. resolve the target as written (percent-decoded, `P/images.rs:148`);
   2. if that's missing and the **raw** target contains `#`, resolve the part before the first raw `#`.

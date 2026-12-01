@@ -43,7 +43,7 @@ pile has no day template, so the daily template comes in as a note and the summa
 - **Sync makes an import permanent.** The first sync gives every Markdown file in the pile a history and uploads it
   (`crates/pile-sync/src/lib.rs:435-467`), and the bucket keeps everything for good (`c/`, `o/`, `j/` locked,
   `crates/pile-sync/src/cloudflare.rs:918-922`). The import screen should say so, and let you leave folders out
-  (Sahil's `Literature/`, 755 Readwise clippings, `docs/research/notes-corpus.md:16`).
+  (Sahil's `Literature/`, 755 Readwise clippings).
 - **v1**: Obsidian only, Mac only, copy with a report; days from settings; links to renamed days fixed; small
   reading fixes. **Deferred**: in-place mode, re-import that merges, Canvas/Excalidraw/Bases rendering, the other
   apps (Day One is the best next one for a journal).

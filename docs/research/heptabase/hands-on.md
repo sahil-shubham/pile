@@ -391,7 +391,7 @@ that says what it is", for the same reason Alan titles his cards with sentences.
 
 **L9. Outline when there are no headings. Adapt.** Heptabase's board TOC goes sections → cards, and expands. pile's
 Outline tab lists headings (`PLAN-v0-core-flows.md:91`). Day pages are mostly bullets (the feedback snapshots and
-`research/notes-corpus.md` are the evidence to check) `[INFERENCE]`, so on a page without headings the Outline tab
+a count of Sahil's notes are the evidence to check) `[INFERENCE]`, so on a page without headings the Outline tab
 could list the top-level items' first lines, `↩` jumping to each, just as it does for headings.
 
 ### 3.4 Opening without losing your place

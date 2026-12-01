@@ -1,10 +1,9 @@
 # pile providers + privacy: M2, OpenRouter with ZDR, or any OpenAI-compatible endpoint
 
 Status: **Plan, rev 2 (2026-10-08).** Part of `PLAN-roadmap.md`. Rev 2: any OpenAI-compatible endpoint (Ollama,
-LM Studio, vLLM, llama.cpp, a company gateway) is a first-class M2 option, not "later". OpenRouter facts from
-`docs/research/old-pile-and-openrouter.md` §2 (field names re-checked against
-https://openrouter.ai/docs/guides/routing/provider-selection.md lines 51–54, 1258–1271); Ollama / LM Studio facts
-from `docs/research/agent-engine.md` §4.
+LM Studio, vLLM, llama.cpp, a company gateway) is a first-class M2 option, not "later". OpenRouter field names
+checked against https://openrouter.ai/docs/guides/routing/provider-selection.md lines 51–54, 1258–1271; Ollama /
+LM Studio facts from `docs/research/agent-engine.md` §4.
 
 ## The promise, per endpoint
 

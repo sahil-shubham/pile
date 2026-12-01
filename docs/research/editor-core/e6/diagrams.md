@@ -35,7 +35,7 @@ Why:
 ## 1. The corpus
 
 Every ```` ```mermaid ```` fence (backtick or tilde) in `~/Projects/journal` (what `~/Pile` points to, walked with
-links followed, 652 `.md`), `~/Projects/a private agent-skills repo` (819), `~/.claude/skills` (19), pile's `docs/` (80)
+links followed, 652 `.md`), a private agent-skills repo (819), `~/.claude/skills` (19), pile's `docs/` (80)
 and `bhatti/docs` (133), as `code-images.md` §1 defines the corpus.
 
 | Where | Diagrams | Types |
@@ -55,6 +55,8 @@ mindmap, timeline, gitGraph, classDiagram). Total: 64.
   mermaid.js and merman reject it; the other ports accept it.
 - `#40` (deepseek-harness `module-graph.md`, 1,444 lines, 58 KB) is a generated graph. It is measured on its own
   as the stress case (§4) and left out of the timing pools.
+- `diagrams/corpus/` holds only pile's own diagrams (`01`–`09`). The rest, `#00` and `#40` among them, come from
+  private repos and aren't in this one.
 
 ## 2. Measurements
 

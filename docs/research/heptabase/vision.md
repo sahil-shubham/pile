@@ -351,8 +351,8 @@ with one card, break it down "when you notice concepts and their relationships",
   the later, deliberate pass, not to writing the day.
 
 **L4. Literature → concept → output. — Adapt for reading in pile; Sahil's own corpus fits it.**
-Sahil's Obsidian vault had 755 Readwise-style literature notes and most of its 2,696 links lived there
-(`docs/research/notes-corpus.md:16`, `:22`): the literature step existed, the concept step didn't. pile's roadmap
+Sahil's Obsidian vault had 755 Readwise-style literature notes and most of its 2,696 links lived there: the
+literature step existed, the concept step didn't. pile's roadmap
 already wants archived articles and a reading board (`PLAN-roadmap.md:15`, `:20`) and highlights as queryable
 facts (`PLAN-roadmap.md:34`). [INFERENCE] The pile-shaped version: an archived article is the literature note;
 selecting a passage and stemming it (L3) makes a concept note with the quote and a link back; a view of "concept notes
@@ -483,7 +483,7 @@ offering, next to the bucket promises (`sync-offering.md:37-40`).
 **L20. Inbox for "develop later". — Adapt as a view, not a place.**
 Heptabase planned an Inbox because the Journal mixes ideas to develop with ones "only useful in the moment" (1.0).
 pile must not add a filing step (`PLAN-stems.md:19-23`). [INFERENCE] Sahil already marks day lines with
-`==highlight==` (40 uses in daily notes, `notes-corpus.md:28`); a query section over highlighted and unstemmed lines
+`==highlight==` (40 uses in daily notes); a query section over highlighted and unstemmed lines
 in recent days would be the inbox without a place, built from the pieces pile plans anyway
 (`PLAN-roadmap.md:34-35`). It waits for views.
 

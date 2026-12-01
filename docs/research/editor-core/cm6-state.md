@@ -347,8 +347,8 @@ More details:
 ### 5.6 Implications for pile-markdown
 
 - **Use inverted `ChangeSet` + selection, not snapshots.** That makes undo O(edit) in memory and lets it survive
-  remote edits (pile's agents and multi-writer sync; `docs/research/old-pile-and-openrouter.md:42` mentions a
-  multi-writer MW-P0..P3 history). Agent writes should be `HistoryPolicy::Skip` + `remote: true` and get mapped
+  remote edits (pile's agents and multi-writer sync; the old pile had a multi-writer MW-P0..P3 history). Agent
+  writes should be `HistoryPolicy::Skip` + `remote: true` and get mapped
   through, exactly as `receive()` does in the tests (`test-history.ts:22-25`).
 - **Typora's grouping differs from CM6's.** Typora coalesces typing in one block for <3 s **since the command
   started**, and breaks on insert↔delete switches, Enter, block change and structural ops

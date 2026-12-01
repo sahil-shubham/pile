@@ -565,7 +565,7 @@ fn a_blank_line_breaks_display_math() {
 
 #[test]
 fn raw_angle_brackets_inside_math_stay_math() {
-    // `notes-corpus.md` §1.3: `<v^2>` is TeX, not HTML.
+    // From a real note: `<v^2>` is TeX, not HTML.
     let doc = "$\\frac{1}{3}n<v^2>\\tau C_v$";
     assert_eq!(formulas(doc), [inline(doc, "\\frac{1}{3}n<v^2>\\tau C_v")]);
     assert!(texts_of(doc, SpanKind::HtmlInline).is_empty());
