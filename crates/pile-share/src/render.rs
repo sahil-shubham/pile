@@ -80,8 +80,13 @@ pub struct Scan {
 /// How long a link preview's text may be, in characters.
 const DESCRIPTION: usize = 200;
 
-/// `text` (a note's body, frontmatter already left out) scanned.
+/// `text` (a note's body, frontmatter already left out) scanned. A parser panic (D23) scans as nothing found
+/// rather than reaching the caller, as `body_html` falls back to plain paragraphs.
 pub fn scan(text: &str) -> Scan {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scan_body(text))).unwrap_or_default()
+}
+
+fn scan_body(text: &str) -> Scan {
     let extras = Extras::of(text);
     let mut scan = Scan::default();
     let mut images: Vec<(usize, ImageRef)> = Vec::new();
@@ -298,9 +303,7 @@ fn classify(link_type: LinkType, dest: &str) -> Option<Href> {
             })
         }
         _ if is_web(dest) => Href::Web(dest.to_owned()),
-        _ if dest.len() > 4 && dest[..4].eq_ignore_ascii_case("www.") => {
-            Href::Web(format!("http://{dest}"))
-        }
+        _ if dest.len() > 4 && starts_with_ci(dest, "www.") => Href::Web(format!("http://{dest}")),
         _ if has_scheme(dest) => Href::Nowhere,
         _ => {
             let (path, part) = split_part(dest);

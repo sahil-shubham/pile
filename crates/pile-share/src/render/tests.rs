@@ -309,6 +309,21 @@ fn a_scan_finds_linked_notes_and_shown_images_once() {
 }
 
 #[test]
+fn links_to_names_beyond_ascii_are_notes() {
+    // Short names with a letter across their fourth byte, where `www.` is looked for.
+    let s = scan("[a](Café.md) [b](日本語.md) [c](Ödön.md) [d](wwwé) [e](über.md)\n");
+    let targets: Vec<&str> = s.links.iter().map(|l| l.target.as_str()).collect();
+    assert_eq!(
+        targets,
+        ["Café.md", "日本語.md", "Ödön.md", "wwwé", "über.md"]
+    );
+    // The page has them too, rendered rather than the plain paragraphs a panic falls back to.
+    let out = html("**Links** to [a](Café.md) and [w](WWW.example.org/é)\n");
+    assert!(out.contains("<strong>Links</strong>"), "{out}");
+    assert!(out.contains("href=\"http://WWW.example.org/é\""), "{out}");
+}
+
+#[test]
 fn slugs_are_githubs() {
     assert_eq!(slug("Spring beds"), "spring-beds");
     assert_eq!(slug("spring-beds"), "spring-beds");
