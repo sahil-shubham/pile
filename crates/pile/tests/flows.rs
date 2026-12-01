@@ -9,7 +9,9 @@
 use std::time::Duration;
 
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::{AnyWindowHandle, AppContext as _, ClipboardItem, Entity, TestAppContext};
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, ClipboardItem, Entity, TestAppContext, VisualTestContext,
+};
 use pile::pad::{Pad, SaveState};
 use pile_core::doc::doc_id;
 use pile_core::log::{Record, Target, history, state_at};
@@ -208,6 +210,110 @@ fn writing_that_failed_to_log_is_all_saved_once_the_disk_works_again(cx: &mut Te
     std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o755)).unwrap();
     app.quit();
     assert_eq!(disk.page().body(), "first second");
+}
+
+/// Makes the pile's edit log a folder pile can't write: no typing reaches the history.
+fn refuse_the_log(disk: &Disk) {
+    use std::os::unix::fs::PermissionsExt;
+    let log = disk.pile.private().join("log");
+    std::fs::create_dir_all(&log).unwrap();
+    std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o500)).unwrap();
+}
+
+/// The texts pile kept aside in `.pile/unsaved/` of pages it let go of unsaved, sorted.
+fn kept_aside(disk: &Disk) -> Vec<String> {
+    let Ok(files) = std::fs::read_dir(disk.pile.private().join("unsaved")) else {
+        return Vec::new();
+    };
+    let mut texts: Vec<String> = files
+        .map(|file| std::fs::read_to_string(file.unwrap().path()).unwrap())
+        .collect();
+    texts.sort();
+    texts
+}
+
+/// Closing a window whose writing can't reach the history doesn't lose it: the window stays open
+/// once, with the text kept aside in `.pile/unsaved/` and the page saying where; closing it again
+/// closes it, keeping no second copy of the same text.
+#[gpui_kit::test]
+fn closing_a_page_that_cant_be_saved_keeps_its_text_aside_first(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    refuse_the_log(&disk);
+    let mut app = launch(cx, &disk.pile);
+    app.type_text("only on screen");
+    app.wait(200);
+    assert!(matches!(app.save_state(), SaveState::Failed(_)));
+
+    let mut window = VisualTestContext::from_window(app.window, app.cx);
+    assert!(!window.simulate_close(), "the window stays open");
+    let kept = kept_aside(&disk);
+    assert!(
+        matches!(kept.as_slice(), [text] if text.ends_with("only on screen")),
+        "{kept:?}"
+    );
+    let notice = app.notice().unwrap_or_default();
+    assert!(notice.contains(".pile/unsaved/"), "{notice}");
+
+    assert!(window.simulate_close(), "closing again closes it");
+    assert_eq!(kept_aside(&disk).len(), 1, "the same text isn't kept twice");
+}
+
+/// ⌘Q likewise: pile stays open once, with the text kept aside and the page saying where. A quit
+/// that can't be held back (the Dock's, logging out) keeps aside what was typed since.
+#[gpui_kit::test]
+fn quitting_while_a_page_cant_be_saved_keeps_its_text_aside(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    refuse_the_log(&disk);
+    let mut app = launch(cx, &disk.pile);
+    app.type_text("first words");
+    app.wait(200);
+    app.cx.dispatch_action(app.window, pile::Quit);
+    app.cx.run_until_parked();
+    let notice = app.notice().unwrap_or_default();
+    assert!(notice.contains(".pile/unsaved/"), "{notice}");
+    assert_eq!(kept_aside(&disk).len(), 1);
+
+    app.type_text(", then more");
+    app.wait(200);
+    app.quit();
+    let kept = kept_aside(&disk);
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert!(
+        kept.iter()
+            .any(|text| text.ends_with("first words, then more")),
+        "{kept:?}"
+    );
+}
+
+/// Going to another page while this one can't be saved keeps its text aside too, and the page
+/// shown next says where.
+#[gpui_kit::test]
+fn leaving_a_page_that_cant_be_saved_keeps_its_text_aside(cx: &mut TestAppContext) {
+    let disk = Disk::new();
+    refuse_the_log(&disk);
+    let mut app = launch(cx, &disk.pile);
+    app.type_text("left behind");
+    app.wait(200);
+    let yesterday = day_of(&now()).yesterday().unwrap();
+    let pad = app.pad.clone();
+    app.cx
+        .update_window(app.window, |_, window, cx| {
+            pad.update(cx, |pad, cx| {
+                pad.show(pile::pad::Shown::Day(yesterday), window, cx)
+            })
+        })
+        .unwrap();
+    app.wait(50);
+    let notice = app.notice().unwrap_or_default();
+    assert!(
+        notice.contains("couldn't be saved") && notice.contains(".pile/unsaved/"),
+        "{notice}"
+    );
+    let kept = kept_aside(&disk);
+    assert!(
+        matches!(kept.as_slice(), [text] if text.ends_with("left behind")),
+        "{kept:?}"
+    );
 }
 
 /// The caret a window keeps for each page is a place in its body: coming back to a note whose

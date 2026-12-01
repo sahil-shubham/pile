@@ -18,7 +18,13 @@
 //! run, with their real threads and channels, under Shuttle's schedulers in
 //! `tests/writer_shuttle.rs` (the thread primitives come from `crate::sync`); the protocol they
 //! implement is `specs/writer.qnt`.
+//!
+//! A panic on the thread (a bug in what it runs: a merge, the log, a save) is caught there. The
+//! document goes with it, so from then on every command is answered as failed: the page keeps
+//! saying it isn't saved and holds on to its text, and `Writer::recorded` and `Writer::close` say
+//! the history may lack it.
 
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
 
 use jiff::Zoned;
@@ -46,8 +52,9 @@ enum Command {
     Save,
     /// Force the log to stable storage.
     Sync,
-    /// Reply once everything sent before has been carried out.
-    Barrier(Sender<()>),
+    /// Reply once everything sent before has been carried out: whether the history holds every
+    /// update (`Updates::recorded`).
+    Barrier(Sender<std::io::Result<()>>),
     /// Work out other writers' edits (`Doc::incoming`), reply with how the body would change,
     /// and hold every later command until `decision` says whether the editor applied them.
     TakeIn {
@@ -154,26 +161,37 @@ pub enum Event {
     /// (`Writer::take_in`), and the page is saved with it.
     ChangedOutside,
     /// Something failed; the writing is still in the log (or the editor) and the next save
-    /// retries. `updates`: how many updates had arrived when it failed, the failed one included,
-    /// so the caller knows whether what it sent since comes after the failure (`Outbox::heard`).
+    /// retries, unless the thread panicked: then every command fails (`Writer::spawn`).
+    /// `updates`: how many updates had arrived when it failed, the failed one included, so the
+    /// caller knows whether what it sent since comes after the failure (`Outbox::heard`).
     Failed { reason: String, updates: u64 },
 }
 
 pub struct Writer {
     commands: Sender<Command>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<std::io::Result<()>>>,
     /// The latest take-in asked for, to call off if it's still undecided when this writer
     /// settles or stops.
     take_in: Mutex<Option<Arc<Decision>>>,
 }
 
 impl Writer {
-    /// Moves `doc` to its own thread. `events` is called on that thread for each result.
-    pub fn spawn(doc: Doc, events: impl FnMut(Event) + Send + 'static) -> Writer {
+    /// Moves `doc` to its own thread. `events` is called on that thread for each result. A panic
+    /// there is caught: it's reported as `Event::Failed`, and so is every command after it
+    /// (`refuse`), since the document went with it.
+    pub fn spawn(doc: Doc, mut events: impl FnMut(Event) + Send + 'static) -> Writer {
         let (commands, inbox) = mpsc::channel();
         let thread = thread::Builder::new()
             .name("pile-writer".into())
-            .spawn(move || run(doc, inbox, events))
+            .spawn(move || {
+                let mut updates = Updates::default();
+                let ran = panic::catch_unwind(AssertUnwindSafe(|| {
+                    run(doc, &inbox, &mut events, &mut updates)
+                }));
+                ran.unwrap_or_else(|panic| {
+                    refuse(&panicked(&*panic), &inbox, &mut events, &mut updates)
+                })
+            })
             .expect("spawn the writer thread");
         Writer {
             commands,
@@ -210,11 +228,19 @@ impl Writer {
     /// take-in still waiting for the editor is called off first: the caller is the editor, so
     /// waiting for it here would never end.
     pub fn settle(&self) {
+        let _ = self.recorded();
+    }
+
+    /// `settle`, then whether the history holds every update sent: fails, with why, when one
+    /// failed and no whole text recorded since made up for it, or when the writer has stopped.
+    /// What the history lacks is then only in the editor.
+    pub fn recorded(&self) -> std::io::Result<()> {
         self.call_off_take_in();
         let (done, wait) = mpsc::channel();
-        if self.commands.send(Command::Barrier(done)).is_ok() {
-            let _ = wait.recv();
-        }
+        self.commands
+            .send(Command::Barrier(done))
+            .map_err(|_| stopped())?;
+        wait.recv().map_err(|_| stopped())?
     }
 
     /// Takes in what other writers wrote (`Doc::incoming`, `Doc::take`), after everything sent
@@ -245,30 +271,41 @@ impl Writer {
         }
     }
 
-    /// Saves, records the close, syncs, and waits for the thread to finish.
-    pub fn close(mut self) {
-        self.shut_down();
+    /// Saves, records the close, syncs, and waits for the thread to finish. Fails, with why, when
+    /// the history may lack some of what was sent (`recorded`): the editor's text is then the
+    /// only copy of it. A failed save with everything in the history loses nothing: opening the
+    /// page again saves it.
+    pub fn close(mut self) -> std::io::Result<()> {
+        self.shut_down()
     }
 
-    fn shut_down(&mut self) {
+    fn shut_down(&mut self) -> std::io::Result<()> {
         let Some(thread) = self.thread.take() else {
-            return;
+            return Ok(());
         };
         self.call_off_take_in();
         // Dropping the sender ends the thread's loop once the queue is drained.
         let (closed, _) = mpsc::channel();
         drop(std::mem::replace(&mut self.commands, closed));
-        let _ = thread.join();
+        thread.join().unwrap_or_else(|_| Err(stopped()))
     }
 }
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        self.shut_down();
+        // Nobody is left to tell: a caller that needs to know closes it (`close`).
+        let _ = self.shut_down();
     }
 }
 
-fn run(mut doc: Doc, inbox: Receiver<Command>, mut events: impl FnMut(Event)) {
+/// Carries out commands in order until the sender is dropped, then closes `doc`. Whether the
+/// history holds every update sent (`Updates::recorded`).
+fn run(
+    mut doc: Doc,
+    inbox: &Receiver<Command>,
+    events: &mut dyn FnMut(Event),
+    updates: &mut Updates,
+) -> std::io::Result<()> {
     let failed = |error: std::io::Error, updates: &Updates| Event::Failed {
         reason: error.to_string(),
         updates: updates.received,
@@ -286,31 +323,30 @@ fn run(mut doc: Doc, inbox: Receiver<Command>, mut events: impl FnMut(Event)) {
         },
         Err(error) => failed(error, updates),
     };
-    let mut updates = Updates::default();
-    for command in &inbox {
+    for command in inbox {
         match command {
             Command::Update { body, src, t0 } => {
-                updates.changed(&mut doc, &mut events, true, |doc, at| {
+                updates.changed(&mut doc, events, true, |doc, at| {
                     doc.update(&body, src, &t0, at)
                 })
             }
             Command::Apply { ops, src, t0 } => {
-                updates.changed(&mut doc, &mut events, false, |doc, at| {
+                updates.changed(&mut doc, events, false, |doc, at| {
                     doc.apply(ops, src, &t0, at)
                 })
             }
             Command::Replace { text, src, t0 } => {
-                updates.changed(&mut doc, &mut events, true, |doc, at| {
+                updates.changed(&mut doc, events, true, |doc, at| {
                     doc.replace(&text, src, &t0, at)
                 })
             }
             Command::Save => {
                 let at = now();
-                events(saved(doc.save_unless_changed(&at), &updates, at));
+                events(saved(doc.save_unless_changed(&at), updates, at));
             }
-            Command::Sync => report(doc.sync(&now()), &updates, &mut events),
+            Command::Sync => report(doc.sync(&now()), updates, events),
             Command::Barrier(done) => {
-                let _ = done.send(());
+                let _ = done.send(updates.recorded());
             }
             Command::TakeIn { reply, decision } => match doc.incoming(&now()) {
                 Ok(Some(incoming)) => {
@@ -322,7 +358,7 @@ fn run(mut doc: Doc, inbox: Receiver<Command>, mut events: impl FnMut(Event)) {
                     };
                     if reply.send(Ok(arrival)).is_ok() && decision.wait() {
                         let at = now();
-                        events(saved(doc.take(incoming, &at), &updates, at));
+                        events(saved(doc.take(incoming, &at), updates, at));
                     }
                 }
                 Ok(None) => {
@@ -334,7 +370,49 @@ fn run(mut doc: Doc, inbox: Receiver<Command>, mut events: impl FnMut(Event)) {
             },
         }
     }
-    report(doc.close(&now()), &updates, &mut events);
+    report(doc.close(&now()), updates, events);
+    updates.recorded()
+}
+
+/// After a panic in `run` (`Writer::spawn`): the document went with it, so nothing more is
+/// recorded or saved. Says so (`why`), then answers every command as failed until the sender is
+/// dropped, so the page keeps saying it isn't saved and holds on to its text.
+fn refuse(
+    why: &str,
+    inbox: &Receiver<Command>,
+    events: &mut dyn FnMut(Event),
+    updates: &mut Updates,
+) -> std::io::Result<()> {
+    let failed = |updates: &Updates| Event::Failed {
+        reason: why.to_owned(),
+        updates: updates.received,
+    };
+    events(failed(updates));
+    for command in inbox {
+        match command {
+            Command::Update { .. } | Command::Apply { .. } | Command::Replace { .. } => {
+                updates.received += 1;
+                events(failed(updates));
+            }
+            Command::Save | Command::Sync => events(failed(updates)),
+            Command::Barrier(done) => {
+                let _ = done.send(Err(std::io::Error::other(why.to_owned())));
+            }
+            // Dropping the reply says the writer has stopped (`TakeIn::try_arrival`).
+            Command::TakeIn { .. } => {}
+        }
+    }
+    Err(std::io::Error::other(why.to_owned()))
+}
+
+/// Why saving stopped after a panic, with what the panic said.
+fn panicked(panic: &(dyn std::any::Any + Send)) -> String {
+    let said = panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message");
+    format!("pile stopped saving this page after an internal error ({said})")
 }
 
 /// The updates (`update`s and `apply` batches) sent to this writer: how many arrived, and how many
@@ -343,9 +421,9 @@ fn run(mut doc: Doc, inbox: Receiver<Command>, mut events: impl FnMut(Event)) {
 struct Updates {
     received: u64,
     held: u64,
-    /// A batch failed: the page may lack it, and the batches after it were made on top of it. Only
-    /// the whole body (`update`) says again what the page holds.
-    stale: bool,
+    /// A batch failed, and why: the page may lack it, and the batches after it were made on top
+    /// of it. Only the whole body (`update`) says again what the page holds.
+    failure: Option<std::io::Error>,
 }
 
 impl Updates {
@@ -361,17 +439,17 @@ impl Updates {
         let created = !doc.has_file();
         self.received += 1;
         match change(doc, &at) {
-            Ok(()) if whole || !self.stale => {
+            Ok(()) if whole || self.failure.is_none() => {
                 self.held = self.received;
-                self.stale = false;
+                self.failure = None;
             }
             Ok(()) => {}
             Err(error) => {
-                self.stale = true;
                 events(Event::Failed {
                     reason: error.to_string(),
                     updates: self.received,
                 });
+                self.failure = Some(error);
             }
         }
         // Creating a page writes it at once; say so.
@@ -380,6 +458,15 @@ impl Updates {
                 updates: self.held,
                 at,
             });
+        }
+    }
+
+    /// Whether the history holds every update that arrived, as the page does: else why the last
+    /// one that failed did.
+    fn recorded(&self) -> std::io::Result<()> {
+        match &self.failure {
+            Some(error) => Err(std::io::Error::new(error.kind(), error.to_string())),
+            None => Ok(()),
         }
     }
 }
@@ -391,6 +478,7 @@ mod tests {
     use parking_lot::Mutex;
 
     use super::*;
+    use crate::disk::sim::Sim;
     use crate::page::Page;
     use crate::pile::PileDir;
 
@@ -405,6 +493,14 @@ mod tests {
         Page::parse(&std::fs::read_to_string(pile.day_page(date)).unwrap())
             .body()
             .to_owned()
+    }
+
+    /// A pile on the simulated disk (`disk::sim`), which a test can fill or have a step panic on.
+    fn on_sim() -> (Sim, PileDir) {
+        let sim = Sim::new();
+        let pile = PileDir::new(sim.root().join("pile"), "01J9ZK3Q6V8M2T4N7R1B5C0D9E");
+        pile.ensure().unwrap();
+        (sim, pile)
     }
 
     #[test]
@@ -439,8 +535,99 @@ mod tests {
         let writer = Writer::spawn(doc, |_| {});
         writer.update("first".into(), Src::Key, now());
         writer.update("first, then more".into(), Src::Key, now());
-        writer.close();
+        writer.close().unwrap();
         assert_eq!(body_on_disk(&pile, date), "first, then more");
+    }
+
+    #[test]
+    fn the_writer_says_when_the_history_lacks_what_was_sent() {
+        let (sim, pile) = on_sim();
+        let date = "2026-10-08".parse().unwrap();
+        let (doc, _) = Doc::open_day(&pile, date, &now()).unwrap();
+        let writer = Writer::spawn(doc, |_| {});
+        writer.update("kept".into(), Src::Key, now());
+        assert!(writer.recorded().is_ok());
+
+        // The disk is full: the next update isn't recorded, and the history lacks it.
+        sim.fail_when(|_| Some(std::io::ErrorKind::StorageFull));
+        writer.update("kept, and more".into(), Src::Key, now());
+        let lacking = writer.recorded().unwrap_err();
+        assert_eq!(lacking.kind(), std::io::ErrorKind::StorageFull);
+
+        // Room again: the whole text, recorded, makes up for it.
+        sim.stop_failing();
+        writer.update("kept, and more".into(), Src::Key, now());
+        assert!(writer.recorded().is_ok());
+
+        // Full again as the page closes: the close says the history lacks the last of it.
+        sim.fail_when(|_| Some(std::io::ErrorKind::StorageFull));
+        writer.update("kept, and more, then lost".into(), Src::Key, now());
+        let closed = writer.close().unwrap_err();
+        assert_eq!(closed.kind(), std::io::ErrorKind::StorageFull);
+    }
+
+    #[test]
+    fn a_panic_on_the_writers_thread_is_said_and_nothing_after_it_reads_as_saved() {
+        let (sim, pile) = on_sim();
+        let date = "2026-10-08".parse().unwrap();
+        let (doc, _) = Doc::open_day(&pile, date, &now()).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let writer = Writer::spawn(doc, {
+            let seen = seen.clone();
+            move |event| seen.lock().push(event)
+        });
+        writer.update("kept".into(), Src::Key, now());
+        writer.save();
+        writer.settle();
+        assert!(matches!(
+            seen.lock().last(),
+            Some(Event::Saved { updates: 1, .. })
+        ));
+
+        // A bug in what the thread runs: the next step it takes on the disk panics.
+        sim.before(sim.steps(), |_| panic!("a bug in the writer"));
+        writer.update("kept, and more".into(), Src::Key, now());
+        let stopped = writer.recorded().unwrap_err();
+        assert!(
+            stopped.to_string().contains("a bug in the writer"),
+            "{stopped}"
+        );
+        let heard = seen.lock().last().cloned();
+        assert!(
+            matches!(
+                &heard,
+                Some(Event::Failed { reason, updates: 2 }) if reason.contains("a bug in the writer")
+            ),
+            "the page hears it as a failed save: {heard:?}"
+        );
+
+        // Nothing sent from then on is saved, and every update and save says so.
+        let before = seen.lock().len();
+        writer.update("kept, and more, and more".into(), Src::Key, now());
+        writer.save();
+        writer.settle();
+        let after = seen.lock()[before..].to_vec();
+        assert!(
+            matches!(
+                after.as_slice(),
+                [
+                    Event::Failed { updates: 3, .. },
+                    Event::Failed { updates: 3, .. }
+                ]
+            ),
+            "{after:?}"
+        );
+        assert!(writer.take_in().arrival().is_err());
+        assert!(
+            writer.close().is_err(),
+            "the close says the history may lack the typing"
+        );
+        // The file holds what was saved before the panic.
+        let file = crate::disk::read(&pile.day_page(date)).unwrap();
+        assert_eq!(
+            Page::parse(std::str::from_utf8(&file).unwrap()).body(),
+            "kept"
+        );
     }
 
     #[test]
@@ -463,6 +650,10 @@ mod tests {
         writer.save();
         writer.settle();
         assert!(matches!(seen.lock().last(), Some(Event::Failed { .. })));
+        assert!(
+            writer.recorded().is_ok(),
+            "only the file couldn't be written: the history holds the typing"
+        );
 
         std::fs::set_permissions(&days, std::fs::Permissions::from_mode(0o755)).unwrap();
         writer.save();

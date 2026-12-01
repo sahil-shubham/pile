@@ -52,7 +52,7 @@ use crate::style::{self, Style};
 use crate::touch;
 use crate::windows::{self, WindowState};
 use crate::{
-    AskAbout, CloseWindow, GoBack, GoForward, NextDay, OpenFile, PreviousDay, QuickOpenFile,
+    AskAbout, CloseWindow, GoBack, GoForward, NextDay, OpenFile, PreviousDay, QuickOpenFile, Quit,
     SearchText, ShowFiles, ShowOutline, ShowThreads, Today, ToggleSidebar,
 };
 
@@ -242,6 +242,13 @@ pub struct Pad {
     /// (`Opened::Conflict`); its history (⌘⇧H) opens on that moment.
     kept: Option<u64>,
     save_state: SaveState,
+    /// The editor's version when the page last said its text isn't all in its history and was
+    /// kept aside, or couldn't be (`may_let_go`): closing or quitting with nothing typed since
+    /// lets it go.
+    unsaved_said: Option<u64>,
+    /// Said on the next page shown here: the page just let go of wasn't all in its history, and
+    /// where its text was kept aside (`close_doc`).
+    unsaved_notice: Option<SharedString>,
     /// When each byte of the file last changed (`AgesState::Loading` while the history is read
     /// off the UI thread).
     ages: AgesState,
@@ -627,15 +634,19 @@ impl Pad {
             }
         }));
         // The window's own page answers for the window; a card's page goes with its card. Its
-        // file is let go of at once, free for another window to open.
+        // file is let go of at once, free for another window to open, unless the page's text
+        // isn't all in its history: then the window stays open once (`may_let_go`).
         if !embedded {
             window.on_window_should_close(cx, move |_, cx| {
                 pad.update(cx, |pad, cx| {
                     pad.remember(cx);
+                    if !pad.may_let_go(cx) {
+                        return false;
+                    }
                     pad.close_doc(cx);
                     pad.close_cards(cx);
-                });
-                true
+                    true
+                })
             });
         }
 
@@ -668,6 +679,8 @@ impl Pad {
             notices: 0,
             kept: None,
             save_state: SaveState::Empty,
+            unsaved_said: None,
+            unsaved_notice: None,
             ages: AgesState::Ready(Ages::default()),
             age_loads: 0,
             stirs: 0,
@@ -1288,7 +1301,8 @@ impl Pad {
         self.list_week(cx);
         self.shared = false;
         self.read_shared(cx);
-        match notice {
+        // The page just left wasn't all in its history: where its text went is said first.
+        match self.unsaved_notice.take().or(notice) {
             Some(text) => self.say(text, Lasts::WithPage, cx),
             None => self.notice = None,
         }
@@ -2175,7 +2189,9 @@ impl Pad {
 
     /// Sends what's left and waits for the writer to save, record the close and stop. Used when
     /// quitting and when the day changes; nothing else waits on the disk. A take-in on its way is
-    /// called off: the page it was for is going.
+    /// called off: the page it was for is going. When the history may lack some of the page
+    /// (`Writer::close`), its text is kept aside, unless the page said so already for this very
+    /// text (`may_let_go`), and the next page shown here says where (`unsaved_notice`).
     fn close_doc(&mut self, cx: &mut Context<Self>) {
         self.taking_in = None;
         self.take_in_again = false;
@@ -2187,9 +2203,109 @@ impl Pad {
             self.outbox.close(writer, text);
         }
         self.save_page_threads(cx);
-        if let Some(writer) = self.writer.take() {
-            writer.close();
+        let said = self.unsaved_said.take();
+        if let Some(writer) = self.writer.take()
+            && let Err(why) = writer.close()
+            && said != Some(self.editor.read(cx).version())
+        {
+            let title = self
+                .path()
+                .map(|path| self.page_title(&path))
+                .unwrap_or_default();
+            let notice = match self.keep_aside(cx) {
+                Ok(at) => format!("“{title}” couldn't be saved: {why}. Its text is kept in {at}."),
+                Err(error) => format!(
+                    "“{title}” couldn't be saved: {why}, and pile couldn't keep a copy of it \
+                     either ({error})."
+                ),
+            };
+            // Quitting, or a window closing, leaves no page to say it on.
+            eprintln!("pile: {notice}");
+            self.unsaved_notice = Some(notice.into());
         }
+    }
+
+    /// Whether the page may be let go of as its window closes or pile quits: the batch and the
+    /// whole text go to the writer, which says whether the history holds them
+    /// (`Writer::recorded`). When it doesn't (saving is failing, or the writer stopped), the page
+    /// holds on once: its text is kept aside (`keep_aside`) and the page says where, or that it
+    /// couldn't be; asked again with nothing typed since, it lets go.
+    fn may_let_go(&mut self, cx: &mut Context<Self>) -> bool {
+        self.flush(cx);
+        let Some(writer) = &self.writer else {
+            return true;
+        };
+        let text = || self.editor.read(cx).text().to_string();
+        self.outbox.close(writer, text);
+        let Err(why) = writer.recorded() else {
+            return true;
+        };
+        let version = self.editor.read(cx).version();
+        if self.unsaved_said == Some(version) {
+            return true;
+        }
+        self.unsaved_said = Some(version);
+        let notice = match self.keep_aside(cx) {
+            Ok(at) => format!(
+                "This page couldn't be saved: {why}. Its text is kept in {at}; closing or \
+                 quitting again lets the page go."
+            ),
+            Err(error) => format!(
+                "This page couldn't be saved: {why}, and pile couldn't keep a copy of it either \
+                 ({error}). Closing or quitting again loses what isn't saved."
+            ),
+        };
+        self.say(notice, Lasts::UntilTyping, cx);
+        false
+    }
+
+    /// Keeps the page's text, as the editor holds it, in the pile's `.pile/unsaved/`, named for
+    /// the page and the time, flushed and never over another file: for a page let go of while
+    /// its history lacks some of it. Returns where, as the page says it.
+    fn keep_aside(&self, cx: &App) -> std::io::Result<String> {
+        let text = self.editor.read(cx).text().to_string();
+        let page = self
+            .path()
+            .and_then(|path| Some(path.file_stem()?.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "page".to_owned());
+        // Room for the time and a count within a file name's 255 bytes.
+        let page = pile_core::save::truncate_bytes(&page, 200);
+        let at = now().strftime("%Y-%m-%d %H.%M.%S").to_string();
+        let dir = self.pile.private().join("unsaved");
+        let mut n = 1;
+        loop {
+            let name = match n {
+                1 => format!("{page} {at}.md"),
+                n => format!("{page} {at} {n}.md"),
+            };
+            let path = dir.join(name);
+            if pile_core::save::write_new(&path, text.as_bytes())?.is_some() {
+                return Ok(crate::settings_page::tilde(&path));
+            }
+            n += 1;
+        }
+    }
+
+    /// ⌘Q: pile quits once every window's page may be let go of (`may_let_go`). One that can't
+    /// yet comes forward, saying why, and pile stays open: ⌘Q again quits.
+    fn quit(&mut self, cx: &mut Context<Self>) {
+        // A card's page goes with its window's, which answers for the window.
+        if self.embedded {
+            cx.propagate();
+            return;
+        }
+        if !self.may_let_go(cx) {
+            return;
+        }
+        let this = cx.entity_id();
+        for other in windows::pads(cx) {
+            if other.pad.entity_id() != this && !other.pad.update(cx, |pad, cx| pad.may_let_go(cx))
+            {
+                windows::bring_forward(&other, None, cx);
+                return;
+            }
+        }
+        cx.propagate();
     }
 
     /// Text from elsewhere at byte `offset` of the body: an answer streaming into a thread note
@@ -3567,10 +3683,19 @@ impl Render for Pad {
                 ))
             })
             .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
+                // A card's page goes with its window's, which answers for the window.
+                if this.embedded {
+                    cx.propagate();
+                    return;
+                }
+                if !this.may_let_go(cx) {
+                    return;
+                }
                 this.close_doc(cx);
                 this.close_cards(cx);
                 window.remove_window();
             }))
+            .on_action(cx.listener(|this, _: &Quit, _, cx| this.quit(cx)))
             .on_action(cx.listener(|this, _: &crate::MoveToTrash, window, cx| {
                 this.move_to_trash(window, cx)
             }))

@@ -250,7 +250,7 @@ fn typing_sent_while_a_take_in_waits_is_recorded_after_the_merge_as_typing_alone
     // The editor applies the ops, then types; the typing reaches the writer after the merge.
     assert!(take_in.apply());
     writer.update(format!("{body}typed\n"), Src::Key, now());
-    writer.close();
+    writer.close().unwrap();
 
     assert_eq!(mac.file(), "phone\nshared start\nmac\ntyped\n");
     assert_eq!(merges(&mac), 1);
@@ -280,7 +280,7 @@ fn a_take_in_the_editor_drops_leaves_the_page_and_the_typing_sent_meanwhile() {
     let mut body = "shared start\nmac, typed\n".to_owned();
     assert!(log::apply(&mut body, &take_in.arrival().unwrap().ops));
     assert!(take_in.apply());
-    writer.close();
+    writer.close().unwrap();
     assert_eq!(body, "phone\nshared start\nmac, typed\n");
     assert_eq!(mac.file(), body);
     assert_eq!(merges(&mac), 1);
@@ -317,7 +317,7 @@ fn a_writer_closing_or_settling_while_a_take_in_waits_calls_it_off() {
 
     let take_in = writer.take_in();
     assert!(!take_in.arrival().unwrap().ops.is_empty());
-    finishes("closing", move || writer.close());
+    finishes("closing", move || writer.close()).unwrap();
     assert!(!take_in.apply());
     assert_eq!(mac.file(), "shared start\nmac\n");
     assert_eq!(merges(&mac), 0);

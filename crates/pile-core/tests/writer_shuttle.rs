@@ -352,7 +352,10 @@ impl Page {
         let text = &self.text;
         self.outbox.close(&writer, || text.clone());
         self.note_sent(before);
-        writer.close();
+        // The disk takes writes again by now (`session`): the whole text is recorded.
+        writer
+            .close()
+            .expect("ClosedKeepsAll: the close says the history holds the editor's text");
     }
 }
 

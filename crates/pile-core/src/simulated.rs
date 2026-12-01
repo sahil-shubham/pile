@@ -205,7 +205,8 @@ impl Script {
                 Act::Sync => w.sync(),
                 Act::NextDay => {}
                 Act::Close => {
-                    writer.take().unwrap().close();
+                    // A close that leaves the history short is a failure its events say too.
+                    let _ = writer.take().unwrap().close();
                 }
             }
             if let Some(w) = writer.as_ref() {
