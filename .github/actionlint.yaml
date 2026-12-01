@@ -1,0 +1,5 @@
+# actionlint's list of GitHub-hosted runner labels predates the Xcode 27 image (label xcode-27, arm64,
+# announced 2026-10-15); it is GitHub's own runner, not a self-hosted one.
+self-hosted-runner:
+  labels:
+    - xcode-27

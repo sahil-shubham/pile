@@ -156,10 +156,11 @@ Rename, Move to Trash; text size (⌘= / ⌘- / ⌘0).
    swipe from the left edge brings the sidebar out as a panel over the page, pulling the page down from its top
    opens the picker with the keyboard up, and the keyboard's Return continues lists and quotes (`pile::touch`).
    The same pile on the phone and the Mac is `PLAN-sync.md`.
-9. **Builds I can trust.** ~~Install from the commit, not the working tree~~ (done 2026-10-17); releases from this
-   Mac, no CI runners (decided 2026-10-18): `scripts/release.sh` refuses to release unless the tests, clippy and the
-   Mac and iPhone benchmarks pass, then signs and notarizes the Mac app and uploads the iPhone build to TestFlight
-   (an App Store Connect API key); tests that wait for a state instead of
+9. **Builds I can trust.** ~~Install from the commit, not the working tree~~ (done 2026-10-17); releases from
+   GitHub Actions now the repo is public (decided 2026-12-01, replacing "from this Mac, no CI runners" of
+   2026-10-18): `ci.yml` on every push, `release.yml` on a `v*` tag builds the universal Mac app, signs, notarizes,
+   publishes to pile.quest and moves `latest.json` last (`docs/RELEASING.md`); the iPhone build to TestFlight
+   (an App Store Connect API key) is next; tests that wait for a state instead of
    fixed seconds; opening documents and dropped images off the UI thread; the picker reading only the first line
    of each day page.
 
@@ -271,7 +272,7 @@ Each step gets its own plan, grounded in the code at that time.
 | Edit log | Write-ahead, append-only, checksummed, op-based with snapshots; fed by the editor's changes, not a diff. From sync's log v2: one folder per writer and parents on every edit | `PLAN-v0-edit-log.md`, `PLAN-editor.md`, `PLAN-sync.md` |
 | Sync | **Offline-first**: every device writes locally; edits merge when they arrive, by our own Eg-walker (`pile-merge`, also built for WebAssembly) over pile's log; earlier edit first at the same spot; R2 as a write-once carrier, encrypted on the device; checked against diamond-types 1.0 and a slow reference (decided 2026-10-18) | `PLAN-sync.md` |
 | iOS | GPUI through `gpui-mobile` (vendored and patched), bundle id `quest.pile` | This file, "iOS"; `vendor/README.md` |
-| Releases | Built, tested and benchmarked on this Mac; no CI runners (decided 2026-10-18) | Backlog bucket 9 |
+| Releases | GitHub Actions: `ci.yml` per push, `release.yml` per `v*` tag, published to pile.quest with an in-app updater (decided 2026-12-01) | Backlog bucket 9; `docs/RELEASING.md` |
 | Upstream | Patches stay vendored with their reasons in `vendor/README.md`; sending them upstream isn't a priority (decided 2026-10-18) | `vendor/README.md` |
 | Saving | Autosave, atomic, lossless, on a writer thread per open file; typing never waits on the disk | `PLAN-v0-core-flows.md` §5 |
 | Window model | Typora's: a window shows one document; files outside `~/Pile` open in a window for their folder | `PLAN-v0-core-flows.md` §3 |

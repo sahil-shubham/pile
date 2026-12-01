@@ -1,0 +1,136 @@
+# Every pull request and every push to main:
+#   portable  Linux, at the MSRV (rust-version in Cargo.toml): the licence check (deny.toml), the tests of
+#             the crates that don't draw, and the Worker built the way pile.app carries it
+#   macos     Xcode 27: clippy on pile and pile-editor, the Intel slice type-checked, and the workspace's
+#             tests; those that draw with Metal off screen only where the machine has a Metal device
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      RUST_TOOLCHAIN: "1.98"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup target add --toolchain "$RUST_TOOLCHAIN" wasm32-unknown-unknown
+          rustup default "$RUST_TOOLCHAIN"
+      - name: OpenSSL headers
+        # pile-sync, pile-agent and the native server use the system's TLS (openssl-sys on Linux).
+        run: |
+          dpkg -s libssl-dev pkg-config >/dev/null 2>&1 ||
+            { sudo apt-get update && sudo apt-get install -y --no-install-recommends libssl-dev pkg-config; }
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-deny@0.22.1
+      - name: Licences
+        run: cargo deny check licenses
+      - name: Tests
+        # this_mac_has_a_machine_id asks macOS for the machine's id (gethostuuid), which Linux hasn't.
+        run: >-
+          cargo test --locked --no-fail-fast
+          -p pile-core -p pile-sync -p pile-markdown -p pile-merge -p pile-protocol -p pile-server
+          -p pile-server-native -p pile-vim -p pile-share -p pile-import -p pile-agent -p pile-specs
+          -- --skip device::tests::this_mac_has_a_machine_id
+      - name: The Worker pile.app carries
+        run: cargo run --locked -p pile-server-worker --bin deploy -- bundle "$RUNNER_TEMP/pile-server.bundle"
+
+  macos:
+    runs-on: xcode-27
+    timeout-minutes: 120
+    env:
+      RUST_TOOLCHAIN: "1.100.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Xcode and the Metal toolchain
+        run: |
+          # The runner's selected Xcode, over .cargo/config.toml's /Applications/Xcode.app.
+          echo "DEVELOPER_DIR=$(xcode-select -p)" >>"$GITHUB_ENV"
+          # gpui-pre-apple's build script compiles GPUI's shaders with it; the image now and then lacks it.
+          xcrun metal --version >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
+          df -h /
+      - name: Metal device
+        id: metal
+        # Hosted Macs are virtual machines; whether one offers a Metal device decides whether the tests that
+        # draw can run on it.
+        run: |
+          device=$(swift -e 'import Metal; print(MTLCreateSystemDefaultDevice()?.name ?? "none")' 2>/dev/null || echo none)
+          echo "device=$device" >>"$GITHUB_OUTPUT"
+          echo "Metal device: $device" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup component add --toolchain "$RUST_TOOLCHAIN" clippy
+          rustup target add --toolchain "$RUST_TOOLCHAIN" x86_64-apple-darwin wasm32-unknown-unknown
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Clippy
+        # --no-deps: these two crates' own code; the workspace crates they build on aren't held to it yet.
+        run: cargo clippy --locked -p pile -p pile-editor --no-deps -- -D warnings
+      - name: The Intel slice
+        run: cargo check --locked -p pile --target x86_64-apple-darwin
+      - name: Test targets
+        id: targets
+        # Every integration test target by name, split by whether it draws with Metal off screen (its source
+        # calls gpui_kit::platform::current_headless_renderer). A name two packages share is listed once, and
+        # `cargo test --workspace --test <name>` runs both.
+        run: |
+          cargo metadata --locked --no-deps --format-version 1 |
+            jq -r '.packages[].targets[] | select(.kind == ["test"]) | "\(.name) \(.src_path)"' >"$RUNNER_TEMP/tests"
+          render=$(while read -r name src; do
+            if grep -q current_headless_renderer "$src"; then echo "$name"; fi
+          done <"$RUNNER_TEMP/tests" | sort -u)
+          rest=$(cut -d' ' -f1 "$RUNNER_TEMP/tests" | sort -u | comm -23 - <(echo "$render"))
+          echo "render=$(sed -n 's/^./--test &/p' <<<"$render" | xargs)" >>"$GITHUB_OUTPUT"
+          echo "rest=$(sed -n 's/^./--test &/p' <<<"$rest" | xargs)" >>"$GITHUB_OUTPUT"
+          echo "Drawing with Metal: $(xargs <<<"$render")"
+      - name: Tests
+        env:
+          TESTS: ${{ steps.targets.outputs.rest }}
+        run: |
+          # shellcheck disable=SC2086 # TESTS splits into its --test options
+          cargo test --locked --workspace --no-fail-fast --lib --bins --examples $TESTS
+      - name: Doc tests
+        run: cargo test --locked --workspace --no-fail-fast --doc
+      - name: Tests that draw with Metal
+        if: steps.metal.outputs.device != 'none' && steps.targets.outputs.render != ''
+        env:
+          TESTS: ${{ steps.targets.outputs.render }}
+        run: |
+          # shellcheck disable=SC2086 # TESTS splits into its --test options
+          cargo test --locked --workspace --no-fail-fast $TESTS
+      - name: No Metal device
+        if: steps.metal.outputs.device == 'none'
+        env:
+          TESTS: ${{ steps.targets.outputs.render }}
+        run: |
+          echo "::warning::This runner has no Metal device, so the tests that draw didn't run: $TESTS"

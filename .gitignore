@@ -12,3 +12,6 @@ crates/pile-ios/ios/pile.xcodeproj
 .wrangler/
 __pycache__/
 specs/_apalache-out/
+*.p12
+*.p8
+*.key
