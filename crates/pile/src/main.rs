@@ -97,6 +97,8 @@ fn main() {
         let root = pile_dir.root().to_path_buf();
         windows::init(pile_dir, cx);
         pile::backup::start(cx);
+        #[cfg(target_os = "macos")]
+        pile::update::start(cx);
         pile::sync::start(None, cx);
         // The writer's own Vim config: the Insert-mode escapes their Vim keys follow (`jk`).
         if let Some(places) = pile_vim::config::Places::from_env(Some(root)) {

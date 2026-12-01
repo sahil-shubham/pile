@@ -31,6 +31,8 @@ pub mod sync;
 pub mod sync_server;
 pub mod thread;
 pub mod touch;
+#[cfg(target_os = "macos")]
+pub mod update;
 pub mod vim_config;
 pub mod welcome;
 pub mod windows;
@@ -261,6 +263,8 @@ pub fn init(cx: &mut App) {
     quick_open::init(cx);
     pad::find::init(cx);
     sidebar::init(cx);
+    #[cfg(target_os = "macos")]
+    update::init(cx);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &ToggleVim, cx| toggle_vim(cx));
     cx.on_action(|_: &ChooseBackupFolder, cx| backup::choose_folder(cx));
@@ -479,7 +483,11 @@ pub fn set_menus(cx: &mut App) {
     let private = private::is_on(cx);
     let source = view_mode(cx) == pile_markdown::ViewMode::Source;
     let numbers = line_numbers(cx);
-    cx.set_menus(menus(vim, private, source, numbers, writing_modes(cx), image_previews(cx)));
+    let menus = menus(vim, private, source, numbers, writing_modes(cx), image_previews(cx));
+    // pile → Restart to Update, once a newer pile is found (`update`).
+    #[cfg(target_os = "macos")]
+    let menus = update::with_found(menus, cx);
+    cx.set_menus(menus);
 }
 
 /// The menus, with Vim Keys ticked when `vim`, Private Mode when `private`, Source Mode when
@@ -496,6 +504,12 @@ pub fn menus(
 ) -> Vec<Menu> {
     vec![
         Menu::new("pile").items([
+            #[cfg(target_os = "macos")]
+            MenuItem::action("About pile", update::AboutPile),
+            #[cfg(target_os = "macos")]
+            MenuItem::action("Check for Updates…", update::CheckForUpdates),
+            #[cfg(target_os = "macos")]
+            MenuItem::separator(),
             MenuItem::action("Settings…", settings_page::OpenSettings),
             MenuItem::separator(),
             MenuItem::action("Vim Keys", ToggleVim).checked(vim),

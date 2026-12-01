@@ -2108,6 +2108,8 @@ impl Render for SettingsPage {
         if !phone {
             sections.push(self.editor_section(&style, cx));
             sections.push(self.pages_section(&style));
+            #[cfg(target_os = "macos")]
+            sections.push(crate::update::settings_section(&style, cx));
         }
         if phone {
             sections.push(self.feedback_section(&style, cx));

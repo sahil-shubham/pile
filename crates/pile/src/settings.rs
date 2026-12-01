@@ -1,6 +1,6 @@
 //! `.pile/settings.json`: what pile remembers between launches that isn't writing: the editor's
 //! keys and text size, the agent's endpoint and model (its key is in the macOS keychain, never
-//! here) and the folder snapshots go to.
+//! here), the folder snapshots go to and whether pile checks for updates.
 
 use std::io;
 use std::path::PathBuf;
@@ -16,6 +16,8 @@ pub struct Settings {
     pub agent: Option<AgentSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<BackupSettings>,
+    #[serde(default)]
+    pub update: UpdateSettings,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -120,6 +122,25 @@ pub struct AgentSettings {
 pub struct BackupSettings {
     /// Where snapshots of the pile go (`pile_core::backup`), chosen in pile → Backup Folder….
     pub folder: PathBuf,
+}
+
+/// In-app updates (`update`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UpdateSettings {
+    /// The daily check for a newer pile (Settings → Updates). On unless turned off: settings
+    /// written before it existed read as on.
+    #[serde(default = "on")]
+    pub check: bool,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        UpdateSettings { check: true }
+    }
+}
+
+fn on() -> bool {
+    true
 }
 
 impl Settings {

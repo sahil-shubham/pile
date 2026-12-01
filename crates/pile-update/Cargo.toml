@@ -1,0 +1,29 @@
+[package]
+name = "pile-update"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# A throwaway signing key, a release's manifest and tarballs, and a server to update from
+# (`test_support`), for tests elsewhere.
+test-support = ["dep:minisign"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+semver = "1"
+# The platform's own TLS and trust store, as in pile-agent.
+ureq = { version = "3", default-features = false, features = ["native-tls"] }
+sha2 = "0.10"
+minisign-verify = "0.3"
+flate2 = "1.1"
+tar = { version = "0.4", default-features = false }
+minisign = { version = "0.10", optional = true }
+
+[dev-dependencies]
+# Signs test files with a throwaway key; the app itself only verifies.
+minisign = "0.10"
+tempfile = "3.27.0"
