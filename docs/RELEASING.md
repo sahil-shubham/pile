@@ -152,5 +152,6 @@ replaces it in release builds. Leave it unset to ship `.cargo/config.toml`'s.
   `gpui_kit::platform::current_headless_renderer`) run only when the runner has a Metal device: the job
   prints which device it found and warns when there's none.
 
-Dependabot proposes newer crates and actions weekly; the crates pinned exactly on purpose are left alone.
+Dependencies are updated by hand, in commits on `main`: GitHub's Dependabot only raises alerts for known
+vulnerabilities and never opens pull requests.
 Every action is pinned to a commit.
