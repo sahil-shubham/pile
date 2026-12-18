@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 # Writing the copy (`save::write_new`, never over a file) and starting each page's history (`Doc::open`).
 pile-core.workspace = true
-jiff = "0.2.38"
+jiff = "1.1.1"
 # The vault's settings (`.obsidian/*.json`).
 serde_json = "1"
 

@@ -23,7 +23,7 @@ pile-import = { path = "../pile-import" }
 futures = "0.3"
 serde = { version = "1", features = ["derive"] }
 gpui-kit.workspace = true
-jiff = "0.2.38"
+jiff = "1.1.1"
 serde_json = "1"
 # Upstream main, not 0.13.4: the 0.13.x releases branch from 0.13.0 (Feb 2025) and lack fixes made on
 # main since, including the offset-iterator panic in issue #1129 (fixed by edee73b), which a typed
