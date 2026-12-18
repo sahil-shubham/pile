@@ -23,7 +23,7 @@ ratex-parser = "=0.1.15"
 ratex-layout = "=0.1.15"
 ratex-types = "=0.1.15"
 ratex-render = { version = "=0.1.15", features = ["embed-fonts"] }
-png = "0.17"
+png = "0.18"
 # Frames for `RenderImage`s (the crate GPUI's `RenderImage` is built on), renamed so it can't be confused with this
 # crate's `image` module.
 image_frames = { package = "image", version = "0.25", default-features = false }

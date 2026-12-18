@@ -6138,7 +6138,7 @@ dependencies = [
  "image",
  "pile-markdown",
  "pile-vim",
- "png 0.17.16",
+ "png 0.18.1",
  "proptest",
  "ratex-layout",
  "ratex-parser",
