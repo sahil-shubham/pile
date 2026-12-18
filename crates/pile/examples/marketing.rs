@@ -42,13 +42,13 @@ impl AssetSource for NoAssets {
 
 const DAY: Date = date(2026, 12, 1);
 /// The window, in points; the pictures are twice that.
-const WIDTH: f32 = 1440.;
-const HEIGHT: f32 = 900.;
+const WIDTH: f32 = 1200.;
+const HEIGHT: f32 = 880.;
 
 /// The day as it was written: at each time, `find` in the page replaced with the text after it,
 /// or (no `find`) the text added at its end. Edits minutes apart are one moment in its history.
 const STEPS: [((i8, i8, i8), &str, &str); 8] = [
-    ((7, 52, 0), "", "Slept badly; the walk to the station fixed most of it. Cold enough for the **first proper scarf** of the year.\n"),
+    ((7, 52, 0), "", "Slept badly; the walk to the station fixed it. Cold enough for the **first proper scarf**.\n"),
     ((9, 31, 0), "", "
 ## Work
 
