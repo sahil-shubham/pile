@@ -36,8 +36,8 @@ change is an ordinary edit you can undo.
 
 Sync runs on your Cloudflare account or any S3 bucket, never ours: pile sets up its small server there, and R2 is
 free up to 10 GB. Everything is encrypted on the device before it leaves. Every device writes offline and their edits
-merge, even on the same page. Share any page as a web page served from that same server, and snapshot the whole
-pile to an external disk or a NAS (`pile backup`, `pile restore`).
+merge with [Eg-walker](https://arxiv.org/abs/2409.14252), even on the same page. Share any page as a web page served
+from that same server, and snapshot the whole pile to an external disk or a NAS (`pile backup`, `pile restore`).
 
 ## Plain files, every keystroke kept
 
