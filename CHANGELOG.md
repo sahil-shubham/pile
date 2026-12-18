@@ -6,6 +6,8 @@ when it offers the update.
 
 ## Unreleased
 
+## 0.1.0 (2026-12-18)
+
 The first release, for friends: pile for macOS 14 or later, on Apple silicon and Intel.
 
 - One folder, `~/Pile`. Today's page is open when pile starts, in `days/`; notes go in `notes/`. They are
